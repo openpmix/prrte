@@ -359,6 +359,9 @@ typedef struct{
     /* when the scheduler granted the allocation, zero if unknown; served as
      * PMIX_ALLOC_GRANT_TIME */
     struct timeval granted;
+    /* when the master received the request it granted, on the same clock;
+     * zero if unknown; served as PMIX_ALLOC_SUBMIT_TIME */
+    struct timeval submitted;
 } prte_session_t;
 PRTE_EXPORT PMIX_CLASS_DECLARATION(prte_session_t);
 

@@ -76,7 +76,9 @@ then ``PMIX_ALLOC_REQ_CANCEL`` cancels it; after it, the cancel is
 answered ``PMIX_ERR_EXISTS`` with the ``PMIX_ALLOC_ID``, and the
 allocation must be released. That ``PMIX_DVM_IS_READY``, and
 ``PMIX_QUERY_ALLOC_PROPERTIES``, carry ``PMIX_ALLOC_GRANT_TIME``: when
-the scheduler granted it.
+the DVM learned it was granted. ``PMIX_ALLOC_SUBMIT_TIME`` comes with it:
+when the DVM master received the request, on the same clock, so a
+requester on another host can use the difference between the two.
 
 An allocation request can also arrive **on a spawn**, as
 ``PMIX_SPAWN_ALLOC``: the value is an array of ``pmix_info_t`` holding the

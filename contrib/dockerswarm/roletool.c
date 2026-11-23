@@ -245,6 +245,11 @@ static pmix_status_t print_alloc_props(const char *id)
                 printf("ROLE ALLOCPROP %s %s\n", props[k].key,
                        PMIx_Error_string(props[k].value.data.status));
                 break;
+            case PMIX_TIMEVAL:
+                printf("ROLE ALLOCPROP %s %ld.%06ld\n", props[k].key,
+                       (long) props[k].value.data.tv.tv_sec,
+                       (long) props[k].value.data.tv.tv_usec);
+                break;
             default:
                 printf("ROLE ALLOCPROP %s (%s)\n", props[k].key,
                        PMIx_Data_type_string(props[k].value.type));

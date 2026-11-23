@@ -100,6 +100,9 @@ typedef struct {
      * allocation a spawn carries - is answered only once it is granted,
      * since its caller reads phase one as the grant. */
     bool answer_when_queued;
+    /* when the master received the allocation request, zero until then:
+     * served as PMIX_ALLOC_SUBMIT_TIME (see prte_ras_base_modify) */
+    struct timeval submitted;
     uid_t uid;
     gid_t gid;
     pid_t pid;
