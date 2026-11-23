@@ -30,6 +30,7 @@
 
 #include <limits.h>
 #include <string.h>
+#include <sys/time.h>
 #ifdef HAVE_STRINGS_H
 #    include <strings.h>
 #endif
@@ -1222,6 +1223,9 @@ void prte_ras_base_modify(int fd, short args, void *cbdata)
     pmix_status_t rc;
     int i;
     PRTE_HIDE_UNUSED_PARAMS(fd, args);
+
+    /* When the request reached us, before anything here can delay it */
+    gettimeofday(&req->submitted, NULL);
 
     /* Hold a release while the DVM is still growing, and replay it once the
      * grow resolves.  Deferring beats rejecting: a caller has no way to know a

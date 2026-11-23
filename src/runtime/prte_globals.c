@@ -1345,6 +1345,7 @@ static void session_con(prte_session_t *s)
     s->inheritance = PRTE_INHERIT_DEFAULT_VALUE;
     s->acquisition = 0;
     memset(&s->granted, 0, sizeof(struct timeval));
+    memset(&s->submitted, 0, sizeof(struct timeval));
 }
 static void session_des(prte_session_t *s)
 {

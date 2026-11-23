@@ -257,7 +257,12 @@ spends queued. So the session records the grant (`session->granted`), and
 the grow's `PMIX_DVM_IS_READY` and the allocation properties carry it as
 `PMIX_ALLOC_GRANT_TIME`. It is when `salloc_wait_cb` reaped salloc, which
 exits as the job leaves `PENDING`; `extend_wait_complete` copies it to the
-session, which only exists after several more Slurm queries.
+session, which only exists after several more Slurm queries. Beside it goes
+`PMIX_ALLOC_SUBMIT_TIME` (`session->submitted`), when the master received
+the request (`req->submitted`, stamped by `prte_ras_base_modify()`). Both are
+on the master's clock, so a requester on another host uses their
+difference. The stamp is taken before `salloc` runs, not when Slurm accepts
+the job, so Slurm's submission latency counts as time waited.
 
 - **Only for a request a PMIx client made** (`req->answer_when_queued`, set
   by `pmix_server_alloc_fn()` and by the master's relay of one). The

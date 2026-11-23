@@ -150,8 +150,8 @@ static pmix_proc_t myproc;
  * spawn needs in order to target those nodes */
 static char alloc_id[PMIX_MAX_KEYLEN + 1];
 
-/* this host's clock at a step; comparable to PMIX_ALLOC_GRANT_TIME where
- * the nodes share a clock */
+/* this host's clock at a step; comparable to PMIX_ALLOC_GRANT_TIME and
+ * PMIX_ALLOC_SUBMIT_TIME where the nodes share a clock */
 static void print_clock(const char *what) {
     struct timespec ts;
 
@@ -214,6 +214,11 @@ static void completion_evh(size_t evhdlr_id, pmix_status_t status,
         if (PMIX_CHECK_KEY(&info[n], PMIX_ALLOC_GRANT_TIME) &&
             PMIX_TIMEVAL == info[n].value.type) {
             fprintf(stderr, ">>> GRANT_TIME %ld.%06ld\n", (long) info[n].value.data.tv.tv_sec,
+                    (long) info[n].value.data.tv.tv_usec);
+        }
+        if (PMIX_CHECK_KEY(&info[n], PMIX_ALLOC_SUBMIT_TIME) &&
+            PMIX_TIMEVAL == info[n].value.type) {
+            fprintf(stderr, ">>> SUBMIT_TIME %ld.%06ld\n", (long) info[n].value.data.tv.tv_sec,
                     (long) info[n].value.data.tv.tv_usec);
         }
     }

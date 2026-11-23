@@ -3506,6 +3506,7 @@ static void dvm_mod_notify(const pmix_proc_t *requester, const char *alloc_id,
     size_t nrinfo, idx;
     pmix_status_t rc;
     struct timeval *granted = NULL;
+    struct timeval *submitted = NULL;
 
     /* Assemble a directed (custom-range) notification to the requester only,
      * mirroring the PMIX_ALLOC_TIMEOUT_WARNING delivery: custom range plus the
@@ -3537,6 +3538,12 @@ static void dvm_mod_notify(const pmix_proc_t *requester, const char *alloc_id,
         if (NULL != session && 0 != session->granted.tv_sec) {
             granted = &session->granted;
             nrinfo++;
+            /* and when we received the request, on the same clock, so a
+             * requester on another host can place the grant on its own */
+            if (0 != session->submitted.tv_sec) {
+                submitted = &session->submitted;
+                nrinfo++;
+            }
         }
     }
     PMIX_INFO_CREATE(rinfo, nrinfo);
@@ -3566,6 +3573,9 @@ static void dvm_mod_notify(const pmix_proc_t *requester, const char *alloc_id,
     }
     if (NULL != granted) {
         PMIX_INFO_LOAD(&rinfo[idx++], PMIX_ALLOC_GRANT_TIME, granted, PMIX_TIMEVAL);
+    }
+    if (NULL != submitted) {
+        PMIX_INFO_LOAD(&rinfo[idx++], PMIX_ALLOC_SUBMIT_TIME, submitted, PMIX_TIMEVAL);
     }
     rc = PMIx_Notify_event(code, PRTE_PROC_MY_NAME, PMIX_RANGE_CUSTOM,
                            rinfo, nrinfo, NULL, NULL);
