@@ -380,6 +380,23 @@ static int test_session_granted_unset(void)
     return failures;
 }
 
+/* Likewise the submit time, served beside it. */
+static int test_session_submitted_unset(void)
+{
+    int failures = 0;
+    prte_session_t *s;
+
+    s = PMIX_NEW(prte_session_t);
+    s->submitted.tv_sec = 12345;
+    s->submitted.tv_usec = 678;
+    PMIX_RELEASE(s);
+    s = PMIX_NEW(prte_session_t);
+    CHECK("session: a new session has no submit time",
+          0 == s->submitted.tv_sec && 0 == s->submitted.tv_usec);
+    PMIX_RELEASE(s);
+    return failures;
+}
+
 /* A pending session - an allocation the scheduler has queued and not granted
  * (PRTE_SESSION_FLAG_PENDING) - holds no nodes, so the ordinary lookups must
  * not hand it to anyone who would spawn onto it, extend, release or control
@@ -3561,6 +3578,7 @@ int main(void)
     failures += test_session_registry();
     failures += test_session_pending();
     failures += test_session_granted_unset();
+    failures += test_session_submitted_unset();
     failures += test_session_ownership();
     failures += test_session_job_backref();
     failures += test_proc_lookups();
