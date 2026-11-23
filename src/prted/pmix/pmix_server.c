@@ -3326,6 +3326,7 @@ static void rqcon(prte_pmix_server_req_t *p)
     p->copy = false;
     p->dvm_held = false;
     p->answer_when_queued = false;
+    memset(&p->submitted, 0, sizeof(p->submitted));
     p->moncopy = false;
     p->dircopy = false;
     p->alloc_gid_named = false;

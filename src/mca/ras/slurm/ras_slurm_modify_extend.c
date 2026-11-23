@@ -1909,6 +1909,7 @@ static void prte_ras_slurm_extend_wait_complete(int fd, short args, void *cbdata
             prte_session_set_requested_by(session, &req->tproc);
             /* the grant time, taken at the reap: Slurm has been queried since */
             session->granted = trk->reaped;
+            session->submitted = req->submitted;
             requester_recorded = true;
         }
     }

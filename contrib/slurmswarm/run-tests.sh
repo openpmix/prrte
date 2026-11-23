@@ -1970,7 +1970,7 @@ elastic_pending_cancel_group() {
 }
 
 elastic_cancel_after_grant_group() {
-    local jid=$1 ajid out p1 gt p2
+    local jid=$1 ajid out p1 rq gt p2 st
 
     banner "ras/slurm: a cancel the grant has overtaken says so"
     # Once Slurm grants an extend its pending record is gone, so there is no
@@ -2001,6 +2001,22 @@ elastic_cancel_after_grant_group() {
         awk -v a="$rq" -v g="$gt" -v b="$p2" 'BEGIN { exit !(a <= g && g <= b) }' \
         && ok "PMIX_DVM_IS_READY carries the grant time, between the request and phase two" \
         || bad "no grant time between the request ($rq) and phase two ($p2): '$gt'"
+
+    # The submit time is stamped when the HNP receives the request, so it
+    # falls between the client's request and the grant.
+    st=$(echo "$out" | sed -n 's/^>>> SUBMIT_TIME //p' | head -1)
+    [ -n "$rq" ] && [ -n "$st" ] && [ -n "$gt" ] &&
+        awk -v a="$rq" -v s="$st" -v g="$gt" 'BEGIN { exit !(a <= s && s <= g) }' \
+        && ok "PMIX_DVM_IS_READY carries the submit time, between the request and the grant" \
+        || bad "no submit time between the request ($rq) and the grant ($gt): '$st'"
+
+    # The allocation's properties report the same two times.
+    out=$(SA "timeout 30 roletool - allocprops $ajid" 2>&1)
+    [ -n "$st" ] && [ -n "$gt" ] &&
+        echo "$out" | grep -qx "ROLE ALLOCPROP pmix.alloc.stime $st" &&
+        echo "$out" | grep -qx "ROLE ALLOCPROP pmix.alloc.gtime $gt" \
+        && ok "PMIX_QUERY_ALLOC_PROPERTIES reports the event's submit and grant times" \
+        || bad "the properties do not report the event's times ($st, $gt): $(echo "$out" | grep 'alloc\.[sg]time' | tr '\n' ' ')"
 
     out=$(SA "timeout 60 elastic cancel-id $ajid" 2>&1)
     echo "$out" | grep -q 'REJECTED: PMIX_ERR_EXISTS' &&

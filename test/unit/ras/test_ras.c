@@ -68,6 +68,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #ifdef HAVE_DLFCN_H
 #    include <dlfcn.h>
 #endif
@@ -2001,6 +2002,8 @@ static int mkhostfile_and_activate(const char *path, const char *content,
  */
 static pmix_status_t resize_status;
 static bool resize_answered;
+/* the answered request's submit time, read before it is released */
+static struct timeval resize_submitted;
 
 static void resize_cb(pmix_status_t status, pmix_info_t *info, size_t ninfo,
                       void *cbdata, pmix_release_cbfunc_t release_fn,
@@ -2011,6 +2014,7 @@ static void resize_cb(pmix_status_t status, pmix_info_t *info, size_t ninfo,
 
     resize_status = status;
     resize_answered = true;
+    resize_submitted = req->submitted;
     /* release_fn thread-shifts the release onto an event base nothing runs
      * in a unit test, so drop the request here instead */
     PMIX_RELEASE(req);
@@ -2034,6 +2038,31 @@ static pmix_status_t resize_request(pmix_alloc_directive_t dir, bool with_nodes)
     resize_status = PMIX_SUCCESS;
     prte_ras_base_modify(0, 0, req);
     return resize_answered ? resize_status : PMIX_ERR_TIMEOUT;
+}
+
+/* prte_ras_base_modify stamps a request with the time it received it,
+ * before anything can refuse it. */
+static int test_modify_stamps_submit_time(void)
+{
+    int failures = 0;
+    bool saved_elastic = prte_elastic_mode;
+    struct timeval before, after;
+
+    prte_elastic_mode = false;
+    fprintf(stdout, "-- the next test refuses a size change; the messages it "
+                    "prints are expected --\n");
+    gettimeofday(&before, NULL);
+    (void) resize_request(PMIX_ALLOC_EXTEND, true);
+    gettimeofday(&after, NULL);
+    CHECK("submit time: a request is stamped when the master receives it",
+          resize_answered && !timercmp(&before, &resize_submitted, >) &&
+              !timercmp(&resize_submitted, &after, >));
+    prte_elastic_mode = saved_elastic;
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_modify_stamps_submit_time\n");
+    }
+    return failures;
 }
 
 static int test_resize_requires_elastic(void)
@@ -3485,6 +3514,7 @@ int main(void)
     failures += test_flag_string();
     failures += test_dvm_growing();
     failures += test_resize_requires_elastic();
+    failures += test_modify_stamps_submit_time();
     failures += test_activate_hosts();
     failures += test_activate_nodes();
     failures += test_spawn_alloc();

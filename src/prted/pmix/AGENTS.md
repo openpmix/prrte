@@ -919,7 +919,8 @@ tell its allocations apart and clean them up: besides
 not granted (`PRTE_SESSION_FLAG_PENDING`, which `PMIX_QUERY_ALLOC_IDS`
 lists too and which is not releasable), `PMIX_SUCCESS` once granted -
 `PMIX_ALLOC_GRANT_TIME` where known (`session->granted`, set by `ras/slurm`
-for an extend), the
+for an extend) and `PMIX_ALLOC_SUBMIT_TIME` beside it (`session->submitted`,
+when the master received the request), the
 `PMIX_ALLOC_REQ_ID` it was requested under, the process that requested it
 (`PMIX_REQUESTOR`, from `session->requested_by`) and that process's
 `PMIX_CMD_LINE` (`session->requested_cmd`, recorded at the request since
