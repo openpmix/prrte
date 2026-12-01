@@ -1374,6 +1374,36 @@ int pmix_server_init(void)
     PMIX_INFO_FREE(info, ninfo);
     rc = PRTE_SUCCESS;
 
+    /* A persistent system controller asked PMIx to attach to a scheduler if
+     * one is around (PMIX_CONNECT_TO_SCHEDULER, above). PMIx does so inside
+     * PMIx_server_init and makes the scheduler its primary server, but says
+     * nothing to us - the tool-connected upcall that records a scheduler
+     * attaching to US never runs for a connection we made. Left unrecorded,
+     * the first request bound for the scheduler (prte_pmix_set_scheduler)
+     * tried to attach all over again and was refused PMIX_ERR_EXISTS, and a
+     * session-control directive from the scheduler was not recognized as
+     * the scheduler's. The primary server is the first PMIx lists. */
+    if (PRTE_PROC_IS_MASTER && prte_persistent && prte_pmix_server_globals.system_controller) {
+        pmix_proc_t *servers = NULL;
+        size_t nservers = 0;
+
+        prc = PMIx_tool_get_servers(&servers, &nservers);
+        if (PMIX_SUCCESS == prc && 0 < nservers && NULL != servers) {
+            PMIX_XFER_PROCID(&prte_pmix_server_globals.scheduler, &servers[0]);
+            prte_pmix_server_globals.scheduler_connected = true;
+            prte_pmix_server_globals.scheduler_lookup_done = true;
+            PMIX_XFER_PROCID(&prte_pmix_server_globals.primary_server, &servers[0]);
+            prte_pmix_server_globals.primary_server_set = true;
+            pmix_output_verbose(2, prte_pmix_server_globals.output,
+                                "%s attached to scheduler %s at startup",
+                                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                                PRTE_NAME_PRINT(&servers[0]));
+        }
+        if (NULL != servers) {
+            PMIX_PROC_FREE(servers, nservers);
+        }
+    }
+
     /* find out what version of PMIx is being used - note that
      * it is NOT an error to not be able to retrieve this
      * value as it just means the PMIx library pre-dates
