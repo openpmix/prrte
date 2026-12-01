@@ -477,6 +477,10 @@ static void vm_ready(int fd, short args, void *cbdata)
          * on every grow, session instantiate and teardown, so it says "is a
          * size change in flight", not "have we started" */
         prte_dvm_started = true;
+        /* the allocation is known now: answer whoever asked for it early */
+        if (first_ready) {
+            prte_pmix_server_release_early_queries();
+        }
         /* notify that the vm is ready - once.  This state is re-entered at
          * the end of every grow, and a persistent DVM announcing itself ready
          * again each time a node is added is noise on a terminal the user is
