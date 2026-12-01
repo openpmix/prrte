@@ -291,6 +291,16 @@ preflight() {
             skp "cannot determine ProctrackType from scontrol show config"
             PROCTRACK=unknown ;;
     esac
+    # Whether each step is confined to the cpus SLURM gave it on each node.
+    # Off, every job on a node sees all of it and the cpu-confinement phase
+    # has nothing to measure.  See "Confining jobs to their cpus" in AGENTS.md.
+    CONSTRAIN=$(SQ 'scontrol show config' \
+                | sed -n 's|^ *ConstrainCores *= *\([a-z]*\).*|\1|p' | tr -d ' \r')
+    case "$CONSTRAIN" in
+        yes) ok "cpu confinement: ConstrainCores=yes -- a job sees only its own cpus" ;;
+        *)   CONSTRAIN=no
+             skp "cpu confinement: off -- the cpu-confinement phase will skip; rerun with PRTE_SLURM_PROCTRACK=cgroup PRTE_SLURM_PRIVILEGED=true PRTE_SLURM_CONSTRAIN_CORES=yes docker compose up -d --force-recreate" ;;
+    esac
     # Sweep BEFORE asserting the cluster is idle.  Anything hand-driven leaves
     # an allocation behind -- that is what `slurm-alloc new` is for -- and a
     # suite that reported it as a failure would be red for a condition it is
@@ -2636,17 +2646,167 @@ test_launch() {
 }
 
 ########################################################################
+# cpu confinement: jobs that hold only part of each node
+########################################################################
+
+# "0-1,4" -> "0 1 4"
+expand_cpus() {
+    echo "$1" | tr ',' '\n' | while IFS=- read -r a b; do
+        [ -n "$a" ] && seq "$a" "${b:-$a}"
+    done | sort -n | tr '\n' ' ' | sed 's/ $//'
+}
+
+# The cpus SLURM gave job $1 on node $2, expanded.  `scontrol show job -d`
+# prints one "Nodes=<hostlist> CPU_IDs=<list>" line per distinct set, so a
+# hostlist has to be expanded to find the node in it.
+job_cpus() {
+    local nl ids h
+    SQ "scontrol show job -d $1" | tr -d '\r' \
+        | sed -n 's/^ *Nodes=\([^ ]*\) CPU_IDs=\([^ ]*\).*/\1 \2/p' \
+        | while read -r nl ids; do
+              for h in $(SQ "scontrol show hostnames '$nl'" | tr -d '\r'); do
+                  [ "$h" = "$2" ] && expand_cpus "$ids"
+              done
+          done
+}
+
+# Check the "CPUS <host> <list>" lines a job printed against the cpus SLURM
+# gave it: every rank bound to exactly one cpu, and that cpu one of the job's
+# own on that node.  Prints the bound cpus as "host:cpu" words, one per rank;
+# returns non-zero, saying why on stderr, at the first rank that is not.
+ranks_inside() {   # $1 = job id, $2 = output
+    local host list cpus mine rc=0
+    while read -r _ host list; do
+        cpus=$(expand_cpus "$list")
+        mine=" $(job_cpus "$1" "$host") "
+        if [ "$(echo "$cpus" | wc -w | tr -d ' ')" != 1 ]; then
+            echo "rank on $host not bound to one cpu: $list (job's: $mine)" >&2; rc=1
+        elif [ "${mine#* $cpus }" = "$mine" ]; then
+            echo "rank on $host bound to $cpus, outside the job's cpus $mine" >&2; rc=1
+        else
+            echo "$host:$cpus"
+        fi
+    done < <(echo "$2" | grep '^CPUS ')
+    return $rc
+}
+
+CPUS_APP='bash -c "echo CPUS \$(hostname) \$(grep Cpus_allowed_list /proc/self/status | cut -f2)"'
+
+test_cpu_confinement() {
+    local out outa outb ja jb na nb rc bound used
+    if [ "$CONSTRAIN" != yes ]; then
+        banner "cpu confinement"
+        skp "ConstrainCores is off -- nothing confines a job to its cpus"
+        return
+    fi
+
+    # Two jobs on the same two nodes, holding different cpus on each, as a
+    # cluster that hands out part of a node arranges.  A filler job takes
+    # three cores of node3 first, so the jobs' cpus on node3 are not the
+    # ones they hold on node2 -- the shape in which handing one node's
+    # topology to another node goes wrong.
+    banner "cpu confinement: two jobs sharing nodes each stay inside their own cpus"
+    cleanup_cluster
+    ALLOC new --tag fill --nodelist node3 --tasks-per-node 3 >/dev/null
+    ALLOC new --tag a --nodelist node2,node3 --tasks-per-node 2 >/dev/null
+    ALLOC new --tag b --nodelist node2,node3 --tasks-per-node 2 >/dev/null
+    ja=$(ALLOC jobid --tag a | tr -d '\r'); jb=$(ALLOC jobid --tag b | tr -d '\r')
+    if [ -z "$ja" ] || [ -z "$jb" ] || \
+       [ "$(job_cpus "$ja" node2)" = "$(job_cpus "$ja" node3)" ]; then
+        bad "could not arrange two jobs holding different cpus on node2 and node3"
+        cleanup_cluster; return
+    fi
+    # both at once, so each job's daemons share the nodes with the other's
+    ( ALLOC_TAG=a SA "timeout 90 prterun --bind-to core -n 4 sh -c 'sleep 4; $CPUS_APP'" \
+          > /tmp/cc-a.$$ 2>&1 ) &
+    ( ALLOC_TAG=b SA "timeout 90 prterun --bind-to core -n 4 sh -c 'sleep 4; $CPUS_APP'" \
+          > /tmp/cc-b.$$ 2>&1 ) &
+    wait
+    outa=$(cat /tmp/cc-a.$$); outb=$(cat /tmp/cc-b.$$); rm -f /tmp/cc-a.$$ /tmp/cc-b.$$
+    na=$(echo "$outa" | grep -c '^CPUS '); nb=$(echo "$outb" | grep -c '^CPUS ')
+    [ "$na" = 4 ] && [ "$nb" = 4 ] \
+        && ok "both jobs ran all four ranks at once" \
+        || bad "ranks reported: job a $na/4, job b $nb/4: $(echo "$outa $outb" | tr '\n' ' ' | tail -c 300)"
+    rc=0
+    bound=$( { ranks_inside "$ja" "$outa" && ranks_inside "$jb" "$outb"; } 2>/tmp/cc-why.$$ ) || rc=1
+    [ "$rc" = 0 ] \
+        && ok "every rank of both jobs is bound to one cpu of its own job's, on each node" \
+        || bad "$(tr '\n' ' ' </tmp/cc-why.$$)"
+    rm -f /tmp/cc-why.$$
+    [ "$(echo "$bound" | wc -w | tr -d ' ')" = 8 ] && \
+    [ "$(echo "$bound" | tr ' ' '\n' | sort -u | wc -l | tr -d ' ')" = 8 ] \
+        && ok "no cpu was given to a rank of both jobs" \
+        || bad "the two jobs' ranks overlapped: $bound"
+
+    # --uniform-nodes hands every node the topology daemon 1 reported.  Under
+    # job a, node3 may not use the cpus node2's topology describes, and that
+    # has to be refused -- not bound to cpus outside node3's cgroup, which
+    # fails, and then either aborts or runs unbound without a word.  prterun
+    # runs on node1 here, outside the allocation, so this is the check that
+    # does not lean on comparing against our own node.
+    banner "cpu confinement: --uniform-nodes refuses nodes that may use different cpus"
+    out=$(ALLOC_TAG=a SA "timeout 90 prterun --uniform-nodes -n 4 $CPUS_APP; echo RC=\$?" 2>&1)
+    echo "$out" | grep -q 'RC=0' \
+        && bad "uniform-nodes launched onto differently confined nodes: $(echo "$out" | tr '\n' ' ' | tail -c 300)" \
+        || ok "uniform-nodes over differently confined nodes did not launch"
+    used=$(echo "$out" | sed -n 's/^ *It may use: *//p' | head -1)
+    echo "$out" | grep -q 'may use different CPUs' && \
+    echo "$out" | grep -qE "Node: +node3" && \
+    [ -n "$used" ] && [ "$(expand_cpus "$used")" = "$(job_cpus "$ja" node3)" ] \
+        && ok "the refusal names node3, says its cpus differ, and gives them" \
+        || bad "refusal did not name node3 and its cpus: $(echo "$out" | tr '\n' ' ' | tail -c 400)"
+    echo "$out" | grep -q '^CPUS ' \
+        && bad "a rank ran despite the refusal" \
+        || ok "no rank ran"
+
+    # The same refusal when prterun's own node IS in the allocation: an
+    # sbatch script runs on the job's first node, and the daemon there is
+    # rank 0 -- so daemon 1 is the one that differs, and its whole topology
+    # is compared with ours.
+    banner "cpu confinement: --uniform-nodes refuses them from inside the allocation too"
+    ALLOC new --tag fill5 --nodelist node5 --tasks-per-node 3 >/dev/null
+    ON 4 'rm -f /tmp/uni.out' >/dev/null 2>&1
+    SQ "sbatch -W -w node4,node5 --ntasks-per-node=2 -o /tmp/uni.out --wrap '. /opt/prte/env.sh; export PRTE_ALLOW_RUN_AS_ROOT=1 PRTE_ALLOW_RUN_AS_ROOT_CONFIRM=1; timeout 90 prterun --uniform-nodes -n 4 hostname; echo RC=\$?'" >/dev/null 2>&1
+    out=$(ON 4 'cat /tmp/uni.out' 2>&1)
+    echo "$out" | grep -q 'RC=0' \
+        && bad "uniform-nodes launched from inside the allocation: $(echo "$out" | tr '\n' ' ' | tail -c 300)" \
+        || ok "uniform-nodes from inside the allocation did not launch"
+    echo "$out" | grep -q 'may use different CPUs' && echo "$out" | grep -qE "Node: +node5" \
+        && ok "the refusal names node5 and says its cpus differ" \
+        || bad "refusal from inside the allocation was not the cpus one: $(echo "$out" | tr '\n' ' ' | tail -c 400)"
+
+    # And no refusal where there is nothing to refuse: two idle nodes give a
+    # job the same cpus on each, which is what --uniform-nodes asserts.
+    banner "cpu confinement: --uniform-nodes still works where the cpus agree"
+    cleanup_cluster
+    ALLOC new --tag a --nodelist node6,node7 --tasks-per-node 2 >/dev/null
+    ja=$(ALLOC jobid --tag a | tr -d '\r')
+    if [ "$(job_cpus "$ja" node6)" != "$(job_cpus "$ja" node7)" ]; then
+        skp "SLURM gave node6 and node7 different cpus; nothing to check"
+    else
+        out=$(ALLOC_TAG=a SA "timeout 90 prterun --uniform-nodes -n 4 $CPUS_APP" 2>&1)
+        bound=$(ranks_inside "$ja" "$out" 2>/dev/null)
+        [ "$(echo "$bound" | wc -w | tr -d ' ')" = 4 ] \
+            && ok "uniform-nodes over identically confined nodes bound all four ranks inside them" \
+            || bad "uniform-nodes over identical cpus failed: $(echo "$out" | tr '\n' ' ' | tail -c 300)"
+    fi
+    cleanup_cluster
+}
+
+########################################################################
 # main
 ########################################################################
 
 HAVE_JSON=0
 PROCTRACK=unknown
+CONSTRAIN=no
 preflight
 test_cluster
 test_ras_alloc
 test_plm
 test_elastic
 test_launch
+test_cpu_confinement
 
 # Leave the cluster as we found it: no PRRTE processes, no allocations, every
 # node idle.  A suite that left an allocation standing would make the NEXT

@@ -49,6 +49,11 @@ x-node: &node
   # surviving it, so it decides which PRRTE bugs this harness can see.
   environment:
     PRTE_SLURM_PROCTRACK: ${PRTE_SLURM_PROCTRACK:-linuxproc}
+    # `yes` confines each job step to the cpus SLURM gave it on each node
+    # (cgroup.conf ConstrainCores), as a cluster that hands out part of a
+    # node does.  Needs PRTE_SLURM_PROCTRACK=cgroup; see "Confining jobs to
+    # their cpus" in AGENTS.md.
+    PRTE_SLURM_CONSTRAIN_CORES: ${PRTE_SLURM_CONSTRAIN_CORES:-no}
   # `cgroup` needs a writable cgroup hierarchy, which an ordinary container
   # does not have.  Default false: the harness stays unprivileged exactly
   # like contrib/dockerswarm's, and `linuxproc` needs nothing from the kernel

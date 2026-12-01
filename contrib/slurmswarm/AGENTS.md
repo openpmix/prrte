@@ -592,6 +592,43 @@ containers share one. A test cluster whose credential key sits in a local
 image is not a security posture — it is why this must only ever run on a
 private docker network.
 
+### 9b. Confining jobs to their cpus
+
+A cluster that hands out part of a node — individual cores to each job, so
+several jobs share a node — confines each job step, under `task/cgroup` with
+`ConstrainCores=yes` in `cgroup.conf`, to the cpus SLURM gave it there. A
+`prted` launched by `srun` is in such a step, so the topology it reports
+holds only its job's cpus on its node: hwloc leaves out the ones a cgroup
+denies. Identical hardware then makes different topologies on different
+nodes, and the code that de-duplicates topologies, hands one node's topology
+to another (`--uniform-nodes`) or binds against a node's cpus is exercised
+in a shape a whole-node allocation never produces.
+
+That mode is opt-in, and needs cgroup process tracking:
+
+```sh
+export PRTE_SLURM_PROCTRACK=cgroup PRTE_SLURM_PRIVILEGED=true PRTE_SLURM_CONSTRAIN_CORES=yes
+docker compose up -d --force-recreate
+./run-tests.sh
+```
+
+The entrypoint appends `ConstrainCores=yes` to `cgroup.conf`, and refuses to
+start if it was asked for without `PRTE_SLURM_PROCTRACK=cgroup`. The preflight
+reports the setting from `scontrol show config`; without it the
+cpu-confinement phase skips. That phase arranges the shape with a filler job
+(three cores of node3), so two jobs on node2 and node3 hold different cpus on
+each node, and checks that both, run at once, bind every rank inside their own
+cpus; that `--uniform-nodes` over such nodes is refused, naming the node and
+its cpus, both from `node1` (outside the allocation) and from an `sbatch`
+script (inside it); and that `--uniform-nodes` still works where a job holds
+the same cpus on every node.
+
+Every container sees the same cpus of the one docker VM, and `slurm.conf`
+claims eight cores a node whatever the VM has (§9). Confinement still works —
+the cgroup holds the cpu numbers SLURM chose — but only if the VM has those
+cpus: give it at least eight. With fewer, SLURM can choose cpu numbers the VM
+does not have; what the step does then has not been tried.
+
 ## 10. Why the SLURM version is pinned: the JSON schema
 
 The image builds SLURM from source, pinned by `--build-arg SLURM_VERSION`

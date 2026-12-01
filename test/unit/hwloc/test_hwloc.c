@@ -103,6 +103,17 @@
  *    to that, and to reading back what prte_hwloc_base_print_membind()
  *    writes.
  *
+ *  - prte_hwloc_base_allowed_cpus_match() is how the HNP checks, under
+ *    --uniform-nodes, that a node may use the cpus of the topology it is
+ *    handed. Two nodes of identical hardware confined to different cpus -
+ *    a Slurm job that holds only part of each node - load as two different
+ *    topologies, because hwloc leaves the cpus a process may not use out of
+ *    the topology altogether. test_allowed_cpus() builds that pair with
+ *    hwloc_topology_restrict(), which removes PUs the same way, and also
+ *    pins the premise the topology de-duplication in plm/base rests on: that
+ *    hwloc_topology_diff_build() calls such a pair different rather than
+ *    the same machine, so no node is handed another's cpus that way.
+ *
  * What is deliberately NOT here: prte_hwloc_base_get_topology() (senses the
  * real machine), prte_hwloc_print() against a machine wide enough to reach
  * its cpuset buffer, and anything needing a populated prte_node_pool. Those
@@ -164,6 +175,146 @@ static void free_topo(hwloc_topology_t topo)
 {
     prte_hwloc_base_release_userdata(topo);
     hwloc_topology_destroy(topo);
+}
+
+/* The topology a daemon confined to "cpus" senses on a "desc" machine:
+ * hwloc leaves out the PUs a cgroup or cpuset denies, and the objects left
+ * with none, which hwloc_topology_restrict() reproduces. */
+static hwloc_topology_t make_confined_topo(const char *desc, const char *cpus)
+{
+    hwloc_topology_t topo;
+    hwloc_bitmap_t set;
+    int rc;
+
+    if (NULL == (topo = make_topo(desc))) {
+        return NULL;
+    }
+    set = hwloc_bitmap_alloc();
+    rc = hwloc_bitmap_list_sscanf(set, cpus);
+    if (0 == rc) {
+        rc = hwloc_topology_restrict(topo, set, 0);
+    }
+    hwloc_bitmap_free(set);
+    if (0 != rc) {
+        hwloc_topology_destroy(topo);
+        return NULL;
+    }
+    return topo;
+}
+
+/* What the HNP holds: a daemon's topology after the trip through PMIx, which
+ * exports it to XML and imports it with HWLOC_TOPOLOGY_FLAG_INCLUDE_DISALLOWED */
+static hwloc_topology_t reimport(hwloc_topology_t src)
+{
+    hwloc_topology_t topo;
+    char *xml = NULL;
+    int len = 0;
+
+    if (0 != hwloc_topology_export_xmlbuffer(src, &xml, &len, 0)) {
+        return NULL;
+    }
+    if (0 != hwloc_topology_init(&topo)) {
+        hwloc_free_xmlbuffer(src, xml);
+        return NULL;
+    }
+    if (0 != hwloc_topology_set_xmlbuffer(topo, xml, len) ||
+        0 != hwloc_topology_set_flags(topo, HWLOC_TOPOLOGY_FLAG_INCLUDE_DISALLOWED) ||
+        0 != hwloc_topology_load(topo)) {
+        hwloc_free_xmlbuffer(src, xml);
+        hwloc_topology_destroy(topo);
+        return NULL;
+    }
+    hwloc_free_xmlbuffer(src, xml);
+    return topo;
+}
+
+static int test_allowed_cpus(void)
+{
+    int failures = 0;
+    hwloc_topology_t a, b, a2, whole, held;
+    hwloc_topology_diff_t diff = NULL;
+    char *theirs;
+
+    /* one 8-core machine, as two jobs see it: cpus 0-1 on node A, 3-4 on B */
+    whole = make_topo("package:1 core:8 pu:1");
+    a = make_confined_topo("package:1 core:8 pu:1", "0-1");
+    a2 = make_confined_topo("package:1 core:8 pu:1", "0-1");
+    b = make_confined_topo("package:1 core:8 pu:1", "3-4");
+    if (NULL == whole || NULL == a || NULL == a2 || NULL == b) {
+        fprintf(stderr, "SKIP [allowed cpus]: no synthetic or restrict support\n");
+        goto done;
+    }
+
+    theirs = (char *) 0x1;
+    CHECK("same cpus match", prte_hwloc_base_allowed_cpus_match(a, "0-1", &theirs));
+    CHECK("a match leaves nothing to free", NULL == theirs);
+    CHECK("same cpus in another spelling match",
+          prte_hwloc_base_allowed_cpus_match(a, "0,1", NULL));
+
+    theirs = NULL;
+    CHECK("other cpus do not match", !prte_hwloc_base_allowed_cpus_match(a, "3-4", &theirs));
+    CHECK("mismatch names the topology's cpus", NULL != theirs && 0 == strcmp("0-1", theirs));
+    free(theirs);
+
+    theirs = NULL;
+    CHECK("a subset does not match", !prte_hwloc_base_allowed_cpus_match(whole, "0-1", &theirs));
+    CHECK("whole machine named", NULL != theirs && 0 == strcmp("0-7", theirs));
+    free(theirs);
+    CHECK("the whole machine matches itself",
+          prte_hwloc_base_allowed_cpus_match(whole, "0-7", NULL));
+
+    theirs = NULL;
+    CHECK("nothing reported cannot match", !prte_hwloc_base_allowed_cpus_match(a, NULL, &theirs));
+    CHECK("nothing reported still names the topology's cpus",
+          NULL != theirs && 0 == strcmp("0-1", theirs));
+    free(theirs);
+    CHECK("an unparsable report cannot match",
+          !prte_hwloc_base_allowed_cpus_match(a, "zero-one", NULL));
+    CHECK("no topology cannot match", !prte_hwloc_base_allowed_cpus_match(NULL, "0-1", NULL));
+
+    /* what the HNP compares against is the reimported copy */
+    held = reimport(b);
+    CHECK("reimport succeeded", NULL != held);
+    if (NULL != held) {
+        CHECK("reimported topology keeps its cpus",
+              prte_hwloc_base_allowed_cpus_match(held, "3-4", NULL));
+        CHECK("reimported topology refuses other cpus",
+              !prte_hwloc_base_allowed_cpus_match(held, "0-1", NULL));
+        hwloc_topology_destroy(held);
+    }
+
+    /* the de-duplication premise: identical hardware confined to different
+     * cpus is a different topology, not the same one with a diff */
+    CHECK("differently confined nodes are too different to diff",
+          1 == hwloc_topology_diff_build(a, b, 0, &diff));
+    if (NULL != diff) {
+        hwloc_topology_diff_destroy(diff);
+        diff = NULL;
+    }
+    CHECK("identically confined nodes are the same",
+          0 == hwloc_topology_diff_build(a, a2, 0, &diff) && NULL == diff);
+    if (NULL != diff) {
+        hwloc_topology_diff_destroy(diff);
+    }
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_allowed_cpus\n");
+    }
+
+done:
+    if (NULL != whole) {
+        free_topo(whole);
+    }
+    if (NULL != a) {
+        free_topo(a);
+    }
+    if (NULL != a2) {
+        free_topo(a2);
+    }
+    if (NULL != b) {
+        free_topo(b);
+    }
+    return failures;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2094,6 +2245,7 @@ int main(void)
     failures += test_hwloc_print();
     failures += test_membind_parse();
     failures += test_membind_nodeset();
+    failures += test_allowed_cpus();
     failures += test_base_close();
 
     prte_finalize();
