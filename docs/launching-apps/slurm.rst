@@ -54,3 +54,23 @@ Similar to the ``salloc`` case, no command line options specifying
 number of processes were necessary, since PRRTE will obtain
 that information directly from Slurm at run time.
 
+Slots and CPUs per task
+^^^^^^^^^^^^^^^^^^^^^^^
+
+PRRTE gives each node one slot for each Slurm task on it
+(``SLURM_TASKS_PER_NODE``). It does not apply Slurm's CPUs per task
+(``salloc -c`` / ``sbatch --cpus-per-task``): each process is bound
+by PRRTE's own default, typically to a single core, even when the job
+holds more CPUs than that for each task. To give each process the CPUs
+Slurm set aside for it, say so:
+
+.. code-block:: sh
+
+   shell$ salloc -n 4 -c 2
+   shell$ prterun --map-by slot:pe=2 mpi-hello-world
+
+Slurm counts a hardware thread as a CPU on most nodes with
+simultaneous multithreading, where ``pe=2`` (two cores) asks for twice
+what the job holds; add ``:hwtcpus`` to count hardware threads instead
+(``--map-by slot:pe=2:hwtcpus``).
+
