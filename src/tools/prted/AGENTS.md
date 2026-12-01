@@ -96,7 +96,10 @@ event loop
 ## The check-in sequence
 
 A launched daemon must tell the HNP: its name, its URI, its node name and
-aliases, and (unless `--uniform-nodes`) its topology. That message goes
+aliases, the cpus it may use (always - under `--uniform-nodes` that is how
+the HNP checks the topology it hands this node; see
+[`src/mca/plm/AGENTS.md`](../../mca/plm/AGENTS.md)), and (unless
+`--uniform-nodes`) its topology. That message goes
 to `PRTE_RML_TAG_PRTED_CALLBACK`.
 
 **Direct launch** (`ssh` without tree spawn, `slurm`, `pals`, …): the

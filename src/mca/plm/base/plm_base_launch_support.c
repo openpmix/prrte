@@ -1685,15 +1685,121 @@ void prte_plm_base_registered(int fd, short args, void *cbdata)
     PMIX_RELEASE(caddy);
 }
 
+/* Under --uniform-nodes, hand every daemon's node the topology a daemon
+ * reported, after checking that the node may use the cpus that topology
+ * says it may.
+ *
+ * All the daemon nodes are declared identical, so they must all point at
+ * the topology reported by a DAEMON - not at our own, as prterun may be
+ * executing somewhere else entirely (e.g., a login node). Normally that is
+ * daemon rank=1, the only daemon that reports a topology under homo_nodes.
+ * However, rank 1 need not still exist - an elastic shrink can remove it -
+ * so take the topology from the first daemon that is still ALIVE and has
+ * one. The survivors inherited rank 1's topology when they reported in, so
+ * a daemon launched by a later grow (which reports no topology of its own,
+ * as it is not rank 1) still inherits the correct one.
+ *
+ * The aliveness test is what makes that fallback mean anything. A shrink
+ * deliberately keeps the departed daemon's proc object in the array -
+ * daemon vpids are never reused, so its rank stays reserved - and only
+ * unsets ALIVE and marks it TERMINATED. It leaves the proc's ->node
+ * back-pointer, and that node keeps the topology it was given. Scanning
+ * without checking ALIVE would therefore keep sourcing the topology from a
+ * daemon that left the DVM, which is both wrong in principle and
+ * indistinguishable from the hardcoded rank-1 behavior this replaced.
+ *
+ * Identical hardware is not the whole of "identical", though. The topology
+ * a daemon reports holds only the cpus it may use - hwloc leaves out those
+ * a cgroup or cpuset denies it - and a scheduler that gives a job part of
+ * each node (a Slurm job that does not hold whole nodes, under task/cgroup)
+ * confines each node's daemon to a different set. Handing such a node
+ * another's topology maps and binds its processes to cpus it may not use:
+ * the binding fails, and unless it was required the processes run unbound
+ * without a word. So every daemon that reports no topology reports its
+ * cpus instead (PRTE_NODE_REPORTED_CPUS), and a node whose cpus differ is
+ * refused here, whether or not our own node is in the allocation. The
+ * attribute is consumed by the check, so a node that reports again is
+ * checked again.
+ *
+ * Returns PRTE_SUCCESS, PRTE_ERR_NOT_FOUND when no daemon has a topology to
+ * hand out (nothing is changed), or PRTE_ERR_SILENT when a node was refused
+ * (the user has been told). */
+static int uniform_topology(prte_job_t *daemons)
+{
+    prte_proc_t *daemon, *srcd = NULL;
+    prte_topology_t *t = NULL;
+    pmix_rank_t j;
+    char *cpus, *theirs;
+    int rc = PRTE_SUCCESS;
+
+    for (j = 1; j < daemons->num_procs; j++) {
+        daemon = (prte_proc_t *) pmix_pointer_array_get_item(daemons->procs, j);
+        if (NULL == daemon || !PRTE_FLAG_TEST(daemon, PRTE_PROC_FLAG_ALIVE) ||
+            NULL == daemon->node || NULL == daemon->node->topology) {
+            continue;
+        }
+        t = daemon->node->topology;
+        srcd = daemon;
+        break;
+    }
+    if (NULL == t) {
+        // no daemon has a topology - we have nothing to propagate and
+        // must not substitute our own, so leave things be
+        return PRTE_ERR_NOT_FOUND;
+    }
+    for (j = 1; j < daemons->num_procs; j++) {
+        daemon = (prte_proc_t *) pmix_pointer_array_get_item(daemons->procs, j);
+        if (NULL == daemon || daemon == srcd || !PRTE_FLAG_TEST(daemon, PRTE_PROC_FLAG_ALIVE) ||
+            NULL == daemon->node) {
+            /* a departed daemon's node is no longer part of the DVM -
+             * do not hand it a topology reference to hold */
+            continue;
+        }
+        cpus = NULL;
+        if (prte_get_attribute(&daemon->node->attributes, PRTE_NODE_REPORTED_CPUS,
+                               (void **) &cpus, PMIX_STRING)) {
+            prte_remove_attribute(&daemon->node->attributes, PRTE_NODE_REPORTED_CPUS);
+            theirs = NULL;
+            if (!prte_hwloc_base_allowed_cpus_match(t->topo, cpus, &theirs)) {
+                prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prte-runtime.txt",
+                               "uniform-nodes-cpus-mismatch", true,
+                               daemon->node->name, (NULL == cpus) ? "(unknown)" : cpus,
+                               srcd->node->name, (NULL == theirs) ? "(unknown)" : theirs);
+                free(theirs);
+                free(cpus);
+                rc = PRTE_ERR_SILENT;
+                // keep going, so every such node is named
+                continue;
+            }
+            free(cpus);
+        }
+        if (daemon->node->topology == t) {
+            // already inherited it - recomputing the cpu filter from
+            // the same topology would just yield the same bitmap
+            continue;
+        }
+        /* the node holds a counted reference to its topology, so
+         * drop the old one and take a reference on the new */
+        if (NULL != daemon->node->topology) {
+            PMIX_RELEASE(daemon->node->topology);
+        }
+        PMIX_RETAIN(t);
+        daemon->node->topology = t;
+        /* update the node's available processors */
+        if (NULL != daemon->node->available) {
+            hwloc_bitmap_free(daemon->node->available);
+        }
+        daemon->node->available = prte_hwloc_base_filter_cpus(t->topo);
+    }
+    return rc;
+}
+
 /* daemons callback when they start - need to listen for them */
 static void progress_daemons(prte_job_t *daemons,
                              bool show_progress)
 {
-    int i;
+    int i, rc;
     prte_job_t *jdata;
-    prte_proc_t *daemon;
-    prte_topology_t *t;
-    pmix_rank_t j, src;
 
     if (show_progress &&
         (0 == daemons->num_reported % 100 ||
@@ -1707,6 +1813,20 @@ static void progress_daemons(prte_job_t *daemons,
 
     if (daemons->num_procs == daemons->num_reported) {
         bool oneactivated = false;
+
+        /* settle the nodes' topologies before anything is told the
+         * daemons are in, so a refused node is never mapped onto */
+        if (prte_homo_nodes && 1 < daemons->num_procs) {
+            rc = uniform_topology(daemons);
+            if (PRTE_ERR_SILENT == rc) {
+                PRTE_ACTIVATE_JOB_STATE(daemons, PRTE_JOB_STATE_FAILED_TO_START);
+                return;
+            }
+            if (PRTE_SUCCESS != rc) {
+                PRTE_ERROR_LOG(rc);
+            }
+        }
+
         daemons->state = PRTE_JOB_STATE_DAEMONS_REPORTED;
         /* activate the daemons_reported state for all jobs
          * whose daemons were launched
@@ -1725,75 +1845,6 @@ static void progress_daemons(prte_job_t *daemons,
             /* must be launching a DVM - activate the state */
             PRTE_ACTIVATE_JOB_STATE(daemons, PRTE_JOB_STATE_DAEMONS_REPORTED);
         }
-        if (prte_homo_nodes && 1 < daemons->num_procs) {
-            // all the daemon nodes are declared identical, so they must all
-            // point at the topology reported by a DAEMON - not at our own,
-            // as prterun may be executing somewhere else entirely (e.g., a
-            // login node). Normally that is daemon rank=1, the only daemon
-            // that reports a topology under homo_nodes. However, rank 1 need
-            // not still exist - an elastic shrink can remove it - so take the
-            // topology from the first daemon that is still ALIVE and has one.
-            // The survivors inherited rank 1's topology when they reported in,
-            // so a daemon launched by a later grow (which reports no topology
-            // of its own, as it is not rank 1) still inherits the correct one.
-            //
-            // The aliveness test is what makes that fallback mean anything. A
-            // shrink deliberately keeps the departed daemon's proc object in
-            // the array - daemon vpids are never reused, so its rank stays
-            // reserved - and only unsets ALIVE and marks it TERMINATED. It
-            // leaves the proc's ->node back-pointer, and that node keeps the
-            // topology it was given. Scanning without checking ALIVE would
-            // therefore keep sourcing the topology from a daemon that left the
-            // DVM, which is both wrong in principle and indistinguishable from
-            // the hardcoded rank-1 behavior this replaced.
-            t = NULL;
-            src = PMIX_RANK_INVALID;
-            for (j = 1; j < daemons->num_procs; j++) {
-                daemon = (prte_proc_t *) pmix_pointer_array_get_item(daemons->procs, j);
-                if (NULL == daemon || !PRTE_FLAG_TEST(daemon, PRTE_PROC_FLAG_ALIVE) ||
-                    NULL == daemon->node || NULL == daemon->node->topology) {
-                    continue;
-                }
-                t = daemon->node->topology;
-                src = j;
-                break;
-            }
-            if (NULL == t) {
-                // no daemon has a topology - we have nothing to propagate and
-                // must not substitute our own, so leave things be
-                PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
-                return;
-            }
-            for (j = 1; j < daemons->num_procs; j++) {
-                if (j == src) {
-                    continue;
-                }
-                daemon = (prte_proc_t *) pmix_pointer_array_get_item(daemons->procs, j);
-                if (NULL == daemon || !PRTE_FLAG_TEST(daemon, PRTE_PROC_FLAG_ALIVE) ||
-                    NULL == daemon->node) {
-                    /* a departed daemon's node is no longer part of the DVM -
-                     * do not hand it a topology reference to hold */
-                    continue;
-                }
-                if (daemon->node->topology == t) {
-                    // already inherited it - recomputing the cpu filter from
-                    // the same topology would just yield the same bitmap
-                    continue;
-                }
-                /* the node holds a counted reference to its topology, so
-                 * drop the old one and take a reference on the new */
-                if (NULL != daemon->node->topology) {
-                    PMIX_RELEASE(daemon->node->topology);
-                }
-                PMIX_RETAIN(t);
-                daemon->node->topology = t;
-                /* update the node's available processors */
-                if (NULL != daemon->node->available) {
-                    hwloc_bitmap_free(daemon->node->available);
-                }
-                daemon->node->available = prte_hwloc_base_filter_cpus(t->topo);
-            }
-        }
     }
 }
 
@@ -1810,6 +1861,7 @@ void prte_plm_base_daemon_callback(int status, pmix_proc_t *sender, pmix_data_bu
     bool found, show_progress;
     char *alias;
     char *nodename = NULL;
+    char *cpus = NULL;
     pmix_byte_object_t pbo, bo;
     bool compressed;
     pmix_data_buffer_t datbuf, *data;
@@ -1965,6 +2017,33 @@ void prte_plm_base_daemon_callback(int status, pmix_proc_t *sender, pmix_data_bu
             free(alias);
         }
 
+        /* unpack the cpus the daemon may use. Every daemon sends them, but
+         * they only need keeping where no topology follows: under
+         * --uniform-nodes this node is about to be handed another node's
+         * topology, and progress_daemons() checks that the two agree once
+         * the one being handed out is known - which daemon 1's report need
+         * not have arrived to tell us yet */
+        idx = 1;
+        ret = PMIx_Data_unpack(NULL, buffer, &cpus, &idx, PMIX_STRING);
+        if (PMIX_SUCCESS != ret) {
+            PMIX_ERROR_LOG(ret);
+            prted_failed_launch = true;
+            goto CLEANUP;
+        }
+        if (prte_homo_nodes && 1 != daemon->name.rank && NULL != cpus) {
+            /* a daemon can report in more than once, so replace, never add */
+            prte_remove_attribute(&daemon->node->attributes, PRTE_NODE_REPORTED_CPUS);
+            ret = prte_set_attribute(&daemon->node->attributes, PRTE_NODE_REPORTED_CPUS,
+                                     PRTE_ATTR_LOCAL, cpus, PMIX_STRING);
+            if (PRTE_SUCCESS != ret) {
+                PRTE_ERROR_LOG(ret);
+                prted_failed_launch = true;
+                goto CLEANUP;
+            }
+        } else {
+            prte_remove_attribute(&daemon->node->attributes, PRTE_NODE_REPORTED_CPUS);
+        }
+
         if (0 < pmix_output_get_verbosity(prte_plm_base_framework.framework_output)) {
             int ni;
             pmix_output(0, "ALIASES FOR NODE %s (%s)", daemon->node->name, nodename);
@@ -2107,19 +2186,39 @@ void prte_plm_base_daemon_callback(int status, pmix_proc_t *sender, pmix_data_bu
                  * what that one reported.  A daemon whose hardware differs
                  * says the assertion was false, and every node but this one
                  * has been given the wrong hardware to be mapped and bound
-                 * against.  Nothing else would report it: the option's whole
-                 * effect is to stop asking.
+                 * against.  The other daemons report only the cpus they may
+                 * use, which progress_daemons() checks; this is the one place
+                 * a whole topology can be compared.
                  *
                  * Only when our own node is IN the allocation, because only
                  * then is our topology a statement about the allocation.  A
                  * launcher may be sitting on a login node that is legitimately
                  * unlike the compute nodes - which is exactly why the
                  * homo_nodes path adopts daemon 1's topology rather than ours
-                 * instead of comparing the two. */
+                 * instead of comparing the two.
+                 *
+                 * When it is the cpus that differ, say so: identical hardware
+                 * confined to different cpus (a job holding only part of each
+                 * node) is the likelier cause, and "different hardware" would
+                 * send the user looking for a difference that is not there. */
                 if (prte_homo_nodes && prte_hnp_is_allocated) {
-                    prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prte-runtime.txt",
-                                   "uniform-nodes-mismatch", true,
-                                   daemon->node->name);
+                    char *ours = NULL;
+
+                    /* "cpus" is what this daemon reported above - the
+                     * allowed set of the topology it has just sent */
+                    if (NULL != cpus &&
+                        !prte_hwloc_base_allowed_cpus_match(prte_hwloc_topology, cpus, &ours)) {
+                        prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prte-runtime.txt",
+                                       "uniform-nodes-cpus-mismatch", true,
+                                       daemon->node->name, cpus,
+                                       prte_process_info.nodename,
+                                       (NULL == ours) ? "(unknown)" : ours);
+                    } else {
+                        prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prte-runtime.txt",
+                                       "uniform-nodes-mismatch", true,
+                                       daemon->node->name);
+                    }
+                    free(ours);
                     if (NULL != ptopo.source) {
                         free(ptopo.source);
                     }
@@ -2200,6 +2299,10 @@ void prte_plm_base_daemon_callback(int status, pmix_proc_t *sender, pmix_data_bu
         if (NULL != nodename) {
             free(nodename);
             nodename = NULL;
+        }
+        if (NULL != cpus) {
+            free(cpus);
+            cpus = NULL;
         }
 
         idx = 1;

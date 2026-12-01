@@ -287,6 +287,29 @@ their processes would be placed and bound against hardware they do not have.
 
 Remove the option and let PRRTE discover each node's hardware for itself.
 #
+[uniform-nodes-cpus-mismatch]
+Two nodes may use different CPUs, although "--uniform-nodes" says that
+every node is the same:
+
+  Node:            %s
+  It may use:      %s
+  Compared with:   %s
+  Which may use:   %s
+
+(CPUs are numbered as the operating system numbers hardware threads.)
+
+"--uniform-nodes" (or the prte_uniform_nodes MCA parameter) asserts that
+every node of the allocation is identical, and PRRTE acts on that rather
+than merely noting it: only one daemon is asked for its hardware, and every
+other node is given what that one reported - including which of its CPUs
+may be used. Identical hardware does not make that true. A cgroup or
+cpuset can confine each node to a different set of CPUs: a Slurm job that
+does not hold whole nodes is confined, under task/cgroup, to the CPUs it
+was given on each one. The first node's processes would be placed and bound
+against CPUs it may not use.
+
+Remove the option and let PRRTE discover each node's CPUs for itself.
+#
 [dvm-key-no-random]
 PRRTE could not obtain random data, which it needs to create the key that
 daemons of a DVM use to prove to one another that they belong to it:
