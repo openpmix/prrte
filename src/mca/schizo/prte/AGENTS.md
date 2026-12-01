@@ -79,6 +79,16 @@ heavy (`--daemonize`, `--system-server`, `--set-sid`, `--report-uri`);
 `--map-by`, `--bind-to`, `-x`, `--output`, `--pset`, env-manipulation
 options); `prted` and `pterm` are minimal.
 
+Some `prte` options are only shorthand for an MCA parameter -
+`--system-server` for `pmix_system_server`, and `--scheduler` for one of
+the `ras_pmix_*` parameters by the form of its argument. They are listed
+in `prte_shortcuts[]` in `src/prted/prte.c` and applied by PMIx's
+`pmix_cmd_line_apply_shortcuts()`, not by custom code: a shortcut is a
+command-line setting of its parameter, so it overrides the environment
+and the parameter files, and a different setting of the same parameter on
+the command line (by `--prtemca`, or another shortcut) is an error. Add a
+new shorthand option to that table.
+
 Because the tables use the **un-hyphenated** canonical keys
 (`mapby`, `rankby`, `bindto`, `rtos`), the tool must first call
 `prte_schizo_base_normalize_argv()` (done in the tool `main`, not here)

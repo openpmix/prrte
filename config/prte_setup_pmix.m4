@@ -280,6 +280,16 @@ AC_DEFUN([PRTE_CHECK_PMIX],[
                          AC_MSG_WARN([accepts any unambiguous prefix of a qualifier's name.])
                          AC_MSG_ERROR([Please update PMIx and configure again])])
 
+    AC_MSG_CHECKING([for PMIx command-line shortcut support])
+    PRTE_CHECK_PMIX_CAP([CLI_SHORTCUTS],
+                        [AC_MSG_RESULT([yes])],
+                        [AC_MSG_RESULT([no])
+                         AC_MSG_WARN([PRRTE requires pmix_cmd_line_apply_shortcuts(), which])
+                         AC_MSG_WARN([this PMIx does not provide. It applies the options that])
+                         AC_MSG_WARN([are shorthand for MCA parameters, refusing one that])
+                         AC_MSG_WARN([conflicts with another setting of its parameter.])
+                         AC_MSG_ERROR([Please update PMIx and configure again])])
+
     dnl Every PRRTE framework states the interface version its components
     dnl are built against, and it does so through PMIx's machinery: the
     dnl framework declaration expands to PMIX_MCA_BASE_FRAMEWORK_DECLARE_FULL
