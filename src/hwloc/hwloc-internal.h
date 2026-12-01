@@ -300,6 +300,17 @@ PRTE_EXPORT hwloc_cpuset_t prte_hwloc_base_generate_cpuset(const pmix_nspace_t n
 
 PRTE_EXPORT hwloc_cpuset_t prte_hwloc_base_filter_cpus(hwloc_topology_t topo);
 
+/* Does a node that reported "cpus" (a hwloc list of PU OS indices - the
+ * cpus its daemon may use) agree with the cpus "topo" allows? Used where a
+ * node is handed another node's topology instead of reporting its own
+ * (--uniform-nodes): identical hardware may still be confined to different
+ * cpus. On a mismatch, and when topo_cpus is not NULL, *topo_cpus is set to
+ * the topology's allowed cpus in the same notation, for the diagnostic; the
+ * caller frees it. A NULL or unparsable "cpus" cannot be shown to agree, so
+ * it does not. */
+PRTE_EXPORT bool prte_hwloc_base_allowed_cpus_match(hwloc_topology_t topo, const char *cpus,
+                                                    char **topo_cpus);
+
 PRTE_EXPORT unsigned int prte_hwloc_base_get_nbobjs_by_type(hwloc_topology_t topo,
                                                             hwloc_obj_type_t target);
 
