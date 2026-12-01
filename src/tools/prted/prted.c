@@ -163,7 +163,7 @@ int main(int argc, char *argv[])
     pmix_status_t prc;
     pmix_data_buffer_t *wbuf;
     pmix_byte_object_t pbo;
-    char **nonlocal, *aliases, *personality;
+    char **nonlocal, *aliases, *personality, *cpus = NULL;
     int n;
     pmix_value_t *vptr;
     char **pargv;
@@ -705,6 +705,32 @@ int main(int argc, char *argv[])
         free(aliases);
     }
     PMIx_Argv_free(nonlocal);
+    if (PMIX_SUCCESS != prc) {
+        PMIX_ERROR_LOG(prc);
+        PMIX_DATA_BUFFER_RELEASE(buffer);
+        ret = PRTE_ERROR;
+        goto DONE;
+    }
+
+    /* include the cpus we are allowed to use, whether or not we send a
+     * topology. Under --uniform-nodes only daemon 1 sends one and every
+     * other node is handed it, which is sound only if every node may use
+     * the same cpus - and identical hardware does not ensure that: a
+     * scheduler that gives a job part of a node (a Slurm job that does not
+     * hold whole nodes, under task/cgroup) confines each node's daemon to
+     * whichever cpus it was given there, and hwloc leaves the rest out of
+     * the topology. The HNP compares this against the topology it hands
+     * us, so a few bytes here take no extra message */
+    if (0 > hwloc_bitmap_list_asprintf(&cpus,
+                                       hwloc_topology_get_allowed_cpuset(prte_hwloc_topology))) {
+        PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
+        PMIX_DATA_BUFFER_RELEASE(buffer);
+        ret = PRTE_ERR_OUT_OF_RESOURCE;
+        goto DONE;
+    }
+    prc = PMIx_Data_pack(NULL, buffer, &cpus, 1, PMIX_STRING);
+    free(cpus);
+    cpus = NULL;
     if (PMIX_SUCCESS != prc) {
         PMIX_ERROR_LOG(prc);
         PMIX_DATA_BUFFER_RELEASE(buffer);
