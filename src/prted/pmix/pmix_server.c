@@ -1556,6 +1556,9 @@ void pmix_server_finalize(void)
                         "%s Finalizing PMIX server",
                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME));
 
+    /* queries held for a DVM that never started get their answer */
+    prte_pmix_server_drop_early_queries();
+
     /* stop receives */
     PRTE_RML_CANCEL(PRTE_NAME_WILDCARD, PRTE_RML_TAG_DIRECT_MODEX);
     PRTE_RML_CANCEL(PRTE_NAME_WILDCARD, PRTE_RML_TAG_DIRECT_MODEX_RESP);
