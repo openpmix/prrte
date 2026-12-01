@@ -377,6 +377,12 @@ optimize the launch for that scenario. This includes ensuring that all
 CPU allocations are the same on each node, that each node contains the
 same number of devices and topological layers, etc.
 
+Only one node's hardware is collected and the others are given it, but
+every node still reports which CPUs it may use, and a node that may use
+different CPUs is refused. Identical hardware is not enough: a cgroup or
+cpuset can confine each node to different CPUs, as a Slurm job that does
+not hold whole nodes is confined to the CPUs it was given on each one.
+
 Note:
 
   The runtime does not currently support mixes of chips with different

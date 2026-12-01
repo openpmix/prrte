@@ -260,6 +260,10 @@ This is the crux of the whole framework. After a component starts a
    the allocation's own name (and its non-FQDN form) there, and those
    are exactly the names a hostfile/`--host` spec uses to refer to the
    node — dropping them makes `prte_nptr_match` stop matching it.
+   Then the **cpus the daemon may use** (a hwloc list of PU OS indices,
+   `hwloc_bitmap_list_asprintf` of its allowed cpuset). Every daemon sends
+   them; they are kept, as the node's `PRTE_NODE_REPORTED_CPUS`, only where
+   no topology follows (`--uniform-nodes`, rank > 1) — see step 4.
 4. Unpacks the node **topology** (possibly compressed), de-duplicating
    against `prte_node_topologies` and recording an hwloc diff when it
    matches an existing one. Under `prte_homo_nodes` only daemon rank 1
@@ -272,6 +276,27 @@ This is the crux of the whole framework. After a component starts a
    is the first daemon that *has* a topology — the survivors already
    inherited rank 1's, so a daemon added by a later grow (which reports
    none of its own, not being rank 1) still inherits the right one.
+
+   **Identical hardware is not identical cpus.** A daemon's topology holds
+   only the cpus it may use — hwloc leaves out what a cgroup or cpuset
+   denies — and a scheduler that gives a job part of each node (a Slurm job
+   without whole nodes, under `task/cgroup`) confines each node's daemon to
+   a different set. A node handed another's topology then has its procs
+   bound to cpus it may not use: `sched_setaffinity` fails, a required
+   binding aborts the launch and a default one runs unbound, silently. So
+   `uniform_topology()` (called from `progress_daemons()`) compares each
+   node's `PRTE_NODE_REPORTED_CPUS` with the allowed cpuset of the topology
+   it is about to be handed (`prte_hwloc_base_allowed_cpus_match()`), and a
+   mismatch fails the daemon job with `uniform-nodes-cpus-mismatch` naming
+   both nodes and both sets. This does not depend on our own node being in
+   the allocation, unlike the whole-topology comparison of daemon 1 against
+   our own (`uniform-nodes-mismatch`, which reports the cpus instead when
+   they are what differs). The attribute is consumed by the check, so a
+   daemon that reports again is checked again. It all happens before
+   `DAEMONS_REPORTED` is activated, so a refused node is never mapped onto.
+   Without `--uniform-nodes` none of this is needed: hwloc's diff calls two
+   differently-confined topologies "too complex", so they are recorded
+   separately and each node's `available` comes from its own cpus.
 
    **Diff ownership:** the node also owns whatever
    `hwloc_topology_diff_build()` produced, and `prte_node_destruct` frees

@@ -132,6 +132,9 @@ typedef uint8_t prte_node_flags_t;
 #define PRTE_NODE_PORT          (PRTE_NODE_START_KEY + 6) // int32 - Alternate port to be passed to plm
 #define PRTE_NODE_ADD_SLOTS     (PRTE_NODE_START_KEY + 7) // bool - slots are being added to existing node
 #define PRTE_NODE_ALLOC_ID      (PRTE_NODE_START_KEY + 8) // uint32_t - allocation ID of the session to which this node belongs
+#define PRTE_NODE_REPORTED_CPUS (PRTE_NODE_START_KEY + 9) // string - the cpus (hwloc list of PU OS indices) this node's daemon
+                                                          // may use, as it reported them under --uniform-nodes in place of a
+                                                          // topology; checked against the topology the node inherits
 
 #define PRTE_NODE_MAX_KEY (PRTE_NODE_START_KEY + 100)
 

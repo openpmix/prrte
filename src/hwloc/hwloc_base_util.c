@@ -429,6 +429,34 @@ hwloc_cpuset_t prte_hwloc_base_filter_cpus(hwloc_topology_t topo)
     return avail;
 }
 
+bool prte_hwloc_base_allowed_cpus_match(hwloc_topology_t topo, const char *cpus,
+                                        char **topo_cpus)
+{
+    hwloc_const_cpuset_t allowed;
+    hwloc_cpuset_t reported;
+    bool match = false;
+
+    if (NULL != topo_cpus) {
+        *topo_cpus = NULL;
+    }
+    if (NULL == topo) {
+        return false;
+    }
+    allowed = hwloc_topology_get_allowed_cpuset(topo);
+    if (NULL != cpus && NULL != (reported = hwloc_bitmap_alloc())) {
+        if (0 == hwloc_bitmap_list_sscanf(reported, cpus)) {
+            match = hwloc_bitmap_isequal(reported, allowed);
+        }
+        hwloc_bitmap_free(reported);
+    }
+    if (!match && NULL != topo_cpus) {
+        if (0 > hwloc_bitmap_list_asprintf(topo_cpus, allowed)) {
+            *topo_cpus = NULL;
+        }
+    }
+    return match;
+}
+
 static void fill_cache_line_size(void)
 {
     bool found = false;
