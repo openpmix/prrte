@@ -290,6 +290,17 @@ AC_DEFUN([PRTE_CHECK_PMIX],[
                          AC_MSG_WARN([conflicts with another setting of its parameter.])
                          AC_MSG_ERROR([Please update PMIx and configure again])])
 
+    AC_MSG_CHECKING([for PMIx node-resource attributes])
+    PRTE_CHECK_PMIX_CAP([NODE_RESOURCES],
+                        [AC_MSG_RESULT([yes])],
+                        [AC_MSG_RESULT([no])
+                         AC_MSG_WARN([PRRTE requires the PMIx attributes that describe a node])
+                         AC_MSG_WARN([below the whole node: PMIX_AVAIL_CPUSET, PMIX_TOPOLOGY_INFO])
+                         AC_MSG_WARN([and PMIX_TOPOLOGY_DIFF in the answer to an allocation])
+                         AC_MSG_WARN([query, and PMIX_ALLOC_NODE_RESOURCES in a grant. This])
+                         AC_MSG_WARN([PMIx does not provide them.])
+                         AC_MSG_ERROR([Please update PMIx and configure again])])
+
     dnl Every PRRTE framework states the interface version its components
     dnl are built against, and it does so through PMIx's machinery: the
     dnl framework declaration expands to PMIX_MCA_BASE_FRAMEWORK_DECLARE_FULL

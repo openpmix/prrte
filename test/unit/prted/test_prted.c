@@ -3079,6 +3079,221 @@ static int test_query_held_until_ready(void)
     return failures;
 }
 
+/*
+ * What PMIX_QUERY_ALLOCATION says about each node beyond its name and
+ * slots: the PUs it offers (PMIX_AVAIL_CPUSET), how it differs from the
+ * topology it shares (PMIX_TOPOLOGY_DIFF), and the topologies themselves,
+ * each with the index nodes name it by (PMIX_TOPOLOGY_INFO). The
+ * topologies used to go as bare PMIX_HWLOC_XML_V2 strings matched to their
+ * nodes by position, and nothing said what a node could use or how it
+ * differed from the first node of the same hardware.
+ */
+static int inv_ntopo, inv_ntopo_ok, inv_nxml;
+static int inv_topo_index[4];
+static char *inv_avail[3];
+static bool inv_diff[3];
+
+static void inv_cbfunc(pmix_status_t status, pmix_info_t *info, size_t ninfo,
+                       void *cbdata, pmix_release_cbfunc_t release_fn, void *release_cbdata)
+{
+    size_t n, k, j, t;
+    pmix_info_t *list, *ni, *ti;
+    bool idx, topo;
+    PRTE_HIDE_UNUSED_PARAMS(cbdata);
+
+    vq_status = status;
+    for (n = 0; n < ninfo; n++) {
+        if (!PMIx_Check_key(info[n].key, PMIX_QUERY_ALLOCATION) ||
+            PMIX_DATA_ARRAY != info[n].value.type || NULL == info[n].value.data.darray) {
+            continue;
+        }
+        list = (pmix_info_t *) info[n].value.data.darray->array;
+        for (k = 0; k < info[n].value.data.darray->size; k++) {
+            if (PMIx_Check_key(list[k].key, PMIX_HWLOC_XML_V2)) {
+                ++inv_nxml;
+            } else if (PMIx_Check_key(list[k].key, PMIX_TOPOLOGY_INFO) &&
+                       PMIX_DATA_ARRAY == list[k].value.type) {
+                ti = (pmix_info_t *) list[k].value.data.darray->array;
+                idx = topo = false;
+                for (t = 0; t < list[k].value.data.darray->size; t++) {
+                    if (PMIx_Check_key(ti[t].key, PMIX_TOPOLOGY_INDEX) &&
+                        PMIX_INT == ti[t].value.type && inv_ntopo < 4) {
+                        inv_topo_index[inv_ntopo] = ti[t].value.data.integer;
+                        idx = true;
+                    } else if (PMIx_Check_key(ti[t].key, PMIX_TOPOLOGY2) &&
+                               PMIX_TOPO == ti[t].value.type &&
+                               NULL != ti[t].value.data.topo &&
+                               NULL != ti[t].value.data.topo->topology) {
+                        topo = true;
+                    }
+                }
+                ++inv_ntopo;
+                if (idx && topo) {
+                    ++inv_ntopo_ok;
+                }
+            } else if (PMIx_Check_key(list[k].key, PMIX_NODE_INFO) &&
+                       PMIX_DATA_ARRAY == list[k].value.type) {
+                ni = (pmix_info_t *) list[k].value.data.darray->array;
+                for (j = 0; j < 3; j++) {
+                    if (PMIX_STRING != ni[0].value.type ||
+                        0 != strcmp(vq_names[j], ni[0].value.data.string)) {
+                        continue;
+                    }
+                    for (t = 1; t < list[k].value.data.darray->size; t++) {
+                        if (PMIx_Check_key(ni[t].key, PMIX_AVAIL_CPUSET) &&
+                            PMIX_STRING == ni[t].value.type) {
+                            inv_avail[j] = strdup(ni[t].value.data.string);
+                        } else if (PMIx_Check_key(ni[t].key, PMIX_TOPOLOGY_DIFF) &&
+                                   PMIX_STRING == ni[t].value.type &&
+                                   NULL != strstr(ni[t].value.data.string, "topologydiff")) {
+                            inv_diff[j] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    vq_done = true;
+    if (NULL != release_fn) {
+        release_fn(release_cbdata);
+    }
+}
+
+static prte_topology_t *inv_topology(const char *synthetic, int index)
+{
+    prte_topology_t *t = PMIX_NEW(prte_topology_t);
+
+    t->index = index;
+    if (0 != hwloc_topology_init(&t->topo) ||
+        0 != hwloc_topology_set_synthetic(t->topo, synthetic) ||
+        0 != hwloc_topology_load(t->topo)) {
+        PMIX_RELEASE(t);
+        return NULL;
+    }
+    pmix_pointer_array_set_item(prte_node_topologies, index, t);
+    return t;
+}
+
+static int test_query_inventory(void)
+{
+    int failures = 0, i, spins = 0;
+    bool made = false, saved_hnp = prte_hnp_is_allocated, saved_started = prte_dvm_started;
+    prte_node_t *nodes[3];
+    prte_topology_t *wide, *narrow, *unused;
+    hwloc_topology_t other;
+    pmix_query_t q;
+    pmix_proc_t requestor;
+    uint32_t dvm = (uint32_t) prte_process_info.euid;
+    pmix_status_t rc;
+
+    if (NULL == prte_node_pool) {
+        prte_node_pool = PMIX_NEW(pmix_pointer_array_t);
+        pmix_pointer_array_init(prte_node_pool, 8, INT32_MAX, 8);
+        prte_sessions = PMIX_NEW(pmix_pointer_array_t);
+        pmix_pointer_array_init(prte_sessions, 8, INT32_MAX, 8);
+        prte_default_session = PMIX_NEW(prte_session_t);
+        PMIX_RELEASE(prte_default_session->nodes);
+        prte_default_session->nodes = prte_node_pool;
+        prte_set_session_object(prte_default_session);
+        prte_node_topologies = PMIX_NEW(pmix_pointer_array_t);
+        pmix_pointer_array_init(prte_node_topologies, 8, INT32_MAX, 8);
+        made = true;
+    }
+    prte_hnp_is_allocated = true;
+    prte_dvm_started = true;
+
+    /* two kinds of node, and a topology no node has */
+    wide = inv_topology("pack:2 [numa(memory=1073741824)] core:4 pu:1", 0);
+    narrow = inv_topology("pack:1 core:2 pu:1", 1);
+    unused = inv_topology("pack:1 core:1 pu:1", 2);
+    if (NULL == wide || NULL == narrow || NULL == unused) {
+        fprintf(stderr, "FAIL [inventory]: could not build the synthetic topologies\n");
+        return 1;
+    }
+    for (i = 0; i < 3; i++) {
+        nodes[i] = PMIX_NEW(prte_node_t);
+        nodes[i]->name = strdup(vq_names[i]);
+        nodes[i]->slots = 2;
+        nodes[i]->state = PRTE_NODE_STATE_UP;
+        nodes[i]->topology = (2 == i) ? narrow : wide;
+        PMIX_RETAIN(nodes[i]->topology);
+        nodes[i]->index = pmix_pointer_array_add(prte_node_pool, nodes[i]);
+    }
+    /* the second node has the first's structure but twice its memory - the
+     * difference PRRTE keeps as the node's diff */
+    if (0 == hwloc_topology_init(&other) &&
+        0 == hwloc_topology_set_synthetic(other, "pack:2 [numa(memory=2147483648)] core:4 pu:1") &&
+        0 == hwloc_topology_load(other)) {
+        CHECK("inventory: the memory difference is a simple diff",
+              0 == hwloc_topology_diff_build(wide->topo, other, 0, &nodes[1]->topodiff) &&
+                  NULL != nodes[1]->topodiff);
+        hwloc_topology_destroy(other);
+    }
+
+    PMIX_QUERY_CONSTRUCT(&q);
+    PMIx_Argv_append_nosize(&q.keys, PMIX_QUERY_ALLOCATION);
+    PMIX_INFO_CREATE(q.qualifiers, 1);
+    q.nqual = 1;
+    PMIX_INFO_LOAD(&q.qualifiers[0], PMIX_USERID, &dvm, PMIX_UINT32);
+    PMIX_LOAD_PROCID(&requestor, "unit-test-inv", 0);
+    vq_done = false;
+    inv_ntopo = inv_ntopo_ok = inv_nxml = 0;
+    memset(inv_avail, 0, sizeof(inv_avail));
+    memset(inv_diff, 0, sizeof(inv_diff));
+    rc = pmix_server_query_fn(&requestor, &q, 1, inv_cbfunc, NULL);
+    while (PMIX_SUCCESS == rc && !vq_done && spins < 1000) {
+        prte_event_loop(prte_event_base, PRTE_EVLOOP_ONCE | PRTE_EVLOOP_NONBLOCK);
+        ++spins;
+    }
+    PMIX_QUERY_DESTRUCT(&q);
+
+    CHECK("inventory: answered", PMIX_SUCCESS == rc && vq_done && PMIX_SUCCESS == vq_status);
+    CHECK("inventory: the PUs of each node",
+          NULL != inv_avail[0] && 0 == strcmp("0-7", inv_avail[0]) &&
+              NULL != inv_avail[1] && 0 == strcmp("0-7", inv_avail[1]) &&
+              NULL != inv_avail[2] && 0 == strcmp("0-1", inv_avail[2]));
+    CHECK("inventory: the node that differs carries its diff, the others none",
+          !inv_diff[0] && inv_diff[1] && !inv_diff[2]);
+    CHECK("inventory: the topologies the nodes have, and no other",
+          2 == inv_ntopo && 2 == inv_ntopo_ok);
+    CHECK("inventory: each topology carries its own index",
+          2 == inv_ntopo &&
+              ((0 == inv_topo_index[0] && 1 == inv_topo_index[1]) ||
+               (1 == inv_topo_index[0] && 0 == inv_topo_index[1])));
+    CHECK("inventory: no bare topology strings", 0 == inv_nxml);
+    for (i = 0; i < 3; i++) {
+        free(inv_avail[i]);
+    }
+
+    for (i = 0; i < 3; i++) {
+        pmix_pointer_array_set_item(prte_node_pool, nodes[i]->index, NULL);
+        PMIX_RELEASE(nodes[i]);
+    }
+    for (i = 0; i < 3; i++) {
+        prte_topology_t *t = pmix_pointer_array_get_item(prte_node_topologies, i);
+        pmix_pointer_array_set_item(prte_node_topologies, i, NULL);
+        if (NULL != t) {
+            PMIX_RELEASE(t);
+        }
+    }
+    if (made) {
+        pmix_pointer_array_set_item(prte_sessions, prte_default_session->index, NULL);
+        PMIX_RELEASE(prte_default_session);
+        prte_default_session = NULL;
+        prte_node_pool = NULL;
+        PMIX_RELEASE(prte_sessions);
+        prte_sessions = NULL;
+        PMIX_RELEASE(prte_node_topologies);
+        prte_node_topologies = NULL;
+    }
+    prte_hnp_is_allocated = saved_hnp;
+    prte_dvm_started = saved_started;
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_query_inventory\n");
+    }
+    return failures;
+}
+
 static int test_query_qualifiers(void)
 {
     int failures = 0;
@@ -5152,6 +5367,7 @@ int main(void)
     failures += test_query_qualifiers();
     failures += test_query_visible_nodes();
     failures += test_query_held_until_ready();
+    failures += test_query_inventory();
     failures += test_group_left();
     failures += test_prefix_normalization();
     failures += test_singleton_id();

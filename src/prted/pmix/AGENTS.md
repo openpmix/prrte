@@ -906,10 +906,26 @@ Naming another's reservation (`PMIX_ALLOC_ID`) or a node in it
 (`PMIX_HOSTNAME`, `PMIX_NODEID`) is `PMIX_ERR_NO_PERMISSIONS`, as is asking
 for its properties. Whether a caller may operate on a session can take a
 group lookup, so `visible_build()` decides it once per session for the
-query rather than once per node. `PMIX_QUERY_ALLOCATION` still sends every
-topology: a node's `PMIX_TOPOLOGY_INDEX` is its topology's slot in
-`prte_node_topologies`, and the list is sent in slot order, so leaving one
-out would shift every topology after it onto the wrong nodes.
+query rather than once per node.
+
+`PMIX_QUERY_ALLOCATION` describes each node it lists beyond its name and
+slots:
+- **`PMIX_TOPOLOGY_INDEX`:** its topology's slot in `prte_node_topologies`.
+- **`PMIX_AVAIL_CPUSET`:** the PUs it offers, worked out afresh from that
+  topology (`prte_hwloc_base_filter_cpus()`). It is deliberately not
+  `node->available`, which the mappers shrink as they bind and so says what
+  is free at the moment.
+- **`PMIX_TOPOLOGY_DIFF`:** where the node has a `node->topodiff`, that diff
+  as hwloc diff XML. Nodes of the same structure share one topology, and the
+  diff is what tells them apart.
+
+Each topology a listed node has goes once, as a `PMIX_TOPOLOGY_INFO` array
+holding the topology (`PMIX_TOPOLOGY2`) and its `PMIX_TOPOLOGY_INDEX`. A
+reader therefore matches topologies to nodes by the index, not by their
+order, and a topology that no listed node has is not sent. They used to go
+as bare `PMIX_HWLOC_XML_V2` strings in slot order, where leaving one out
+would have shifted every later one onto the wrong nodes.
+
 
 A query naming `PMIX_QUERY_ALLOCATION` that reaches the master before the
 DVM has first started (`prte_dvm_started`) is held, not answered: until
