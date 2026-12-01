@@ -140,6 +140,10 @@ option to the help request as "--help <option>".
 | "--report-uri <arg>" | Print out URI on stdout ("-"), stderr ("+"),  |
 |                      | or a file (anything else)                     |
 +----------------------+-----------------------------------------------+
+| "--scheduler <arg>"  | Attach to the scheduler <arg> names:          |
+|                      | "pid:<pid>", "uri:<uri>", "ns:<namespace>",   |
+|                      | or "system" for the system scheduler          |
++----------------------+-----------------------------------------------+
 | "--set-sid"          | Direct the DVM daemons to separate from the   |
 |                      | current session                               |
 +----------------------+-----------------------------------------------+
@@ -235,6 +239,23 @@ Daemonize the DVM daemons and controller into the background
 
 Start the DVM controller and its daemons as the system server on their
 nodes
+#
+[scheduler]
+
+Attach the DVM to the scheduler the argument names, in one of these
+forms:
+
+  pid:<pid>        the scheduler whose process id is <pid>
+  uri:<uri>        the scheduler at PMIx URI <uri>, or, as
+                   "uri:file:<path>", at the URI in the file <path>
+  ns:<namespace>   the scheduler whose PMIx namespace is <namespace>
+  system           the system scheduler
+
+Each form is shorthand for a parameter of the ras/pmix component -
+ras_pmix_server_pid, ras_pmix_uri, ras_pmix_nspace and
+ras_pmix_system_scheduler - and is a command-line setting of it. Giving
+the same parameter a different value with "--prtemca" as well is an
+error.
 #
 [set-sid]
 
