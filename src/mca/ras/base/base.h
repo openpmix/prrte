@@ -199,6 +199,16 @@ PRTE_EXPORT int prte_ras_base_activate_nodes(const char *hosts,
 PRTE_EXPORT pmix_status_t prte_ras_base_parse_node_list(pmix_info_t *info,
                                                         char **ndstring);
 
+/* Read a PMIX_ALLOC_NODE_RESOURCES value - what a grant gives on each node -
+ * and say whether it grants every node it lists whole, which is all a PRRTE
+ * session can hold: PMIX_SUCCESS if so; PMIX_ERR_NOT_SUPPORTED if a node is
+ * granted only some of its cpus or devices, with *node set to that node's
+ * name for the caller to report and free; PMIX_ERR_BAD_PARAM if the value is
+ * not the array of PMIX_NODE_INFO_ARRAY entries, each naming its node, that
+ * the attribute is defined as. */
+PRTE_EXPORT pmix_status_t prte_ras_base_check_node_resources(const pmix_info_t *info,
+                                                             char **node);
+
 /* Add the named nodes to the global pool, marking each PRTE_NODE_STATE_ADDED,
  * and register them with the destination reservation (which withholds them
  * from general use). Pass NULL or the default session to leave them in the

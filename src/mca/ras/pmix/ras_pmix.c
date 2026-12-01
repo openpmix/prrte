@@ -451,6 +451,35 @@ static bool owner_answered(prte_pmix_server_req_t *req, const pmix_info_t *ans, 
     return false;
 }
 
+/* True if the answer grants whole nodes - all a PRRTE session can hold. A
+ * scheduler that allocates parts of nodes says what it granted on each in
+ * PMIX_ALLOC_NODE_RESOURCES; a grant of part of a node is refused, and
+ * returned, rather than widened to the whole node */
+static bool whole_nodes_answered(prte_pmix_server_req_t *req,
+                                 const pmix_info_t *ans, size_t nans)
+{
+    char *partial = NULL;
+    pmix_status_t rc;
+    size_t n;
+
+    for (n = 0; NULL != ans && n < nans; n++) {
+        if (!PMIx_Check_key(ans[n].key, PMIX_ALLOC_NODE_RESOURCES)) {
+            continue;
+        }
+        rc = prte_ras_base_check_node_resources(&ans[n], &partial);
+        if (PMIX_ERR_NOT_SUPPORTED == rc) {
+            prte_show_help_proc(&req->tproc, "help-ras-base.txt",
+                                "ras-base:partial-node-grant", true,
+                                PMIx_Alloc_directive_string(req->allocdir), partial);
+            free(partial);
+        }
+        if (PMIX_SUCCESS != rc) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Runs on the PRRTE progress thread: record the scheduler's answer on the
  * request, apply it, and relay it to whoever asked. */
 static void passthru(int sd, short args, void *cbdata)
@@ -474,6 +503,11 @@ static void passthru(int sd, short args, void *cbdata)
         giveback(req->allocdir, cd->info, cd->ninfo);
         req->status = PMIX_ERROR;
         req->pstatus = PMIX_ERROR;
+    }
+    if (PMIX_SUCCESS == req->pstatus && !whole_nodes_answered(req, cd->info, cd->ninfo)) {
+        giveback(req->allocdir, cd->info, cd->ninfo);
+        req->status = PMIX_ERR_NOT_SUPPORTED;
+        req->pstatus = PMIX_ERR_NOT_SUPPORTED;
     }
 
     merge_answer(req, cd->info, cd->ninfo);
