@@ -484,6 +484,11 @@ PRTE_EXPORT extern pmix_status_t prte_pmix_set_scheduler(void);
  * whichever of allocation, session control or tool connection needs a
  * scheduler first.  The component pushes what it knows at selection time
  * instead. */
+/* answer the queries for the allocation held until the DVM first started */
+PRTE_EXPORT void prte_pmix_server_release_early_queries(void);
+/* answer them with an error, as the DVM goes without having started */
+PRTE_EXPORT void prte_pmix_server_drop_early_queries(void);
+
 PRTE_EXPORT void prte_pmix_set_scheduler_directives(pmix_info_t *directives,
                                                     size_t ndirs);
 

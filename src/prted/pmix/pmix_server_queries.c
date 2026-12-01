@@ -383,6 +383,65 @@ static int visible_alloc_nodes(prte_pmix_server_op_caddy_t *cd, pmix_query_t *q,
     return prc;
 }
 
+/* Queries for the allocation that reach the master before the DVM has
+ * first started. Until then its nodes are not all known - the system
+ * controller attaches to its scheduler while its PMIx server starts,
+ * well before the allocation is read - so an answer then would describe
+ * nodes without their slots, or none at all. They are held, and answered
+ * once the DVM is first ready (prte_pmix_server_release_early_queries).
+ * Only the DVM's progress thread touches the list. */
+typedef struct {
+    pmix_list_item_t super;
+    prte_pmix_server_op_caddy_t *cd;
+} prte_early_query_t;
+static PMIX_CLASS_INSTANCE(prte_early_query_t, pmix_list_item_t, NULL, NULL);
+static pmix_list_t early_queries = PMIX_LIST_STATIC_INIT(early_queries);
+
+static void _query(int sd, short args, void *cbdata);
+
+/* does the request ask for the allocation's nodes? */
+static bool asks_for_allocation(prte_pmix_server_op_caddy_t *cd)
+{
+    size_t m, n;
+
+    for (m = 0; m < cd->nqueries; m++) {
+        for (n = 0; NULL != cd->queries[m].keys && NULL != cd->queries[m].keys[n]; n++) {
+            if (PMIx_Check_key(cd->queries[m].keys[n], PMIX_QUERY_ALLOCATION)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* The DVM is going without ever having started: answer the held
+ * queries, which otherwise would wait for an answer that never comes */
+void prte_pmix_server_drop_early_queries(void)
+{
+    prte_early_query_t *eq;
+
+    while (NULL != (eq = (prte_early_query_t *) pmix_list_remove_first(&early_queries))) {
+        eq->cd->infocbfunc(PMIX_ERR_UNREACH, NULL, 0, eq->cd->cbdata, NULL, NULL);
+        PMIX_RELEASE(eq->cd);
+        PMIX_RELEASE(eq);
+    }
+}
+
+void prte_pmix_server_release_early_queries(void)
+{
+    prte_early_query_t *eq;
+
+    while (NULL != (eq = (prte_early_query_t *) pmix_list_remove_first(&early_queries))) {
+        pmix_output_verbose(2, prte_pmix_server_globals.output,
+                            "%s answering a query held until the DVM was ready",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME));
+        prte_event_set(prte_event_base, &(eq->cd->ev), -1, PRTE_EV_WRITE, _query, eq->cd);
+        PMIX_POST_OBJECT(eq->cd);
+        prte_event_active(&(eq->cd->ev), PRTE_EV_WRITE, 1);
+        PMIX_RELEASE(eq);
+    }
+}
+
 static void _query(int sd, short args, void *cbdata)
 {
     prte_pmix_server_op_caddy_t *cd = (prte_pmix_server_op_caddy_t *) cbdata;
@@ -435,6 +494,18 @@ static void _query(int sd, short args, void *cbdata)
     PRTE_HIDE_UNUSED_PARAMS(sd, args);
 
     PMIX_ACQUIRE_OBJECT(cd);
+
+    /* the allocation is not known until the DVM has first started */
+    if (PRTE_PROC_IS_MASTER && !prte_dvm_started && asks_for_allocation(cd)) {
+        prte_early_query_t *eq = PMIX_NEW(prte_early_query_t);
+
+        pmix_output_verbose(2, prte_pmix_server_globals.output,
+                            "%s holding a query for the allocation until the DVM is ready",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME));
+        eq->cd = cd;
+        pmix_list_append(&early_queries, &eq->super);
+        return;
+    }
 
     pmix_output_verbose(2, prte_pmix_server_globals.output,
                         "%s processing query",

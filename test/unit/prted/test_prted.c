@@ -2846,7 +2846,7 @@ static pmix_status_t vq_run(const char *key, uint32_t uid, const char *allocid,
 static int test_query_visible_nodes(void)
 {
     int failures = 0, i;
-    bool made = false, saved_hnp = prte_hnp_is_allocated;
+    bool made = false, saved_hnp = prte_hnp_is_allocated, saved_started = prte_dvm_started;
     prte_node_t *nodes[3];
     prte_session_t *mine, *theirs;
     const uint32_t me = 4242, them = 7777;
@@ -2874,6 +2874,8 @@ static int test_query_visible_nodes(void)
     }
     /* the head node's slot is the first; count it */
     prte_hnp_is_allocated = true;
+    /* a DVM that has started: one that has not holds allocation queries */
+    prte_dvm_started = true;
 
     mine = PMIX_NEW(prte_session_t);
     mine->session_id = 4601;
@@ -2958,8 +2960,121 @@ static int test_query_visible_nodes(void)
         prte_node_topologies = NULL;
     }
     prte_hnp_is_allocated = saved_hnp;
+    prte_dvm_started = saved_started;
     if (0 == failures) {
         fprintf(stdout, "PASSED test_query_visible_nodes\n");
+    }
+    return failures;
+}
+
+/* Ask for the allocation as the DVM's own user, and run the event loop a
+ * while: the query is the caller's to keep until it is answered, which
+ * a held one is not */
+static pmix_status_t held_query_ask(pmix_query_t *q)
+{
+    pmix_proc_t requestor;
+    uint32_t uid = (uint32_t) prte_process_info.euid;
+    int spins;
+    pmix_status_t rc;
+
+    PMIX_QUERY_CONSTRUCT(q);
+    PMIx_Argv_append_nosize(&q->keys, PMIX_QUERY_ALLOCATION);
+    PMIX_INFO_CREATE(q->qualifiers, 1);
+    q->nqual = 1;
+    PMIX_INFO_LOAD(&q->qualifiers[0], PMIX_USERID, &uid, PMIX_UINT32);
+    PMIX_LOAD_PROCID(&requestor, "unit-test-held", 0);
+    vq_status = PMIX_SUCCESS;
+    vq_done = false;
+    vq_nodes = 0;
+    memset(vq_seen, 0, sizeof(vq_seen));
+    rc = pmix_server_query_fn(&requestor, q, 1, vq_cbfunc, NULL);
+    for (spins = 0; PMIX_SUCCESS == rc && !vq_done && spins < 100; spins++) {
+        prte_event_loop(prte_event_base, PRTE_EVLOOP_ONCE | PRTE_EVLOOP_NONBLOCK);
+    }
+    return rc;
+}
+
+static void held_query_spin(void)
+{
+    int spins;
+
+    for (spins = 0; !vq_done && spins < 1000; spins++) {
+        prte_event_loop(prte_event_base, PRTE_EVLOOP_ONCE | PRTE_EVLOOP_NONBLOCK);
+    }
+}
+
+/* A query for the allocation that reaches the master before the DVM has
+ * first started is held until it has - the nodes are not all known until
+ * then - and refused if the server finalizes before it does. */
+static int test_query_held_until_ready(void)
+{
+    int failures = 0;
+    bool made = false, saved_hnp = prte_hnp_is_allocated, saved_started = prte_dvm_started;
+    prte_node_t *node;
+    pmix_query_t q;
+
+    if (NULL == prte_node_pool) {
+        prte_node_pool = PMIX_NEW(pmix_pointer_array_t);
+        pmix_pointer_array_init(prte_node_pool, 8, INT32_MAX, 8);
+        prte_sessions = PMIX_NEW(pmix_pointer_array_t);
+        pmix_pointer_array_init(prte_sessions, 8, INT32_MAX, 8);
+        prte_default_session = PMIX_NEW(prte_session_t);
+        PMIX_RELEASE(prte_default_session->nodes);
+        prte_default_session->nodes = prte_node_pool;
+        prte_set_session_object(prte_default_session);
+        prte_node_topologies = PMIX_NEW(pmix_pointer_array_t);
+        pmix_pointer_array_init(prte_node_topologies, 8, INT32_MAX, 8);
+        made = true;
+    }
+    prte_hnp_is_allocated = true;
+    node = PMIX_NEW(prte_node_t);
+    node->name = strdup(vq_names[0]);
+    node->slots = 4;
+    node->state = PRTE_NODE_STATE_UP;
+    node->index = pmix_pointer_array_add(prte_node_pool, node);
+
+    /* not yet started: held, then answered once the DVM is ready */
+    prte_dvm_started = false;
+    CHECK("held: no answer before the DVM has started",
+          PMIX_SUCCESS == held_query_ask(&q) && !vq_done);
+    prte_dvm_started = true;
+    prte_pmix_server_release_early_queries();
+    held_query_spin();
+    CHECK("held: answered once the DVM is ready",
+          vq_done && PMIX_SUCCESS == vq_status && 1 == vq_nodes && vq_seen[0]);
+    PMIX_QUERY_DESTRUCT(&q);
+
+    /* not yet started, and the server goes: refused */
+    prte_dvm_started = false;
+    CHECK("held: no answer before the DVM has started, again",
+          PMIX_SUCCESS == held_query_ask(&q) && !vq_done);
+    prte_pmix_server_drop_early_queries();
+    CHECK("held: refused when the server goes first",
+          vq_done && PMIX_ERR_UNREACH == vq_status);
+    PMIX_QUERY_DESTRUCT(&q);
+
+    /* started: answered at once, nothing held */
+    prte_dvm_started = true;
+    CHECK("held: answered at once after the DVM has started",
+          PMIX_SUCCESS == held_query_ask(&q) && vq_done && 1 == vq_nodes);
+    PMIX_QUERY_DESTRUCT(&q);
+
+    pmix_pointer_array_set_item(prte_node_pool, node->index, NULL);
+    PMIX_RELEASE(node);
+    if (made) {
+        pmix_pointer_array_set_item(prte_sessions, prte_default_session->index, NULL);
+        PMIX_RELEASE(prte_default_session);
+        prte_default_session = NULL;
+        prte_node_pool = NULL;
+        PMIX_RELEASE(prte_sessions);
+        prte_sessions = NULL;
+        PMIX_RELEASE(prte_node_topologies);
+        prte_node_topologies = NULL;
+    }
+    prte_hnp_is_allocated = saved_hnp;
+    prte_dvm_started = saved_started;
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_query_held_until_ready\n");
     }
     return failures;
 }
@@ -5010,6 +5125,7 @@ int main(void)
     failures += test_tool_registration();
     failures += test_query_qualifiers();
     failures += test_query_visible_nodes();
+    failures += test_query_held_until_ready();
     failures += test_group_left();
     failures += test_prefix_normalization();
     failures += test_singleton_id();
