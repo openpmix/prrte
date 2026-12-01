@@ -947,6 +947,14 @@ slots. The held queries are answered when the DVM is first ready
 (`prte_pmix_server_release_early_queries()`, from `state_dvm.c`), or
 refused with `PMIX_ERR_UNREACH` if the server finalizes first.
 
+That startup attach (`PMIX_CONNECT_TO_SCHEDULER` on `PMIx_server_init()`)
+is made by PMIx, which makes the scheduler its primary server and tells us
+nothing. So `pmix_server_init()` asks `PMIx_tool_get_servers()` for the
+primary server right after, and records it as the scheduler, as the
+tool-connected upcall does for a scheduler that attaches to us later.
+Without that, the first request bound for the scheduler tried to attach
+again and was refused `PMIX_ERR_EXISTS`.
+
 `PMIX_QUERY_ALLOC_PROPERTIES` answers about one of the caller's
 reservations only. Its properties are what lets a user
 tell its allocations apart and clean them up: besides
