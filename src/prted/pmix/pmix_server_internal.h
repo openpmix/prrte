@@ -108,6 +108,12 @@ typedef struct {
     pid_t pid;
     pmix_alloc_directive_t allocdir;
     uint32_t sessionID;
+    /* a resource-block definition being passed on to the scheduler - the
+     * request's own copies, released with it */
+    pmix_resource_block_directive_t rbdir;
+    char *block;
+    pmix_resource_unit_t *units;
+    size_t nunits;
     pmix_info_t *info;
     size_t ninfo;
     pmix_info_t *monitor;
@@ -372,6 +378,19 @@ PRTE_EXPORT extern pmix_status_t pmix_server_alloc_fn(const pmix_proc_t *client,
                                                       pmix_info_cbfunc_t cbfunc, void *cbdata);
 
 PRTE_EXPORT extern pmix_status_t
+pmix_server_resource_block_fn(const pmix_proc_t *requestor,
+                              pmix_resource_block_directive_t directive,
+                              const char *block,
+                              const pmix_resource_unit_t *units, size_t nunits,
+                              const pmix_info_t *info, size_t ninfo,
+                              pmix_op_cbfunc_t cbfunc, void *cbdata);
+
+/* Pass a resource-block definition on to the scheduler, from the master -
+ * either one a process attached to the master made, or one a daemon relayed
+ * (PRTE_PMIX_RESBLK). Answers the request when the scheduler has. */
+PRTE_EXPORT extern void prte_pmix_server_resource_block_forward(prte_pmix_server_req_t *req);
+
+PRTE_EXPORT extern pmix_status_t
 pmix_server_job_ctrl_fn(const pmix_proc_t *requestor, const pmix_proc_t targets[], size_t ntargets,
                         const pmix_info_t directives[], size_t ndirs, pmix_info_cbfunc_t cbfunc,
                         void *cbdata);
@@ -529,6 +548,9 @@ PRTE_EXPORT extern void pmix_server_monitor_resp(int status, pmix_proc_t *sender
  * command carries nothing of its own - the id does not depend on anything the
  * requestor knows - so the relay packs only the common header. */
 #define PRTE_PMIX_GROUP_CTXID    2
+/* Pass a resource-block definition on to the scheduler. Carries the
+ * directive, the block's name and its units after the common header. */
+#define PRTE_PMIX_RESBLK         3
 
 PRTE_EXPORT extern pmix_status_t
 pmix_server_session_ctrl_fn(const pmix_proc_t *requestor,
