@@ -911,6 +911,15 @@ topology: a node's `PMIX_TOPOLOGY_INDEX` is its topology's slot in
 `prte_node_topologies`, and the list is sent in slot order, so leaving one
 out would shift every topology after it onto the wrong nodes.
 
+A query naming `PMIX_QUERY_ALLOCATION` that reaches the master before the
+DVM has first started (`prte_dvm_started`) is held, not answered: until
+then the nodes are not all known. A system controller attaches to its
+scheduler inside `pmix_server_init()`, well before the allocation is
+read, and a scheduler asking at once would be told of nodes without their
+slots. The held queries are answered when the DVM is first ready
+(`prte_pmix_server_release_early_queries()`, from `state_dvm.c`), or
+refused with `PMIX_ERR_UNREACH` if the server finalizes first.
+
 `PMIX_QUERY_ALLOC_PROPERTIES` answers about one of the caller's
 reservations only. Its properties are what lets a user
 tell its allocations apart and clean them up: besides
