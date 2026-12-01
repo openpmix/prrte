@@ -3294,6 +3294,63 @@ static int test_query_inventory(void)
     return failures;
 }
 
+/*
+ * A resource block is the scheduler's to keep. A DVM with no scheduler has
+ * nothing to keep it, and says so - the call must not be handed back to
+ * PMIx, which would only bring it here again.
+ */
+static pmix_status_t rb_status;
+static bool rb_done;
+
+static void rb_opcb(pmix_status_t status, void *cbdata)
+{
+    PRTE_HIDE_UNUSED_PARAMS(cbdata);
+    rb_status = status;
+    rb_done = true;
+}
+
+static int test_resource_block_no_scheduler(void)
+{
+    int failures = 0, spins = 0;
+    bool saved_done = prte_pmix_server_globals.scheduler_lookup_done;
+    bool saved_conn = prte_pmix_server_globals.scheduler_connected;
+    pmix_resource_unit_t unit = {.type = PMIX_DEVTYPE_CORE, .count = 4};
+    pmix_proc_t requestor;
+    pmix_status_t rc;
+
+    /* the request is tracked in local_reqs, which nothing has set up here */
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.local_reqs, pmix_pointer_array_t);
+    pmix_pointer_array_init(&prte_pmix_server_globals.local_reqs, 8, INT32_MAX, 8);
+    /* the one look for a scheduler has been made, and found none */
+    prte_pmix_server_globals.scheduler_lookup_done = true;
+    prte_pmix_server_globals.scheduler_connected = false;
+    PMIX_LOAD_PROCID(&requestor, "unit-test-rb", 0);
+    rb_done = false;
+    rb_status = PMIX_SUCCESS;
+    rc = pmix_server_resource_block_fn(&requestor, PMIX_RESOURCE_BLOCK_DEFINE, "unit-test-block",
+                                       &unit, 1, NULL, 0, rb_opcb, NULL);
+    while (PMIX_SUCCESS == rc && !rb_done && spins < 1000) {
+        prte_event_loop(prte_event_base, PRTE_EVLOOP_ONCE | PRTE_EVLOOP_NONBLOCK);
+        ++spins;
+    }
+    CHECK("resource block: refused without a scheduler",
+          PMIX_SUCCESS == rc && rb_done && PMIX_ERR_NOT_SUPPORTED == rb_status);
+    CHECK("resource block: a block with no name is refused at once",
+          PMIX_ERR_BAD_PARAM == pmix_server_resource_block_fn(&requestor, PMIX_RESOURCE_BLOCK_DEFINE,
+                                                              NULL, &unit, 1, NULL, 0,
+                                                              rb_opcb, NULL));
+
+    CHECK("resource block: the request is not left tracked",
+          NULL == pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs, 0));
+    PMIX_DESTRUCT(&prte_pmix_server_globals.local_reqs);
+    prte_pmix_server_globals.scheduler_lookup_done = saved_done;
+    prte_pmix_server_globals.scheduler_connected = saved_conn;
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_resource_block_no_scheduler\n");
+    }
+    return failures;
+}
+
 static int test_query_qualifiers(void)
 {
     int failures = 0;
@@ -5368,6 +5425,7 @@ int main(void)
     failures += test_query_visible_nodes();
     failures += test_query_held_until_ready();
     failures += test_query_inventory();
+    failures += test_resource_block_no_scheduler();
     failures += test_group_left();
     failures += test_prefix_normalization();
     failures += test_singleton_id();

@@ -926,6 +926,17 @@ order, and a topology that no listed node has is not sent. They used to go
 as bare `PMIX_HWLOC_XML_V2` strings in slot order, where leaving one out
 would have shifted every later one onto the wrong nodes.
 
+`PMIx_Resource_block()` reaches us through the `resource_block` upcall
+(`pmix_server_resource_block_fn()` in `pmix_server_allocate.c`). A block is
+the scheduler's to keep, so:
+- a daemon relays the call to the master (`PRTE_PMIX_RESBLK`);
+- the master passes it to the scheduler with `PMIx_Resource_block_nb()`,
+  adding `PMIX_REQUESTOR` and, for a process in one of our sessions,
+  `PMIX_SESSION_ID` and `PMIX_ALLOC_ID`. Those two are ours to say: the
+  requester's own are dropped, since a block's name is scoped to its
+  definer's session;
+- without a scheduler the call is refused `PMIX_ERR_NOT_SUPPORTED`. It is
+  never handed back to PMIx, which would only bring it here again.
 
 A query naming `PMIX_QUERY_ALLOCATION` that reaches the master before the
 DVM has first started (`prte_dvm_started`) is held, not answered: until
