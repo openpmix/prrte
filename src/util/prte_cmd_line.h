@@ -78,6 +78,7 @@ BEGIN_C_DECLS
 #define PRTE_CLI_NO_READY_MSG           "no-ready-msg"              // none
 #define PRTE_CLI_DAEMONIZE              "daemonize"                 // none
 #define PRTE_CLI_SYSTEM_SERVER          "system-server"             // none
+#define PRTE_CLI_SCHEDULER              "scheduler"                 // required
 #define PRTE_CLI_SET_SID                "set-sid"                   // none
 #define PRTE_CLI_REPORT_PID             "report-pid"                // required
 #define PRTE_CLI_REPORT_URI             "report-uri"                // required
