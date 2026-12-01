@@ -113,6 +113,29 @@ case "${PRTE_SLURM_PROCTRACK:-linuxproc}" in
         ;;
 esac
 
+# Confining each step to its cpus is task/cgroup's job, so it needs cgroup
+# mode.  Asked for without it, refuse rather than start a cluster that says
+# nothing and confines nothing -- the cases that need it would then skip, or
+# worse, pass against unconfined daemons.  See "Confining jobs to their
+# cpus" in AGENTS.md.
+case "${PRTE_SLURM_CONSTRAIN_CORES:-no}" in
+    no)
+        ;;
+    yes)
+        if [ "${PRTE_SLURM_PROCTRACK:-linuxproc}" != cgroup ]; then
+            log "ERROR: PRTE_SLURM_CONSTRAIN_CORES=yes needs PRTE_SLURM_PROCTRACK=cgroup"
+            log "ERROR: (and PRTE_SLURM_PRIVILEGED=true) -- task/cgroup is what confines."
+            exit 1
+        fi
+        log "cpu confinement: ConstrainCores=yes"
+        printf 'ConstrainCores=yes\n' >> /etc/slurm/cgroup.conf
+        ;;
+    *)
+        log "ERROR: PRTE_SLURM_CONSTRAIN_CORES must be yes or no, not '${PRTE_SLURM_CONSTRAIN_CORES}'"
+        exit 1
+        ;;
+esac
+
 # Which node is the controller is read out of slurm.conf rather than
 # hardcoded here, so changing SlurmctldHost is a one-file edit.
 ctld_host="$(sed -n 's/^SlurmctldHost=\([^ ]*\).*/\1/p' /etc/slurm/slurm.conf | head -1)"
