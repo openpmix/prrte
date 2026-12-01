@@ -273,6 +273,24 @@ static pmix_status_t scan_resources(prte_sessctrl_t *ctl,
             }
             add_nodelist(ctl, ndstring);
 
+        } else if (PMIX_CHECK_KEY(&info[n], PMIX_ALLOC_NODE_RESOURCES)) {
+            /* what is granted on each node. A session holds whole nodes, so
+             * the description is accepted when it grants every node whole -
+             * the nodes themselves are named by PMIX_ALLOC_NODE_LIST - and a
+             * grant of part of a node is refused rather than widened */
+            char *partial = NULL;
+
+            rc = prte_ras_base_check_node_resources(&info[n], &partial);
+            if (PMIX_ERR_NOT_SUPPORTED == rc) {
+                prte_show_help_proc(&ctl->requestor, "help-ras-base.txt",
+                                    "ras-base:partial-node-grant", true,
+                                    "session control", partial);
+                free(partial);
+            }
+            if (PMIX_SUCCESS != rc) {
+                return rc;
+            }
+
         } else if (PMIX_CHECK_KEY(&info[n], PMIX_ALLOC_ID)) {
             rc = get_string_directive(&info[n], &ctl->alloc_refid);
             if (PMIX_SUCCESS != rc) {

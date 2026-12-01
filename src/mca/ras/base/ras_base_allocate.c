@@ -2072,6 +2072,53 @@ void prte_ras_base_check_reservations_on_term(prte_job_t *jdata)
     }
 }
 
+pmix_status_t prte_ras_base_check_node_resources(const pmix_info_t *info, char **node)
+{
+    const pmix_data_array_t *nodes, *ninfo;
+    const pmix_info_t *iptr, *nptr;
+    const char *host;
+    bool part;
+    size_t m, k;
+
+    *node = NULL;
+    nodes = info->value.data.darray;
+    if (PMIX_DATA_ARRAY != info->value.type || NULL == nodes ||
+        (0 < nodes->size && PMIX_INFO != nodes->type)) {
+        return PMIX_ERR_BAD_PARAM;
+    }
+    iptr = (const pmix_info_t *) nodes->array;
+    for (m = 0; m < nodes->size; m++) {
+        ninfo = iptr[m].value.data.darray;
+        if (!PMIx_Check_key(iptr[m].key, PMIX_NODE_INFO_ARRAY) ||
+            PMIX_DATA_ARRAY != iptr[m].value.type || NULL == ninfo ||
+            (0 < ninfo->size && PMIX_INFO != ninfo->type)) {
+            return PMIX_ERR_BAD_PARAM;
+        }
+        nptr = (const pmix_info_t *) ninfo->array;
+        host = NULL;
+        part = false;
+        for (k = 0; k < ninfo->size; k++) {
+            if (PMIx_Check_key(nptr[k].key, PMIX_HOSTNAME)) {
+                if (PMIX_STRING != nptr[k].value.type || NULL == nptr[k].value.data.string) {
+                    return PMIX_ERR_BAD_PARAM;
+                }
+                host = nptr[k].value.data.string;
+            } else if (PMIx_Check_key(nptr[k].key, PMIX_ALLOC_CPUSET) ||
+                       PMIx_Check_key(nptr[k].key, PMIX_ALLOC_DEVICES)) {
+                part = true;
+            }
+        }
+        if (NULL == host) {
+            return PMIX_ERR_BAD_PARAM;
+        }
+        if (part) {
+            *node = strdup(host);
+            return PMIX_ERR_NOT_SUPPORTED;
+        }
+    }
+    return PMIX_SUCCESS;
+}
+
 pmix_status_t prte_ras_base_parse_node_list(pmix_info_t *info, char **ndstring)
 {
     pmix_status_t rc;

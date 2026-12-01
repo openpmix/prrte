@@ -94,6 +94,7 @@
 #include "src/util/prte_cmd_line.h"
 #include "src/hwloc/hwloc-internal.h"
 #include "src/grpcomm/grpcomm.h"
+#include "src/mca/ras/base/base.h"
 #include "src/prted/pmix/pmix_server.h"
 #include "src/prted/pmix/pmix_server_internal.h"
 #    include "src/server/pmix_server_ops.h"
@@ -3295,6 +3296,105 @@ static int test_query_inventory(void)
 }
 
 /*
+ * A scheduler says what it granted on each node in PMIX_ALLOC_NODE_RESOURCES.
+ * A PRRTE session holds whole nodes, so a description that grants each node
+ * whole is accepted and one that grants part of a node is refused, naming
+ * the node - never widened to the whole node.
+ */
+static void nr_node(pmix_info_t *dst, const char *host, const char *cpus, const char *devs)
+{
+    void *list;
+    pmix_data_array_t darray;
+    pmix_status_t rc;
+
+    PMIX_INFO_LIST_START(list);
+    if (NULL != host) {
+        PMIX_INFO_LIST_ADD(rc, list, PMIX_HOSTNAME, host, PMIX_STRING);
+    }
+    if (NULL != cpus) {
+        PMIX_INFO_LIST_ADD(rc, list, PMIX_ALLOC_CPUSET, cpus, PMIX_STRING);
+    }
+    if (NULL != devs) {
+        PMIX_INFO_LIST_ADD(rc, list, PMIX_ALLOC_DEVICES, devs, PMIX_STRING);
+    }
+    PMIX_INFO_LIST_CONVERT(rc, list, &darray);
+    PMIX_INFO_LIST_RELEASE(list);
+    (void) rc;
+    PMIX_INFO_LOAD(dst, PMIX_NODE_INFO_ARRAY, &darray, PMIX_DATA_ARRAY);
+    PMIX_DATA_ARRAY_DESTRUCT(&darray);
+}
+
+static pmix_status_t nr_check(pmix_info_t *nodes, size_t nnodes, char **partial)
+{
+    pmix_info_t grant;
+    pmix_data_array_t darray;
+    pmix_status_t rc;
+
+    PMIX_DATA_ARRAY_CONSTRUCT(&darray, nnodes, PMIX_INFO);
+    if (0 < nnodes) {
+        memcpy(darray.array, nodes, nnodes * sizeof(pmix_info_t));
+    }
+    PMIX_INFO_LOAD(&grant, PMIX_ALLOC_NODE_RESOURCES, &darray, PMIX_DATA_ARRAY);
+    /* the load copied the entries - drop the shallow copies without
+     * destructing what they point at, which nodes[] still owns */
+    if (0 < nnodes) {
+        memset(darray.array, 0, nnodes * sizeof(pmix_info_t));
+    }
+    PMIX_DATA_ARRAY_DESTRUCT(&darray);
+    rc = prte_ras_base_check_node_resources(&grant, partial);
+    PMIX_INFO_DESTRUCT(&grant);
+    return rc;
+}
+
+static int test_node_resources_check(void)
+{
+    int failures = 0;
+    pmix_info_t nodes[2], bad;
+    char *partial = NULL;
+    size_t n;
+
+    nr_node(&nodes[0], "unit-test-nr-a", NULL, NULL);
+    nr_node(&nodes[1], "unit-test-nr-b", NULL, NULL);
+    CHECK("node resources: whole nodes are accepted",
+          PMIX_SUCCESS == nr_check(nodes, 2, &partial) && NULL == partial);
+    CHECK("node resources: an empty description is accepted",
+          PMIX_SUCCESS == nr_check(nodes, 0, &partial) && NULL == partial);
+
+    PMIX_INFO_DESTRUCT(&nodes[1]);
+    nr_node(&nodes[1], "unit-test-nr-b", "0-3", NULL);
+    CHECK("node resources: part of a node's cpus is refused, naming it",
+          PMIX_ERR_NOT_SUPPORTED == nr_check(nodes, 2, &partial) && NULL != partial &&
+              0 == strcmp("unit-test-nr-b", partial));
+    free(partial);
+    partial = NULL;
+
+    PMIX_INFO_DESTRUCT(&nodes[1]);
+    nr_node(&nodes[1], "unit-test-nr-b", NULL, "0000:06:00.0");
+    CHECK("node resources: part of a node's devices is refused",
+          PMIX_ERR_NOT_SUPPORTED == nr_check(nodes, 2, &partial) && NULL != partial);
+    free(partial);
+    partial = NULL;
+
+    PMIX_INFO_DESTRUCT(&nodes[1]);
+    nr_node(&nodes[1], NULL, NULL, NULL);
+    CHECK("node resources: an entry naming no node is malformed",
+          PMIX_ERR_BAD_PARAM == nr_check(nodes, 2, &partial) && NULL == partial);
+
+    PMIX_INFO_LOAD(&bad, PMIX_ALLOC_NODE_RESOURCES, "node01", PMIX_STRING);
+    CHECK("node resources: a value of the wrong type is malformed",
+          PMIX_ERR_BAD_PARAM == prte_ras_base_check_node_resources(&bad, &partial));
+    PMIX_INFO_DESTRUCT(&bad);
+
+    for (n = 0; n < 2; n++) {
+        PMIX_INFO_DESTRUCT(&nodes[n]);
+    }
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_node_resources_check\n");
+    }
+    return failures;
+}
+
+/*
  * A resource block is the scheduler's to keep. A DVM with no scheduler has
  * nothing to keep it, and says so - the call must not be handed back to
  * PMIx, which would only bring it here again.
@@ -5425,6 +5525,7 @@ int main(void)
     failures += test_query_visible_nodes();
     failures += test_query_held_until_ready();
     failures += test_query_inventory();
+    failures += test_node_resources_check();
     failures += test_resource_block_no_scheduler();
     failures += test_group_left();
     failures += test_prefix_normalization();

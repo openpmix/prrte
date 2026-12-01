@@ -336,3 +336,14 @@ than the one it was asked for:
 The allocation was refused and returned to the scheduler. A scheduler must
 grant an allocation for the user and group named in the request
 (PMIX_ALLOC_UID and PMIX_ALLOC_GID), and say so in its answer.
+#
+[ras-base:partial-node-grant]
+A scheduler granted only part of a node - some of its CPUs or devices -
+and PRRTE can only give a session whole nodes:
+
+  Request: %s
+  Node:    %s
+
+The grant was refused. A scheduler that allocates parts of nodes says what
+it granted on each one in PMIX_ALLOC_NODE_RESOURCES; PRRTE accepts that
+description when every node in it is granted whole.
