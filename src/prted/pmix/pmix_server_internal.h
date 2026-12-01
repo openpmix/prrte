@@ -986,6 +986,8 @@ PRTE_EXPORT void prte_pmix_server_access_release_job(prte_job_t *jdata);
  * act for in PMIX_ORIGIN_* instead - the claim we were given, if the relay
  * that gave it may make it (prte_pmix_server_relay_permitted), and
  * otherwise the identity PMIx gave us for the process we heard from.
+ * Nor is a PMIX_REQUESTOR: the caller adds the requestor it acts for after
+ * the copy, and the up-call's own is only its sender's claim.
  * Everything else, a PMIX_REQUESTED_GRPID among it, is copied as is. dst
  * must have room for nsrc + PRTE_PMIX_ORIGIN_MAX entries; returns how
  * many were written. */
