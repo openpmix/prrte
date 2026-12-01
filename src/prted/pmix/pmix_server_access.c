@@ -997,6 +997,13 @@ size_t prte_pmix_server_relay_copy(pmix_info_t *dst, const pmix_info_t *src, siz
             otool = &src[n];
         } else if (PMIX_CHECK_KEY(&src[n], PMIX_ORIGIN_IS_CLIENT)) {
             oclient = &src[n];
+        } else if (PMIX_CHECK_KEY(&src[n], PMIX_REQUESTOR)) {
+            /* whom we act for is ours to say, and every caller says it
+             * after the copy - a PMIX_REQUESTOR the up-call carried is a
+             * claim its sender made, and passing it on would put two
+             * requestors in front of the server, of which only one is
+             * the process we heard from */
+            continue;
         } else {
             PMIX_INFO_XFER(&dst[m], (pmix_info_t *) &src[n]);
             ++m;
