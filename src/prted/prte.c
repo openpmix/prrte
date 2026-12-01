@@ -148,6 +148,18 @@ static void epipe_signal_callback(int fd, short args, void *cbdata);
 static int prep_singleton(const char *name);
 static bool keepalive = false;
 
+/* The options that are shorthand for MCA parameters (see
+ * pmix_cmd_line_apply_shortcuts). --scheduler names the scheduler to
+ * attach to in the forms dsched's --controller names a controller */
+static const pmix_cli_shortcut_t prte_shortcuts[] = {
+    {PRTE_CLI_SYSTEM_SERVER, NULL, PRTE_CLI_PRTEMCA, "PRTE_MCA_", "pmix_system_server", "1"},
+    {PRTE_CLI_SCHEDULER, "pid:", PRTE_CLI_PRTEMCA, "PRTE_MCA_", "ras_pmix_server_pid", NULL},
+    {PRTE_CLI_SCHEDULER, "uri:", PRTE_CLI_PRTEMCA, "PRTE_MCA_", "ras_pmix_uri", NULL},
+    {PRTE_CLI_SCHEDULER, "ns:", PRTE_CLI_PRTEMCA, "PRTE_MCA_", "ras_pmix_nspace", NULL},
+    {PRTE_CLI_SCHEDULER, "system", PRTE_CLI_PRTEMCA, "PRTE_MCA_", "ras_pmix_system_scheduler", "1"},
+    {NULL, NULL, NULL, NULL, NULL, NULL}
+};
+
 /* NOTE: these callbacks execute on the PMIx progress thread. They
  * therefore capture their arguments and shift the wakeup onto our
  * event base - the waiters below drive prte_event_base while
@@ -570,6 +582,16 @@ PRTE_EXPORT int prte(int argc, char *argv[])
             return rc;
         }
     }
+
+    /* the options that are shorthand for MCA parameters. Each is a
+     * command-line setting of its parameter: it overrides the environment
+     * and the parameter files, and conflicts with a different setting of
+     * the same parameter on the command line. Done before we daemonize, so
+     * that a conflict is reported where it can be seen */
+    if (PMIX_SUCCESS != pmix_cmd_line_apply_shortcuts(&results, prte_shortcuts)) {
+        PMIX_DESTRUCT(&results);
+        return PRTE_ERR_SILENT;
+    }
    /* Did the user specify a default hostfile? */
     opt = pmix_cmd_line_get_param(&results, PRTE_CLI_DEFAULT_HOSTFILE);
     if (NULL != opt) {
@@ -717,10 +739,6 @@ PRTE_EXPORT int prte(int argc, char *argv[])
         prte_state_base.ready_msg = true;
     }
 
-    if (pmix_cmd_line_is_taken(&results, PRTE_CLI_SYSTEM_SERVER)) {
-        /* we should act as system-level PMIx server */
-        PMIx_Setenv("PRTE_MCA_pmix_system_server", "1", true, &environ);
-    }
     /* always act as session-level PMIx server */
     PMIx_Setenv("PRTE_MCA_pmix_session_server", "1", true, &environ);
     /* if we were asked to report a uri, set the MCA param to do so */
