@@ -171,88 +171,65 @@ def parse_help_files(file_paths, data, citations, verbose=False):
 
     return
 
+# The show_help calls, and the index of each one's filename argument; the
+# topic is the argument after it
+SHOW_HELP_CALLS = (('prte_show_help', 1), ('pmix_show_help', 0),
+                   ('pmix_show_help_string', 0),
+                   ('prte_show_help_job', 1), ('prte_show_help_proc', 1),
+                   ('prte_show_help_procs', 2), ('prte_show_help_info', 2))
+
+def comment_spans(text):
+    # The (start, end) of each comment in C source text, skipping over
+    # string and character literals, which may hold comment markers
+    spans = []
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c in '"\'':
+            j = i + 1
+            while j < n and text[j] != c and text[j] != '\n':
+                j += 2 if text[j] == '\\' else 1
+            i = j + 1
+        elif text.startswith('/*', i):
+            j = text.find('*/', i + 2)
+            j = n if j < 0 else j + 2
+            spans.append((i, j))
+            i = j
+        elif text.startswith('//', i):
+            j = text.find('\n', i)
+            j = n if j < 0 else j
+            spans.append((i, j))
+            i = j
+        else:
+            i += 1
+    return spans
+
 def parse_src_files(source_files, citations, verbose=False):
-    # search the source code for show_help references
+    # Search the source code for show_help calls, and record the file and
+    # topic of each one that names both as string literals, read from
+    # their own argument positions. A file or topic given by a variable
+    # cannot be checked from the source, and is passed over - not
+    # replaced by the next quoted string in the text, which belongs to
+    # another argument or another call. A call in a comment is not a call.
     for src in source_files:
-        cont_topic = False
-        cont_filename = False
-        with open(src) as file:
-            for line in file:
-                line = line.strip()
-                # skip the obvious comment lines
-                if line.startswith("//") or line.startswith("/*") or line.startswith("* ") or line.startswith("PRTE_EXPORT"):
+        with open(src) as f:
+            text = f.read()
+        spans = comment_spans(text)
+        for fn, fidx in SHOW_HELP_CALLS:
+            for m in re.finditer(r'\b' + fn + r'\s*\(', text):
+                if any(a <= m.start() < b for a, b in spans):
                     continue
-
-                if cont_topic:
-                    # the topic for the prior filename should be on this line
-                    if verbose:
-                        print("CONT TOPIC LINE: ", line)
-                    start = line.find('"')
-                    if start != -1:
-                        end = line.find('"', start+1, -1)
-                        if end != -1:
-                            topic = line[start+1:end]
-                            citations.append((filename,topic))
-                            if verbose:
-                                print("Found topic: ", filename, topic)
-                            cont_topic = False
-                            continue
-                elif cont_filename:
-                    # the filename should be on this line
-                    start = line.find('"')
-                    if start != -1:
-                        end = line.find('"', start+1, -1)
-                        if end != -1:
-                            filename = line[start+1:end]
-                            # see if the topic is on the same line
-                            start = line.find('"', end+1, -1)
-                            if start != -1:
-                                # find the end of it
-                                end = line.find('"', start+1, -1)
-                                if end != -1:
-                                    topic = line[start+1:end]
-                                    citations.append((filename,topic))
-                            else:
-                                # topic must be on next line
-                                cont_topic = True
-                                if verbose:
-                                    print("Found filename: ", filename)
-                            cont_filename = False
-                            continue
-                        else:
-                            cont_filename = False
-                            sys.stderr.write("ERROR: Missing end of filename")
-                            continue
-
-                if "pmix_show_help(" in line or "prte_show_help(" in line or "pmix_show_help_string(" in line or "send_error_show_help" in line or \
-                   "prte_show_help_job(" in line or "prte_show_help_proc(" in line or \
-                   "prte_show_help_procs(" in line or "prte_show_help_info(" in line:
-                    cont_topic = False
-                    cont_filename = False
-                    # line contains call to show-help - try to extract
-                    # filename/topic
-                    start = line.find('"')
-                    if start != -1:
-                        end = line.find('"', start+1, -1)
-                        if end != -1:
-                            filename = line[start+1:end]
-                            # see if the topic is on this line
-                            start = line.find('"', end+1, -1)
-                            if start != -1:
-                                # find the end of it
-                                end = line.find('"', start+1, -1)
-                                if end != -1:
-                                    topic = line[start+1:end]
-                                    citations.append((filename,topic))
-                            else:
-                                # topic must be on next line
-                                cont_topic = True
-                                continue
-                    else:
-                        # the filename must be on next line
-                        cont_filename = True
-                        continue
-
+                args, _ = split_call_args(text, m.end() - 1)
+                if args is None or len(args) < fidx + 2:
+                    continue
+                fname, topic = args[fidx], args[fidx + 1]
+                if not (fname.startswith('"') and fname.endswith('"') and
+                        topic.startswith('"') and topic.endswith('"')):
+                    continue
+                citations.append((fname[1:-1], topic[1:-1]))
+                if verbose:
+                    print("Found: ", fname[1:-1], topic[1:-1])
     return
 
 def parse_tool_files(help_files, citations, verbose=False):
