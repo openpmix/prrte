@@ -5043,6 +5043,32 @@ static int test_access(void)
         for (k = 0; k < nout; k++) {
             PMIX_INFO_DESTRUCT(&out[k]);
         }
+
+        /* a requestor the up-call names is not passed on: the caller adds
+         * the one it acts for, and two would leave the server to guess */
+        {
+            pmix_proc_t claimed;
+            size_t nreqr = 0, nother = 0;
+
+            PMIX_LOAD_PROCID(&claimed, "prte.unit.someone-else", 3);
+            PMIX_INFO_DESTRUCT(&rel[1]);
+            PMIX_INFO_LOAD(&rel[1], PMIX_REQUESTOR, &claimed, PMIX_PROC);
+            PMIX_INFO_DESTRUCT(&rel[3]);
+            PMIX_INFO_LOAD(&rel[3], "prte.unit.other", "x", PMIX_STRING);
+            nout = prte_pmix_server_relay_copy(out, rel, 4);
+            for (k = 0; k < nout; k++) {
+                if (PMIX_CHECK_KEY(&out[k], PMIX_REQUESTOR)) {
+                    ++nreqr;
+                } else if (PMIX_CHECK_KEY(&out[k], "prte.unit.other")) {
+                    ++nother;
+                }
+            }
+            CHECK("relay/requestor-not-copied", 0 == nreqr);
+            CHECK("relay/requestor-rest-still-copied", 1 == nother);
+            for (k = 0; k < nout; k++) {
+                PMIX_INFO_DESTRUCT(&out[k]);
+            }
+        }
         for (k = 0; k < 4; k++) {
             PMIX_INFO_DESTRUCT(&rel[k]);
         }
