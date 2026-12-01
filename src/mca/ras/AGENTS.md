@@ -659,7 +659,12 @@ EXTEND's reservation keeps the owner it has.
   mismatch it returns the grant with a `PMIX_ALLOC_RELEASE`
   (`giveback()`): the allocation id for a NEW, the id and granted nodes for
   an EXTEND, since releasing the id alone would take back what was held
-  before.
+  before. An answer whose `PMIX_ALLOC_NODE_RESOURCES` grants part of a
+  node (a `PMIX_ALLOC_CPUSET` or `PMIX_ALLOC_DEVICES` for it) is returned
+  the same way (`whole_nodes_answered()`, `ras-base:partial-node-grant`):
+  a session holds whole nodes, and the grant is never widened to the whole
+  node. Session control applies the same check
+  (`prte_ras_base_check_node_resources()`) to `PMIX_SESSION_RESOURCES`.
 - `ras/slurm` completes its requests itself. It answers with the DVM's
   own uid and gid, since `salloc` runs as that user and the job Slurm
   creates is that user's, and records them as the session's owner. Asking
