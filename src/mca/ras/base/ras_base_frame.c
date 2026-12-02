@@ -56,7 +56,9 @@ prte_ras_base_t prte_ras_base = {
     .total_slots_alloc = 0,
     .multiplier = 0,
     .launch_orted_on_hn = false,
-    .allocation_established = false
+    .allocation_established = false,
+    .departures = PMIX_LIST_STATIC_INIT(prte_ras_base.departures),
+    .departure_timeout = 5
 };
 
 static int ras_register(pmix_mca_base_register_flag_t flags)
@@ -74,6 +76,18 @@ static int ras_register(pmix_mca_base_register_flag_t flags)
                                "Launch an prte daemon on the head node",
                                PMIX_MCA_BASE_VAR_TYPE_BOOL,
                                &prte_ras_base.launch_orted_on_hn);
+
+    /* A daemon a shrink takes out leaves on its own within a couple of
+     * seconds of receiving the shrink (prted_comm.c), and we hear of it when
+     * its connection fails. Until then it still holds its node - its PMIx
+     * rendezvous among other things - so the shrink is not reported done; this
+     * is how long to wait for a departure we may not be told of. */
+    prte_ras_base.departure_timeout = 5;
+    pmix_mca_base_var_register("prte", "ras", "base", "departure_timeout",
+                               "Seconds to wait for the daemons a shrink takes out to depart before "
+                               "reporting the shrink done anyway (default: 5)",
+                               PMIX_MCA_BASE_VAR_TYPE_INT,
+                               &prte_ras_base.departure_timeout);
     return PRTE_SUCCESS;
 }
 
@@ -85,6 +99,7 @@ static int prte_ras_base_close(void)
      * resolve now.  The requester released nothing, so it must be told rather
      * than left waiting on a completion event the DVM can no longer raise. */
     prte_ras_base_flush_deferred_releases(PMIX_ERR_UNREACH);
+    prte_ras_base_drop_departures();
 
     /* Close selected components */
     PMIX_LIST_FOREACH(mod, &prte_ras_base.selected_modules, prte_ras_base_selected_module_t) {
@@ -94,6 +109,7 @@ static int prte_ras_base_close(void)
     }
     PMIX_LIST_DESTRUCT(&prte_ras_base.selected_modules);
     PMIX_LIST_DESTRUCT(&prte_ras_base.deferred_releases);
+    PMIX_LIST_DESTRUCT(&prte_ras_base.departures);
 
     return pmix_mca_base_framework_components_close(&prte_ras_base_framework, NULL);
 }
@@ -109,6 +125,7 @@ static int prte_ras_base_open(pmix_mca_base_open_flag_t flags)
      * to -- so both have to be constructed here before anything uses them. */
     PMIX_CONSTRUCT(&prte_ras_base.selected_modules, pmix_list_t);
     PMIX_CONSTRUCT(&prte_ras_base.deferred_releases, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_ras_base.departures, pmix_list_t);
 
     /* Open up all available components */
     return pmix_mca_base_framework_components_open(&prte_ras_base_framework, flags);
