@@ -879,6 +879,10 @@ typedef struct {
     char            *alloc_id;       /* PMIX_ALLOC_ID of the allocation, or NULL */
     char            *req_id;         /* requester's PMIX_ALLOC_REQ_ID, or NULL */
     bool             have_requester;
+    /* a session the scheduler instantiated, torn down whole, whose nodes
+     * this campaign returns: reported complete to the scheduler once they
+     * have gone, and not before (retained, or NULL) */
+    prte_session_t  *session;
     /* used to thread-shift the shrink-broadcast completion callback off the
      * grpcomm xcast call stack and onto a fresh event (see the collective
      * shrink-completion handler in ras_base_allocate.c) */
