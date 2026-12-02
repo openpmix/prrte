@@ -173,7 +173,7 @@ the scheduler's ID of the session, which clients and tools read.
 - **A collision fails.** Two DVMs of one user whose IDs coincide on a node
   find the name held, and the second's `PMIx_server_init` fails - the
   only answer to a hash collision.
-- **It is not the DVM's `prte_default_session`**, which stays `UINT32_MAX`;
+- **It is not the DVM's `prte_default_session`**, which is session 0;
   the ID names the rendezvous file and nothing else, so what jobs see as
   `PMIX_SESSION_ID` is unchanged.
 
