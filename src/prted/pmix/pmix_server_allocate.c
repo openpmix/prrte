@@ -481,9 +481,7 @@ static void resblk_cb(pmix_status_t status, void *cbdata)
     PRTE_PMIX_THREADSHIFT(cd, prte_event_base, resblk_done);
 }
 
-/* the session a process belongs to, if it is one of ours other than the
- * general pool - a process of the general pool, or a tool, has none */
-static prte_session_t *requestor_session(const pmix_proc_t *proc)
+prte_session_t *prte_pmix_server_requestor_session(const pmix_proc_t *proc)
 {
     prte_job_t *jdata;
 
@@ -541,7 +539,7 @@ void prte_pmix_server_resource_block_forward(prte_pmix_server_req_t *req)
     n = m;
     PMIX_INFO_LOAD(&xfer[n], PMIX_REQUESTOR, &req->tproc, PMIX_PROC);
     ++n;
-    session = requestor_session(&req->tproc);
+    session = prte_pmix_server_requestor_session(&req->tproc);
     if (NULL != session) {
         PMIX_INFO_LOAD(&xfer[n], PMIX_SESSION_ID, &session->session_id, PMIX_UINT32);
         ++n;

@@ -44,7 +44,13 @@ Files:
 - **`modify()`** first calls `prte_pmix_set_scheduler()` to attach to a
   scheduler; if none is reachable it answers `PMIX_ERR_UNREACH`. When a
   scheduler *is* attached, it appends the requester's id
-  (`PMIX_REQUESTOR`) to the info array, builds the answer's caddy, and
+  (`PMIX_REQUESTOR`) to the info array, and the session the requester runs
+  in (`PMIX_SESSION_ID`, from `prte_pmix_server_requestor_session` - none
+  for the general pool or a tool). That is where the scheduler finds the
+  resource blocks the requester defined there. A NEW's own
+  `PMIX_SESSION_ID` is replaced, since it would claim another session's
+  blocks; any other request may name the session it acts on, and keeps
+  it. It then builds the answer's caddy, and
   forwards the request with `PMIx_Allocation_request_nb`. The async
   answer arrives in `infocbfunc`, which thread-shifts to `passthru`
   (touching the global request array must happen on the progress
