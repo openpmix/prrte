@@ -573,9 +573,11 @@ static void infocbfunc(pmix_status_t status,
 static pmix_status_t modify(prte_pmix_server_req_t *req)
 {
     prte_ras_pmix_caddy_t *cd;
+    prte_session_t *session;
     pmix_status_t rc;
     pmix_info_t *xfer;
-    size_t n;
+    size_t n, k, m;
+    bool named;
 
     // check if scheduler is attached and try to
     // attach if not
@@ -602,12 +604,40 @@ static pmix_status_t modify(prte_pmix_server_req_t *req)
 
     // we need to pass the request on to the scheduler
     // need to add the requestor's ID to the info array
-    PMIX_INFO_CREATE(xfer, req->ninfo + 1 + PRTE_PMIX_ORIGIN_MAX);
+    PMIX_INFO_CREATE(xfer, req->ninfo + 2 + PRTE_PMIX_ORIGIN_MAX);
     if (NULL == xfer) {
         return PMIX_ERR_NOMEM;
     }
     /* the request is the requester's, not ours - say whom we act for */
     n = prte_pmix_server_relay_copy(xfer, req->info, req->ninfo);
+    /* and the session it runs in, which is where the scheduler finds the
+     * resource blocks it defined there. A new allocation names no session
+     * of its own - one it named would be a claim on another session's
+     * blocks, so ours replaces it. Any other request may name the session
+     * it acts on, which the requester's own then is only the default for */
+    named = false;
+    for (k = 0, m = 0; k < n; k++) {
+        if (PMIx_Check_key(xfer[k].key, PMIX_SESSION_ID)) {
+            if (PMIX_ALLOC_NEW == req->allocdir) {
+                PMIX_INFO_DESTRUCT(&xfer[k]);
+                PMIX_INFO_CONSTRUCT(&xfer[k]);
+                continue;
+            }
+            named = true;
+        }
+        if (m != k) {
+            PMIX_INFO_XFER(&xfer[m], &xfer[k]);
+            PMIX_INFO_DESTRUCT(&xfer[k]);
+            PMIX_INFO_CONSTRUCT(&xfer[k]);
+        }
+        ++m;
+    }
+    n = m;
+    session = prte_pmix_server_requestor_session(&req->tproc);
+    if (!named && NULL != session) {
+        PMIX_INFO_LOAD(&xfer[n], PMIX_SESSION_ID, &session->session_id, PMIX_UINT32);
+        ++n;
+    }
     PMIX_INFO_LOAD(&xfer[n], PMIX_REQUESTOR, &req->tproc, PMIX_PROC);
 
     /* The copy is what the scheduler is sent, and nothing else. The request
