@@ -2242,6 +2242,88 @@ static pmix_status_t ras_base_get_limit(prte_pmix_server_req_t *req, long *limit
     return PMIX_SUCCESS;
 }
 
+/* What a NEW or EXTEND says about where its resources go and whom they
+ * follow: the reservation-routing directives, and the ids. Strings point
+ * into req->info. */
+typedef struct {
+    char *target;           /* PMIX_ALLOC_TARGET namespace, if any */
+    bool share;             /* default: reserve (do not share) */
+    bool have_share;
+    uint8_t inherit;
+    bool have_inherit;
+    char *alloc_id;         /* PMIX_ALLOC_ID (scheduler-assigned) */
+    char *req_id;           /* PMIX_ALLOC_REQ_ID (user-provided) */
+} ras_base_routing_t;
+
+static pmix_status_t ras_base_scan_routing(prte_pmix_server_req_t *req,
+                                           ras_base_routing_t *r)
+{
+    size_t n;
+
+    r->target = NULL;
+    r->share = false;
+    r->have_share = false;
+    r->inherit = PRTE_INHERIT_DEFAULT_VALUE;
+    r->have_inherit = false;
+    r->alloc_id = NULL;
+    r->req_id = NULL;
+
+    /* The PMIX_ALLOC_NODE_LIST entries are handled by the caller;
+     * PMIX_ALLOC_WARN_TIMEOUT is intentionally left in req->info to be
+     * forwarded verbatim to the scheduler. */
+    for (n = 0; n < req->ninfo; n++) {
+#if defined(PMIX_ALLOC_TARGET)
+        if (PMIx_Check_key(req->info[n].key, PMIX_ALLOC_TARGET)) {
+            if (!ras_base_get_string(&req->info[n], &r->target)) {
+                return PMIX_ERR_BAD_PARAM;
+            }
+            continue;
+        }
+#endif
+#if defined(PMIX_ALLOC_SHARE)
+        if (PMIx_Check_key(req->info[n].key, PMIX_ALLOC_SHARE)) {
+            r->share = PMIX_INFO_TRUE(&req->info[n]);
+            r->have_share = true;
+            continue;
+        }
+#endif
+#if defined(PMIX_ALLOC_INHERITANCE)
+        if (PMIx_Check_key(req->info[n].key, PMIX_ALLOC_INHERITANCE)) {
+            /* the disposition decides whether the nodes go back to the
+             * scheduler, so it must be the one the caller asked for and not
+             * one a type confusion produced */
+            if (PMIX_SUCCESS != PMIx_Value_get_number(&req->info[n].value,
+                                                      &r->inherit,
+                                                      PMIX_ALLOC_INHERIT)) {
+                return PMIX_ERR_BAD_PARAM;
+            }
+            r->have_inherit = true;
+            continue;
+        }
+#endif
+        if (PMIx_Check_key(req->info[n].key, PMIX_ALLOC_ID)) {
+            if (!ras_base_get_string(&req->info[n], &r->alloc_id)) {
+                return PMIX_ERR_BAD_PARAM;
+            }
+            continue;
+        }
+        if (PMIx_Check_key(req->info[n].key, PMIX_ALLOC_REQ_ID)) {
+            if (!ras_base_get_string(&req->info[n], &r->req_id)) {
+                return PMIX_ERR_BAD_PARAM;
+            }
+        }
+    }
+#if !defined(PMIX_ALLOC_INHERITANCE)
+    /* an inheritance value this build cannot honor is rejected rather than
+     * silently dropped (it may have arrived over the wire from a newer
+     * peer) */
+    if (r->have_inherit && PRTE_INHERIT_DEFAULT_VALUE != r->inherit) {
+        return PMIX_ERR_NOT_SUPPORTED;
+    }
+#endif
+    return PMIX_SUCCESS;
+}
+
 /* Resolve the session a NEW or EXTEND is for, creating it for a NEW.
  *
  * `limit` is the time limit the request asks for (-1 for none). Without a
@@ -2256,76 +2338,27 @@ static pmix_status_t ras_base_prepare_grow(prte_pmix_server_req_t *req,
                                            prte_session_t **dest_out,
                                            bool *created)
 {
-    size_t n;
-    char *target = NULL;        /* PMIX_ALLOC_TARGET namespace, if any */
-    bool share = false;         /* default: reserve (do not share) */
-    bool have_share = false;
-    uint8_t inherit = PRTE_INHERIT_DEFAULT_VALUE;
-    bool have_inherit = false;
-    char *alloc_id = NULL;      /* PMIX_ALLOC_ID (scheduler-assigned) */
-    char *req_id = NULL;        /* PMIX_ALLOC_REQ_ID (user-provided) */
+    ras_base_routing_t r;
+    char *target, *alloc_id, *req_id;
+    bool share, have_share, have_inherit;
+    uint8_t inherit;
     const char *owner_nspace;
     prte_session_t *dest = NULL;
     prte_job_t *reqjob;
     bool is_tool;
+    pmix_status_t rc;
 
-    /* scan the request for the reservation-routing directives so we can
-     * resolve which session the new nodes will join before inserting
-     * them. The PMIX_ALLOC_NODE_LIST entries are handled in the loop
-     * below; PMIX_ALLOC_WARN_TIMEOUT is intentionally left in req->info
-     * to be forwarded verbatim to the scheduler. */
-    for (n = 0; n < req->ninfo; n++) {
-#if defined(PMIX_ALLOC_TARGET)
-        if (PMIx_Check_key(req->info[n].key, PMIX_ALLOC_TARGET)) {
-            if (!ras_base_get_string(&req->info[n], &target)) {
-                return PMIX_ERR_BAD_PARAM;
-            }
-            continue;
-        }
-#endif
-#if defined(PMIX_ALLOC_SHARE)
-        if (PMIx_Check_key(req->info[n].key, PMIX_ALLOC_SHARE)) {
-            share = PMIX_INFO_TRUE(&req->info[n]);
-            have_share = true;
-            continue;
-        }
-#endif
-#if defined(PMIX_ALLOC_INHERITANCE)
-        if (PMIx_Check_key(req->info[n].key, PMIX_ALLOC_INHERITANCE)) {
-            /* the disposition decides whether the nodes go back to the
-             * scheduler, so it must be the one the caller asked for and not
-             * one a type confusion produced */
-            if (PMIX_SUCCESS != PMIx_Value_get_number(&req->info[n].value,
-                                                      &inherit,
-                                                      PMIX_ALLOC_INHERIT)) {
-                return PMIX_ERR_BAD_PARAM;
-            }
-            have_inherit = true;
-            continue;
-        }
-#endif
-        if (PMIx_Check_key(req->info[n].key, PMIX_ALLOC_ID)) {
-            if (!ras_base_get_string(&req->info[n], &alloc_id)) {
-                return PMIX_ERR_BAD_PARAM;
-            }
-            continue;
-        }
-        if (PMIx_Check_key(req->info[n].key, PMIX_ALLOC_REQ_ID)) {
-            if (!ras_base_get_string(&req->info[n], &req_id)) {
-                return PMIX_ERR_BAD_PARAM;
-            }
-        }
+    rc = ras_base_scan_routing(req, &r);
+    if (PMIX_SUCCESS != rc) {
+        return rc;
     }
-    (void) have_share;
-
-#if !defined(PMIX_ALLOC_INHERITANCE)
-    /* an inheritance value this build cannot honor is rejected rather than
-     * silently dropped (it may have arrived over the wire from a newer
-     * peer) */
-    if (have_inherit && PRTE_INHERIT_DEFAULT_VALUE != inherit) {
-        return PMIX_ERR_NOT_SUPPORTED;
-    }
-#endif
+    target = r.target;
+    share = r.share;
+    have_share = r.have_share;
+    inherit = r.inherit;
+    have_inherit = r.have_inherit;
+    alloc_id = r.alloc_id;
+    req_id = r.req_id;
 
     reqjob = prte_get_job_data_object(req->tproc.nspace);
     is_tool = (NULL == reqjob) || PRTE_FLAG_TEST(reqjob, PRTE_JOB_FLAG_TOOL);
@@ -2655,6 +2688,95 @@ unwind:
          * reservation has */
         prte_ras_base_teardown_reservation(dest, false);
     }
+}
+
+pmix_status_t prte_ras_base_adopt_session(prte_pmix_server_req_t *req, const char *alloc_id)
+{
+    ras_base_routing_t r;
+    prte_session_t *s;
+    prte_job_t *reqjob, *ownerjob;
+    uint32_t auid = 0, agid = 0;
+    bool have_uid, have_gid, is_tool;
+    char answered[64];
+    pmix_status_t rc;
+
+    if (NULL == alloc_id) {
+        prte_show_help_proc(&req->tproc, "help-ras-base.txt", "ras-base:alloc-id-missing", true);
+        return PMIX_ERR_BAD_PARAM;
+    }
+    s = prte_get_session_object_from_id(alloc_id);
+    if (NULL == s || !(s->flags & PRTE_SESSION_FLAG_SCHEDULER)) {
+        /* the scheduler granted it, but never had us make it */
+        prte_show_help_proc(&req->tproc, "help-ras-base.txt", "ras-base:grant-not-instantiated",
+                            true, PMIx_Alloc_directive_string(req->allocdir), alloc_id);
+        return PMIX_ERR_NOT_FOUND;
+    }
+
+    rc = ras_base_scan_routing(req, &r);
+    if (PMIX_SUCCESS != rc) {
+        goto abandon;
+    }
+    reqjob = prte_get_job_data_object(req->tproc.nspace);
+    is_tool = (NULL == reqjob) || PRTE_FLAG_TEST(reqjob, PRTE_JOB_FLAG_TOOL);
+    if (r.have_share && r.share) {
+        /* refused before it was passed on (ras/pmix) - not granted to
+         * anyone's pool */
+        rc = PMIX_ERR_NOT_SUPPORTED;
+        goto abandon;
+    }
+    if (NULL != r.target && !is_tool) {
+        rc = PMIX_ERR_NO_PERMISSIONS;           /* app may not retarget */
+        goto abandon;
+    }
+    /* the scheduler made it for the user and group it was asked for
+     * (prte_ras_base_alloc_owner put them in the request), or the grant is
+     * not the one asked for */
+    rc = ras_base_get_alloc_owner(req->info, req->ninfo, &auid, &have_uid, &agid, &have_gid);
+    if (PMIX_SUCCESS != rc) {
+        goto abandon;
+    }
+    if (have_uid && have_gid &&
+        ((uid_t) auid != s->owner_uid || (gid_t) agid != s->owner_gid)) {
+        snprintf(answered, sizeof(answered), "uid %u, gid %u", (unsigned) s->owner_uid,
+                 (unsigned) s->owner_gid);
+        prte_show_help_proc(&req->tproc, "help-ras-base.txt", "ras-base:alloc-owner-mismatch",
+                            true, PMIx_Alloc_directive_string(req->allocdir), auid, agid,
+                            answered);
+        rc = PMIX_ERROR;
+        goto abandon;
+    }
+
+    /* Everything the directive could not know: it is the requester's
+     * reservation, owned by the namespace it named (or its own), living as
+     * long as that namespace by the disposition it asked for - not the
+     * free-standing session a directive alone makes. */
+    PMIX_LOAD_NSPACE(s->owner, (NULL != r.target) ? r.target : req->tproc.nspace);
+    s->inheritance = r.inherit;
+    s->flags &= ~(PRTE_SESSION_FLAG_DETACHED | PRTE_SESSION_FLAG_AUTO_COMPLETE);
+    if (req->alloc_gid_named) {
+        PRTE_FLAG_SET(s, PRTE_SESSION_FLAG_GROUP_ACCESS);
+    } else {
+        PRTE_FLAG_UNSET(s, PRTE_SESSION_FLAG_GROUP_ACCESS);
+    }
+    if (NULL == s->owner_job) {
+        ownerjob = prte_get_job_data_object(s->owner);
+        if (NULL != ownerjob) {
+            PMIX_RETAIN(ownerjob);
+            s->owner_job = ownerjob;
+        }
+    }
+    PMIX_XFER_PROCID(&s->requestor, &req->tproc);
+    prte_session_set_requested_by(s, &req->tproc);
+    if (NULL == s->user_refid && NULL != r.req_id) {
+        s->user_refid = strdup(r.req_id);
+    }
+    return PMIX_SUCCESS;
+
+abandon:
+    /* The session was made for this request alone, and the request has
+     * failed: give it back, which reports it complete to the scheduler */
+    prte_ras_base_teardown_reservation(s, true);
+    return rc;
 }
 
 /* Take a node out of the reservation holding it, back into the general

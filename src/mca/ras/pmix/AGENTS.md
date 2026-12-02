@@ -54,9 +54,29 @@ Files:
   forwards the request with `PMIx_Allocation_request_nb`. The async
   answer arrives in `infocbfunc`, which thread-shifts to `passthru`
   (touching the global request array must happen on the progress
-  thread), merges the answer into the request, completes it via
-  `prte_ras_base_complete_request`, and relays the result to the original
-  caller.
+  thread), and relays the result to the original caller once it has been
+  applied:
+  - **A NEW is granted by session control, not by the answer.** The
+    scheduler instantiates the session (`PMIX_SESSION_INSTANTIATE`, under
+    its own session id and the allocation's `PMIX_ALLOC_ID`) and answers
+    only once that has succeeded, so the session always exists when the
+    answer arrives. `new_answered()` finds it by the answer's
+    `PMIX_ALLOC_ID` and finishes it from the request with
+    `prte_ras_base_adopt_session()`: owner namespace (`PMIX_ALLOC_TARGET`
+    or the requester), the disposition, lifetime following the owner
+    rather than DETACHED, the owner job, the requester. The scheduler's
+    answer is then passed on as it is - it tells the requester what was
+    granted. An answer naming no session the scheduler made is refused
+    (`ras-base:grant-not-instantiated`); a session that is not the
+    request's (made for another user) is given back by tearing it down,
+    which reports it complete to the scheduler. A request carrying
+    `PMIX_ALLOC_NOT_WAITING` has only been acknowledged: its answer is
+    passed on, and its grant later arrives by directive alone.
+  - **A NEW asking for `PMIX_ALLOC_SHARE` is refused before it is passed
+    on** (`ras-base:share-under-scheduler`): the scheduler grants from the
+    general pool, so a grant to it is not one it can make yet.
+  - **Anything else** - EXTEND, RELEASE - is merged into the request and
+    completed via `prte_ras_base_complete_request`, as below.
 
 - **Whom the allocation is for.** A NEW or EXTEND arrives carrying
   `PMIX_ALLOC_UID`/`GID` (`prte_ras_base_alloc_owner`), and they go to the
@@ -166,12 +186,14 @@ Files:
   arrives with `copy == true` (see `pmix_server.c`), so this is a live
   path, not a theoretical one.
 
-- **Nothing here ever gives anything back.** The module declares
-  `scheduler_owned = true` but implements neither `release_allocation`
-  nor `shrink_complete`, the two hooks the framework offers for handing
-  nodes back to the RM, and a request the scheduler grants but PRRTE then
-  fails to apply locally is not compensated either. See
-  [`docs/todo.rst`](../../../../docs/todo.rst).
+- **What the scheduler made is given back by ending the session.** Every
+  session a NEW is granted was instantiated by the scheduler, and the
+  base's teardown reports such a session complete
+  (`PMIX_SESSION_COMPLETE`) once its nodes have gone - whether a release
+  by allocation id, the owner's namespace ending, or a failed adoption
+  ended it. The module implements neither `release_allocation` nor
+  `shrink_complete`; nodes released from a session one by one are not yet
+  reported. See [`docs/todo.rst`](../../../../docs/todo.rst).
 
 - **The parameters have to be *pushed*, because the boundary only crosses
   one way.** The knowledge of where the scheduler is belongs to this

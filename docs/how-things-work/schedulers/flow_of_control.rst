@@ -94,7 +94,27 @@ allocation back before returning its own error. This saves a caller the
 in that sequence where resources are held for a job that does not exist.
 
 PRRTE only creates a session object as a result of a call from the
-scheduler via ``PMIx_Session_control``. What it does with each directive
+scheduler via ``PMIx_Session_control``. That holds for a new allocation
+PRRTE passed on, too: the scheduler grants it by instantiating the session
+(``PMIX_SESSION_INSTANTIATE``) under its own session id and the
+allocation's ``PMIX_ALLOC_ID``, naming the requester in
+``PMIX_REQUESTOR``, and answers the request only once PRRTE has done so.
+The answer then only tells the requester what was granted. PRRTE finds the
+session the answer names, and finishes it from the request - what only the
+request says: the namespace that owns it (``PMIX_ALLOC_TARGET``, or the
+requester), what becomes of its nodes when that namespace ends
+(``PMIX_ALLOC_INHERITANCE``), and that it lives as long as its owner rather
+than standing on its own. A request that is not waiting
+(``PMIX_ALLOC_NOT_WAITING``) is only acknowledged; its session is the one
+the scheduler's directive makes, when it is granted.
+
+PRRTE tells the scheduler which session a requester runs in
+(``PMIX_SESSION_ID``) on every request it passes on that does not name one
+- on a new allocation, always, in place of any the requester named. That is
+where the scheduler finds the resource blocks the requester defined there.
+A request for a new allocation that asks for its resources to be put in
+the general pool (``PMIX_ALLOC_SHARE``) is not supported under a scheduler
+yet, which grants from that pool. What it does with each directive
 of that API - and where it deviates from the letter of the attribute
 description, as it must for preemption - is documented in
 :ref:`Session Control <session-control-label>`.
