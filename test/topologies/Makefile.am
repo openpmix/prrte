@@ -49,4 +49,4 @@
 # test/topologies.
 
 EXTRA_DIST = test-topo.xml test-topo2.xml turin-4gpu.xml turin-4gpu-nvml.xml \
-             slingshot.xml mi350-bcm57608.xml aws-p6-b200.xml
+             slingshot.xml mi350-bcm57608.xml aws-p6-b200.xml frontier.xml
