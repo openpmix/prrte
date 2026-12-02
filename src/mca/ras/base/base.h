@@ -238,6 +238,13 @@ PRTE_EXPORT void prte_ras_base_abort_dvm_shrink(prte_shrink_campaign_t *campaign
 
 PRTE_EXPORT void prte_ras_base_complete_request(prte_pmix_server_req_t *req);
 
+/* Release the named nodes of a session (PMIX_SESSION_REDUCE): every one must
+ * be the session's. They are shrunk out of the DVM, and the session reports
+ * them returned to its scheduler once they have gone; a node with no daemon
+ * of its own just leaves the session and is reported at once. */
+PRTE_EXPORT int prte_ras_base_release_session_nodes(prte_session_t *session, char **names,
+                                                    const pmix_proc_t *requester);
+
 /* A scheduler that directs us by session control grants a NEW by
  * instantiating the session (pmix_server_session.c) before it answers the
  * request. Finish that session from the request whose answer names it by

@@ -1797,8 +1797,16 @@ no thread-shift, and no pointer from one side into the other.
   who may signal or kill its daemons. With a scheduler attached, anyone
   else's request goes up to the scheduler and never reaches this check; the
   scheduler's answer comes back down as its own request.
-- **Extending a session** (`PMIX_SESSION_EXTEND`) is held to the same rule
-  as creating one, and that includes the session's owner. The two APIs do
+- **Extending or reducing a session** (`PMIX_SESSION_EXTEND`,
+  `PMIX_SESSION_REDUCE`) is held to the same rule as creating one, and that
+  includes the session's owner. Extend adds nodes or time, or sets the
+  limit (`PMIX_ALLOC_TIME_LIMIT`); reduce releases the nodes its
+  `PMIX_SESSION_RESOURCES` names - shrunk out of the DVM and reported
+  `PMIX_SESSION_RETURNED`, through `prte_ras_base_release_session_nodes()` -
+  takes time off, or sets the limit. Time is changed by
+  `prte_pmix_server_session_change_limit()`: added to or taken from what the
+  limit has left, or set from now, and a limit taken or set to nothing ends
+  the session on a fresh event. The two APIs do
   different jobs: `PMIx_Allocation_request` is how a user *asks* for
   resources - including more nodes or time for its own session - and the
   scheduler decides; `PMIx_Session_control` instantiate and extend are how
