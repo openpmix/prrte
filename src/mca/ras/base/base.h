@@ -232,6 +232,15 @@ PRTE_EXPORT void prte_ras_base_abort_dvm_shrink(prte_shrink_campaign_t *campaign
 
 PRTE_EXPORT void prte_ras_base_complete_request(prte_pmix_server_req_t *req);
 
+/* A scheduler that directs us by session control grants a NEW by
+ * instantiating the session (pmix_server_session.c) before it answers the
+ * request. Finish that session from the request whose answer names it by
+ * alloc_id: whose it is, how long it lives, and what becomes of it - what
+ * only the request says. A request that cannot have it fails, and the
+ * session is given back. */
+PRTE_EXPORT pmix_status_t prte_ras_base_adopt_session(prte_pmix_server_req_t *req,
+                                                      const char *alloc_id);
+
 /* Settle whom a PMIX_ALLOC_NEW or PMIX_ALLOC_EXTEND is for, before any
  * module sees it. A requester may name its own user (root: any user) and
  * any group it belongs to as PMIX_ALLOC_UID/GID - PMIX_ERR_NO_PERMISSIONS

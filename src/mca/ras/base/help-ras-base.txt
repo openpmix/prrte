@@ -337,6 +337,29 @@ The allocation was refused and returned to the scheduler. A scheduler must
 grant an allocation for the user and group named in the request
 (PMIX_ALLOC_UID and PMIX_ALLOC_GID), and say so in its answer.
 #
+[ras-base:grant-not-instantiated]
+A scheduler granted an allocation request without first directing the
+DVM to instantiate the session it granted:
+
+  Request:       %s
+  Allocation id: %s
+
+A scheduler that directs the DVM by session control grants a new
+allocation by instantiating its session (PMIx_Session_control with
+PMIX_SESSION_INSTANTIATE) under the same allocation id, and answers the
+request only once the DVM has done so. The answer only tells the
+requester what was granted. The request was treated as failed.
+#
+[ras-base:share-under-scheduler]
+A request for a new allocation asked for its resources to be put in the
+DVM's general pool (PMIX_ALLOC_SHARE), which a DVM directed by a
+scheduler does not support yet:
+
+  Request: %s
+
+The scheduler grants from the general pool, so a grant to it is not yet
+something it can make. Ask for the allocation without PMIX_ALLOC_SHARE.
+#
 [ras-base:partial-node-grant]
 A scheduler granted only part of a node - some of its CPUs or devices -
 and PRRTE can only give a session whole nodes:
