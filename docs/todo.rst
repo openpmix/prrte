@@ -85,10 +85,12 @@ kept, the next one down did that job.  Now the component that answers *is* the
 allocator, so pointing a DVM at a PMIx scheduler — a ``ras_pmix_uri``, an
 ``ras_pmix_server_host``, ``ras_pmix_system_scheduler`` — makes this the
 allocator and leaves the base falling through to its one-slot local-node
-fabrication, with any ``--hostfile`` unread.  Asking the scheduler for the
-DVM's own allocation is the missing piece; until it exists, this component is
-only usable on a DVM whose initial nodes came from somewhere the user does not
-mind being ignored.
+fabrication.  Asking the scheduler for the DVM's own allocation is the missing
+piece.  Until it exists, a DVM can be started on nodes named by ``--host``,
+``--hostfile`` or the default hostfile, for the scheduler to allocate, by
+setting ``ras_pmix_seed_pool`` - meant for testing and development, since a
+scheduler normally obtains its nodes itself.  Without it, a ``--host`` or
+``--hostfile`` given to such a DVM is not used, and PRRTE says so.
 
 It declares ``scheduler_owned = true`` and implements neither
 ``release_allocation`` nor ``shrink_complete`` — the two module hooks the
