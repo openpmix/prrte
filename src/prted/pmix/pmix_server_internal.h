@@ -834,6 +834,11 @@ PRTE_EXPORT gid_t prte_pmix_server_requester_gid(const pmix_info_t *info, size_t
  * and when the relay is root or the user this DVM runs as. */
 PRTE_EXPORT bool prte_pmix_server_relay_permitted(uid_t relay, uid_t origin);
 
+/* The session a process belongs to, if it is one of ours other than the
+ * general pool - a process of the general pool, or a tool, has none. It is
+ * what we tell the scheduler a requester runs in (PMIX_SESSION_ID) */
+PRTE_EXPORT prte_session_t *prte_pmix_server_requestor_session(const pmix_proc_t *proc);
+
 /* The most entries prte_pmix_server_relay_copy adds */
 #define PRTE_PMIX_ORIGIN_MAX 5
 
