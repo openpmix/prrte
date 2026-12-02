@@ -4548,10 +4548,18 @@ test_seed_pool() {
         else
             bad "$order: W was not granted $rel (id '$wid', nodes '$wnodes')"
         fi
-        # the shrink took the node's daemon away; W's grant brought it back
-        c=$(prted_count "${rel#node}")
-        [ "$c" = 1 ] && ok "$order: the DVM grew back onto $rel for its new session" \
-                     || bad "$order: no daemon on $rel after it was granted again"
+        # the shrink took the node's daemon away; W's grant brought it back.
+        # A daemon counted there could be the old one on its way out, so a job
+        # is run on the node, in W's allocation, to show the new one joined
+        c=""
+        for _ in $(seq 1 15); do
+            c=$(RUN "timeout 20 prun --dvm-uri file:$PRTED_URI --alloc-id $wid -n 1 --host $rel hostname" \
+                    2>/dev/null | tr -d '\r' | tail -1)
+            [ "$c" = "$rel" ] && break
+            sleep 1
+        done
+        [ "$c" = "$rel" ] && ok "$order: the DVM grew back onto $rel, and a job ran there" \
+                          || bad "$order: no job ran on $rel after it was granted again ('$c')"
         # A still holds its other node
         RUN "grep -q 'session .* is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 \
             && bad "$order: a session was reported complete while all its holders were alive" \
@@ -12273,6 +12281,47 @@ gcc -o /root/staged_marker /root/staged_marker.c' >/dev/null 2>&1
     cleanup_swarm
 
     fi   # have_nodes 5
+    banner "elastic DVM: re-grow a node the moment its shrink is reported done"
+    # The case above pauses between the shrink and the re-grow, and so cannot
+    # see this. A shrink used to be reported done - the phase-two event, and a
+    # scheduler's PMIX_SESSION_RETURNED - once every daemon had RECEIVED the
+    # shrink, while the departing daemon was still running: it lingers until
+    # its part of the broadcast's acknowledgement is through, and holds its
+    # node's PMIx session rendezvous until it exits. A grow onto the node in
+    # that window started a daemon that could not take the rendezvous and
+    # exited ("failed to report back"), and the DVM's broadcasts broke down
+    # after it. A scheduler always hits the window - it grants a returned node
+    # to whatever is waiting for it - and openpmix/prrte#2491 is this. The
+    # report now waits for the daemon to go, so a grow straight after it must
+    # start a daemon that joins: a job is run on it to show it did.
+    cleanup_swarm
+    RUN 'nohup prte --daemonize --prtemca prte_elastic_mode 1 >/tmp/prte.out 2>&1 & sleep 8' >/dev/null
+    if RUN 'pgrep -x prte >/dev/null'; then
+        RUN 'timeout 90 elastic grow node2:2,node3:2' >/dev/null 2>&1
+        out=$(RUN 'timeout 90 elastic shrink node3' 2>&1)
+        echo "$out" | grep -q PMIX_DVM_IS_READY && ok "shrink node3 was reported done" \
+                                               || bad "shrink node3 was never reported done"
+        [ "$(prted_count 3)" = 0 ] && ok "...once its daemon had gone" \
+                                   || bad "the shrink was reported done with node3's daemon still running"
+        ON 3 'rm -f /tmp/regrow.out' >/dev/null 2>&1
+        out=$(RUN "timeout 120 elastic grow node3:2 -- /bin/sh -c 'hostname > /tmp/regrow.out'" 2>&1)
+        echo "$out" | grep -q PMIX_DVM_IS_READY \
+            && ok "re-grow of node3 straight after the shrink completed" \
+            || bad "re-grow straight after the shrink failed: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        sleep 2
+        [ "$(ON 3 'cat /tmp/regrow.out 2>/dev/null' | tr -d '\r')" = node3 ] \
+            && ok "a job ran on the re-grown node" \
+            || bad "no job ran on the re-grown node"
+        RUN 'grep -q "failed to report back" /tmp/prte.out' \
+            && bad "a daemon failed to start: $(RUN 'grep -A6 "failed to report back" /tmp/prte.out' | tr '\n' ' ' | tail -c 250)" \
+            || ok "no daemon failed to start"
+        ON 3 'rm -f /tmp/regrow.out' >/dev/null 2>&1
+        RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+    else
+        bad "could not start an elastic DVM for the immediate re-grow test"
+    fi
+    cleanup_swarm
+
     banner "elastic DVM: a job spanning a surviving daemon runs after grow/shrink/grow"
     # The daemon that was already up when the DVM grew has to learn the new
     # daemon's vpid, because odls walks EVERY proc of a job -- not just its own

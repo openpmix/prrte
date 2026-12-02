@@ -1252,6 +1252,18 @@ already exists (re-growing a shrunk node relies on it).
 `run-tests.sh` covers re-growing the same node, growing a different one
 afterwards, and that a grow leaves every node it was not given alone.
 
+**The connect-back failure was real, and it was a race.** A shrink used to
+be reported done - its phase-two event, and a scheduler's
+`PMIX_SESSION_RETURNED` - once every daemon had *received* it, while the
+departing daemon was still running and still held its node's PMIx session
+rendezvous. A grow onto the node in that window started a daemon that could
+not take the rendezvous, and it exited 1. The re-grow case above pauses
+between the shrink and the re-grow, which is why it never saw this. A
+scheduler always does: it grants a returned node to whatever is waiting for
+it at once. The report now waits for the departing daemons to go (see
+`src/mca/ras/AGENTS.md`), and "re-grow a node the moment its shrink is
+reported done" re-grows with no pause and runs a job on the node.
+
 **A daemon grown in after a shrink starts behind the DVM in two ways, and
 only one of them is about routing.** The suite covers both, in adjacent
 cases, because neither can see the other's defect:
