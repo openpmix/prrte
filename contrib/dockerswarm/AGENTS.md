@@ -61,7 +61,7 @@ It is **not** a Docker Swarm in the orchestration sense — just ten plain
 | `cluster-setup.sh` | Prepares a real cluster for `run-tests.sh cluster`: compiles the helper clients below into an existing PRRTE install, then checks every node is reachable, carries that install, and has node-local scratch. See §22. |
 | `Dockerfile` | Base image: toolchain, a baked PMIx, SSH wiring, and a node entrypoint. It does **not** contain PRRTE. |
 | `docker-compose.yml` | The ten nodes `prte-node1`..`prte-node10`, each mounting the shared `prte-build` volume. Every one of those names derives from `$PRTE_SWARM`, so two clones can each run a swarm — see §4. |
-| `elastic.c` | The elastic test client (`elastic` in the install): issues a PMIx allocation request and waits for the phase-two completion event. `release-id <id> --nodes <list>` releases part of an allocation, and `--hold <secs>` keeps the tool - whose namespace the allocation belongs to - alive afterwards. `--alloc-id <id>` names the allocation an `extend` extends, `--time <spec>` gives `PMIX_ALLOC_TIME`, and `extend -` asks for no more nodes. |
+| `elastic.c` | The elastic test client (`elastic` in the install): issues a PMIx allocation request and waits for the phase-two completion event. `release-id <id> --nodes <list>` releases part of an allocation, and `--hold <secs>` keeps the tool - whose namespace the allocation belongs to - alive afterwards. `--alloc-id <id>` names the allocation an `extend` extends, `--time <spec>` gives `PMIX_ALLOC_TIME` (with `release-id`, time given back), `--time-limit <spec>` gives `PMIX_ALLOC_TIME_LIMIT`, and `extend -` asks for no more nodes. `ELASTIC_TOOL_NSPACE` names the tool, for a server that accepts only tools that do. |
 | *(no file here)* | `build.sh` also compiles [`examples/dynamic.c`](../../examples/dynamic.c) from the main tree as `dynamic` — the only client in this harness that calls `PMIx_Spawn`, and so the only way to get a **parent/child job pair**. See §11. |
 | `dataserver.c` | A bare PMIx client for the publish/lookup service (`dataserver` in the install): publish/lookup/lookupwait/lookup2/lookup2wait/pubtimeout/unpublish. Drives `src/runtime/data_server`. See §13. |
 | `jobinfo.c` | A bare PMIx client for the **direct-modex** paths (`jobinfo` in the install): `publish`/`fetch`/`fetchkey`. Drives `src/prted/pmix/pmix_server_fence.c` from a daemon that hosts none of the target job's procs. |
@@ -2467,7 +2467,13 @@ the rest of what a scheduler serves through PRRTE:
   which is answered `PMIX_ERR_EXISTS` with the id to release instead;
 - **a time limit** (`--time`), which PRRTE enforces by ending the session,
   and an extension of time alone (`elastic extend - --alloc-id <id> --time
-  <spec>`), which lets an allocation outlive its first limit.
+  <spec>`), which is added to the limit rather than replacing it.
+- Where the PMIx defines `PMIX_SESSION_REDUCE`: **time given back**
+  (`elastic release-id <id> --time <spec>`), **a limit set outright**
+  (`--time-limit`), and **a release made to the scheduler directly**, which
+  PRRTE never hears of and the scheduler has to direct. `elastic` names
+  itself for that (`ELASTIC_TOOL_NSPACE`), as a scheduler accepts only tools
+  that do.
 
 `dsched` refuses to run as root unless told twice, as PRRTE does; the cases
 set `DSCHED_ALLOW_RUN_AS_ROOT` and its confirmation for the one process.
