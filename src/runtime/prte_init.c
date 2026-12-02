@@ -525,9 +525,13 @@ int prte_init(int *pargc, char ***pargv, prte_proc_type_t flags)
         error = "setup session array";
         goto error;
     }
-    /* Create a session object for the DVM and let it point to the node pool */
+    /* Create a session object for the DVM and let it point to the node
+     * pool. Its id is 0: the session holding the DVM's initial nodes, as
+     * the scheduler numbers its own from 1. UINT32_MAX is no session's id -
+     * PMIx reserves it for "not assigned", and session control for "every
+     * session" */
     prte_default_session = PMIX_NEW(prte_session_t);
-    prte_default_session->session_id = UINT32_MAX;
+    prte_default_session->session_id = 0;
     PMIX_RELEASE(prte_default_session->nodes);
     prte_default_session->nodes = prte_node_pool;
     ret = prte_set_session_object(prte_default_session);

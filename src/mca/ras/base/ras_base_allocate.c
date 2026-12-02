@@ -1702,11 +1702,11 @@ static prte_session_t *create_reservation(const char *nspace, uint8_t inherit,
     if (NULL == s) {
         return NULL;
     }
-    /* assign a fresh, unique session id (UINT32_MAX is reserved for the
-     * default session) */
+    /* assign a fresh, unique session id - never 0, the default session's,
+     * nor UINT32_MAX, which is no session's */
     do {
         s->session_id = ++prte_ras_reservation_counter;
-    } while (UINT32_MAX == s->session_id ||
+    } while (0 == s->session_id || UINT32_MAX == s->session_id ||
              prte_session_id_in_use(s->session_id));
     s->alloc_refid = strdup(alloc_id);
     if (NULL != req_id) {
