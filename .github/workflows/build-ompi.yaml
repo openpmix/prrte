@@ -34,8 +34,14 @@ jobs:
     - name: Update PMIx
       run: |
         cd 3rd-party/openpmix
-        git checkout master
-        git pull
+        # The submodule is a shallow clone, so a commit that lands on
+        # master while the job is cloning looks like a divergence to
+        # "git pull". Fetch the tip and point master at it instead, then
+        # bring openpmix's own submodules (config/oac) to the commits
+        # that tip records.
+        git fetch --depth=1 origin master
+        git checkout --force -B master FETCH_HEAD
+        git submodule update --init --recursive --depth=1
 
     - name: Git clone PRRTE
       uses: actions/checkout@v6
