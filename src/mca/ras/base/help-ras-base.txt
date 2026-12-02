@@ -346,6 +346,19 @@ To start the DVM on those hosts, and have the scheduler allocate them,
 set the MCA parameter ras_pmix_seed_pool to 1. That is meant for testing
 and development: a scheduler normally obtains its nodes itself.
 #
+[ras-base:extend-not-applied]
+A scheduler granted an extension of an allocation without first directing
+the DVM to extend it:
+
+  Allocation id: %s
+  Node:          %s
+
+The node is not in the allocation. A scheduler that directs the DVM by
+session control grants an extension by extending the session
+(PMIx_Session_control with PMIX_SESSION_EXTEND), and answers the request
+only once the DVM has done so. The answer only tells the requester what
+was added. The request was treated as failed.
+#
 [ras-base:grant-not-instantiated]
 A scheduler granted an allocation request without first directing the
 DVM to instantiate the session it granted:
