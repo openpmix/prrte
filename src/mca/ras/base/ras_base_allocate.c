@@ -3134,8 +3134,11 @@ static int ras_base_start_dvm_shrink(prte_pmix_server_req_t *req,
 
 static bool ras_base_teardown_by_alloc_id(prte_pmix_server_req_t *req)
 {
-    char *rel_alloc_id = NULL;
+    char *rel_alloc_id = NULL, *ndstring = NULL, **nodes = NULL;
+    const pmix_info_t *nlist = NULL;
     prte_session_t *rsession;
+    prte_node_t *node;
+    pmix_status_t rc;
 
     for (size_t n = 0; n < req->ninfo; n++) {
         if (PMIx_Check_key(req->info[n].key, PMIX_ALLOC_ID)) {
@@ -3143,7 +3146,8 @@ static bool ras_base_teardown_by_alloc_id(prte_pmix_server_req_t *req)
                 req->pstatus = PMIX_ERR_BAD_PARAM;
                 return true;
             }
-            break;
+        } else if (PMIx_Check_key(req->info[n].key, PMIX_ALLOC_NODE_LIST)) {
+            nlist = &req->info[n];
         }
     }
     if (NULL == rel_alloc_id) {
@@ -3162,6 +3166,29 @@ static bool ras_base_teardown_by_alloc_id(prte_pmix_server_req_t *req)
     if (!prte_pmix_server_session_permitted(rsession, &req->tproc, req->info, req->ninfo)) {
         req->pstatus = PMIX_ERR_NO_PERMISSIONS;
         return true;
+    }
+    /* A release that names nodes as well releases those of the allocation's
+     * nodes, not all of them - "part or all of the existing allocation", as
+     * PMIx has it. Every node named must be one of the allocation's; they
+     * are then released by name, below. */
+    if (NULL != nlist) {
+        rc = prte_ras_base_parse_node_list((pmix_info_t *) nlist, &ndstring);
+        if (PMIX_SUCCESS != rc) {
+            req->pstatus = rc;
+            return true;
+        }
+        nodes = PMIx_Argv_split(ndstring, ',');
+        free(ndstring);
+        for (int k = 0; NULL != nodes && NULL != nodes[k]; k++) {
+            node = ras_base_match_given(nodes[k]);
+            if (NULL == node || node->session != rsession) {
+                PMIx_Argv_free(nodes);
+                req->pstatus = PMIX_ERR_BAD_PARAM;
+                return true;
+            }
+        }
+        PMIx_Argv_free(nodes);
+        return false;
     }
     /* returning the nodes to a scheduler shrinks their daemons out of the
      * DVM; with none, nothing shrinks */
