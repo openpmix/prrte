@@ -1808,7 +1808,9 @@ test_state() {
         bad "a failed launch agent hung the tool (${dt}s) instead of reporting"
     else
         ok "a failed launch agent terminated the DVM promptly (${dt}s, rc=$rc)"
-        grep -qi 'launch agent\|agent-not-found\|unable to find' "$BOUT" \
+        # plm/ssh says so with its agent-not-found topic, which names the
+        # parameter and says the path "could not be found"
+        grep -qi 'plm_ssh_agent\|launch agent\|agent-not-found\|unable to find' "$BOUT" \
             && ok "and reported the launch-agent failure" \
             || bad "but reported nothing about the agent: $(tr '\n' ' ' < "$BOUT" | tail -c 200)"
     fi
