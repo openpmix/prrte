@@ -88,8 +88,17 @@ Files:
   - **A NEW asking for `PMIX_ALLOC_SHARE` is refused before it is passed
     on** (`ras-base:share-under-scheduler`): the scheduler grants from the
     general pool, so a grant to it is not one it can make yet.
-  - **Anything else** - EXTEND, RELEASE - is merged into the request and
-    completed via `prte_ras_base_complete_request`, as below.
+  - **An EXTEND is granted by session control too.** The scheduler
+    extends the session (`PMIX_SESSION_EXTEND`) and answers once that has
+    succeeded, so `extend_answered()` does not apply the answer, which
+    would add the nodes twice. It checks that every node the answer
+    names is now in the session its `PMIX_ALLOC_ID` names, and passes the
+    answer on. An answer naming a node the session doesn't hold is
+    refused (`ras-base:extend-not-applied`). An answer to an extension
+    of time alone names no nodes, but must name a session that exists.
+  - **Anything else** - RELEASE, REQ_CANCEL - is merged into the request
+    and completed via `prte_ras_base_complete_request`, as below. A
+    cancel needs no completion: the scheduler's answer is the outcome.
 
 - **Whom the allocation is for.** A NEW or EXTEND arrives carrying
   `PMIX_ALLOC_UID`/`GID` (`prte_ras_base_alloc_owner`), and they go to the
