@@ -28,6 +28,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <time.h>
 #include <signal.h>
 #include <string.h>
 
@@ -734,8 +735,10 @@ static void arm_session_timer(prte_session_t *session, long seconds)
     session->timeout.tv_sec = seconds;
     session->timeout.tv_usec = 0;
     if (0 >= seconds) {
+        session->expires = 0;
         return;
     }
+    session->expires = time(NULL) + (time_t) seconds;
     session->timer = PMIX_NEW(prte_timer_t);
     session->timer->payload = session;
     prte_event_evtimer_set(prte_event_base, session->timer->ev,
@@ -753,6 +756,27 @@ void prte_pmix_server_session_set_limit(prte_session_t *session, long seconds, b
     if (held) {
         PRTE_FLAG_SET(session, PRTE_SESSION_FLAG_LIMIT_HELD);
     }
+}
+
+void prte_pmix_server_session_extend_limit(prte_session_t *session, long seconds, bool held)
+{
+    time_t now;
+    long left;
+
+    if (NULL == session->timer || 0 == session->expires) {
+        /* no limit in force: there is no end to move */
+        pmix_output_verbose(2, prte_pmix_server_globals.output,
+                            "%s session ctrl: session %u has no time limit to extend",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), session->session_id);
+        return;
+    }
+    now = time(NULL);
+    left = (session->expires > now) ? (long) (session->expires - now) : 0;
+    /* a sum past what a long holds is a limit nobody will reach */
+    if (seconds > LONG_MAX - left) {
+        seconds = LONG_MAX - left;
+    }
+    prte_pmix_server_session_set_limit(session, left + seconds, held);
 }
 
 /* True when the session's disposition says its nodes go back to the scheduler
@@ -862,6 +886,7 @@ static void session_timeout_cb(int fd, short args, void *cbdata)
         session->timer = NULL;
     }
     session->timeout.tv_sec = 0;
+    session->expires = 0;
 
     session_terminate(session);
 }
@@ -896,7 +921,8 @@ static pmix_status_t session_extend(prte_session_t *session, prte_sessctrl_t *ct
         }
     }
     if (0 <= ctl->timelimit) {
-        prte_pmix_server_session_set_limit(session, ctl->timelimit, true);
+        /* more time is added to what the limit has left */
+        prte_pmix_server_session_extend_limit(session, ctl->timelimit, true);
     }
     if (ctl->have_inheritance) {
         /* an extend may also revise what becomes of the nodes at the end */
