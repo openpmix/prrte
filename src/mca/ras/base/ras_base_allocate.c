@@ -1562,6 +1562,18 @@ static void release_node_procs(prte_node_t *node)
     }
 }
 
+/* A campaign that returned a session the scheduler instantiated has run its
+ * course - completed, or abandoned with the nodes back in the general pool -
+ * and the scheduler is told the session is over */
+static void ras_base_report_returned(prte_shrink_campaign_t *camp)
+{
+    if (NULL != camp->session) {
+        prte_pmix_server_session_complete(camp->session);
+        PMIX_RELEASE(camp->session);
+        camp->session = NULL;
+    }
+}
+
 /* Thread-shift target: collectively complete a DVM shrink campaign.  Runs once
  * per campaign on the DVM master, on a fresh event (posted from the grpcomm
  * xcast-completion callback below) so it never executes nested inside the xcast
@@ -1642,6 +1654,7 @@ static void shrink_campaign_complete(int sd, short args, void *cbdata)
      * and release any jobs held behind the fence once it reaches zero. */
     prte_dvm_launch_fence -= camp->pending;
     prte_ras_base_shrink_complete(camp);
+    ras_base_report_returned(camp);
     if (camp->have_requester) {
         prte_plm_base_dvm_mod_notify(&camp->requester, camp->alloc_id,
                                      camp->req_id, true, PMIX_SUCCESS);
@@ -1774,19 +1787,36 @@ static int ras_base_start_dvm_shrink(prte_pmix_server_req_t *req,
                                      pmix_rank_t *ranks, int32_t nranks,
                                      prte_shrink_campaign_t **campaign,
                                      bool report_xcast_failure);
+static int ras_base_create_shrink_campaign(prte_pmix_server_req_t *req,
+                                           pmix_rank_t *ranks, int32_t nranks,
+                                           prte_shrink_campaign_t **campaign);
+static int ras_base_send_dvm_shrink(prte_shrink_campaign_t *camp,
+                                    pmix_rank_t *ranks, int32_t nranks,
+                                    bool report_xcast_failure);
 
 void prte_ras_base_teardown_reservation(prte_session_t *session,
                                         bool return_to_scheduler)
 {
     prte_node_t *nd;
+    prte_shrink_campaign_t *camp = NULL;
     int k;
     pmix_rank_t *ranks = NULL;
     int32_t m = 0;
     int ret;
+    bool report;
 
     if (NULL == session || session == prte_default_session) {
         return;
     }
+    /* A session the scheduler instantiated is reported complete when it is
+     * over (prte_pmix_server_session_complete) - whatever ended it, and
+     * whether its nodes leave the DVM or stay in its general pool: either
+     * way no session holds them any more. The report says everything has
+     * been recovered, so where the nodes are shrunk out of the DVM it waits
+     * until they have gone. Hold the session until then: teardown gives up
+     * the registry's reference below, which may be the last. */
+    report = (0 != (session->flags & PRTE_SESSION_FLAG_SCHEDULER));
+    PMIX_RETAIN(session);
 
     /* Returning the nodes means shrinking their daemons out of the DVM, so
      * that whoever holds the allocation - the scheduler, or the resource
@@ -1913,7 +1943,16 @@ void prte_ras_base_teardown_reservation(prte_session_t *session,
          * campaign's completion is what does that bookkeeping - one routing
          * repair and one node reset for the whole set - and it costs nothing
          * to go through it. */
-        ret = ras_base_start_dvm_shrink(NULL, ranks, m, NULL, false);
+        ret = ras_base_create_shrink_campaign(NULL, ranks, m, &camp);
+        if (PRTE_SUCCESS == ret && NULL != camp && report) {
+            /* reported when the campaign is done with the nodes */
+            PMIX_RETAIN(session);
+            camp->session = session;
+            report = false;
+        }
+        if (PRTE_SUCCESS == ret) {
+            ret = ras_base_send_dvm_shrink(camp, ranks, m, false);
+        }
         if (PRTE_SUCCESS != ret) {
             PRTE_ERROR_LOG(ret);
         }
@@ -1921,6 +1960,10 @@ void prte_ras_base_teardown_reservation(prte_session_t *session,
     if (NULL != ranks) {
         free(ranks);
     }
+    if (report) {
+        prte_pmix_server_session_complete(session);
+    }
+    PMIX_RELEASE(session);
 }
 
 #if defined(PMIX_ALLOC_INHERIT_CHILD)
@@ -2765,6 +2808,8 @@ static void ras_base_abort_dvm_shrink(prte_shrink_campaign_t *camp,
 
     pmix_list_remove_item(&prte_shrink_campaigns, &camp->super);
     prte_dvm_launch_fence -= camp->pending;
+    /* the nodes were not shrunk out, but no session holds them any more */
+    ras_base_report_returned(camp);
     if (notify && camp->have_requester) {
         prte_plm_base_dvm_mod_notify(&camp->requester, camp->alloc_id,
                                      camp->req_id, false, status);
