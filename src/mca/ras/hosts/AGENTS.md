@@ -21,14 +21,18 @@ Files:
 | File | Contents |
 |------|----------|
 | `ras_hosts_component.c` | Registration; `query` returns the module at priority 1 (no params). |
-| `ras_hosts.c` | `allocate`, `modify`, `finalize`, plus the local `process_hostfile` parser. |
+| `ras_hosts.c` | `allocate` (the base's host reader), `modify`, `finalize`, plus the local `process_hostfile` parser. |
 | `ras_hosts.h` | Extern declarations for the component and module. |
 
 ---
 
 ## How `allocate()` works
 
-`allocate()` tries sources in order and returns `PRTE_SUCCESS` the moment
+`allocate()` is `prte_ras_base_allocate_from_hosts()`
+(`base/ras_base_hosts.c`). The reader lives in the base because `ras/pmix`
+calls it too, when `ras_pmix_seed_pool` asks it to start the DVM on these
+hosts for its scheduler to allocate; one reader means the two can never take
+a different pool from the same command line. It tries sources in order and returns `PRTE_SUCCESS` the moment
 one yields nodes; if all are empty it returns `PRTE_ERR_TAKE_NEXT_OPTION`
 (letting the base fall back to the local host):
 

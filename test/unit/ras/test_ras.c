@@ -1215,20 +1215,62 @@ static int test_pmix_gate(void)
         prte_ras_base_module_t *mod = (prte_ras_base_module_t *) module;
         pmix_list_t nodes;
 
-        /* it discovers nothing: this component forwards runtime requests to
-         * a scheduler and never contributes a node to initial discovery.
-         * Worth pinning because the query gate above now makes it the sole
-         * selected module whenever anyone points it at a scheduler, so this
-         * return is what sends the base to its local-node fallback rather
-         * than to another allocator. */
+        /* Ordinarily it discovers nothing: this component forwards runtime
+         * requests to a scheduler and contributes no node to initial
+         * discovery - not even hosts the command line named, which it
+         * reports rather than reads.  Worth pinning because the query gate
+         * above makes it the sole selected module whenever anyone points it
+         * at a scheduler, so this return is what sends the base to its
+         * local-node fallback rather than to another allocator.
+         *
+         * ras_pmix_seed_pool is the exception: the DVM then starts on the
+         * hosts named, as ras/hosts would read them, for the scheduler to
+         * allocate. */
         CHECK("pmix: has an allocate", NULL != mod->allocate);
         if (NULL != mod->allocate) {
+            prte_job_t *jdata;
+            prte_app_context_t *app;
+            prte_node_t *nd;
+            bool *seed = NULL;
+            int seedvar;
+
+            jdata = PMIX_NEW(prte_job_t);
+            app = PMIX_NEW(prte_app_context_t);
+            app->idx = pmix_pointer_array_add(jdata->apps, app);
+            jdata->num_apps = 1;
+
             PMIX_CONSTRUCT(&nodes, pmix_list_t);
-            CHECK("pmix: allocate contributes nothing",
-                  PRTE_ERR_TAKE_NEXT_OPTION == mod->allocate(NULL, &nodes));
-            CHECK("pmix: allocate leaves the list empty",
+            CHECK("pmix: allocate with no hosts contributes nothing",
+                  PRTE_ERR_TAKE_NEXT_OPTION == mod->allocate(jdata, &nodes));
+            CHECK("pmix: ... and leaves the list empty",
                   0 == pmix_list_get_size(&nodes));
+
+            prte_set_attribute(&app->attributes, PRTE_APP_DASH_HOST, PRTE_ATTR_GLOBAL,
+                               "seed-a:2,seed-b:2", PMIX_STRING);
+            CHECK("pmix: allocate does not read --host unless seeding",
+                  PRTE_ERR_TAKE_NEXT_OPTION == mod->allocate(jdata, &nodes));
+            CHECK("pmix: ... and leaves the list empty",
+                  0 == pmix_list_get_size(&nodes));
+
+            seedvar = pmix_mca_base_var_find("prte", "ras", "pmix", "seed_pool");
+            if (0 > seedvar ||
+                PMIX_SUCCESS != pmix_mca_base_var_get_value(seedvar, &seed, NULL, NULL) ||
+                NULL == seed) {
+                CHECK("pmix: ras_pmix_seed_pool is registered", false);
+            } else {
+                *seed = true;
+                rc = mod->allocate(jdata, &nodes);
+                *seed = false;
+                CHECK("pmix: seeding reads --host", PRTE_SUCCESS == rc);
+                CHECK("pmix: ... every host named", 2 == pmix_list_get_size(&nodes));
+                PMIX_LIST_FOREACH(nd, &nodes, prte_node_t) {
+                    CHECK("pmix: ... by name",
+                          0 == strcmp(nd->name, "seed-a") || 0 == strcmp(nd->name, "seed-b"));
+                    CHECK("pmix: ... with its slots", 2 == nd->slots);
+                }
+            }
             PMIX_LIST_DESTRUCT(&nodes);
+            PMIX_RELEASE(jdata);
         }
 
         /* init() must hand the component's connection parameters to the code

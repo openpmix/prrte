@@ -30,6 +30,9 @@ struct prte_ras_pmix_component_t {
     char *server_host;
     uint32_t max_retries;
     uint32_t retry_delay;
+    /* take the DVM's initial pool from -host/-hostfile, as ras/hosts would,
+     * rather than starting on the head node alone */
+    bool seed_pool;
 };
 typedef struct prte_ras_pmix_component_t prte_ras_pmix_component_t;
 
