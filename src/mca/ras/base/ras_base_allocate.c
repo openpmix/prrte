@@ -2874,8 +2874,13 @@ static void ras_base_unreserve_node(prte_node_t *node)
  * general pool is shrunk, which is for whoever may change the DVM
  * (ras_base_release_permitted). Every node is found before any is acted on,
  * so a name we do not know changes nothing. */
+/* The daemons a release of the named nodes shrinks out of the DVM. A node
+ * that will not be shrunk - our own, since the master never orders itself
+ * out of its DVM, or one with no daemon - still leaves any session holding
+ * it, back to the general pool, and is added to returned to be reported
+ * (ras_base_leave_session) */
 static int ras_base_find_shrink_targets(char **nodes, pmix_rank_t **ranks_out,
-                                        int32_t *nranks_out)
+                                        int32_t *nranks_out, pmix_list_t *returned)
 {
     pmix_rank_t *ranks;
     int32_t cnt, m;
@@ -2905,8 +2910,15 @@ static int ras_base_find_shrink_targets(char **nodes, pmix_rank_t **ranks_out,
             ras_base_unreserve_node(node);
             continue;
         }
-        if (NULL == node->daemon) {
-            /* node doesn't have a daemon yet */
+        if (NULL == node->daemon ||
+            node->daemon->name.rank == PRTE_PROC_MY_NAME->rank) {
+            /* nothing to shrink: no daemon yet, or ours - ordering the
+             * master's own daemon to depart takes the whole DVM, and every
+             * job on it, down with it. The node simply leaves its session,
+             * as a teardown leaves it (prte_ras_base_teardown_reservation) */
+            if (NULL != node->session && prte_default_session != node->session) {
+                ras_base_leave_session(returned, node);
+            }
             continue;
         }
         ranks[m++] = node->daemon->name.rank;
@@ -3208,6 +3220,8 @@ static void ras_base_complete_release_request(prte_pmix_server_req_t *req)
     char **nodes = NULL;
     pmix_rank_t *ranks = NULL;
     int32_t nranks = 0;
+    pmix_list_t returned;
+    ras_base_returned_t *rt;
     pmix_status_t rc;
     int ret;
 
@@ -3236,8 +3250,14 @@ static void ras_base_complete_release_request(prte_pmix_server_req_t *req)
         return;
     }
 
-    ret = ras_base_find_shrink_targets(nodes, &ranks, &nranks);
+    PMIX_CONSTRUCT(&returned, pmix_list_t);
+    ret = ras_base_find_shrink_targets(nodes, &ranks, &nranks, &returned);
     PMIx_Argv_free(nodes);
+    /* the nodes that left their sessions without a shrink are back now */
+    PMIX_LIST_FOREACH(rt, &returned, ras_base_returned_t) {
+        prte_pmix_server_session_returned(rt->session, rt->nodes);
+    }
+    PMIX_LIST_DESTRUCT(&returned);
     if (PRTE_SUCCESS != ret) {
         PRTE_ERROR_LOG(ret);
         req->pstatus = prte_pmix_convert_rc(ret);
