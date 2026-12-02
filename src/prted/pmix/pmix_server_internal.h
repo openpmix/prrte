@@ -588,6 +588,15 @@ PRTE_EXPORT extern long prte_pmix_server_parse_session_time(const char *str);
 PRTE_EXPORT void prte_pmix_server_session_set_limit(prte_session_t *session, long seconds,
                                                     bool held);
 
+/* Extend a session's time limit by `seconds`: the extension is added to
+ * whatever time the limit has left, as an extension of an allocation in
+ * time (PMIX_ALLOC_TIME on PMIX_ALLOC_EXTEND or PMIX_SESSION_EXTEND) asks.
+ * A session with no limit has nothing to extend, and keeps none. `held` is
+ * as for prte_pmix_server_session_set_limit. MUST be called on the PRRTE
+ * progress thread. */
+PRTE_EXPORT void prte_pmix_server_session_extend_limit(prte_session_t *session, long seconds,
+                                                       bool held);
+
 /* Execute a session control directive against this DVM's own sessions, and
  * answer the request. Used when the directive came from the scheduler (a
  * directive TO us) or when there is no scheduler to defer to, in which case

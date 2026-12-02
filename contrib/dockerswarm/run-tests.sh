@@ -4691,17 +4691,27 @@ test_sched_requests() {
     [ -n "$tid" ] && [ "$c" = 1 ] \
         && ok "an allocation of 6 seconds ended at its limit, and the scheduler was told" \
         || bad "the 6-second allocation '$tid' did not end at its limit"
-    # ...and one given 6 seconds, then 60, does not
-    RUN_BG "$SEED_DIR/x.out" "$EL new 1 --req-id x --time 6 --no-wait --hold 60"
+    # ...and an extension of time is added to the limit, not put in its
+    # place: 10 seconds, extended by 4 at once, runs some 14 - so it is
+    # still there 8 seconds after the extension, which a limit of 4 counted
+    # from then would have ended, and gone 10 seconds after that
+    RUN_BG "$SEED_DIR/x.out" "$EL new 1 --req-id x --time 10 --no-wait --hold 60"
     xtid=$(seed_wait x 20)
-    out=$(RUN "timeout 60 $EL extend - --alloc-id $xtid --time 60 --req-id xt --no-wait" 2>&1)
+    out=$(RUN "timeout 60 $EL extend - --alloc-id $xtid --time 4 --req-id xt --no-wait" 2>&1)
     echo "$out" | grep -q "PHASE 1.*SUCCESS" \
         && ok "an extension of time alone was granted" \
         || bad "an extension of time alone was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-    sleep 12
+    sleep 8
     [ -n "$xtid" ] && ! RUN "grep -q '($xtid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 \
-        && ok "...and the allocation outlived its first limit" \
-        || bad "the allocation '$xtid' ended at its first limit"
+        && ok "...and was added to the limit, not put in its place" \
+        || bad "the allocation '$xtid' ended as if its extension replaced its limit"
+    c=0
+    for _ in $(seq 1 15); do
+        RUN "grep -q '($xtid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 && { c=1; break; }
+        sleep 1
+    done
+    [ "$c" = 1 ] && ok "...and the allocation ended at its extended limit" \
+                 || bad "the allocation '$xtid' outlived its extended limit"
 
     RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
     kill_stray 1 elastic
@@ -5165,15 +5175,19 @@ test_requesters() {
 
     banner "requesters: the time an allocation is asked for is applied"
     # With no scheduler the DVM serves PMIX_ALLOC_TIME itself, on a DVM that
-    # is not elastic too - an extend naming no nodes does not resize it. The
-    # owner may change a limit it set; one root sets is not the owner's to
-    # change. Each limit is checked by whether the allocation is still listed.
+    # is not elastic too - an extend naming no nodes does not resize it. An
+    # extension's time is added to what the limit has left. The owner may
+    # extend a limit it set; one root has extended is not the owner's to
+    # change. Each limit is checked by whether the allocation is still
+    # listed: 5 seconds, extended by 10 at once, is still there after 8; a
+    # further 2 from root ends it some 17 seconds in, well before the 40 its
+    # holder stays for.
     EXEC_TOOL_BG 1 "$rq alloc - - 40 5 > /tmp/rqalloc.out 2>&1"
     aid=$(rq_alloc_id)
     if [ -z "$aid" ]; then
         bad "a user could not ask for an allocation with a time limit: $(RUN 'cat /tmp/rqalloc.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
     else
-        out=$(RUN "timeout 60 $rq alloc-extend '$aid' 600" 2>&1)
+        out=$(RUN "timeout 60 $rq alloc-extend '$aid' 10" 2>&1)
         echo "$out" | grep -q "ROLE ALLOC-EXTEND PMIX_SUCCESS" \
             && ok "the owner lengthened the limit it set" \
             || bad "the owner could not lengthen its own limit: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
@@ -5181,19 +5195,19 @@ test_requesters() {
         RUN "timeout 60 $ROLETOOL '$uri' allocids" 2>&1 | grep -q "ROLE ALLOCID $aid" \
             && ok "the allocation outlived the limit it first asked for" \
             || bad "the allocation ended at its first limit despite the extend"
-        out=$(RUN "timeout 60 $ROLETOOL '$uri' alloc-extend '$aid' 4" 2>&1)
+        out=$(RUN "timeout 60 $ROLETOOL '$uri' alloc-extend '$aid' 2" 2>&1)
         echo "$out" | grep -q "ROLE ALLOC-EXTEND PMIX_SUCCESS" \
-            || bad "root could not set the allocation's limit: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            || bad "root could not extend the allocation's limit: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
         out=$(RUN "timeout 60 $rq alloc-extend '$aid' 600" 2>&1)
         if echo "$out" | grep -q "ROLE ALLOC-EXTEND PMIX_ERR_NO_PERMISSIONS"; then
-            ok "the owner may not change a limit root set"
+            ok "the owner may not change a limit root extended"
         else
             bad "the owner's change to root's limit was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
         fi
-        sleep 8
+        sleep 12
         RUN "timeout 60 $ROLETOOL '$uri' allocids" 2>&1 | grep -q "ROLE ALLOCID $aid" \
-            && bad "the allocation outlived the limit root set" \
-            || ok "the allocation ended at the limit root set"
+            && bad "the allocation outlived its limit as root extended it" \
+            || ok "the allocation ended at its limit as root extended it"
     fi
     RUN 'pkill -f "roletool.*alloc"; rm -f /tmp/rqalloc.out; true'
 

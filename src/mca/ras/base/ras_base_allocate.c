@@ -1975,6 +1975,7 @@ void prte_ras_base_teardown_reservation(prte_session_t *session,
     }
     session->timeout.tv_sec = 0;
     session->timeout.tv_usec = 0;
+    session->expires = 0;
 
     /* Deregister so the reservation can no longer be looked up or targeted,
      * and give up the reference the registry held.  Deregistering also puts
@@ -2727,9 +2728,14 @@ static void ras_base_complete_grow_request(prte_pmix_server_req_t *req)
      * the owner may not then change. Under a scheduler the scheduler decided
      * the time, and tells us so with session control. */
     if (0 <= limit && !prte_ras_base.scheduler_owned) {
-        prte_pmix_server_session_set_limit(dest, limit,
-                                           prte_pmix_server_dvm_permitted(&req->tproc, req->info,
-                                                                          req->ninfo));
+        bool held = prte_pmix_server_dvm_permitted(&req->tproc, req->info, req->ninfo);
+
+        /* a new allocation's time is its limit; an extension's is more */
+        if (PMIX_ALLOC_EXTEND == req->allocdir) {
+            prte_pmix_server_session_extend_limit(dest, limit, held);
+        } else {
+            prte_pmix_server_session_set_limit(dest, limit, held);
+        }
     }
     ras_base_set_alloc_response(req, dest);
     return;
