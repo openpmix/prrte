@@ -48,6 +48,11 @@
  *                   [[[[months:]days:]hours:]minutes:]seconds (new and
  *                   extend). For extend, "-" as the nodes asks for no more
  *                   of them - more time alone
+ *   --time-limit <spec>
+ *                   PMIX_ALLOC_TIME_LIMIT: the limit an existing allocation
+ *                   is to have from now on (extend and release-id), where
+ *                   the PMIx defines it. With release-id, --time gives time
+ *                   back instead, taken off the limit
  *   --nodes <list>  release only these nodes of the allocation (release-id
  *                   only): PMIX_ALLOC_NODE_LIST beside the PMIX_ALLOC_ID
  *   --hold <n>      stay connected n seconds once done before finalizing.
@@ -112,6 +117,10 @@
  * dance above with the caller taken out of the middle, so the two are worth
  * comparing: this one has no window in which the resources are held by
  * nobody's job.
+ *
+ * ELASTIC_TOOL_NSPACE in the environment names the tool, with rank 0, for a
+ * server that accepts only tools that name themselves - a scheduler, asked
+ * directly rather than through the DVM.
  *
  * Build: gcc -o elastic elastic.c -lpmix
  */
@@ -476,6 +485,7 @@ int main(int argc, char **argv) {
     const char *rel_nodes = NULL;
     const char *ext_alloc_id = NULL;
     const char *alloc_time = NULL;
+    const char *time_limit = NULL;
     long hold_secs = 0;
     const char *wait_env = getenv("ELASTIC_WAIT_SECS");
     int rcexit = 0, i;
@@ -521,6 +531,8 @@ int main(int argc, char **argv) {
             ext_alloc_id = argv[++i];
         } else if (0 == strcmp(argv[i], "--time") && i + 1 < argc) {
             alloc_time = argv[++i];
+        } else if (0 == strcmp(argv[i], "--time-limit") && i + 1 < argc) {
+            time_limit = argv[++i];
         } else if (0 == strcmp(argv[i], "--hold") && i + 1 < argc) {
             char *end;
             hold_secs = strtol(argv[++i], &end, 10);
@@ -601,10 +613,21 @@ int main(int argc, char **argv) {
         fprintf(stderr, "--alloc-id goes only with extend\n");
         return 1;
     }
-    if (NULL != alloc_time && 0 != strcmp(op, "extend") && 0 != strcmp(op, "new")) {
-        fprintf(stderr, "--time goes only with new and extend\n");
+    if (NULL != alloc_time && 0 != strcmp(op, "extend") && 0 != strcmp(op, "new") &&
+        0 != strcmp(op, "release-id")) {
+        fprintf(stderr, "--time goes only with new, extend and release-id\n");
         return 1;
     }
+    if (NULL != time_limit && 0 != strcmp(op, "extend") && 0 != strcmp(op, "release-id")) {
+        fprintf(stderr, "--time-limit goes only with extend and release-id\n");
+        return 1;
+    }
+#if !defined(PMIX_ALLOC_TIME_LIMIT)
+    if (NULL != time_limit) {
+        fprintf(stderr, "--time-limit: this PMIx has no PMIX_ALLOC_TIME_LIMIT\n");
+        return 1;
+    }
+#endif
 
     /* Name the server explicitly when told to.  Rendezvous discovery finds
      * every tool's handle as well as the DVM's, so a case that leaves a prun
@@ -614,13 +637,21 @@ int main(int argc, char **argv) {
      * discovery works exactly as before. */
     {
         char *duri = getenv("PRTE_DVM_URI");
-        pmix_info_t tinfo;
+        char *tns = getenv("ELASTIC_TOOL_NSPACE");
+        pmix_rank_t trank = 0;
+        pmix_info_t tinfo[3];
+        size_t ntinfo = 0, t;
+
         if (NULL != duri) {
-            PMIX_INFO_LOAD(&tinfo, PMIX_SERVER_URI, duri, PMIX_STRING);
-            rc = PMIx_tool_init(&myproc, &tinfo, 1);
-            PMIX_INFO_DESTRUCT(&tinfo);
-        } else {
-            rc = PMIx_tool_init(&myproc, NULL, 0);
+            PMIX_INFO_LOAD(&tinfo[ntinfo++], PMIX_SERVER_URI, duri, PMIX_STRING);
+        }
+        if (NULL != tns) {
+            PMIX_INFO_LOAD(&tinfo[ntinfo++], PMIX_TOOL_NSPACE, tns, PMIX_STRING);
+            PMIX_INFO_LOAD(&tinfo[ntinfo++], PMIX_TOOL_RANK, &trank, PMIX_PROC_RANK);
+        }
+        rc = PMIx_tool_init(&myproc, (0 < ntinfo) ? tinfo : NULL, ntinfo);
+        for (t = 0; t < ntinfo; t++) {
+            PMIX_INFO_DESTRUCT(&tinfo[t]);
         }
     }
     if (PMIX_SUCCESS != rc) {
@@ -676,7 +707,7 @@ int main(int argc, char **argv) {
         size_t k = 0;
 
         ninfo = (none ? 0 : 1) + (NULL != rel_nodes ? 1 : 0) + (NULL != ext_alloc_id ? 1 : 0) +
-                (NULL != alloc_time ? 1 : 0) + 1;
+                (NULL != alloc_time ? 1 : 0) + (NULL != time_limit ? 1 : 0) + 1;
         PMIX_INFO_CREATE(info, ninfo);
         if (0 == strcmp(op, "release-id")) {
             PMIX_INFO_LOAD(&info[k++], PMIX_ALLOC_ID, arg, PMIX_STRING);
@@ -696,6 +727,11 @@ int main(int argc, char **argv) {
         if (NULL != alloc_time) {
             PMIX_INFO_LOAD(&info[k++], PMIX_ALLOC_TIME, alloc_time, PMIX_STRING);
         }
+#if defined(PMIX_ALLOC_TIME_LIMIT)
+        if (NULL != time_limit) {
+            PMIX_INFO_LOAD(&info[k++], PMIX_ALLOC_TIME_LIMIT, time_limit, PMIX_STRING);
+        }
+#endif
     }
     if (send_req_id) {
         PMIX_INFO_LOAD(&info[ninfo - 1], PMIX_ALLOC_REQ_ID, req_id, PMIX_STRING);
