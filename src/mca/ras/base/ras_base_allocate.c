@@ -1574,6 +1574,62 @@ static void ras_base_report_returned(prte_shrink_campaign_t *camp)
     }
 }
 
+/* Nodes a shrink took out of a session that goes on: the session no longer
+ * holds them, and the scheduler, if it instantiated the session, is told
+ * they have come back (prte_pmix_server_session_returned) */
+typedef struct {
+    pmix_list_item_t super;
+    prte_session_t *session;    /* retained */
+    char **nodes;
+} ras_base_returned_t;
+
+static void rtcon(ras_base_returned_t *p)
+{
+    p->session = NULL;
+    p->nodes = NULL;
+}
+static void rtdes(ras_base_returned_t *p)
+{
+    if (NULL != p->session) {
+        PMIX_RELEASE(p->session);
+    }
+    PMIx_Argv_free(p->nodes);
+}
+static PMIX_CLASS_INSTANCE(ras_base_returned_t, pmix_list_item_t, rtcon, rtdes);
+
+static void ras_base_leave_session(pmix_list_t *returned, prte_node_t *node)
+{
+    prte_session_t *s = node->session;
+    ras_base_returned_t *rt;
+    int k;
+
+    for (k = 0; k < s->nodes->size; k++) {
+        if (node == (prte_node_t *) pmix_pointer_array_get_item(s->nodes, k)) {
+            pmix_pointer_array_set_item(s->nodes, k, NULL);
+            PMIX_RELEASE(node);
+            break;
+        }
+    }
+    node->session = NULL;
+    if (!(s->flags & PRTE_SESSION_FLAG_SCHEDULER)) {
+        return;
+    }
+    PMIX_LIST_FOREACH(rt, returned, ras_base_returned_t) {
+        if (rt->session == s) {
+            PMIx_Argv_append_nosize(&rt->nodes, node->name);
+            return;
+        }
+    }
+    rt = PMIX_NEW(ras_base_returned_t);
+    if (NULL == rt) {
+        return;
+    }
+    PMIX_RETAIN(s);
+    rt->session = s;
+    PMIx_Argv_append_nosize(&rt->nodes, node->name);
+    pmix_list_append(returned, &rt->super);
+}
+
 /* Thread-shift target: collectively complete a DVM shrink campaign.  Runs once
  * per campaign on the DVM master, on a fresh event (posted from the grpcomm
  * xcast-completion callback below) so it never executes nested inside the xcast
@@ -1591,9 +1647,13 @@ static void shrink_campaign_complete(int sd, short args, void *cbdata)
     prte_node_t *node;
     pmix_data_array_t failed = PMIX_DATA_ARRAY_STATIC_INIT;
     pmix_rank_t *fr;
+    pmix_list_t returned;
+    ras_base_returned_t *rt;
     int t;
 
     PRTE_HIDE_UNUSED_PARAMS(sd, args);
+
+    PMIX_CONSTRUCT(&returned, pmix_list_t);
 
     daemons = prte_get_job_data_object(PRTE_PROC_MY_NAME->nspace);
 
@@ -1635,7 +1695,9 @@ static void shrink_campaign_complete(int sd, short args, void *cbdata)
             }
             if (NULL != node) {
                 if (NULL != node->session && node->session != prte_default_session) {
-                    node->session = NULL;
+                    /* a session torn down whole has let go of its nodes
+                     * already; this one goes on without the node */
+                    ras_base_leave_session(&returned, node);
                 }
                 if (node->daemon == dproc) {
                     node->daemon = NULL;
@@ -1655,6 +1717,10 @@ static void shrink_campaign_complete(int sd, short args, void *cbdata)
     prte_dvm_launch_fence -= camp->pending;
     prte_ras_base_shrink_complete(camp);
     ras_base_report_returned(camp);
+    PMIX_LIST_FOREACH(rt, &returned, ras_base_returned_t) {
+        prte_pmix_server_session_returned(rt->session, rt->nodes);
+    }
+    PMIX_LIST_DESTRUCT(&returned);
     if (camp->have_requester) {
         prte_plm_base_dvm_mod_notify(&camp->requester, camp->alloc_id,
                                      camp->req_id, true, PMIX_SUCCESS);

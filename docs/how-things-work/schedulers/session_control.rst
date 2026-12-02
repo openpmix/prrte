@@ -226,6 +226,12 @@ scheduler, they are shrunk out of the DVM first, and the notification
 follows the shrink's completion, so the scheduler never grants a node that
 still has the old session's daemon on it.
 
+PRRTE also tells the scheduler when some of a session's nodes come back
+while the session goes on - nodes released from it by name, once they
+have been shrunk out of the DVM - with ``PMIX_SESSION_RETURNED``, naming
+them in ``PMIX_SESSION_RESOURCES`` (``PMIX_ALLOC_NODE_LIST``). It does so
+only with a PMIx that defines that attribute.
+
 Session lifetime
 ----------------
 
