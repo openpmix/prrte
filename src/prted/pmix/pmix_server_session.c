@@ -795,13 +795,11 @@ static void reclaim_session(prte_session_t *session)
      * below still has to read the session's id and results. */
     PMIX_RETAIN(session);
 
-    /* Do the PRRTE-side teardown first, while we are on the thread that owns
-     * these objects. Only then report completion, so the statement we make to
-     * the scheduler - "all resources have been recovered" - is already true
-     * when we make it. */
+    /* The teardown reports completion to the scheduler, if it instantiated
+     * the session - once the nodes have been shrunk out of the DVM, where
+     * they are, so that the statement we make to the scheduler - "all
+     * resources have been recovered" - is true when we make it. */
     prte_ras_base_teardown_reservation(session, returns_to_scheduler(session));
-
-    prte_pmix_server_session_complete(session);
 
     PMIX_RELEASE(session);
 }
@@ -1380,7 +1378,10 @@ static pmix_status_t session_instantiate(prte_pmix_server_req_t *req,
 error:
     /* Unwind the half-built session, returning any nodes it took.  Teardown
      * deregisters it and drops the registry's reference, which - the session
-     * having never launched anything - is the only one it has. */
+     * having never launched anything - is the only one it has. The scheduler
+     * is told of the failure in our answer, so this is no session of its to
+     * report complete. */
+    session->flags &= ~PRTE_SESSION_FLAG_SCHEDULER;
     prte_ras_base_teardown_reservation(session, false);
     return rc;
 }
