@@ -61,7 +61,7 @@ It is **not** a Docker Swarm in the orchestration sense — just ten plain
 | `cluster-setup.sh` | Prepares a real cluster for `run-tests.sh cluster`: compiles the helper clients below into an existing PRRTE install, then checks every node is reachable, carries that install, and has node-local scratch. See §22. |
 | `Dockerfile` | Base image: toolchain, a baked PMIx, SSH wiring, and a node entrypoint. It does **not** contain PRRTE. |
 | `docker-compose.yml` | The ten nodes `prte-node1`..`prte-node10`, each mounting the shared `prte-build` volume. Every one of those names derives from `$PRTE_SWARM`, so two clones can each run a swarm — see §4. |
-| `elastic.c` | The elastic test client (`elastic` in the install): issues a PMIx allocation request and waits for the phase-two completion event. |
+| `elastic.c` | The elastic test client (`elastic` in the install): issues a PMIx allocation request and waits for the phase-two completion event. `release-id <id> --nodes <list>` releases part of an allocation, and `--hold <secs>` keeps the tool - whose namespace the allocation belongs to - alive afterwards. |
 | *(no file here)* | `build.sh` also compiles [`examples/dynamic.c`](../../examples/dynamic.c) from the main tree as `dynamic` — the only client in this harness that calls `PMIx_Spawn`, and so the only way to get a **parent/child job pair**. See §11. |
 | `dataserver.c` | A bare PMIx client for the publish/lookup service (`dataserver` in the install): publish/lookup/lookupwait/lookup2/lookup2wait/pubtimeout/unpublish. Drives `src/runtime/data_server`. See §13. |
 | `jobinfo.c` | A bare PMIx client for the **direct-modex** paths (`jobinfo` in the install): `publish`/`fetch`/`fetchkey`. Drives `src/prted/pmix/pmix_server_fence.c` from a daemon that hosts none of the target job's procs. |
@@ -183,8 +183,8 @@ an `"OAC_HAVE_APPLE" redefined` error when the two trees were configured
 for different platforms; the quiet and far worse version is same-platform
 with a different `--with-pmix`.
 
-**A second source tree is refused, not cleaned.** `PMIX_SRC` and `OMPI_SRC`
-are bind-mounted read-only and configured VPATH just as this tree is, so an
+**A second source tree is refused, not cleaned.** `PMIX_SRC`, `OMPI_SRC` and
+`DSCHED_SRC` are bind-mounted read-only and configured VPATH just as this tree is, so an
 in-tree build in one of them is fatal for exactly the same reasons — but
 those trees are not ours to destroy: `build.sh` was pointed at the PRRTE
 tree and owns it, while `PMIX_SRC` is somebody's working tree lent to us.
@@ -2427,3 +2427,34 @@ Today: most phases need ≤4 nodes, `test_errmgr`/`test_grpcomm_ft`/
 user's daemons. It **can** reach another job of your own on the same node,
 which is why the preflight says so in plain words before the first case.
 Use `kill_stray` rather than writing a bare `pkill` into a case.
+
+## 23. A DVM a scheduler allocates (`DSCHED_SRC`, `test_seed_pool`)
+
+The harness has no scheduler of its own, and a DVM pointed at a PMIx
+scheduler (`--scheduler`, which selects `ras/pmix`) ordinarily starts on its
+head node alone: the scheduler hands out nodes by instantiating sessions, and
+nothing reads a hostfile. Two things together give it a multi-node DVM that
+a scheduler owns:
+
+```sh
+DSCHED_SRC=/path/to/dynasched ./build.sh   # builds dsched into /opt/prte/dsched
+```
+
+- **DynaSched**, a PMIx scheduler, built against the same PMIx as PRRTE (the
+  two talk through it, and DynaSched builds against PMIx internals). The
+  checkout must be autogen'd and not configured in-tree, as for `OMPI_SRC`.
+  Without it `test_seed_pool` skips.
+- **`ras_pmix_seed_pool`**, which starts the DVM on its `--hostfile`'s nodes
+  as the scheduler's to allocate.
+
+`test_seed_pool` starts a four-node DVM that way twice - once with `dsched`
+up first, so PRRTE attaches to it as it starts, and once with PRRTE first and
+`dsched` attaching with `--controller` - and checks that `dsched` takes all
+four nodes as its pool. It then drives the exchange nothing else here can: a
+release of *part* of a session, sent to PRRTE. PRRTE passes it to the
+scheduler, shrinks the node out of the DVM and reports it back
+(`PMIX_SESSION_RETURNED`); only then does the scheduler grant the node again,
+to a request that was waiting for it, and the DVM grows back onto it.
+
+`dsched` refuses to run as root unless told twice, as PRRTE does; the case
+sets `DSCHED_ALLOW_RUN_AS_ROOT` and its confirmation for the one process.
