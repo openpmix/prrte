@@ -1760,6 +1760,81 @@ void prte_pmix_server_session_complete(prte_session_t *session)
     }
 }
 
+void prte_pmix_server_session_returned(prte_session_t *session, char **nodes)
+{
+#if defined(PMIX_SESSION_RETURNED)
+    prte_sessctrl_array_t *ar;
+    pmix_info_t *info, res;
+    pmix_data_array_t darray;
+    char *list;
+    size_t n, ninfo;
+    pmix_status_t rc;
+
+    if (NULL == session || session == prte_default_session || NULL == nodes ||
+        NULL == nodes[0] || !(session->flags & PRTE_SESSION_FLAG_SCHEDULER)) {
+        return;
+    }
+    rc = prte_pmix_set_scheduler();
+    if (PMIX_SUCCESS != rc) {
+        pmix_output_verbose(2, prte_pmix_server_globals.output,
+                            "%s session ctrl: no scheduler to report nodes returned "
+                            "from session %u to", PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                            session->session_id);
+        return;
+    }
+
+    /* the returned directive, the session id, what came back - in the form
+     * a session's resources are given in - and the allocation id if the
+     * session carries one */
+    list = PMIx_Argv_join(nodes, ',');
+    if (NULL == list) {
+        return;
+    }
+    PMIX_INFO_LOAD(&res, PMIX_ALLOC_NODE_LIST, list, PMIX_STRING);
+    free(list);
+    darray.type = PMIX_INFO;
+    darray.size = 1;
+    darray.array = &res;
+
+    ninfo = 3 + ((NULL == session->alloc_refid) ? 0 : 1);
+    PMIX_INFO_CREATE(info, ninfo);
+    if (NULL == info) {
+        PMIX_INFO_DESTRUCT(&res);
+        return;
+    }
+    PMIX_INFO_LOAD(&info[0], PMIX_SESSION_RETURNED, NULL, PMIX_BOOL);
+    PMIX_INFO_LOAD(&info[1], PMIX_SESSION_ID, &session->session_id, PMIX_UINT32);
+    PMIX_INFO_LOAD(&info[2], PMIX_SESSION_RESOURCES, &darray, PMIX_DATA_ARRAY);
+    PMIX_INFO_DESTRUCT(&res);
+    n = 3;
+    if (NULL != session->alloc_refid) {
+        PMIX_INFO_LOAD(&info[n], PMIX_ALLOC_ID, session->alloc_refid, PMIX_STRING);
+    }
+
+    pmix_output_verbose(2, prte_pmix_server_globals.output,
+                        "%s session ctrl: reporting nodes returned from session %u",
+                        PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), session->session_id);
+
+    ar = (prte_sessctrl_array_t *) malloc(sizeof(prte_sessctrl_array_t));
+    if (NULL == ar) {
+        PMIX_INFO_FREE(info, ninfo);
+        return;
+    }
+    ar->info = info;
+    ar->ninfo = ninfo;
+    rc = PMIx_Session_control(session->session_id, info, ninfo,
+                              session_complete_cbfunc, ar);
+    if (PMIX_SUCCESS != rc) {
+        if (PMIX_OPERATION_SUCCEEDED != rc) {
+            PMIX_ERROR_LOG(rc);
+        }
+        free_response_array(ar);
+    }
+#else
+    PRTE_HIDE_UNUSED_PARAMS(session, nodes);
+#endif
+}
+
 void prte_pmix_server_session_job_terminated(prte_session_t *session,
                                              prte_job_t *jdata)
 {
