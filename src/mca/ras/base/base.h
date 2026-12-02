@@ -70,6 +70,13 @@ typedef struct prte_ras_base_t {
      * reuse the existing allocation rather than re-run discovery. This is
      * independent of whether the HNP node itself is part of the allocation. */
     bool allocation_established;
+    /* Shrink campaigns whose broadcast has completed but whose departing
+     * daemons have not all been seen to go: what the campaign reports - its
+     * requester's completion event, the nodes it returns to a scheduler - waits
+     * on them (see prte_ras_base_daemon_departed), for at most
+     * departure_timeout seconds. */
+    pmix_list_t departures;
+    int departure_timeout;
 } prte_ras_base_t;
 
 PRTE_EXPORT extern prte_ras_base_t prte_ras_base;
@@ -124,6 +131,14 @@ PRTE_EXPORT void prte_ras_base_flush_deferred_releases(pmix_status_t status);
  * selected module, calling the shrink_complete entry point on each that
  * provides one. */
 PRTE_EXPORT void prte_ras_base_shrink_complete(prte_shrink_campaign_t *campaign);
+
+/* A daemon a completed shrink was waiting on has gone: its connection to us
+ * has failed after the shrink tore it out of the DVM. Once every departing
+ * daemon of a campaign has gone, what the campaign reports is reported. */
+PRTE_EXPORT void prte_ras_base_daemon_departed(pmix_rank_t rank);
+
+/* The DVM is going: drop whatever is still waiting on departures */
+PRTE_EXPORT void prte_ras_base_drop_departures(void);
 
 PRTE_EXPORT void prte_ras_base_release_allocation(prte_session_t *session);
 

@@ -454,6 +454,9 @@ static void proc_errors(int fd, short args, void *cbdata)
                                      "%s Comm failure for already-departed daemon %s - ignoring it",
                                      PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
                                      PRTE_NAME_PRINT(proc)));
+                /* ...but it is the news a completed shrink waits for: the
+                 * daemon has really gone, and with it its hold on the node */
+                prte_ras_base_daemon_departed(proc->rank);
                 goto cleanup;
             }
             /* mark the daemon as gone */

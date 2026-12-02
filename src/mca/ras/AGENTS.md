@@ -900,6 +900,27 @@ repair and per-target HNP teardown. Outside `prte_elastic_mode` a release
 that would remove a daemon is refused (see "Only an elastic DVM changes
 size" above).
 
+**The broadcast completing is not the shrink being done.** It means every
+daemon has *received* the shrink. A target lingers after that - until its
+part of the broadcast's acknowledgement is through, and up to the bounded
+departure timer in `prted_comm.c` - and until it exits it still holds its
+node, its PMIx session rendezvous included. A daemon started on the node in
+that window cannot take the rendezvous, and exits ("failed to report
+back"). So `shrink_campaign_complete` does the internal teardown at once,
+but what the campaign *reports* waits in a `ras_base_departure_t` on
+`prte_ras_base.departures`:
+- the modules' `shrink_complete` hook;
+- a torn-down session's `PMIX_SESSION_COMPLETE`, and a reduced one's
+  `PMIX_SESSION_RETURNED`;
+- the requester's phase-two event.
+
+Each target's later comm failure - the "already-departed" echo `errmgr/dvm`
+used only to ignore - calls `prte_ras_base_daemon_departed()`. The reports
+go out when the last target has gone, or after `ras_base_departure_timeout`
+seconds (default 5) for a departure we are never told of. Without this, a
+scheduler re-granting a returned node at once - which a waiting request
+makes it do - always lost the race (openpmix/prrte#2491).
+
 ---
 
 ## Sessions, pools, and the SLURM node→session deviation

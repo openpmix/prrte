@@ -1630,6 +1630,113 @@ static void ras_base_leave_session(pmix_list_t *returned, prte_node_t *node)
     pmix_list_append(returned, &rt->super);
 }
 
+/* A completed shrink campaign waiting for its departing daemons to go before
+ * it reports. The broadcast completing means every daemon has received the
+ * shrink, not that the targets have left: each lingers until its part of the
+ * broadcast's acknowledgement is through (prted_comm.c), and until it exits
+ * it still holds its node - its PMIx session rendezvous among other things,
+ * so a daemon started there in the meantime cannot start. So the campaign's
+ * completion event, and the nodes it returns to a scheduler, wait until the
+ * targets are seen to go (prte_ras_base_daemon_departed), or for
+ * prte_ras_base.departure_timeout seconds if that is never seen. */
+typedef struct {
+    pmix_list_item_t super;
+    prte_shrink_campaign_t *camp;   // owned: released once reported
+    pmix_list_t returned;           // ras_base_returned_t to report
+    pmix_rank_t *waiting;           // the targets not yet seen to go
+    int nwaiting;
+    prte_event_t timer;
+    bool armed;
+} ras_base_departure_t;
+
+static void dpcon(ras_base_departure_t *p)
+{
+    p->camp = NULL;
+    PMIX_CONSTRUCT(&p->returned, pmix_list_t);
+    p->waiting = NULL;
+    p->nwaiting = 0;
+    /* set when the wait begins; armed says whether it has */
+    memset(&p->timer, 0, sizeof(p->timer));
+    p->armed = false;
+}
+static void dpdes(ras_base_departure_t *p)
+{
+    if (p->armed) {
+        prte_event_evtimer_del(&p->timer);
+    }
+    if (NULL != p->camp) {
+        PMIX_RELEASE(p->camp);
+    }
+    PMIX_LIST_DESTRUCT(&p->returned);
+    free(p->waiting);
+}
+static PMIX_CLASS_INSTANCE(ras_base_departure_t, pmix_list_item_t, dpcon, dpdes);
+
+/* Report what a shrink campaign returns, now its targets have gone: the RAS
+ * modules' release hook, a whole session's completion, the sessions it took
+ * nodes from, and the requester's phase-two completion event */
+static void ras_base_report_departed(ras_base_departure_t *dp)
+{
+    prte_shrink_campaign_t *camp = dp->camp;
+    ras_base_returned_t *rt;
+
+    pmix_list_remove_item(&prte_ras_base.departures, &dp->super);
+    prte_ras_base_shrink_complete(camp);
+    ras_base_report_returned(camp);
+    PMIX_LIST_FOREACH(rt, &dp->returned, ras_base_returned_t) {
+        prte_pmix_server_session_returned(rt->session, rt->nodes);
+    }
+    if (camp->have_requester) {
+        prte_plm_base_dvm_mod_notify(&camp->requester, camp->alloc_id,
+                                     camp->req_id, true, PMIX_SUCCESS);
+    }
+    PMIX_RELEASE(dp);
+}
+
+static void ras_base_departure_timeout(int sd, short args, void *cbdata)
+{
+    ras_base_departure_t *dp = (ras_base_departure_t *) cbdata;
+    PRTE_HIDE_UNUSED_PARAMS(sd, args);
+
+    dp->armed = false;
+    pmix_output_verbose(2, prte_ras_base_framework.framework_output,
+                        "%s ras:base: %d of a shrink's daemons not seen to depart in %d seconds"
+                        " - reporting the shrink done",
+                        PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), dp->nwaiting,
+                        prte_ras_base.departure_timeout);
+    ras_base_report_departed(dp);
+}
+
+void prte_ras_base_daemon_departed(pmix_rank_t rank)
+{
+    ras_base_departure_t *dp, *next;
+    int k;
+
+    PMIX_LIST_FOREACH_SAFE(dp, next, &prte_ras_base.departures, ras_base_departure_t) {
+        for (k = 0; k < dp->nwaiting; k++) {
+            if (rank == dp->waiting[k]) {
+                dp->waiting[k] = dp->waiting[--dp->nwaiting];
+                break;
+            }
+        }
+        if (0 == dp->nwaiting) {
+            pmix_output_verbose(2, prte_ras_base_framework.framework_output,
+                                "%s ras:base: a shrink's daemons have all departed",
+                                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME));
+            ras_base_report_departed(dp);
+        }
+    }
+}
+
+void prte_ras_base_drop_departures(void)
+{
+    ras_base_departure_t *dp;
+
+    while (NULL != (dp = (ras_base_departure_t *) pmix_list_remove_first(&prte_ras_base.departures))) {
+        PMIX_RELEASE(dp);
+    }
+}
+
 /* Thread-shift target: collectively complete a DVM shrink campaign.  Runs once
  * per campaign on the DVM master, on a fresh event (posted from the grpcomm
  * xcast-completion callback below) so it never executes nested inside the xcast
@@ -1642,6 +1749,8 @@ static void ras_base_leave_session(pmix_list_t *returned, prte_node_t *node)
 static void shrink_campaign_complete(int sd, short args, void *cbdata)
 {
     prte_shrink_campaign_t *camp = (prte_shrink_campaign_t *) cbdata;
+    ras_base_departure_t *dp;
+    struct timeval tv = {0, 0};
     prte_job_t *daemons;
     prte_proc_t *dproc;
     prte_node_t *node;
@@ -1654,6 +1763,10 @@ static void shrink_campaign_complete(int sd, short args, void *cbdata)
     PRTE_HIDE_UNUSED_PARAMS(sd, args);
 
     PMIX_CONSTRUCT(&returned, pmix_list_t);
+
+    dp = PMIX_NEW(ras_base_departure_t);
+    dp->waiting = (pmix_rank_t *) malloc((0 < camp->ntargets ? camp->ntargets : 1) *
+                                         sizeof(pmix_rank_t));
 
     daemons = prte_get_job_data_object(PRTE_PROC_MY_NAME->nspace);
 
@@ -1692,6 +1805,10 @@ static void shrink_campaign_complete(int sd, short args, void *cbdata)
                 if (0 < prte_process_info.num_daemons) {
                     --prte_process_info.num_daemons;
                 }
+                /* still running: the report waits for it to go */
+                if (NULL != dp->waiting) {
+                    dp->waiting[dp->nwaiting++] = dproc->name.rank;
+                }
             }
             if (NULL != node) {
                 if (NULL != node->session && node->session != prte_default_session) {
@@ -1715,21 +1832,28 @@ static void shrink_campaign_complete(int sd, short args, void *cbdata)
      * their release hook, tell the requester the DVM now reflects the new size,
      * and release any jobs held behind the fence once it reaches zero. */
     prte_dvm_launch_fence -= camp->pending;
-    prte_ras_base_shrink_complete(camp);
-    ras_base_report_returned(camp);
-    PMIX_LIST_FOREACH(rt, &returned, ras_base_returned_t) {
-        prte_pmix_server_session_returned(rt->session, rt->nodes);
-    }
-    PMIX_LIST_DESTRUCT(&returned);
-    if (camp->have_requester) {
-        prte_plm_base_dvm_mod_notify(&camp->requester, camp->alloc_id,
-                                     camp->req_id, true, PMIX_SUCCESS);
-    }
     pmix_list_remove_item(&prte_shrink_campaigns, &camp->super);
     if (0 == prte_dvm_launch_fence) {
         prte_plm_base_fence_release();
     }
-    PMIX_RELEASE(camp);
+
+    /* What the campaign reports waits for its targets to go. The campaign
+     * passes to the departure record, with the list's reference on it, and so
+     * do the sessions it took nodes from. */
+    dp->camp = camp;
+    while (NULL != (rt = (ras_base_returned_t *) pmix_list_remove_first(&returned))) {
+        pmix_list_append(&dp->returned, &rt->super);
+    }
+    PMIX_LIST_DESTRUCT(&returned);
+    pmix_list_append(&prte_ras_base.departures, &dp->super);
+    if (0 == dp->nwaiting) {
+        ras_base_report_departed(dp);
+        return;
+    }
+    tv.tv_sec = (0 < prte_ras_base.departure_timeout) ? prte_ras_base.departure_timeout : 0;
+    prte_event_evtimer_set(prte_event_base, &dp->timer, ras_base_departure_timeout, dp);
+    prte_event_evtimer_add(&dp->timer, &tv);
+    dp->armed = true;
 }
 
 /* grpcomm xcast-completion callback: fires on the master, inside the xcast call
