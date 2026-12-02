@@ -4574,7 +4574,7 @@ test_seed_pool() {
 # DynaSched, as test_seed_pool does, and a four-node seeded DVM.
 test_sched_requests() {
     local dsenv prteargs uri ok_pool aid anodes xid xnodes bid bnodes rel eid enodes
-    local tid xtid out c EL
+    local tid xtid out c EL rid sid pid pnodes prel dsuri
 
     banner "dsched: extend, cancel, release by name, and time limits, through PRRTE"
     if ! RUN 'command -v dsched' >/dev/null 2>&1; then
@@ -4586,7 +4586,9 @@ test_sched_requests() {
         return 0
     fi
     dsenv="DSCHED_ALLOW_RUN_AS_ROOT=1 DSCHED_ALLOW_RUN_AS_ROOT_CONFIRM=1"
-    prteargs="--daemonize --system-server --scheduler system --report-uri $PRTED_URI \
+    # not daemonized: its output is kept beside the scheduler's, for a
+    # failure to be read from
+    prteargs="--system-server --scheduler system --report-uri $PRTED_URI \
               --hostfile $SEED_DIR/hosts --prtemca pmix_system_controller 1 \
               --prtemca prte_elastic_mode 1 --prtemca ras_pmix_seed_pool 1"
 
@@ -4596,9 +4598,9 @@ test_sched_requests() {
     RUN "rm -rf $SEED_DIR $PRTED_URI; mkdir -p $SEED_DIR; \
          printf 'node1 slots=2\nnode2 slots=2\nnode3 slots=2\nnode4 slots=2\n' > $SEED_DIR/hosts" \
         >/dev/null 2>&1
-    RUN_BG "$SEED_DIR/ds.out" "env $dsenv dsched -v"
+    RUN_BG "$SEED_DIR/ds.out" "env $dsenv dsched -v --report-uri $SEED_DIR/ds.uri"
     sleep 2
-    RUN "timeout -k 5 60 prte $prteargs" >/dev/null 2>&1
+    RUN_BG "$SEED_DIR/prte.out" "prte $prteargs"
     ok_pool=0
     for _ in $(seq 1 20); do
         RUN "grep -q 'node pool: 4 nodes' $SEED_DIR/ds.out" >/dev/null 2>&1 && { ok_pool=1; break; }
@@ -4659,6 +4661,17 @@ test_sched_requests() {
         || bad "the extension did not get $rel first ('$eid', '$enodes')"
     [ -z "$(seed_answer w)" ] && ok "the new request still waits" \
                               || bad "the new request was granted ahead of the extension"
+    # the node was shrunk out and grown back into A at once: a job run there
+    # shows a daemon really joined, which a count of daemons would not
+    c=""
+    for _ in $(seq 1 15); do
+        c=$(RUN "timeout 20 prun --dvm-uri file:$PRTED_URI --alloc-id $aid -n 1 --host $rel hostname" \
+                2>/dev/null | tr -d '\r' | tail -1)
+        [ "$c" = "$rel" ] && break
+        sleep 1
+    done
+    [ "$c" = "$rel" ] && ok "a job ran on $rel in the extended allocation" \
+                      || bad "no job ran on $rel after it was granted again ('$c')"
 
     # cancel W by its request id; then try to cancel A, granted already
     out=$(RUN "timeout 60 $EL cancel w" 2>&1)
@@ -4712,6 +4725,75 @@ test_sched_requests() {
     done
     [ "$c" = 1 ] && ok "...and the allocation ended at its extended limit" \
                  || bad "the allocation '$xtid' outlived its extended limit"
+
+    # Less time, a limit set outright, and a release made around PRRTE - what
+    # PMIX_SESSION_REDUCE and PMIX_ALLOC_TIME_LIMIT let the scheduler direct
+    if ! pmix_attr PMIX_SESSION_REDUCE; then
+        skp "time given back, limits set, releases around PRRTE: this PMIx has no PMIX_SESSION_REDUCE"
+    else
+        # A's nodes, for what follows
+        RUN "timeout 60 $EL release-id $aid --req-id ra --no-wait" >/dev/null 2>&1
+        for _ in $(seq 1 20); do
+            RUN "grep -q '($aid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 && break
+            sleep 1
+        done
+
+        # time given back is taken off the limit: 30 seconds less 25 ends
+        # some 5 seconds in, well inside the 15 it is watched for
+        RUN_BG "$SEED_DIR/r30.out" "$EL new 1 --req-id r30 --time 30 --no-wait --hold 60"
+        rid=$(seed_wait r30 20)
+        out=$(RUN "timeout 60 $EL release-id $rid --time 25 --req-id rt --no-wait" 2>&1)
+        echo "$out" | grep -q "PHASE 1.*SUCCESS" \
+            && ok "time was given back from $rid" \
+            || bad "giving back time was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        c=0
+        for _ in $(seq 1 15); do
+            RUN "grep -q '($rid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 && { c=1; break; }
+            sleep 1
+        done
+        [ -n "$rid" ] && [ "$c" = 1 ] \
+            && ok "...and the allocation ended when what was left ran out" \
+            || bad "the allocation '$rid' ran on as if no time had been given back"
+
+        # a limit set outright: 60 seconds, set to 4
+        RUN_BG "$SEED_DIR/s60.out" "$EL new 1 --req-id s60 --time 60 --no-wait --hold 60"
+        sid=$(seed_wait s60 20)
+        out=$(RUN "timeout 60 $EL extend - --alloc-id $sid --time-limit 4 --req-id st --no-wait" 2>&1)
+        echo "$out" | grep -q "PHASE 1.*SUCCESS" \
+            && ok "the limit of $sid was set outright" \
+            || bad "setting a limit was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        c=0
+        for _ in $(seq 1 15); do
+            RUN "grep -q '($sid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 && { c=1; break; }
+            sleep 1
+        done
+        [ -n "$sid" ] && [ "$c" = 1 ] \
+            && ok "...and the allocation ended at it" \
+            || bad "the allocation '$sid' ran on past the limit it was set"
+
+        # a release of part of a session, asked of the scheduler directly:
+        # PRRTE never hears of it, so the scheduler has to direct it
+        RUN_BG "$SEED_DIR/p.out" "$EL new 2 --req-id p --no-wait --hold 120"
+        pid=$(seed_wait p 20)
+        pnodes=$(seed_nodes p)
+        prel=$(echo "$pnodes" | tr ',' '\n' | grep -vx node1 | tail -1)
+        dsuri=$(RUN "head -1 $SEED_DIR/ds.uri" 2>/dev/null | tr -d '\r\n')
+        out=$(RUN "timeout 60 env PRTE_DVM_URI='$dsuri' ELASTIC_TOOL_NSPACE=elastic-direct \
+                   elastic release-id $pid --nodes $prel --req-id rp --no-wait" 2>&1)
+        echo "$out" | grep -q "PHASE 1.*SUCCESS" \
+            && ok "the scheduler took a release of $prel made directly to it" \
+            || bad "a release made directly to the scheduler was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        c=0
+        for _ in $(seq 1 20); do
+            RUN "grep -q '($pid) gave back 1 of its nodes' $SEED_DIR/ds.out" >/dev/null 2>&1 && { c=1; break; }
+            sleep 1
+        done
+        [ "$c" = 1 ] && ok "...had PRRTE release it, and was told it came back" \
+                     || bad "the scheduler never heard $prel come back from $pid"
+        [ -n "$prel" ] && [ "$(prted_settle 10 "${prel#node}")" = 0 ] \
+            && ok "...and the DVM shrank off $prel" \
+            || bad "a daemon is still on $prel"
+    fi
 
     RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
     kill_stray 1 elastic
