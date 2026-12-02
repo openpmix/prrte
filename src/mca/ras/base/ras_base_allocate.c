@@ -2289,22 +2289,44 @@ static bool ras_base_get_string(const pmix_info_t *info, char **value)
 
 /* The time limit a request asks for (PMIX_ALLOC_TIME), in seconds, or -1 if
  * it names none. */
-static pmix_status_t ras_base_get_limit(prte_pmix_server_req_t *req, long *limit)
+/* The time a request asks for: PMIX_ALLOC_TIME, a duration that is a new
+ * allocation's limit, is added to an existing one's limit by EXTEND and
+ * taken off it by RELEASE - or PMIX_ALLOC_TIME_LIMIT, the limit an existing
+ * allocation is to have from now on (*set). Not both, and a new allocation
+ * has no limit yet to set. *limit is -1 if the request names no time. */
+static pmix_status_t ras_base_get_limit(prte_pmix_server_req_t *req, long *limit, bool *set)
 {
     char *str;
+    long secs;
+    bool given = false;
 
     *limit = -1;
+    *set = false;
     for (size_t n = 0; n < req->ninfo; n++) {
-        if (!PMIx_Check_key(req->info[n].key, PMIX_ALLOC_TIME)) {
+        bool is_set = false;
+
+        if (PMIx_Check_key(req->info[n].key, PMIX_ALLOC_TIME)) {
+            is_set = false;
+#if defined(PMIX_ALLOC_TIME_LIMIT)
+        } else if (PMIx_Check_key(req->info[n].key, PMIX_ALLOC_TIME_LIMIT)) {
+            is_set = true;
+#endif
+        } else {
             continue;
         }
         if (!ras_base_get_string(&req->info[n], &str)) {
             return PMIX_ERR_BAD_PARAM;
         }
-        *limit = prte_pmix_server_parse_session_time(str);
-        if (0 > *limit) {
+        secs = prte_pmix_server_parse_session_time(str);
+        if (0 > secs || (given && is_set != *set)) {
             return PMIX_ERR_BAD_PARAM;
         }
+        given = true;
+        *limit = secs;
+        *set = is_set;
+    }
+    if (*set && PMIX_ALLOC_NEW == req->allocdir) {
+        return PMIX_ERR_BAD_PARAM;
     }
     return PMIX_SUCCESS;
 }
@@ -2654,6 +2676,7 @@ static void ras_base_complete_grow_request(prte_pmix_server_req_t *req)
     uint32_t auid = 0, agid = 0;
     bool have_uid, have_gid;
     long limit = -1;
+    bool setlimit = false;
 
     /* an add-host/add-hostfile request (from the --add-host and
      * --add-hostfile cmd line options) grows the DVM's general pool.
@@ -2684,7 +2707,7 @@ static void ras_base_complete_grow_request(prte_pmix_server_req_t *req)
         return;
     }
 
-    rc = ras_base_get_limit(req, &limit);
+    rc = ras_base_get_limit(req, &limit, &setlimit);
     if (PMIX_SUCCESS != rc) {
         req->pstatus = rc;
         return;
@@ -2730,8 +2753,11 @@ static void ras_base_complete_grow_request(prte_pmix_server_req_t *req)
     if (0 <= limit && !prte_ras_base.scheduler_owned) {
         bool held = prte_pmix_server_dvm_permitted(&req->tproc, req->info, req->ninfo);
 
-        /* a new allocation's time is its limit; an extension's is more */
-        if (PMIX_ALLOC_EXTEND == req->allocdir) {
+        /* a new allocation's time is its limit; an extension's is more,
+         * unless it gives the limit itself */
+        if (setlimit) {
+            prte_pmix_server_session_change_limit(dest, PRTE_SESSION_LIMIT_SET, limit, held);
+        } else if (PMIX_ALLOC_EXTEND == req->allocdir) {
             prte_pmix_server_session_extend_limit(dest, limit, held);
         } else {
             prte_pmix_server_session_set_limit(dest, limit, held);
@@ -3220,6 +3246,55 @@ static bool ras_base_teardown_by_alloc_id(prte_pmix_server_req_t *req)
     return true;
 }
 
+/* A release of time: PMIX_ALLOC_TIME taken off the limit of the allocation
+ * the release names, or PMIX_ALLOC_TIME_LIMIT set as its limit. Time belongs
+ * to an allocation, so one must be named. With no scheduler the DVM serves it,
+ * and a limit those who decide the DVM's sessions set is theirs to change, as
+ * for an extension; under a scheduler, the scheduler decided it and applies
+ * it by session control (PMIX_SESSION_REDUCE). *alone is set when the release
+ * names no nodes, and so is of time alone - not of the whole allocation. */
+static pmix_status_t ras_base_release_time(prte_pmix_server_req_t *req, long limit, bool set,
+                                           bool *alone)
+{
+    char *alloc_id = NULL;
+    prte_session_t *session;
+    bool held;
+
+    *alone = true;
+    for (size_t n = 0; n < req->ninfo; n++) {
+        if (PMIx_Check_key(req->info[n].key, PMIX_ALLOC_ID)) {
+            if (!ras_base_get_string(&req->info[n], &alloc_id)) {
+                return PMIX_ERR_BAD_PARAM;
+            }
+        } else if (PMIx_Check_key(req->info[n].key, PMIX_ALLOC_NODE_LIST)) {
+            *alone = false;
+        }
+    }
+    if (NULL == alloc_id) {
+        return PMIX_ERR_BAD_PARAM;
+    }
+    session = prte_get_session_object_from_id(alloc_id);
+    if (NULL == session || prte_default_session == session) {
+        return PMIX_ERR_NOT_FOUND;
+    }
+    if (!prte_pmix_server_session_permitted(session, &req->tproc, req->info, req->ninfo)) {
+        return PMIX_ERR_NO_PERMISSIONS;
+    }
+    if (prte_ras_base.scheduler_owned) {
+        return PMIX_SUCCESS;
+    }
+    held = prte_pmix_server_dvm_permitted(&req->tproc, req->info, req->ninfo);
+    if (PRTE_FLAG_TEST(session, PRTE_SESSION_FLAG_LIMIT_HELD) && !held) {
+        prte_show_help_proc(&req->tproc, "help-ras-base.txt", "ras-base:limit-not-permitted", true,
+                            alloc_id);
+        return PMIX_ERR_NO_PERMISSIONS;
+    }
+    prte_pmix_server_session_change_limit(session,
+                                          set ? PRTE_SESSION_LIMIT_SET : PRTE_SESSION_LIMIT_TAKE,
+                                          limit, held);
+    return PMIX_SUCCESS;
+}
+
 static void ras_base_complete_release_request(prte_pmix_server_req_t *req)
 {
     char *ndstring = NULL;
@@ -3229,7 +3304,22 @@ static void ras_base_complete_release_request(prte_pmix_server_req_t *req)
     pmix_list_t returned;
     ras_base_returned_t *rt;
     pmix_status_t rc;
+    long limit;
+    bool setlimit, alone;
     int ret;
+
+    rc = ras_base_get_limit(req, &limit, &setlimit);
+    if (PMIX_SUCCESS != rc) {
+        req->pstatus = rc;
+        return;
+    }
+    if (0 <= limit) {
+        rc = ras_base_release_time(req, limit, setlimit, &alone);
+        if (PMIX_SUCCESS != rc || alone) {
+            req->pstatus = rc;
+            return;
+        }
+    }
 
     if (ras_base_teardown_by_alloc_id(req)) {
         return;
@@ -3281,6 +3371,43 @@ static void ras_base_complete_release_request(prte_pmix_server_req_t *req)
     if (PRTE_SUCCESS != ret) {
         req->pstatus = prte_pmix_convert_rc(ret);
     }
+}
+
+int prte_ras_base_release_session_nodes(prte_session_t *session, char **names,
+                                        const pmix_proc_t *requester)
+{
+    prte_node_t *node;
+    pmix_rank_t *ranks = NULL;
+    int32_t nranks = 0;
+    pmix_list_t returned;
+    ras_base_returned_t *rt;
+    int k, ret;
+
+    /* every node named must be the session's - check them all first */
+    for (k = 0; NULL != names[k]; k++) {
+        node = ras_base_match_given(names[k]);
+        if (NULL == node || node->session != session) {
+            return PRTE_ERR_BAD_PARAM;
+        }
+    }
+    PMIX_CONSTRUCT(&returned, pmix_list_t);
+    ret = ras_base_find_shrink_targets(names, &ranks, &nranks, &returned);
+    /* the nodes that left without a shrink are back now */
+    PMIX_LIST_FOREACH(rt, &returned, ras_base_returned_t) {
+        prte_pmix_server_session_returned(rt->session, rt->nodes);
+    }
+    PMIX_LIST_DESTRUCT(&returned);
+    if (PRTE_SUCCESS != ret) {
+        free(ranks);
+        return ret;
+    }
+    if (0 < nranks && !ras_base_resize_allowed("SESSION REDUCE", NULL, requester)) {
+        free(ranks);
+        return PRTE_ERR_NOT_SUPPORTED;
+    }
+    ret = ras_base_start_dvm_shrink(NULL, ranks, nranks, NULL, false);
+    free(ranks);
+    return ret;
 }
 
 void prte_ras_base_complete_request(prte_pmix_server_req_t *req)

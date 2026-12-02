@@ -597,6 +597,23 @@ PRTE_EXPORT void prte_pmix_server_session_set_limit(prte_session_t *session, lon
 PRTE_EXPORT void prte_pmix_server_session_extend_limit(prte_session_t *session, long seconds,
                                                        bool held);
 
+/* How a request or directive changes a session's time limit: add to what it
+ * has left, take some off, or set it to a given length from now */
+typedef enum {
+    PRTE_SESSION_LIMIT_ADD,
+    PRTE_SESSION_LIMIT_TAKE,
+    PRTE_SESSION_LIMIT_SET
+} prte_session_limit_op_t;
+
+/* Change a session's time limit by `seconds`, as `op` says. Adding to or
+ * taking from a session with no limit changes nothing; setting gives it one.
+ * A limit taken or set to nothing ends the session now - on a fresh event,
+ * as its expiry would. `held` is as for prte_pmix_server_session_set_limit.
+ * MUST be called on the PRRTE progress thread. */
+PRTE_EXPORT void prte_pmix_server_session_change_limit(prte_session_t *session,
+                                                       prte_session_limit_op_t op,
+                                                       long seconds, bool held);
+
 /* Execute a session control directive against this DVM's own sessions, and
  * answer the request. Used when the directive came from the scheduler (a
  * directive TO us) or when there is no scheduler to defer to, in which case

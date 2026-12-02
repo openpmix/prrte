@@ -750,8 +750,13 @@ a NEW's limit to that long from now (`prte_pmix_server_session_set_limit()`,
 the same timer session control uses), and adds an EXTEND's to what the
 limit has left (`prte_pmix_server_session_extend_limit()`): an extension
 extends the limit, it does not replace it, and an allocation with no limit
-keeps none. `PMIX_SESSION_EXTEND` adds its time the same way. The session
-is terminated when the limit expires. Nothing on this path read the key before, so an EXTEND asking only
+keeps none. A RELEASE's `PMIX_ALLOC_TIME` is taken off what the limit has
+left (`ras_base_release_time()`), and `PMIX_ALLOC_TIME_LIMIT`, with an
+EXTEND or a RELEASE, sets the limit from now. A release of time names its
+allocation, and is never a release of the whole of it: one naming no nodes
+changes the time alone. `PMIX_SESSION_EXTEND` and `PMIX_SESSION_REDUCE`
+change the time the same ways. The session is terminated when the limit
+expires, or at once when time is taken or set down to nothing. Nothing on this path read the key before, so an EXTEND asking only
 for time found no node list, grew nothing and answered success.
 
 Who may change a limit depends on who set it. One set by the scheduler, by
