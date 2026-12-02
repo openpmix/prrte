@@ -1208,8 +1208,9 @@ static pmix_status_t session_instantiate(prte_pmix_server_req_t *req,
     bool grew = false;
 
     if (UINT32_MAX == req->sessionID) {
-        /* UINT32_MAX names every session, and is PRRTE's own id for the
-         * default (unreserved) pool - neither can be instantiated */
+        /* UINT32_MAX names every session, and is no session's own id - it
+         * cannot be instantiated. Nor can the default (unreserved) pool,
+         * session 0, which is in use below. */
         return PMIX_ERR_BAD_PARAM;
     }
     if (prte_session_id_in_use(req->sessionID)) {

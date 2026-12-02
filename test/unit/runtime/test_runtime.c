@@ -1571,7 +1571,7 @@ static int test_session_teardown(void)
         nd->index = pmix_pointer_array_add(pool, nd);
 
         dflt = PMIX_NEW(prte_session_t);
-        dflt->session_id = UINT32_MAX;
+        dflt->session_id = 0;   /* as prte_init() makes it */
         PMIX_RELEASE(dflt->nodes);
         dflt->nodes = pool;
         CHECK("teardown: the default session registered",

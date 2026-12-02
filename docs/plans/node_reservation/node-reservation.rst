@@ -103,7 +103,7 @@ Case 1 — Original allocation detected at DVM startup
 
 The nodes discovered by the RAS at startup form the default session.  This is
 already implemented: ``prte_init.c`` constructs ``prte_default_session`` with
-``session_id == UINT32_MAX`` and aliases its ``nodes`` array to
+``session_id == 0`` and aliases its ``nodes`` array to
 ``prte_node_pool``.  Every job that does not target a reservation is assigned
 this session and may use any node in it.  **No code change is required**; the
 behavior is restated here because it anchors the semantics of the other cases.
