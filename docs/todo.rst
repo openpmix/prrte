@@ -73,11 +73,11 @@ than used to choose one.  Either PMIx grows a way to name a scheduler by
 these, or the parameters should go; they are registered and reported by
 ``prte_info`` today, which is a promise neither can keep.
 
-**``ras/pmix`` forwards allocation requests to a scheduler and never gives
-anything back.**  The component (``src/mca/ras/pmix/``) exists to relay a
-runtime ``PMIx_Allocation_request`` to a host PMIx server acting as the system
-scheduler, and it does that — but three things around it are unfinished, and
-they became visible only once ``ras`` selection went single-owner.
+**``ras/pmix`` forwards allocation requests to a scheduler, and two things
+around it are unfinished.**  The component (``src/mca/ras/pmix/``) exists to
+relay a runtime ``PMIx_Allocation_request`` to a host PMIx server acting as the
+system scheduler, and it does that — but the two things below became visible
+only once ``ras`` selection went single-owner.
 
 Its ``allocate()`` returns ``PRTE_ERR_TAKE_NEXT_OPTION``: it discovers no
 initial allocation at all.  While every component that answered the query was
@@ -91,13 +91,6 @@ piece.  Until it exists, a DVM can be started on nodes named by ``--host``,
 setting ``ras_pmix_seed_pool`` - meant for testing and development, since a
 scheduler normally obtains its nodes itself.  Without it, a ``--host`` or
 ``--hostfile`` given to such a DVM is not used, and PRRTE says so.
-
-It declares ``scheduler_owned = true`` and implements neither
-``release_allocation`` nor ``shrink_complete`` — the two module hooks the
-framework offers precisely so an RM learns when a reservation is torn down or
-a shrink has drained.  ``ras/slurm`` implements both.  So nodes a PMIx
-scheduler grants are never handed back to it, and stay charged to the DVM for
-its lifetime.
 
 And a request the scheduler *grants* but PRRTE then fails to apply locally is
 not compensated: ``passthru`` reports the local failure to the requester and
