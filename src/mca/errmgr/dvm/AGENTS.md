@@ -184,6 +184,11 @@ Comm failure for already-departed daemon [...] - ignoring it   <- PRRTE released
 Comm failure: daemon [...] - aborting                          <- nobody told PRRTE
 ```
 
+The first is not entirely ignored: it is the news a completed shrink waits
+for before it reports (`prte_ras_base_daemon_departed()`; see
+[`ras/AGENTS.md`](../../ras/AGENTS.md)). The daemon has really gone, and with
+it its hold on the node.
+
 A DVM that dies with both kinds in one trace is not usually an errmgr defect;
 it is something destroying daemons behind PRRTE's back, and the ones that were
 released prove the guard works. That contrast is what identified a test harness
