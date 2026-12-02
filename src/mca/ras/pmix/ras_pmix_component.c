@@ -165,6 +165,16 @@ static int ras_pmix_register(void)
     prte_mca_ras_pmix_component.retry_delay = (0 > retry_delay) ? 0
                                                                : (uint32_t) retry_delay;
 
+    prte_mca_ras_pmix_component.seed_pool = false;
+    (void) pmix_mca_base_component_var_register(component, "seed_pool",
+                                                "Take the DVM's initial nodes from --host, --hostfile or "
+                                                "the default hostfile, as the scheduler's to allocate, rather "
+                                                "than starting on the head node alone. For testing and "
+                                                "development: a scheduler normally obtains its nodes "
+                                                "itself (default: false)",
+                                                PMIX_MCA_BASE_VAR_TYPE_BOOL,
+                                                &prte_mca_ras_pmix_component.seed_pool);
+
     return PRTE_SUCCESS;
 }
 

@@ -93,6 +93,12 @@ PRTE_EXPORT void prte_ras_base_display_cpus(prte_job_t *jdata, char *nodelist);
 
 PRTE_EXPORT void prte_ras_base_allocate(int fd, short args, void *cbdata);
 
+/* Read the initial node pool from a rankfile, -host, -hostfile or the default
+ * hostfile, in that order, appending the nodes to the list.  Follows the
+ * allocate() return protocol: PRTE_SUCCESS when it found nodes,
+ * PRTE_ERR_TAKE_NEXT_OPTION when there was nothing to read. */
+PRTE_EXPORT int prte_ras_base_allocate_from_hosts(prte_job_t *jdata, pmix_list_t *nodes);
+
 PRTE_EXPORT void prte_ras_base_modify(int fd, short args, void *cbdata);
 
 /* Is any daemon still joining the DVM?  No shrink campaign may be created

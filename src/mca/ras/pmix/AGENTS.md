@@ -17,30 +17,43 @@ set it declines, which matters because selection keeps exactly one
 module: answering on spec would shadow `ras/hosts` (priority 1) in every
 unmanaged environment and nothing would read a hostfile.
 
-Its `allocate` does nothing — this component exists for **runtime
-allocation requests** (`modify`) that a scheduler must satisfy. Note the
-consequence of that under single-owner selection: pointing a DVM at a
-PMIx scheduler makes this the allocator, and it discovers no initial
-allocation at all, so the base falls through to the one-slot local-node
-fabrication (or to `ras-base:no-allocation` under
+This component exists for **runtime allocation requests** (`modify`)
+that a scheduler must satisfy, and ordinarily its `allocate` discovers
+nothing. Under single-owner selection that means pointing a DVM at a PMIx
+scheduler makes this the allocator, and the base falls through to the
+one-slot local-node fabrication (or to `ras-base:no-allocation` under
 `prte_allocation_required`). That is recorded in
 [`docs/todo.rst`](../../../../docs/todo.rst) along with the rest of what
 this component does not yet do.
+
+**`ras_pmix_seed_pool`** is the exception, for testing and development:
+with it set, `allocate` reads `--host`, `--hostfile` or the default
+hostfile through `prte_ras_base_allocate_from_hosts()`, the same reader
+`ras/hosts` uses. The nodes form the default session, which the
+scheduler takes as its pool when it asks for the DVM's allocation
+(`PMIX_QUERY_ALLOCATION`). Neither the attach nor that query happens in
+this component, so the order the two are started in does not matter: the
+master attaches during `PMIx_server_init` when the scheduler is already
+up, the scheduler attaches as a tool when it comes later, and a query
+made before the DVM is ready is held until it is. Without the parameter,
+a rankfile, `--host` or `--hostfile` the DVM was given would be dropped
+silently, so `allocate` says so (`ras-base:hosts-not-seeded`); the default
+hostfile is site configuration and is not warned about.
 
 Files:
 
 | File | Contents |
 |------|----------|
-| `ras_pmix_component.c` | Registration; `open`/`register`; `query` returns the module at priority 20; scheduler-connection MCA params. |
-| `ras_pmix.c` | `init` (publish the scheduler's whereabouts), `allocate` (no-op), `modify`, `finalize`, and the async passthrough callbacks. |
+| `ras_pmix_component.c` | Registration; `open`/`register`; `query` returns the module at priority 20; scheduler-connection MCA params and `seed_pool`. |
+| `ras_pmix.c` | `init` (publish the scheduler's whereabouts), `allocate` (nothing, or the seeded pool), `modify`, `finalize`, and the async passthrough callbacks. |
 | `ras_pmix.h` | `prte_ras_pmix_component_t` (server procid, uri, connection order, retries, …). |
 
 ---
 
 ## How it works
 
-- **`allocate()`** always returns `PRTE_ERR_TAKE_NEXT_OPTION` — it never
-  contributes nodes to initial discovery.
+- **`allocate()`** returns `PRTE_ERR_TAKE_NEXT_OPTION`, contributing no
+  nodes, unless `ras_pmix_seed_pool` is set (see above).
 - **`modify()`** first calls `prte_pmix_set_scheduler()` to attach to a
   scheduler; if none is reachable it answers `PMIX_ERR_UNREACH`. When a
   scheduler *is* attached, it appends the requester's id

@@ -131,10 +131,59 @@ prte_ras_base_module_t prte_ras_pmix_module = {
     .finalize = finalize
 };
 
+/* Was the DVM given hosts of its own on the command line - a rankfile,
+ * -host or -hostfile?  The default hostfile is the site's configuration
+ * rather than something this DVM was asked to use, so it is not counted. */
+static bool hosts_given(prte_job_t *jdata, const char **what)
+{
+    prte_app_context_t *app;
+    int i;
+
+    if (prte_get_attribute(&jdata->attributes, PRTE_JOB_FILE, NULL, PMIX_STRING)) {
+        *what = "rankfile";
+        return true;
+    }
+    for (i = 0; i < jdata->apps->size; i++) {
+        app = (prte_app_context_t *) pmix_pointer_array_get_item(jdata->apps, i);
+        if (NULL == app) {
+            continue;
+        }
+        if (prte_get_attribute(&app->attributes, PRTE_APP_DASH_HOST, NULL, PMIX_STRING)) {
+            *what = "--host";
+            return true;
+        }
+        if (prte_get_attribute(&app->attributes, PRTE_APP_HOSTFILE, NULL, PMIX_STRING)) {
+            *what = "--hostfile";
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The DVM's initial nodes.
+ *
+ * A scheduler hands out the nodes it manages by instantiating sessions on
+ * them, so ordinarily there is nothing to discover here and the DVM starts
+ * on its head node alone. With ras_pmix_seed_pool set, the DVM instead
+ * starts on the nodes -host, -hostfile or the default hostfile name, exactly
+ * as ras/hosts would read them. They form the default session, which a
+ * scheduler that asks for the DVM's allocation takes as the pool it grants
+ * from - whether it attached before the DVM started or after. This component
+ * remains the allocator, so requests for those nodes, and their return, go
+ * to the scheduler. */
 static int allocate(prte_job_t *jdata, pmix_list_t *nodes)
 {
-    PRTE_HIDE_UNUSED_PARAMS(jdata, nodes);
+    const char *what = NULL;
 
+    if (prte_mca_ras_pmix_component.seed_pool) {
+        return prte_ras_base_allocate_from_hosts(jdata, nodes);
+    }
+
+    /* hosts the user named would otherwise be dropped without a word, and
+     * the DVM come up on one node */
+    if (hosts_given(jdata, &what)) {
+        prte_show_help_job(jdata, "help-ras-base.txt", "ras-base:hosts-not-seeded", true, what);
+    }
     return PRTE_ERR_TAKE_NEXT_OPTION;
 }
 
