@@ -609,7 +609,8 @@ elastic-DVM or PMIx_Allocation code:
 | `prte_ras_base_spawn_alloc()` | Serve the allocation request carried by a spawn (`PMIX_SPAWN_ALLOC`), in the name of the spawn's requester. Sets `*posted` when one is in flight - the request then holds the job, and the outcome arrives at `prte_plm_base_spawn_alloc_granted()`/`_failed()`. |
 | `prte_ras_base_release_spawn_alloc()` | Give back an allocation obtained for a job that then failed to launch, calling `prte_plm_base_spawn_alloc_released()` when it resolves so the spawn's own error can follow. |
 | `prte_ras_base_activate_nodes()` | Resolve one activation — a host specification, a hostfile, or both — against the node pool and mark the resolved entries `PRTE_NODE_STATE_ADDED`, reporting how many entries that changed. Shared by `--activate` and `PMIX_ALLOC_ACTIVATE`. Resolves and marks only: activating the grow is the caller's. |
-| `prte_ras_base_complete_request()` | The heavy reservation router. For `PMIX_ALLOC_NEW`/`EXTEND` it resolves the destination `prte_session_t` (honoring `PMIX_ALLOC_TARGET`/`SHARE`/`INHERITANCE`/`ID`/`REQ_ID`), parses `PMIX_ALLOC_NODE_LIST`, inserts the nodes, and attaches them to the reservation (`add_nodes_to_session`). For `PMIX_ALLOC_RELEASE` it tears down a named reservation or xcasts a `PRTE_DAEMON_SHRINK_CMD`. Marks `PRTE_JOB_EXTEND_DVM` and re-launches daemons for grows. |
+| `prte_ras_base_complete_request()` | The heavy reservation router. For `PMIX_ALLOC_NEW`/`EXTEND` it resolves the destination `prte_session_t` (honoring `PMIX_ALLOC_TARGET`/`SHARE`/`INHERITANCE`/`ID`/`REQ_ID`), parses `PMIX_ALLOC_NODE_LIST`, inserts the nodes, and attaches them to the reservation (`add_nodes_to_session`). For `PMIX_ALLOC_RELEASE` it tears down a named reservation or xcasts a `PRTE_DAEMON_SHRINK_CMD`. Marks `PRTE_JOB_EXTEND_DVM` and re-launches daemons for grows. A NEW granted by a scheduler that directs by session control does not come here: see `prte_ras_base_adopt_session()`. |
+| `prte_ras_base_adopt_session()` | Finish the session a scheduler instantiated for a NEW from the request its answer is for: owner namespace, disposition, lifetime following the owner, owner job, requester. Gives the session back (teardown) if the request cannot have it. |
 | `prte_ras_base_release_allocation()` | Session-destruct hook: cycles modules whose `release_allocation` matches `session->alloc_module`. |
 | `prte_ras_base_shrink_complete()` | Offers a drained `prte_shrink_campaign_t` to every module's `shrink_complete`. |
 | `prte_ras_base_teardown_reservation()` | Drop a reservation's hold on its nodes (clear `node->session` back to the default pool), deregister it, release the registry's reference on it, and — if `return_to_scheduler`, and there is a scheduler holding the allocation (`prte_ras_base.scheduler_owned`) and the DVM is elastic — shrink its daemon-carrying nodes out of the DVM. Otherwise the nodes stay, in the general pool. |
@@ -653,12 +654,16 @@ EXTEND's reservation keeps the owner it has.
 
 - `ras/hosts` asks no one, so the allocation is for exactly what the
   request carries, and its answer is the request.
-- `ras/pmix` sends them in the request and compares the scheduler's answer
-  in `owner_answered()`, **before** `merge_answer()` - which would fill the
-  keys in from the request and hide an answer that left them out. On a
-  mismatch it returns the grant with a `PMIX_ALLOC_RELEASE`
-  (`giveback()`): the allocation id for a NEW, the id and granted nodes for
-  an EXTEND, since releasing the id alone would take back what was held
+- `ras/pmix` sends them in the request. A NEW's session was made by the
+  scheduler's directive before the answer came, for the owner the
+  directive named, and `prte_ras_base_adopt_session()` checks that owner
+  against the request's: a session made for anyone else is given back by
+  tearing it down, which tells the scheduler it is over. For an EXTEND it
+  compares the scheduler's answer in `owner_answered()`, **before**
+  `merge_answer()` - which would fill the keys in from the request and
+  hide an answer that left them out. On a mismatch it returns the grant
+  with a `PMIX_ALLOC_RELEASE` (`giveback()`) naming the id and the granted
+  nodes, since releasing the id alone would take back what was held
   before. An answer whose `PMIX_ALLOC_NODE_RESOURCES` grants part of a
   node (a `PMIX_ALLOC_CPUSET` or `PMIX_ALLOC_DEVICES` for it) is returned
   the same way (`whole_nodes_answered()`, `ras-base:partial-node-grant`):

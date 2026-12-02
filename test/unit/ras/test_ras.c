@@ -87,6 +87,7 @@
 #include "src/mca/base/pmix_mca_base_var.h"
 #include "src/mca/ras/base/base.h"
 #include "src/mca/ras/ras.h"
+#include "src/prted/pmix/pmix_server_internal.h"
 #include "src/mca/prteinstalldirs/prteinstalldirs.h"
 
 #define CHECK(label, cond)                                              \
@@ -3462,6 +3463,118 @@ static int test_req_id_scope(void)
     return failures;
 }
 
+/* A NEW granted by a scheduler that directs us by session control: the
+ * scheduler instantiated the session before answering, and the answer is
+ * finished from the request (prte_ras_base_adopt_session) */
+static prte_session_t *adopt_mksession(uint32_t id, const char *aid, uid_t uid, gid_t gid)
+{
+    prte_session_t *s;
+
+    s = PMIX_NEW(prte_session_t);
+    s->session_id = id;
+    s->alloc_refid = strdup(aid);
+    /* as session_instantiate() leaves it */
+    s->flags |= PRTE_SESSION_FLAG_DYNAMIC | PRTE_SESSION_FLAG_RESERVED |
+                PRTE_SESSION_FLAG_SCHEDULER | PRTE_SESSION_FLAG_DETACHED |
+                PRTE_SESSION_FLAG_GROUP_ACCESS;
+    s->owner_uid = uid;
+    s->owner_gid = gid;
+    if (PRTE_SUCCESS != prte_set_session_object(s)) {
+        PMIX_RELEASE(s);
+        return NULL;
+    }
+    PMIX_RETAIN(s);
+    return s;
+}
+
+static prte_pmix_server_req_t *adopt_mkreq(uint32_t uid, uint32_t gid, const char *reqid)
+{
+    prte_pmix_server_req_t *req;
+    uint8_t inherit = PMIX_ALLOC_INHERIT_NONE;
+
+    req = PMIX_NEW(prte_pmix_server_req_t);
+    req->allocdir = PMIX_ALLOC_NEW;
+    PMIX_LOAD_PROCID(&req->tproc, "prte-unit-test-adopter", 0);
+    PMIX_INFO_CREATE(req->info, 4);
+    req->ninfo = 4;
+    req->copy = true;
+    PMIX_INFO_LOAD(&req->info[0], PMIX_ALLOC_UID, &uid, PMIX_UINT32);
+    PMIX_INFO_LOAD(&req->info[1], PMIX_ALLOC_GID, &gid, PMIX_UINT32);
+    PMIX_INFO_LOAD(&req->info[2], PMIX_ALLOC_REQ_ID, reqid, PMIX_STRING);
+    PMIX_INFO_LOAD(&req->info[3], PMIX_ALLOC_INHERITANCE, &inherit, PMIX_ALLOC_INHERIT);
+    return req;
+}
+
+static int test_adopt_session(void)
+{
+    int failures = 0;
+    prte_session_t *s;
+    prte_pmix_server_req_t *req;
+    uint32_t me = (uint32_t) prte_process_info.euid;
+    uint32_t mygrp = (uint32_t) prte_process_info.egid;
+    bool saved_done = prte_pmix_server_globals.scheduler_lookup_done;
+
+    /* the scheduler is told when an abandoned session is over; there is
+     * none here, and none is to be looked for */
+    prte_pmix_server_globals.scheduler_lookup_done = true;
+
+    s = adopt_mksession(4545, "prte-unit-test.4545", (uid_t) me, (gid_t) mygrp);
+    CHECK("adopt/register", NULL != s);
+    if (NULL == s) {
+        prte_pmix_server_globals.scheduler_lookup_done = saved_done;
+        return failures;
+    }
+    req = adopt_mkreq(me, mygrp, "mine");
+    CHECK("adopt: the session the answer names is adopted",
+          PMIX_SUCCESS == prte_ras_base_adopt_session(req, "prte-unit-test.4545"));
+    CHECK("adopt: ...owned by the requester's namespace",
+          PMIX_CHECK_NSPACE(s->owner, "prte-unit-test-adopter"));
+    CHECK("adopt: ...living as long as that namespace",
+          !PRTE_FLAG_TEST(s, PRTE_SESSION_FLAG_DETACHED));
+    CHECK("adopt: ...by the disposition the request asked for",
+          PMIX_ALLOC_INHERIT_NONE == s->inheritance);
+    CHECK("adopt: ...shared with no group the request did not name",
+          !PRTE_FLAG_TEST(s, PRTE_SESSION_FLAG_GROUP_ACCESS));
+    CHECK("adopt: ...under the request's own id",
+          NULL != s->user_refid && 0 == strcmp(s->user_refid, "mine"));
+    CHECK("adopt: ...still the scheduler's to be told about",
+          PRTE_FLAG_TEST(s, PRTE_SESSION_FLAG_SCHEDULER));
+    CHECK("adopt: ...and still registered", s == prte_get_session_object(4545));
+    PMIX_RELEASE(req);
+    s->flags &= ~PRTE_SESSION_FLAG_SCHEDULER;
+    prte_ras_base_teardown_reservation(s, false);
+    PMIX_RELEASE(s);
+
+    fprintf(stdout, "-- the next cases refuse grants; the messages they print are expected --\n");
+    req = adopt_mkreq(me, mygrp, "none");
+    CHECK("adopt: an answer naming no session the scheduler made is refused",
+          PMIX_ERR_NOT_FOUND == prte_ras_base_adopt_session(req, "prte-unit-test.none"));
+    CHECK("adopt: an answer naming no session at all is refused",
+          PMIX_ERR_BAD_PARAM == prte_ras_base_adopt_session(req, NULL));
+    PMIX_RELEASE(req);
+
+    /* a session made for another user than the one asked for is not this
+     * request's: it is given back */
+    s = adopt_mksession(4646, "prte-unit-test.4646", (uid_t) (me + 1), (gid_t) mygrp);
+    CHECK("adopt/register other", NULL != s);
+    if (NULL != s) {
+        req = adopt_mkreq(me, mygrp, "theirs");
+        CHECK("adopt: a session made for another user is refused",
+              PMIX_ERROR == prte_ras_base_adopt_session(req, "prte-unit-test.4646"));
+        CHECK("adopt: ...and given back", NULL == prte_get_session_object(4646));
+        CHECK("adopt: ...reported to the scheduler, once",
+              !PRTE_FLAG_TEST(s, PRTE_SESSION_FLAG_SCHEDULER));
+        PMIX_RELEASE(req);
+        PMIX_RELEASE(s);
+    }
+
+    prte_pmix_server_globals.scheduler_lookup_done = saved_done;
+    if (0 == failures) {
+        fprintf(stdout, "PASS: adopt_session\n");
+    }
+    return failures;
+}
+
 int main(void)
 {
     int rc, failures = 0;
@@ -3520,6 +3633,7 @@ int main(void)
     failures += test_spawn_alloc();
     failures += test_alloc_owner();
     failures += test_teardown_reservation();
+    failures += test_adopt_session();
     failures += test_return_to_pool();
     failures += test_alloc_time();
     failures += test_alloc_id();
