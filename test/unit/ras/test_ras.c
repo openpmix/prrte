@@ -2949,7 +2949,18 @@ static int test_alloc_owner(void)
  * success - and the session's limit was what it had been. The DVM now serves
  * the time itself, and a limit set by those who decide what the DVM's
  * sessions hold (PRTE_SESSION_FLAG_LIMIT_HELD) is not the owner's to change,
- * while one the owner set is. An extend that asks for nothing is an error. */
+ * while one the owner set is. An extend that asks for nothing is an error.
+ *
+ * An extension's time is added to what the limit has left: it extends the
+ * limit, it does not replace it. An allocation with no limit has no end to
+ * move, and keeps none. A second may pass between setting a limit and
+ * extending it, so a limit is checked to within that second (near()). */
+static bool near(const prte_session_t *s, long secs)
+{
+    return NULL != s->timer && secs - 1 <= (long) s->timeout.tv_sec &&
+           (long) s->timeout.tv_sec <= secs;
+}
+
 static pmix_status_t time_extend(uint32_t ruid, uint32_t rgid, uint32_t ouid, uint32_t ogid,
                                  const char *aid, const char *time)
 {
@@ -2997,42 +3008,42 @@ static int test_alloc_time(void)
     CHECK("alloc_time/register", PRTE_SUCCESS == prte_set_session_object(s));
     PMIX_RETAIN(s);
 
-    CHECK("alloc_time: the owner may set a time limit",
+    CHECK("alloc_time: an allocation with no limit may be extended in time",
           PMIX_SUCCESS == time_extend(user, ugrp, user, ugrp, aid, "60"));
-    CHECK("alloc_time: ...and it is in force",
-          NULL != s->timer && 60 == s->timeout.tv_sec);
+    CHECK("alloc_time: ...and keeps no limit", NULL == s->timer);
+
+    /* the limit the owner asked for with the allocation */
+    prte_pmix_server_session_set_limit(s, 60, false);
+    CHECK("alloc_time: the owner's limit is in force", near(s, 60));
     CHECK("alloc_time: ...as the owner's own",
           !PRTE_FLAG_TEST(s, PRTE_SESSION_FLAG_LIMIT_HELD));
-    CHECK("alloc_time: the owner may change its own limit",
-          PMIX_SUCCESS == time_extend(user, ugrp, user, ugrp, aid, "90") &&
-          90 == s->timeout.tv_sec);
+    CHECK("alloc_time: the owner may extend its own limit, which adds to it",
+          PMIX_SUCCESS == time_extend(user, ugrp, user, ugrp, aid, "90") && near(s, 150));
 
     CHECK("alloc_time: an extend asking for nothing is refused",
           PMIX_ERR_BAD_PARAM == time_extend(user, ugrp, user, ugrp, aid, NULL));
     CHECK("alloc_time: a time that is not one is refused",
           PMIX_ERR_BAD_PARAM == time_extend(user, ugrp, user, ugrp, aid, "soon"));
-    CHECK("alloc_time: ...and changes nothing", 90 == s->timeout.tv_sec);
+    CHECK("alloc_time: ...and changes nothing", near(s, 150));
 
     /* our own user is one who may change the DVM */
-    CHECK("alloc_time: the DVM's user may set the limit",
+    CHECK("alloc_time: the DVM's user may extend the limit",
           PMIX_SUCCESS == time_extend(me, mygrp, user, ugrp, aid, "120"));
     CHECK("alloc_time: ...which the owner then does not hold",
-          PRTE_FLAG_TEST(s, PRTE_SESSION_FLAG_LIMIT_HELD) && 120 == s->timeout.tv_sec);
+          PRTE_FLAG_TEST(s, PRTE_SESSION_FLAG_LIMIT_HELD) && near(s, 270));
     fprintf(stdout, "-- the next case refuses an owner's change to a held limit;"
                     " the message it prints is expected --\n");
     CHECK("alloc_time: the owner may not change a limit it does not hold",
           PMIX_ERR_NO_PERMISSIONS == time_extend(user, ugrp, user, ugrp, aid, "999"));
-    CHECK("alloc_time: ...which stays as it was", 120 == s->timeout.tv_sec);
-    CHECK("alloc_time: the DVM's user may change it again",
-          PMIX_SUCCESS == time_extend(me, mygrp, user, ugrp, aid, "30") &&
-          30 == s->timeout.tv_sec);
+    CHECK("alloc_time: ...which stays as it was", near(s, 270));
+    CHECK("alloc_time: the DVM's user may extend it again",
+          PMIX_SUCCESS == time_extend(me, mygrp, user, ugrp, aid, "30") && near(s, 300));
 
     /* under a scheduler the scheduler decided the time, and says so with
      * session control - the request's own value is not ours to apply */
     prte_ras_base.scheduler_owned = true;
     (void) time_extend(user, ugrp, user, ugrp, aid, "999");
-    CHECK("alloc_time: under a scheduler the request's time is not applied",
-          30 == s->timeout.tv_sec);
+    CHECK("alloc_time: under a scheduler the request's time is not applied", near(s, 300));
     prte_ras_base.scheduler_owned = false;
 
     prte_ras_base_teardown_reservation(s, false);

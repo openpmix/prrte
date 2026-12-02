@@ -297,6 +297,7 @@ typedef struct{
     char *alloc_refid;  // PMIX_ALLOC_ID
     char *alloc_module; // name of RAS module that created this allocation
     struct timeval timeout;  // time limit on session
+    time_t expires;          // when that limit runs out, or 0 if none is in force
     /* Armed event that terminates the session when its time limit expires.
      * Set when a session control directive asked for one (PMIX_ALLOC_TIME or
      * PMIX_TIMEOUT on PMIX_SESSION_INSTANTIATE or _EXTEND), or - with no
