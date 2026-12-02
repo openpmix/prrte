@@ -143,6 +143,12 @@ PMIX_HOME="${PMIX_HOME:-}"              # optional installed PMIx prefix (macOS)
 # checkout must be autogen'd and NOT configured in-tree (same rule as
 # PMIX_SRC -- configure runs VPATH over a read-only bind mount).
 OMPI_SRC="${OMPI_SRC:-}"
+# Optional DynaSched checkout (https://github.com/dynasched/dynasched), built
+# against the PMIx just installed.  It is the only PMIx scheduler this harness
+# can pair a DVM with, so the cases that need one - a DVM whose nodes a
+# scheduler allocates (ras/pmix) - run only when it is set, and skip
+# otherwise.  Same rules as OMPI_SRC: autogen'd, and NOT configured in-tree.
+DSCHED_SRC="${DSCHED_SRC:-}"
 # Build every component as a run-time loadable DSO rather than into libprrte.
 MCA_DSO="${PRTE_SWARM_MCA_DSO:-0}"
 SWARM_ASAN="${PRTE_SWARM_ASAN:-0}"
@@ -208,7 +214,7 @@ $(find "$tree" -name '*.l' 2>/dev/null)
 EOF
 }
 
-# A second source tree - PMIX_SRC, OMPI_SRC - is built out of tree too, over a
+# A second source tree - PMIX_SRC, OMPI_SRC, DSCHED_SRC - is built out of tree too, over a
 # READ-ONLY bind mount, so an in-tree build in one of those is fatal for the
 # same reason it is fatal in this one.  It is not ours to distclean, though:
 # build.sh was pointed at the PRRTE tree and owns it, while PMIX_SRC is
@@ -356,6 +362,11 @@ build_linux() {
         gen_lex "$(cd "$OMPI_SRC" && pwd)"
         ompi_mount=(-v "$(cd "$OMPI_SRC" && pwd)":/ompi-src:ro)
     fi
+    local dsched_mount=()
+    if [ -n "$DSCHED_SRC" ]; then
+        check_foreign_srcdir "$(cd "$DSCHED_SRC" && pwd)" DSCHED_SRC
+        dsched_mount=(-v "$(cd "$DSCHED_SRC" && pwd)":/dsched-src:ro)
+    fi
 
     echo ">>> building PRRTE (and PMIx if PMIX_SRC set) into volume $VOLUME"
     docker run --rm \
@@ -368,6 +379,7 @@ build_linux() {
         -e PMIX_REF="${PMIX_REF:-master}" \
         ${pmix_mount[@]+"${pmix_mount[@]}"} \
         ${ompi_mount[@]+"${ompi_mount[@]}"} \
+        ${dsched_mount[@]+"${dsched_mount[@]}"} \
         "$IMAGE" bash -euo pipefail -c '
             jobs=$(nproc)
 
@@ -922,6 +934,24 @@ build_linux() {
                     /prrte-src/contrib/dockerswarm/spawnrepro.c
             fi
 
+            # DynaSched, if a checkout was bind-mounted: a PMIx scheduler
+            # for the DVM to defer to (test_seed_pool).  Built against the
+            # same PMIx as PRRTE, since the two talk to each other through
+            # it and DynaSched builds against its internals.
+            if [ -d /dsched-src ]; then
+                echo ">>>> DynaSched VPATH build -> /opt/prte/dsched"
+                mkdir -p /opt/prte/vpath-linux-dsched && cd /opt/prte/vpath-linux-dsched
+                dsched_args="--prefix=/opt/prte/dsched --with-pmix=$PMIX_PREFIX"
+                if reconfigure_needed . "$dsched_args" /dsched-src; then
+                    echo ">>>> (re)configuring DynaSched: $dsched_args"
+                    drop_orphans . /dsched-src
+                    /dsched-src/configure $dsched_args
+                    echo "$dsched_args" > .configure-args
+                fi
+                make -j"$jobs"
+                make install
+            fi
+
             # runtime env for login shells (node-entrypoint handles ld.so)
             printf "export PATH=/opt/prte/prte/bin:\$PATH\nexport LD_LIBRARY_PATH=/opt/prte/prte/lib:%s/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}\n" \
                 "$PMIX_PREFIX" > /opt/prte/env.sh
@@ -931,6 +961,10 @@ build_linux() {
                 # as from the wrapper rpath -- same trap as the PMIx one
                 # documented above the helper compiles.
                 printf "export PATH=/opt/prte/ompi/bin:\$PATH\nexport LD_LIBRARY_PATH=/opt/prte/ompi/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}\n" \
+                    >> /opt/prte/env.sh
+            fi
+            if [ -d /dsched-src ]; then
+                printf "export PATH=/opt/prte/dsched/bin:\$PATH\nexport LD_LIBRARY_PATH=/opt/prte/dsched/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}\n" \
                     >> /opt/prte/env.sh
             fi
 

@@ -4414,6 +4414,154 @@ test_session() {
 # prte_pmix_scheduler_uids - lets it create a session and be the scheduler.
 ########################################################################
 ROLETOOL=/opt/prte/prte/bin/roletool
+########################################################################
+# ras/pmix: a DVM seeded from a hostfile, allocated by a scheduler
+########################################################################
+# A DVM pointed at a PMIx scheduler (--scheduler, which selects ras/pmix)
+# ordinarily starts on its head node alone: the scheduler hands out nodes by
+# instantiating sessions, and nothing reads a hostfile.  ras_pmix_seed_pool
+# starts it on the hostfile's nodes instead, as the scheduler's to allocate -
+# the arrangement a developer needs to try a scheduler on a handful of
+# machines, and the only way this harness gets a multi-node DVM that a
+# scheduler owns.
+#
+# The scheduler is DynaSched's dsched, which build.sh builds when DSCHED_SRC
+# names a checkout; without it the phase skips.  It runs twice, once with
+# dsched started first (PRRTE attaches to it as it starts) and once with
+# PRRTE started first (dsched attaches to PRRTE), because the two orders reach
+# the inventory by different paths.  Each run then drives the one exchange
+# nothing else here can: a release of PART of a session, passed through
+# PRRTE to the scheduler.  PRRTE shrinks the node out of the DVM and reports
+# it back (PMIX_SESSION_RETURNED), and only then may the scheduler grant it
+# again - here to a request that was waiting for it, which grows the DVM back
+# onto the node.
+SEED_DIR=/tmp/seedpool
+
+# the PMIX_ALLOC_ID / node list an "elastic new" was answered with, from its
+# output file on the head node - empty until it has been answered
+seed_answer() {
+    RUN "sed -n 's/^>>> ALLOC_ID //p' $SEED_DIR/$1.out 2>/dev/null" | tr -d '\r' | head -1
+}
+seed_nodes() {
+    RUN "sed -n 's/.* pmix\.alloc\.nlist = //p' $SEED_DIR/$1.out 2>/dev/null" | tr -d '\r' | head -1
+}
+# wait up to $2 seconds for request $1 to be answered; echo its alloc id
+seed_wait() {
+    local id=""
+    for _ in $(seq 1 "$2"); do
+        id=$(seed_answer "$1")
+        [ -n "$id" ] && break
+        sleep 1
+    done
+    echo "$id"
+}
+
+test_seed_pool() {
+    local order dsenv prteargs uri aid anodes rel wid wnodes c n ok_pool out
+
+    banner "ras/pmix: a seeded DVM is the scheduler's to allocate, and takes a partial return back"
+    if ! RUN 'command -v dsched' >/dev/null 2>&1; then
+        skp "seed pool: DynaSched is not installed -- re-run ./build.sh with DSCHED_SRC=<checkout>"
+        return 0
+    fi
+    if ! pmix_attr PMIX_SESSION_RETURNED; then
+        skp "seed pool: this PMIx has no PMIX_SESSION_RETURNED, so a partial return cannot be reported"
+        return 0
+    fi
+
+    # dsched refuses to run as root unless told twice, like PRRTE
+    dsenv="DSCHED_ALLOW_RUN_AS_ROOT=1 DSCHED_ALLOW_RUN_AS_ROOT_CONFIRM=1"
+    # what a scheduler-owned DVM needs (see DynaSched's "Running DynaSched
+    # with PRRTE"), plus the seed
+    prteargs="--daemonize --system-server --scheduler system --report-uri $PRTED_URI \
+              --hostfile $SEED_DIR/hosts --prtemca pmix_system_controller 1 \
+              --prtemca prte_elastic_mode 1 --prtemca ras_pmix_seed_pool 1"
+
+    for order in dsched-first prrte-first; do
+        cleanup_swarm
+        kill_stray 1 dsched
+        kill_stray 1 elastic
+        RUN "rm -rf $SEED_DIR $PRTED_URI; mkdir -p $SEED_DIR; \
+             printf 'node1 slots=2\nnode2 slots=2\nnode3 slots=2\nnode4 slots=2\n' > $SEED_DIR/hosts" \
+            >/dev/null 2>&1
+
+        if [ "$order" = dsched-first ]; then
+            RUN_BG "$SEED_DIR/ds.out" "env $dsenv dsched -v"
+            sleep 2
+            RUN "timeout -k 5 60 prte $prteargs" >/dev/null 2>&1
+        else
+            RUN "timeout -k 5 60 prte $prteargs" >/dev/null 2>&1
+            sleep 4
+            RUN_BG "$SEED_DIR/ds.out" "env $dsenv dsched -v --controller file:$PRTED_URI"
+        fi
+        ok_pool=0
+        for _ in $(seq 1 20); do
+            RUN "grep -q 'node pool: 4 nodes, 8 slots, from the system controller' $SEED_DIR/ds.out" \
+                >/dev/null 2>&1 && { ok_pool=1; break; }
+            sleep 1
+        done
+        if [ "$ok_pool" = 1 ]; then
+            ok "$order: the scheduler took the four seeded nodes as its pool"
+        else
+            bad "$order: the scheduler did not take the seeded pool: $(RUN "grep -i 'pool\|error' $SEED_DIR/ds.out" 2>&1 | tr '\n' ' ' | tail -c 250)"
+            continue
+        fi
+        c=$(prted_count 2 3 4)
+        [ "$c" = 3 ] && ok "$order: the DVM came up on every seeded node" \
+                     || bad "$order: daemons on $c of node2-4, expected all three"
+        uri=$(RUN "head -1 $PRTED_URI" 2>/dev/null | tr -d '\r\n')
+
+        # H holds one node, A two; that leaves one free, so W - asking for
+        # two - has to wait for the node A gives back
+        RUN_BG "$SEED_DIR/h.out" "env PRTE_DVM_URI='$uri' elastic new 1 --req-id h --no-wait --hold 120"
+        [ -n "$(seed_wait h 20)" ] || { bad "$order: the first grant (H) was not answered"; continue; }
+        RUN_BG "$SEED_DIR/a.out" "env PRTE_DVM_URI='$uri' elastic new 2 --req-id a --no-wait --hold 120"
+        aid=$(seed_wait a 20)
+        anodes=$(seed_nodes a)
+        if [ -z "$aid" ] || [ -z "$anodes" ]; then
+            bad "$order: the second grant (A) was not answered with its id and nodes: $(RUN "cat $SEED_DIR/a.out" 2>&1 | tr '\n' ' ' | tail -c 250)"
+            continue
+        fi
+        ok "$order: the scheduler granted $anodes as $aid"
+        RUN_BG "$SEED_DIR/w.out" "env PRTE_DVM_URI='$uri' elastic new 2 --req-id w --no-wait --hold 60"
+        sleep 3
+        [ -z "$(seed_answer w)" ] && ok "$order: a request for more than is free waits" \
+                                  || bad "$order: W was granted with only one node free"
+
+        # give back one of A's nodes - not the head node, which a release
+        # never shrinks out
+        rel=$(echo "$anodes" | tr ',' '\n' | grep -vx node1 | tail -1)
+        out=$(RUN "timeout 60 env PRTE_DVM_URI='$uri' elastic release-id $aid --nodes $rel --req-id r --no-wait" 2>&1)
+        echo "$out" | grep -q "PHASE 1.*SUCCESS" \
+            && ok "$order: the release of $rel from $aid was accepted" \
+            || bad "$order: the release of $rel was not accepted: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+
+        wid=$(seed_wait w 30)
+        n=$(RUN "grep -c 'gave back 1 of its nodes' $SEED_DIR/ds.out" 2>/dev/null | tr -d '\r')
+        [ "${n:-0}" -ge 1 ] && ok "$order: PRRTE reported $rel returned, and the scheduler freed it" \
+                            || bad "$order: the scheduler never heard $rel was given back"
+        wnodes=$(seed_nodes w)
+        if [ -n "$wid" ] && echo ",$wnodes," | grep -q ",$rel,"; then
+            ok "$order: the waiting request was granted the returned node ($wnodes)"
+        else
+            bad "$order: W was not granted $rel (id '$wid', nodes '$wnodes')"
+        fi
+        # the shrink took the node's daemon away; W's grant brought it back
+        c=$(prted_count "${rel#node}")
+        [ "$c" = 1 ] && ok "$order: the DVM grew back onto $rel for its new session" \
+                     || bad "$order: no daemon on $rel after it was granted again"
+        # A still holds its other node
+        RUN "grep -q 'session .* is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 \
+            && bad "$order: a session was reported complete while all its holders were alive" \
+            || ok "$order: A went on with the rest of its nodes"
+
+        RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
+        kill_stray 1 elastic
+        kill_stray 1 dsched
+    done
+    cleanup_swarm
+}
+
 # the id a held "roletool alloc" was given, from /tmp/rqalloc.out on the
 # head node - empty if it was not given one within 20 seconds
 rq_alloc_id() {
@@ -12501,6 +12649,8 @@ gcc -o /root/staged_marker /root/staged_marker.c' >/dev/null 2>&1
     phase test_prted
 
     phase test_session
+
+    phase test_seed_pool
 
     phase test_requesters
 
