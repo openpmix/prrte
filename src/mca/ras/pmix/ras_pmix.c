@@ -480,6 +480,78 @@ static bool whole_nodes_answered(prte_pmix_server_req_t *req,
     return true;
 }
 
+/* True if the request asks for a value that is true */
+static bool request_says(const prte_pmix_server_req_t *req, const char *key)
+{
+    size_t n;
+
+    for (n = 0; NULL != req->info && n < req->ninfo; n++) {
+        if (PMIx_Check_key(req->info[n].key, key)) {
+            return PMIX_INFO_TRUE(&req->info[n]);
+        }
+    }
+    return false;
+}
+
+/* Make the scheduler's answer the request's: it is what the requester is
+ * told. A copy, for the reason merge_answer gives. */
+static void take_answer(prte_pmix_server_req_t *req, pmix_info_t *ans, size_t nans)
+{
+    pmix_info_t *copy = NULL;
+    size_t n;
+
+    if (NULL != ans && 0 < nans) {
+        PMIX_INFO_CREATE(copy, nans);
+        if (NULL == copy) {
+            PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
+            nans = 0;
+        }
+        for (n = 0; NULL != copy && n < nans; n++) {
+            PMIX_INFO_XFER(&copy[n], &ans[n]);
+        }
+    } else {
+        nans = 0;
+    }
+    if (req->copy && NULL != req->info) {
+        PMIX_INFO_FREE(req->info, req->ninfo);
+    }
+    req->info = copy;
+    req->ninfo = nans;
+    req->copy = true;
+}
+
+/* A new allocation. The scheduler made the session by directive before it
+ * answered (see the note on prte_ras_base_adopt_session), so the answer
+ * only says what was granted: the session is finished from the request,
+ * and the answer passed on as it is. A request that is not waiting has
+ * only been acknowledged - its grant comes later, by directive alone, and
+ * is then the session the directive makes. */
+static void new_answered(prte_pmix_server_req_t *req, prte_ras_pmix_caddy_t *cd)
+{
+    const char *alloc_id = NULL;
+    pmix_status_t rc;
+    size_t n;
+
+    if (PMIX_SUCCESS == req->pstatus && !request_says(req, PMIX_ALLOC_NOT_WAITING)) {
+        for (n = 0; NULL != cd->info && n < cd->ninfo; n++) {
+            if (PMIx_Check_key(cd->info[n].key, PMIX_ALLOC_ID) &&
+                PMIX_STRING == cd->info[n].value.type) {
+                alloc_id = cd->info[n].value.data.string;
+            }
+        }
+        rc = prte_ras_base_adopt_session(req, alloc_id);
+        if (PMIX_SUCCESS != rc) {
+            req->status = rc;
+            req->pstatus = rc;
+        }
+    }
+    if (PMIX_SUCCESS == req->pstatus) {
+        take_answer(req, cd->info, cd->ninfo);
+    } else {
+        take_answer(req, NULL, 0);
+    }
+}
+
 /* Runs on the PRRTE progress thread: record the scheduler's answer on the
  * request, apply it, and relay it to whoever asked. */
 static void passthru(int sd, short args, void *cbdata)
@@ -499,6 +571,11 @@ static void passthru(int sd, short args, void *cbdata)
     req->status = cd->status;
     req->pstatus = cd->status;
 
+    if (PMIX_ALLOC_NEW == req->allocdir) {
+        new_answered(req, cd);
+        goto relay;
+    }
+
     if (PMIX_SUCCESS == req->pstatus && !owner_answered(req, cd->info, cd->ninfo)) {
         giveback(req->allocdir, cd->info, cd->ninfo);
         req->status = PMIX_ERROR;
@@ -511,7 +588,12 @@ static void passthru(int sd, short args, void *cbdata)
     }
 
     merge_answer(req, cd->info, cd->ninfo);
+    // if we met the request, then we need to process it
+    if (PMIX_SUCCESS == req->pstatus) {
+        prte_ras_base_complete_request(req);
+    }
 
+relay:
     if (NULL != cd->rel) {
         cd->rel(cd->relcbdata);
         cd->rel = NULL;
@@ -523,11 +605,6 @@ static void passthru(int sd, short args, void *cbdata)
     /* nothing of PMIx's is left for anyone to release */
     req->rlcbfunc = NULL;
     req->rlcbdata = NULL;
-
-    // if we met the request, then we need to process it
-    if (PMIX_SUCCESS == req->pstatus) {
-        prte_ras_base_complete_request(req);
-    }
 
     if (NULL != req->infocbfunc) {
         /* Call the requestor's callback with the returned info, handing it
@@ -601,6 +678,16 @@ static pmix_status_t modify(prte_pmix_server_req_t *req)
          * of touch - the difference between "give up" and "try again". */
         return PMIX_ERR_UNREACH;
     }
+
+#if defined(PMIX_ALLOC_SHARE)
+    /* A grant to the DVM's general pool is not one the scheduler can make
+     * yet: it grants from that pool */
+    if (PMIX_ALLOC_NEW == req->allocdir && request_says(req, PMIX_ALLOC_SHARE)) {
+        prte_show_help_proc(&req->tproc, "help-ras-base.txt", "ras-base:share-under-scheduler",
+                            true, PMIx_Alloc_directive_string(req->allocdir));
+        return PMIX_ERR_NOT_SUPPORTED;
+    }
+#endif
 
     // we need to pass the request on to the scheduler
     // need to add the requestor's ID to the info array
