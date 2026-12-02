@@ -337,6 +337,15 @@ The allocation was refused and returned to the scheduler. A scheduler must
 grant an allocation for the user and group named in the request
 (PMIX_ALLOC_UID and PMIX_ALLOC_GID), and say so in its answer.
 #
+[ras-base:hosts-not-seeded]
+The DVM was given a %s, but its nodes are allocated by a scheduler
+(ras/pmix), so the hosts it names were not used and the DVM started on
+its head node alone.
+
+To start the DVM on those hosts, and have the scheduler allocate them,
+set the MCA parameter ras_pmix_seed_pool to 1. That is meant for testing
+and development: a scheduler normally obtains its nodes itself.
+#
 [ras-base:grant-not-instantiated]
 A scheduler granted an allocation request without first directing the
 DVM to instantiate the session it granted:
