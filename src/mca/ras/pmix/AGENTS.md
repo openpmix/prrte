@@ -191,9 +191,12 @@ Files:
   base's teardown reports such a session complete
   (`PMIX_SESSION_COMPLETE`) once its nodes have gone - whether a release
   by allocation id, the owner's namespace ending, or a failed adoption
-  ended it. The module implements neither `release_allocation` nor
-  `shrink_complete`; nodes released from a session one by one are not yet
-  reported. See [`docs/todo.rst`](../../../../docs/todo.rst).
+  ended it. Nodes a shrink takes out of such a session while it goes on -
+  a release by node list - are reported with `PMIX_SESSION_RETURNED`
+  once the shrink completes (`prte_pmix_server_session_returned`, where
+  the PMIx defines it). Both reports are made by the base, not by this
+  module, which implements neither `release_allocation` nor
+  `shrink_complete`. See [`docs/todo.rst`](../../../../docs/todo.rst).
 
 - **The parameters have to be *pushed*, because the boundary only crosses
   one way.** The knowledge of where the scheduler is belongs to this

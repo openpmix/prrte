@@ -440,6 +440,13 @@ PRTE_EXPORT extern void prte_pmix_server_launch_job(prte_job_t *jdata,
  * scheduler did not instantiate. */
 PRTE_EXPORT extern void prte_pmix_server_session_complete(prte_session_t *session);
 
+/* Report to the scheduler that some of a session it instantiated has come
+ * back - the named nodes, once shrunk out of the DVM - while the session
+ * goes on (PMIX_SESSION_RETURNED). A no-op for a session the scheduler did
+ * not instantiate, or where PMIx cannot say it. */
+PRTE_EXPORT extern void prte_pmix_server_session_returned(prte_session_t *session,
+                                                          char **nodes);
+
 /* Notice from the DVM state machine that a job in the given session has
  * terminated. Records the job's termination status for the completion report
  * and, when the session was defined to run that job (or is being torn down)
