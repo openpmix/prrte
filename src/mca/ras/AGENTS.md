@@ -746,10 +746,12 @@ spawn's allocation is still answered when it is granted. See
 
 With no scheduler (`!prte_ras_base.scheduler_owned`), the DVM serves a
 request's `PMIX_ALLOC_TIME` itself: `ras_base_complete_grow_request()` sets
-the session's limit to that long from now
-(`prte_pmix_server_session_set_limit()`, the same timer session control
-uses), on a NEW and on an EXTEND, and the session is terminated when it
-expires. Nothing on this path read the key before, so an EXTEND asking only
+a NEW's limit to that long from now (`prte_pmix_server_session_set_limit()`,
+the same timer session control uses), and adds an EXTEND's to what the
+limit has left (`prte_pmix_server_session_extend_limit()`): an extension
+extends the limit, it does not replace it, and an allocation with no limit
+keeps none. `PMIX_SESSION_EXTEND` adds its time the same way. The session
+is terminated when the limit expires. Nothing on this path read the key before, so an EXTEND asking only
 for time found no node list, grew nothing and answered success.
 
 Who may change a limit depends on who set it. One set by the scheduler, by

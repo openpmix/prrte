@@ -1328,6 +1328,7 @@ static void session_con(prte_session_t *s)
     s->alloc_refid = NULL;
     s->alloc_module = NULL;
     memset(&s->timeout, 0, sizeof(struct timeval));
+    s->expires = 0;
     s->timer = NULL;
     s->results = NULL;
     s->nresults = 0;
