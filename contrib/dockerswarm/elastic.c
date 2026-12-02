@@ -41,6 +41,13 @@
  *                   phase one as soon as Slurm has QUEUED the job, so the
  *                   wait includes however long it stays queued - which is
  *                   why contrib/slurmswarm sets the variable
+ *   --alloc-id <id> the allocation an extend extends (extend only), beside
+ *                   what it asks for. A scheduler reads an extend naming no
+ *                   allocation as one of the requester's own session
+ *   --time <spec>   PMIX_ALLOC_TIME: how long the allocation may run, as
+ *                   [[[[months:]days:]hours:]minutes:]seconds (new and
+ *                   extend). For extend, "-" as the nodes asks for no more
+ *                   of them - more time alone
  *   --nodes <list>  release only these nodes of the allocation (release-id
  *                   only): PMIX_ALLOC_NODE_LIST beside the PMIX_ALLOC_ID
  *   --hold <n>      stay connected n seconds once done before finalizing.
@@ -441,7 +448,10 @@ static void usage(const char *me) {
             "for --wait-secs <n> (default 60); --no-wait is what a DVM outside\n"
             "elastic mode needs. --cancel-after-grant then cancels the request\n"
             "by its own req-id. --nodes <list> makes release-id release only\n"
-            "those nodes; --hold <n> stays connected n seconds once done.\n", me);
+            "those nodes; --hold <n> stays connected n seconds once done.\n"
+            "--alloc-id <id> names the allocation an extend extends, and\n"
+            "--time <spec> how long a new or extended allocation may run;\n"
+            "\"-\" as an extend's nodes asks for none.\n", me);
 }
 
 int main(int argc, char **argv) {
@@ -464,6 +474,8 @@ int main(int argc, char **argv) {
     bool send_req_id = true;
     bool cancel_after_grant = false;
     const char *rel_nodes = NULL;
+    const char *ext_alloc_id = NULL;
+    const char *alloc_time = NULL;
     long hold_secs = 0;
     const char *wait_env = getenv("ELASTIC_WAIT_SECS");
     int rcexit = 0, i;
@@ -505,6 +517,10 @@ int main(int argc, char **argv) {
             cancel_after_grant = true;
         } else if (0 == strcmp(argv[i], "--nodes") && i + 1 < argc) {
             rel_nodes = argv[++i];
+        } else if (0 == strcmp(argv[i], "--alloc-id") && i + 1 < argc) {
+            ext_alloc_id = argv[++i];
+        } else if (0 == strcmp(argv[i], "--time") && i + 1 < argc) {
+            alloc_time = argv[++i];
         } else if (0 == strcmp(argv[i], "--hold") && i + 1 < argc) {
             char *end;
             hold_secs = strtol(argv[++i], &end, 10);
@@ -546,10 +562,6 @@ int main(int argc, char **argv) {
         num_nodes = strtoull(arg, NULL, 10);
     } else if (0 == strcmp(op, "release-id")) {
         directive = PMIX_ALLOC_RELEASE;
-        /* the allocation, and which of its nodes - a partial release */
-        if (NULL != rel_nodes) {
-            ninfo = 3;
-        }
     } else if (0 == strcmp(op, "cancel")) {
         directive = PMIX_ALLOC_REQ_CANCEL;
         req_id = arg;
@@ -583,6 +595,14 @@ int main(int argc, char **argv) {
     }
     if (NULL != rel_nodes && 0 != strcmp(op, "release-id")) {
         fprintf(stderr, "--nodes goes only with release-id\n");
+        return 1;
+    }
+    if (NULL != ext_alloc_id && 0 != strcmp(op, "extend")) {
+        fprintf(stderr, "--alloc-id goes only with extend\n");
+        return 1;
+    }
+    if (NULL != alloc_time && 0 != strcmp(op, "extend") && 0 != strcmp(op, "new")) {
+        fprintf(stderr, "--time goes only with new and extend\n");
         return 1;
     }
 
@@ -650,16 +670,31 @@ int main(int argc, char **argv) {
         PMIX_INFO_CREATE(info, ninfo);
         PMIX_INFO_LOAD(&info[0], PMIX_ALLOC_ID, arg, PMIX_STRING);
     } else {
+        /* the selector - unless an extend asks for no nodes ("-") - what
+         * else was given, and the request id last */
+        bool none = (0 == strcmp(op, "extend") && 0 == strcmp(arg, "-"));
+        size_t k = 0;
+
+        ninfo = (none ? 0 : 1) + (NULL != rel_nodes ? 1 : 0) + (NULL != ext_alloc_id ? 1 : 0) +
+                (NULL != alloc_time ? 1 : 0) + 1;
         PMIX_INFO_CREATE(info, ninfo);
         if (0 == strcmp(op, "release-id")) {
-            PMIX_INFO_LOAD(&info[0], PMIX_ALLOC_ID, arg, PMIX_STRING);
+            PMIX_INFO_LOAD(&info[k++], PMIX_ALLOC_ID, arg, PMIX_STRING);
             if (NULL != rel_nodes) {
-                PMIX_INFO_LOAD(&info[1], PMIX_ALLOC_NODE_LIST, rel_nodes, PMIX_STRING);
+                PMIX_INFO_LOAD(&info[k++], PMIX_ALLOC_NODE_LIST, rel_nodes, PMIX_STRING);
             }
+        } else if (none) {
+            /* nothing but what the options say */
         } else if (by_count) {
-            PMIX_INFO_LOAD(&info[0], PMIX_ALLOC_NUM_NODES, &num_nodes, PMIX_UINT64);
+            PMIX_INFO_LOAD(&info[k++], PMIX_ALLOC_NUM_NODES, &num_nodes, PMIX_UINT64);
         } else {
-            PMIX_INFO_LOAD(&info[0], PMIX_ALLOC_NODE_LIST, arg, PMIX_STRING);
+            PMIX_INFO_LOAD(&info[k++], PMIX_ALLOC_NODE_LIST, arg, PMIX_STRING);
+        }
+        if (NULL != ext_alloc_id) {
+            PMIX_INFO_LOAD(&info[k++], PMIX_ALLOC_ID, ext_alloc_id, PMIX_STRING);
+        }
+        if (NULL != alloc_time) {
+            PMIX_INFO_LOAD(&info[k++], PMIX_ALLOC_TIME, alloc_time, PMIX_STRING);
         }
     }
     if (send_req_id) {

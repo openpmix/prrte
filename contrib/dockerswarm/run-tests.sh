@@ -4564,6 +4564,151 @@ test_seed_pool() {
     cleanup_swarm
 }
 
+
+# What a scheduler serves besides a new allocation and its return, through
+# PRRTE: growing an allocation (PMIX_ALLOC_EXTEND), which the scheduler
+# applies by PMIX_SESSION_EXTEND and which waits ahead of a new allocation;
+# releasing nodes by name alone; cancelling a waiting request, and being
+# told a granted one must be released instead; and a time limit, which
+# PRRTE enforces and which an extension of time alone lengthens. Needs
+# DynaSched, as test_seed_pool does, and a four-node seeded DVM.
+test_sched_requests() {
+    local dsenv prteargs uri ok_pool aid anodes xid xnodes bid bnodes rel eid enodes
+    local tid xtid out c EL
+
+    banner "dsched: extend, cancel, release by name, and time limits, through PRRTE"
+    if ! RUN 'command -v dsched' >/dev/null 2>&1; then
+        skp "scheduler requests: DynaSched is not installed -- re-run ./build.sh with DSCHED_SRC=<checkout>"
+        return 0
+    fi
+    if ! pmix_attr PMIX_SESSION_RETURNED; then
+        skp "scheduler requests: this PMIx has no PMIX_SESSION_RETURNED"
+        return 0
+    fi
+    dsenv="DSCHED_ALLOW_RUN_AS_ROOT=1 DSCHED_ALLOW_RUN_AS_ROOT_CONFIRM=1"
+    prteargs="--daemonize --system-server --scheduler system --report-uri $PRTED_URI \
+              --hostfile $SEED_DIR/hosts --prtemca pmix_system_controller 1 \
+              --prtemca prte_elastic_mode 1 --prtemca ras_pmix_seed_pool 1"
+
+    cleanup_swarm
+    kill_stray 1 dsched
+    kill_stray 1 elastic
+    RUN "rm -rf $SEED_DIR $PRTED_URI; mkdir -p $SEED_DIR; \
+         printf 'node1 slots=2\nnode2 slots=2\nnode3 slots=2\nnode4 slots=2\n' > $SEED_DIR/hosts" \
+        >/dev/null 2>&1
+    RUN_BG "$SEED_DIR/ds.out" "env $dsenv dsched -v"
+    sleep 2
+    RUN "timeout -k 5 60 prte $prteargs" >/dev/null 2>&1
+    ok_pool=0
+    for _ in $(seq 1 20); do
+        RUN "grep -q 'node pool: 4 nodes' $SEED_DIR/ds.out" >/dev/null 2>&1 && { ok_pool=1; break; }
+        sleep 1
+    done
+    if [ "$ok_pool" != 1 ]; then
+        bad "scheduler requests: the scheduler did not take the seeded pool"
+        cleanup_swarm; kill_stray 1 dsched
+        return 0
+    fi
+    uri=$(RUN "head -1 $PRTED_URI" 2>/dev/null | tr -d '\r\n')
+    EL="env PRTE_DVM_URI='$uri' elastic"
+
+    # A holds one node, and grows by another
+    RUN_BG "$SEED_DIR/a.out" "$EL new 1 --req-id a --no-wait --hold 300"
+    aid=$(seed_wait a 20)
+    anodes=$(seed_nodes a)
+    RUN_BG "$SEED_DIR/ax.out" "$EL extend 1 --alloc-id $aid --req-id ax --no-wait --hold 5"
+    xid=$(seed_wait ax 20)
+    xnodes=$(seed_nodes ax)
+    if [ -n "$aid" ] && [ "$xid" = "$aid" ] && [ -n "$xnodes" ] && \
+       ! echo ",$anodes," | grep -q ",$xnodes,"; then
+        ok "an extension of $aid added $xnodes to it"
+    else
+        bad "the extension was not granted as one of $aid ('$xid', '$xnodes' beside '$anodes'): $(RUN "cat $SEED_DIR/ax.out" 2>&1 | tr '\n' ' ' | tail -c 250)"
+    fi
+    RUN "grep -q 'extended by' $SEED_DIR/ds.out" >/dev/null 2>&1 \
+        && ok "the scheduler had PRRTE extend the session before answering" \
+        || bad "the scheduler never directed the extension"
+    [ -n "$xnodes" ] && [ "$(prted_count "${xnodes#node}")" = 1 ] \
+        && ok "the DVM spans $xnodes" \
+        || bad "no daemon on the node the extension added ($xnodes)"
+
+    # B takes the other two: nothing is free. Then a new request W, and an
+    # extension E of A after it - E is served first
+    RUN_BG "$SEED_DIR/b.out" "$EL new 2 --req-id b --no-wait --hold 300"
+    bid=$(seed_wait b 20)
+    bnodes=$(seed_nodes b)
+    [ -n "$bid" ] || bad "B was not granted the last two nodes: $(RUN "cat $SEED_DIR/b.out" 2>&1 | tr '\n' ' ' | tail -c 250)"
+    RUN_BG "$SEED_DIR/w.out" "$EL new 1 --req-id w --no-wait --hold 60"
+    sleep 2
+    RUN_BG "$SEED_DIR/e.out" "$EL extend 1 --alloc-id $aid --req-id e --no-wait --hold 5"
+    sleep 2
+    [ -z "$(seed_answer w)" ] && [ -z "$(seed_answer e)" ] \
+        && ok "with nothing free, a new request and an extension both wait" \
+        || bad "a request was answered with nothing free"
+
+    # give back one of B's nodes by name alone - no allocation named
+    rel=$(echo "$bnodes" | tr ',' '\n' | grep -vx node1 | tail -1)
+    out=$(RUN "timeout 60 $EL shrink $rel --req-id r --no-wait" 2>&1)
+    echo "$out" | grep -q "PHASE 1.*SUCCESS" \
+        && ok "a release naming only $rel was accepted" \
+        || bad "a release naming only $rel was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    eid=$(seed_wait e 30)
+    enodes=$(seed_nodes e)
+    [ "$eid" = "$aid" ] && [ "$enodes" = "$rel" ] \
+        && ok "the returned $rel went to the extension, which was waiting behind the new request" \
+        || bad "the extension did not get $rel first ('$eid', '$enodes')"
+    [ -z "$(seed_answer w)" ] && ok "the new request still waits" \
+                              || bad "the new request was granted ahead of the extension"
+
+    # cancel W by its request id; then try to cancel A, granted already
+    out=$(RUN "timeout 60 $EL cancel w" 2>&1)
+    echo "$out" | grep -q "PHASE 1.*SUCCESS" \
+        && ok "the waiting request was cancelled" \
+        || bad "the cancel was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    sleep 1
+    RUN "grep -q 'PHASE 1.*PMIX_ERR_JOB_CANCELED' $SEED_DIR/w.out" >/dev/null 2>&1 \
+        && ok "...and its requester was told so" \
+        || bad "the cancelled request's requester was not told: $(RUN "cat $SEED_DIR/w.out" 2>&1 | tr '\n' ' ' | tail -c 200)"
+    out=$(RUN "timeout 60 $EL cancel a" 2>&1)
+    echo "$out" | grep -q "PHASE 1.*PMIX_ERR_EXISTS" && echo "$out" | grep -q "$aid" \
+        && ok "cancelling a granted request says to release $aid instead" \
+        || bad "cancelling a granted request: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+
+    # time limits: free B's last node, then an allocation of 6 seconds ends
+    # on its own while its holder is still there
+    RUN "timeout 60 $EL release-id $bid --req-id rb --no-wait" >/dev/null 2>&1
+    for _ in $(seq 1 20); do
+        RUN "grep -q '($bid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 && break
+        sleep 1
+    done
+    RUN_BG "$SEED_DIR/t.out" "$EL new 1 --req-id t --time 6 --no-wait --hold 60"
+    tid=$(seed_wait t 20)
+    c=0
+    for _ in $(seq 1 25); do
+        RUN "grep -q '($tid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 && { c=1; break; }
+        sleep 1
+    done
+    [ -n "$tid" ] && [ "$c" = 1 ] \
+        && ok "an allocation of 6 seconds ended at its limit, and the scheduler was told" \
+        || bad "the 6-second allocation '$tid' did not end at its limit"
+    # ...and one given 6 seconds, then 60, does not
+    RUN_BG "$SEED_DIR/x.out" "$EL new 1 --req-id x --time 6 --no-wait --hold 60"
+    xtid=$(seed_wait x 20)
+    out=$(RUN "timeout 60 $EL extend - --alloc-id $xtid --time 60 --req-id xt --no-wait" 2>&1)
+    echo "$out" | grep -q "PHASE 1.*SUCCESS" \
+        && ok "an extension of time alone was granted" \
+        || bad "an extension of time alone was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    sleep 12
+    [ -n "$xtid" ] && ! RUN "grep -q '($xtid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 \
+        && ok "...and the allocation outlived its first limit" \
+        || bad "the allocation '$xtid' ended at its first limit"
+
+    RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
+    kill_stray 1 elastic
+    kill_stray 1 dsched
+    cleanup_swarm
+}
+
 # the id a held "roletool alloc" was given, from /tmp/rqalloc.out on the
 # head node - empty if it was not given one within 20 seconds
 rq_alloc_id() {
@@ -12653,6 +12798,8 @@ gcc -o /root/staged_marker /root/staged_marker.c' >/dev/null 2>&1
     phase test_session
 
     phase test_seed_pool
+
+    phase test_sched_requests
 
     phase test_requesters
 
