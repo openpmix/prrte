@@ -76,8 +76,11 @@ Files:
     answer arrives. `new_answered()` finds it by the answer's
     `PMIX_ALLOC_ID` and finishes it from the request with
     `prte_ras_base_adopt_session()`: owner namespace (`PMIX_ALLOC_TARGET`
-    or the requester), the disposition, lifetime following the owner
-    rather than DETACHED, the owner job, the requester. The scheduler's
+    or the requester), the disposition, the owner job, the requester.
+    The session stays DETACHED - the allocation stands until released,
+    timed out or ended by the scheduler - unless the request asked to
+    follow its owner (`PMIX_ALLOC_INHERITANCE`, or `PMIX_SESSION_SEP`
+    false) or is the allocation a spawn carries, which follows the job. The scheduler's
     answer is then passed on as it is - it tells the requester what was
     granted. An answer naming no session the scheduler made is refused
     (`ras-base:grant-not-instantiated`); a session that is not the

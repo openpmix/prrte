@@ -1409,12 +1409,12 @@ static pmix_status_t session_instantiate(prte_pmix_server_req_t *req,
     session->flags |= PRTE_SESSION_FLAG_DYNAMIC | PRTE_SESSION_FLAG_RESERVED |
                       PRTE_SESSION_FLAG_SCHEDULER;
     /* A session is DETACHED by default - i.e. its lifetime does not follow
-     * the namespace that asked for it. That is the opposite of an allocation
-     * reservation, deliberately: a reservation is nodes a tool took for its
-     * own use, and dies with the tool, but a session is named, addressable by
-     * anyone authorized, and destroyed by an explicit terminate, by its own
-     * time limit, or - when it was created to run apps - when those apps
-     * finish. Following the requester instead makes the API unusable for the
+     * the namespace that asked for it. That is the opposite of a reservation
+     * the DVM makes for itself without a scheduler, deliberately: such a
+     * reservation is nodes a tool took for its own use, and dies with the
+     * tool, but a session is named, addressable by anyone authorized, and
+     * destroyed by an explicit terminate, by its own time limit, or - when
+     * it was created to run apps - when those apps finish. Following the requester instead makes the API unusable for the
      * thing it exists to do: the requester is a tool, its namespace lasts
      * only as long as the request, and the session would be reclaimed out
      * from under its own jobs the moment the caller disconnected.
