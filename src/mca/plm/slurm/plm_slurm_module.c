@@ -101,7 +101,8 @@ static int plm_slurm_finalize(void);
 
 static int plm_slurm_start_proc(int argc, char **argv,
                                 char *prefix, char *pmix_prefix,
-                                uint32_t job_id, char *nodefile);
+                                uint32_t job_id, char *nodefile,
+                                pmix_rank_t vpid_start, pmix_rank_t ndaemons);
 static void clear_parent_slurm_allocation_env(void);
 
 /*
@@ -126,8 +127,10 @@ static bool primary_pid_set = false;
 
 /* What srun_wait_cb needs to know about the srun it is reaping */
 typedef struct {
-    uint32_t job_id; /* Slurm job the daemons were launched into */
-    char *nodefile;  /* file srun read its nodes from */
+    uint32_t job_id;        /* Slurm job the daemons were launched into */
+    char *nodefile;         /* file srun read its nodes from */
+    pmix_rank_t vpid_start; /* the daemons it launched: consecutive vpids */
+    pmix_rank_t ndaemons;   /* from vpid_start (0 for a launch we never knew) */
 } plm_slurm_srun_t;
 static void launch_daemons(int fd, short args, void *cbdata);
 
@@ -154,6 +157,44 @@ static void clear_parent_slurm_allocation_env(void)
     for (int i = 0; NULL != vars[i]; i++) {
         unsetenv(vars[i]);
     }
+}
+
+/*
+ * Has every daemon this srun launched already left the DVM, and been accounted
+ * for?  A shrink or a rolled-back grow tells its daemons to go and marks each
+ * one not ALIVE and TERMINATED; a daemon that died is marked not ALIVE with
+ * its failure state by errmgr/dvm, which has already decided what the loss
+ * means for the DVM.  Either way the step ending says nothing new.
+ *
+ * This is the question srun_exit_expected() answers by way of the session,
+ * asked of the step's own daemons - and it is the one a grow rolled back
+ * inside the job the DVM already runs in needs. Its nodes stay in that
+ * session, neither DOWN nor released, so the session test counts them as
+ * still in use, and the step's exit - non-zero, as a departing daemon's is -
+ * took the whole DVM down with it.
+ */
+static bool srun_daemons_departed(const plm_slurm_srun_t *srun)
+{
+    prte_job_t *daemons;
+    prte_proc_t *dmn;
+    pmix_rank_t n;
+
+    if (!prte_elastic_mode || 0 == srun->ndaemons) {
+        return false;
+    }
+    daemons = prte_get_job_data_object(PRTE_PROC_MY_NAME->nspace);
+    if (NULL == daemons) {
+        return false;
+    }
+    for (n = 0; n < srun->ndaemons; n++) {
+        dmn = (prte_proc_t *) pmix_pointer_array_get_item(daemons->procs,
+                                                          (int) (srun->vpid_start + n));
+        if (NULL == dmn || PRTE_FLAG_TEST(dmn, PRTE_PROC_FLAG_ALIVE) ||
+            PRTE_PROC_STATE_TERMINATED > dmn->state) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /*
@@ -647,7 +688,9 @@ static void launch_daemons(int fd, short args, void *cbdata)
 
     /* exec the daemon(s) */
     if (PRTE_SUCCESS != (rc = plm_slurm_start_proc(argc, argv, cur_prefix,
-                                                   pmix_prefix, job_id, nodefile))) {
+                                                   pmix_prefix, job_id, nodefile,
+                                                   map->daemon_vpid_start,
+                                                   map->num_new_daemons))) {
         PRTE_ERROR_LOG(rc);
         goto cleanup;
     }
@@ -806,7 +849,8 @@ static void srun_wait_cb(int sd, short fd, void *cbdata)
      * the orteds exited with an error
      */
     if (0 != proc->exit_code) {
-        if (NULL != srun && srun_exit_expected(srun->job_id)) {
+        if (NULL != srun &&
+            (srun_daemons_departed(srun) || srun_exit_expected(srun->job_id))) {
             PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output,
                                  "%s plm:slurm: srun for elastic job %" PRIu32
                                  " exited with status %d",
@@ -840,7 +884,8 @@ static void srun_wait_cb(int sd, short fd, void *cbdata)
              * it. Without this the release of a node belonging to the
              * primary step reads as the DVM ending and takes the whole DVM
              * down with it. */
-            if (NULL != srun && srun_exit_expected(srun->job_id)) {
+            if (NULL != srun &&
+                (srun_daemons_departed(srun) || srun_exit_expected(srun->job_id))) {
                 PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output,
                                      "%s plm:slurm: srun for elastic job %" PRIu32
                                      " exited cleanly after its daemons were released",
@@ -863,7 +908,8 @@ static void srun_wait_cb(int sd, short fd, void *cbdata)
 
 static int plm_slurm_start_proc(int argc, char **argv,
                                 char *prefix, char *pmix_prefix,
-                                uint32_t job_id, char *nodefile)
+                                uint32_t job_id, char *nodefile,
+                                pmix_rank_t vpid_start, pmix_rank_t ndaemons)
 {
     int fd;
     int srun_pid;
@@ -911,6 +957,8 @@ static int plm_slurm_start_proc(int argc, char **argv,
         }
         tracked->job_id = job_id;
         tracked->nodefile = nodefile;
+        tracked->vpid_start = vpid_start;
+        tracked->ndaemons = ndaemons;
         dummy->pid = srun_pid;
         /* be sure to mark it as alive so we don't instantly fire */
         PRTE_FLAG_SET(dummy, PRTE_PROC_FLAG_ALIVE);
