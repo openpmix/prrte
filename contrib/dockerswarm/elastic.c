@@ -60,9 +60,15 @@
  *   --nodes <list>  release only these nodes of the allocation (release-id
  *                   only): PMIX_ALLOC_NODE_LIST beside the PMIX_ALLOC_ID
  *   --hold <n>      stay connected n seconds once done before finalizing.
- *                   An allocation lives as long as the namespace it was made
- *                   for, which is this tool's, so a grant to be released in
- *                   part later has to be held open by its requester
+ *                   Without a scheduler an allocation lives as long as the
+ *                   namespace it was made for, which is this tool's, so a
+ *                   grant to be released in part later has to be held open
+ *                   by its requester, unless --child-sep true says
+ *                   otherwise. One a scheduler grants stands on its own
+ *                   unless --child-sep false is given
+ *   --child-sep <true|false>
+ *                   PMIX_ALLOC_CHILD_SEP (new only): whether the allocation
+ *                   outlives this tool
  *   --cancel-after-grant
  *                   once phase two reports the grow done, cancel the request
  *                   by its own req-id from this same job. There is nothing
@@ -470,7 +476,8 @@ static void usage(const char *me) {
             "--alloc-id <id> names the allocation an extend extends, and\n"
             "--time <spec> how long a new or extended allocation may run;\n"
             "\"-\" as an extend's nodes asks for none. --leave makes spawnalloc\n"
-            "leave as soon as its job is running.\n", me);
+            "leave as soon as its job is running. --child-sep <true|false> says\n"
+            "whether a new allocation outlives this tool.\n", me);
 }
 
 int main(int argc, char **argv) {
@@ -495,6 +502,7 @@ int main(int argc, char **argv) {
     const char *rel_nodes = NULL;
     const char *ext_alloc_id = NULL;
     const char *alloc_time = NULL;
+    int child_sep = -1;         /* new: PMIX_ALLOC_CHILD_SEP, if given */
     const char *time_limit = NULL;
     long hold_secs = 0;
     bool leave = false;         /* spawnalloc: do not wait for the job */
@@ -528,6 +536,16 @@ int main(int argc, char **argv) {
             req_id = argv[++i];
         } else if (0 == strcmp(argv[i], "--hostfile") && i + 1 < argc) {
             hostfile = argv[++i];
+        } else if (0 == strcmp(argv[i], "--child-sep") && i + 1 < argc) {
+            ++i;
+            if (0 == strcmp(argv[i], "true")) {
+                child_sep = 1;
+            } else if (0 == strcmp(argv[i], "false")) {
+                child_sep = 0;
+            } else {
+                fprintf(stderr, "--child-sep takes true or false\n");
+                return 1;
+            }
         } else if (0 == strcmp(argv[i], "--leave")) {
             leave = true;
         } else if (0 == strcmp(argv[i], "--alloc-dir") && i + 1 < argc) {
@@ -617,6 +635,10 @@ int main(int argc, char **argv) {
     /* an explicit --wait/--no-wait wins over the per-op default */
     if (0 <= wait_opt) {
         wait_phase2 = (1 == wait_opt);
+    }
+    if (0 <= child_sep && 0 != strcmp(op, "new")) {
+        fprintf(stderr, "--child-sep goes only with new\n");
+        return 1;
     }
     if (leave && 0 != strcmp(op, "spawnalloc")) {
         fprintf(stderr, "--leave goes only with spawnalloc\n");
@@ -724,7 +746,8 @@ int main(int argc, char **argv) {
         size_t k = 0;
 
         ninfo = (none ? 0 : 1) + (NULL != rel_nodes ? 1 : 0) + (NULL != ext_alloc_id ? 1 : 0) +
-                (NULL != alloc_time ? 1 : 0) + (NULL != time_limit ? 1 : 0) + 1;
+                (NULL != alloc_time ? 1 : 0) + (NULL != time_limit ? 1 : 0) +
+                (0 <= child_sep ? 1 : 0) + 1;
         PMIX_INFO_CREATE(info, ninfo);
         if (0 == strcmp(op, "release-id")) {
             PMIX_INFO_LOAD(&info[k++], PMIX_ALLOC_ID, arg, PMIX_STRING);
@@ -743,6 +766,11 @@ int main(int argc, char **argv) {
         }
         if (NULL != alloc_time) {
             PMIX_INFO_LOAD(&info[k++], PMIX_ALLOC_TIME, alloc_time, PMIX_STRING);
+        }
+        if (0 <= child_sep) {
+            bool sep = (1 == child_sep);
+
+            PMIX_INFO_LOAD(&info[k++], PMIX_ALLOC_CHILD_SEP, &sep, PMIX_BOOL);
         }
 #if defined(PMIX_ALLOC_TIME_LIMIT)
         if (NULL != time_limit) {
