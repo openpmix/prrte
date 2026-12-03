@@ -562,6 +562,22 @@ bool prte_rml_is_node_up(pmix_rank_t node){
         && !pmix_bitmap_is_set_bit(&prte_rml_base.failed_dmns, node);
 }
 
+/* A direct send goes straight to the peer by its contact info, not along the
+ * routing tree, so the tree's size - half of what prte_rml_is_node_up() asks
+ * - says nothing about whether it can be reached.  A daemon a grow has just
+ * started reports in, and is reachable, before the WIREUP that brings it into
+ * the tree; held to the tree's bound, every direct message to it was refused,
+ * so a grow that was rolled back (grow_rollback in plm/base) could not tell
+ * its started daemons to leave, and they stayed up.  Both the send and the
+ * OOB ask this, so the two cannot disagree. */
+bool prte_rml_send_refused(pmix_rank_t node, bool direct)
+{
+    if (direct) {
+        return pmix_bitmap_is_set_bit(&prte_rml_base.failed_dmns, (int) node);
+    }
+    return !prte_rml_is_node_up(node);
+}
+
 void prte_rml_send_callback(int status, pmix_proc_t *peer,
                             pmix_data_buffer_t *buffer,
                             prte_rml_tag_t tag, void *cbdata)

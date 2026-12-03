@@ -350,6 +350,15 @@ Three things about this are load-bearing:
   a random subset of messages bypassing the tree.
 - **The fallback clears the flag before retrying**, so it cannot loop, and so
   the relay bookkeeping stays honest if the message is forwarded later.
+- **A direct send is not held to the tree's bound.** `send_buffer()` and
+  `prte_oob_base_send_nb()` both ask `prte_rml_send_refused()`, which refuses a
+  routed send to a rank `prte_rml_is_node_up()` calls down - outside
+  `[0, n_dmns)` or marked failed - but a direct one only when it is marked
+  failed. Both must ask the same question: the OOB repeats the check, and a
+  bound kept there alone refuses the message one layer later. A daemon a grow has started reports in, with its URI, before the
+  WIREUP brings it into the tree (the HNP's `n_dmns` moves only then), and
+  `grow_rollback` must be able to tell such a daemon to leave. Held to the
+  bound, every such message was refused and the daemon stayed up.
 
 ### Losing a lateral link is not a routing-tree fault
 
