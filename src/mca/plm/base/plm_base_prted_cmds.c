@@ -123,8 +123,15 @@ int prte_plm_base_prted_exit_late(const pmix_proc_t *daemon)
     }
 
     /* point-to-point, not an xcast: the broadcast has already been through
-     * the tree and every daemon that was listening for it has acted on it */
-    PRTE_RML_SEND(rc, daemon->rank, cmd, PRTE_RML_TAG_DAEMON);
+     * the tree and every daemon that was listening for it has acted on it.
+     *
+     * And direct, not routed: the daemon has just reported its contact info,
+     * but one an elastic grow started is not in our routing tree - that
+     * happens only at the grow's WIREUP - and a routed send to a rank outside
+     * the tree is refused before it leaves.  A grow overlapping the end of
+     * the last job is the ordinary way to get here, so routed, the order
+     * this exists to deliver was never sent. */
+    PRTE_RML_SEND_DIRECT(rc, daemon->rank, cmd, PRTE_RML_TAG_DAEMON);
     if (PRTE_SUCCESS != rc) {
         PRTE_ERROR_LOG(rc);
         PMIX_DATA_BUFFER_RELEASE(cmd);
