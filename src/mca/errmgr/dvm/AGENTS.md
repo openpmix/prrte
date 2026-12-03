@@ -138,7 +138,10 @@ For the communication-loss family — `COMM_FAILED`, `HEARTBEAT_FAILED`,
    claims this rank (it was an in-flight grow target), the grow campaign
    absorbs the loss — `goto cleanup` and skip the general daemon-loss
    handling, which would otherwise abort the whole DVM over a failure the
-   rollback already handled.
+   rollback already handled. It claims nothing until the DVM has started
+   (`prte_dvm_started`): the bring-up is recorded as a campaign in elastic
+   mode too, but a daemon lost then fails the launch here, as it does
+   outside elastic mode, rather than rolling the whole bring-up back.
 5. **Ordered termination in progress** (`prte_prteds_term_ordered ||
    prte_abnormal_term_ordered`): record the daemon as gone via
    `prte_rml_route_lost`, and if no routed children remain
