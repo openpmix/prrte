@@ -96,7 +96,9 @@ void prte_oob_base_send_nb(int fd, short args, void *cbdata)
                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(&msg->dst),
                         msg->retries);
 
-    if (!prte_rml_is_node_up(msg->dst.rank)) {
+    /* the same test the send made: a direct message is not held to the
+     * routing tree's bound (see prte_rml_send_refused) */
+    if (prte_rml_send_refused(msg->dst.rank, msg->direct)) {
         pmix_output_verbose(4, prte_oob_base.output,
                             "%s oob:base:send adressee died %s",
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
