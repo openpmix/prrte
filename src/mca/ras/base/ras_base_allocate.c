@@ -2564,6 +2564,10 @@ typedef struct {
     bool have_share;
     uint8_t inherit;
     bool have_inherit;
+    bool sep;               /* PMIX_SESSION_SEP: false asks to follow the requester */
+    bool have_sep;
+    bool child_sep;         /* PMIX_ALLOC_CHILD_SEP: whether it outlives the requester */
+    bool have_child_sep;
     char *alloc_id;         /* PMIX_ALLOC_ID (scheduler-assigned) */
     char *req_id;           /* PMIX_ALLOC_REQ_ID (user-provided) */
 } ras_base_routing_t;
@@ -2578,6 +2582,10 @@ static pmix_status_t ras_base_scan_routing(prte_pmix_server_req_t *req,
     r->have_share = false;
     r->inherit = PRTE_INHERIT_DEFAULT_VALUE;
     r->have_inherit = false;
+    r->sep = true;
+    r->have_sep = false;
+    r->child_sep = true;
+    r->have_child_sep = false;
     r->alloc_id = NULL;
     r->req_id = NULL;
 
@@ -2614,6 +2622,25 @@ static pmix_status_t ras_base_scan_routing(prte_pmix_server_req_t *req,
             continue;
         }
 #endif
+        if (PMIx_Check_key(req->info[n].key, PMIX_ALLOC_CHILD_SEP)) {
+            /* the allocation API's own word for the same question */
+            if (PMIX_BOOL != req->info[n].value.type) {
+                return PMIX_ERR_BAD_PARAM;
+            }
+            r->child_sep = PMIX_INFO_TRUE(&req->info[n]);
+            r->have_child_sep = true;
+            continue;
+        }
+        if (PMIx_Check_key(req->info[n].key, PMIX_SESSION_SEP)) {
+            /* a value that is not a boolean cannot say which lifetime is
+             * wanted, and guessing would decide when the nodes are lost */
+            if (PMIX_BOOL != req->info[n].value.type) {
+                return PMIX_ERR_BAD_PARAM;
+            }
+            r->sep = PMIX_INFO_TRUE(&req->info[n]);
+            r->have_sep = true;
+            continue;
+        }
         if (PMIx_Check_key(req->info[n].key, PMIX_ALLOC_ID)) {
             if (!ras_base_get_string(&req->info[n], &r->alloc_id)) {
                 return PMIX_ERR_BAD_PARAM;
@@ -3021,7 +3048,7 @@ pmix_status_t prte_ras_base_adopt_session(prte_pmix_server_req_t *req, const cha
     prte_session_t *s;
     prte_job_t *reqjob, *ownerjob;
     uint32_t auid = 0, agid = 0;
-    bool have_uid, have_gid, is_tool;
+    bool have_uid, have_gid, is_tool, follow;
     char answered[64];
     pmix_status_t rc;
 
@@ -3072,12 +3099,35 @@ pmix_status_t prte_ras_base_adopt_session(prte_pmix_server_req_t *req, const cha
     }
 
     /* Everything the directive could not know: it is the requester's
-     * reservation, owned by the namespace it named (or its own), living as
-     * long as that namespace by the disposition it asked for - not the
-     * free-standing session a directive alone makes. */
+     * reservation, owned by the namespace it named (or its own), with the
+     * disposition it asked for. */
     PMIX_LOAD_NSPACE(s->owner, (NULL != r.target) ? r.target : req->tproc.nspace);
     s->inheritance = r.inherit;
-    s->flags &= ~(PRTE_SESSION_FLAG_DETACHED | PRTE_SESSION_FLAG_AUTO_COMPLETE);
+    /* How long it lives.  The session the directive made is detached: it
+     * stands until it is released, its time runs out or the scheduler ends
+     * it, which is what an allocation asked for through the DVM is - the
+     * tool that asked for it may be gone the moment it has its answer, and
+     * the allocation is for whatever runs in it next.  It follows its owner
+     * instead only when that was asked for: by PMIX_ALLOC_CHILD_SEP or
+     * PMIX_SESSION_SEP given as false, or by naming a disposition for when
+     * the owner ends (PMIX_ALLOC_INHERITANCE) and nothing to the contrary -
+     * a requester that says outright that the allocation is separate gets
+     * that.  The allocation a spawn carries is the job's
+     * (ras_base_give_to_spawned_job) and always follows it.  A session made
+     * to run apps keeps ending when they do
+     * (PRTE_SESSION_FLAG_AUTO_COMPLETE). */
+    if (req->spawn_alloc) {
+        follow = true;
+    } else if (r.have_child_sep) {
+        follow = !r.child_sep;
+    } else if (r.have_sep) {
+        follow = !r.sep;
+    } else {
+        follow = r.have_inherit;
+    }
+    if (follow) {
+        s->flags &= ~PRTE_SESSION_FLAG_DETACHED;
+    }
     if (req->alloc_gid_named) {
         PRTE_FLAG_SET(s, PRTE_SESSION_FLAG_GROUP_ACCESS);
     } else {
