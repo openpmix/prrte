@@ -109,6 +109,12 @@ In elastic mode the function also records a **grow campaign** and raises
   backpointers rather than trusting the first — see the framework guide
   for the shrink-then-grow case that motivated it.
 
+The DVM's own bring-up is recorded as a campaign in elastic mode as well, and
+drained at the first `VM_READY`; it is not a grow, so nothing below applies to
+it - `prte_plm_base_grow_target_failed()` claims no rank until
+`prte_dvm_started`, and a daemon lost during bring-up fails the launch through
+errmgr/dvm as it does outside elastic mode.
+
 When a target fails to start, `prte_plm_base_grow_target_failed()` rolls its
 campaign back (`grow_rollback`), aborts the pre-map held jobs, and - once no
 campaign remains - calls `grow_failed_release_cache()`. That last step is the

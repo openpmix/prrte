@@ -4045,8 +4045,19 @@ bool prte_plm_base_grow_target_failed(pmix_rank_t rank)
 
     /* Outside elastic mode there are no grow campaigns and the daemon loss is
      * the errmgr's to handle exactly as it always has — never report it as
-     * handled here, so the normal DVM-failure path is preserved. */
-    if (!prte_elastic_mode) {
+     * handled here, so the normal DVM-failure path is preserved.
+     *
+     * Nor until the DVM has started.  Its own bring-up is recorded as a
+     * campaign too (setup_virtual_machine makes one for any launch in elastic
+     * mode), but it is not a grow: there is no DVM to roll back to.  Claimed
+     * here, a daemon that failed to start took the whole bring-up with it -
+     * every daemon that did start was told to leave - and the DVM carried on
+     * as the HNP alone: a persistent DVM came up silently without any of the
+     * nodes it was started with, and prterun failed its job for a node "not in
+     * the allocation".  Left to the errmgr, the launch fails as it does
+     * outside elastic mode.  The bring-up's campaign is drained at the first
+     * VM_READY, which is also what latches prte_dvm_started. */
+    if (!prte_elastic_mode || !prte_dvm_started) {
         return false;
     }
 
