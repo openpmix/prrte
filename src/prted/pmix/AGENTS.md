@@ -1259,6 +1259,9 @@ are used.** A connect's fence carries every `PMIX_PROC_INFO_ARRAY` and
 (`PMIX_COLLECT_DATA`, which is the caller's own directive) every
 participating daemon hands each entry to `PMIx_server_register_nspace()` as
 an update to the namespace its first element names (`connect_release()`).
+The update is marked with `PMIX_NSPACE_UPDATE` when PMIx has
+`PMIX_CAP_NSPACE_UPDATE` (`PRTE_PMIX_NSPACE_UPDATE`), and with a negative
+`nlocalprocs` when it does not.
 Those entries are not all PMIx's: a client's connect directives reach the
 host in the same array, under whatever key the client chose. Both ends
 therefore go through `connect_endpt_check()`: a data array of info, at

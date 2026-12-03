@@ -1771,9 +1771,20 @@ static void connect_release(pmix_status_t status,
                                         "non-participant endpoint entry",
                                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME));
                 } else {
-                    // register this data
+                    // register this data as an update to the namespace
+#if PRTE_PMIX_NSPACE_UPDATE
+                    // reginfo[0] is a shallow copy of infostat - the
+                    // call is blocking, and infostat is destructed below
+                    pmix_info_t reginfo[2];
+                    bool update = true;
+                    reginfo[0] = infostat;
+                    PMIX_INFO_LOAD(&reginfo[1], PMIX_NSPACE_UPDATE, &update, PMIX_BOOL);
+                    rc = PMIx_server_register_nspace((NULL != procID) ? procID->nspace : nspace,
+                                                     0, reginfo, 2, NULL, NULL);
+#else
                     rc = PMIx_server_register_nspace((NULL != procID) ? procID->nspace : nspace,
                                                      -1, &infostat, 1, NULL, NULL);
+#endif
                     if (PMIX_SUCCESS != rc && PMIX_OPERATION_SUCCEEDED != rc) {
                         PMIX_ERROR_LOG(rc);
                     }
