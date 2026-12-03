@@ -12890,6 +12890,34 @@ gcc -o /root/staged_marker /root/staged_marker.c' >/dev/null 2>&1
             || bad "re-allocating the released node failed: $(echo "$out" | tr '\n' ' ' | tail -c 300)"
         [ "$(prted_count 3)" = 1 ] && ok "with a daemon of its own the second time" \
                                    || bad "no daemon on the re-allocated node"
+
+        # The allocation is the job's, not the tool's that asked for it. A
+        # launcher that detaches leaves its job running, and the job has to
+        # keep its allocation once the launcher has gone - it used to end
+        # with the launcher, handing the job's nodes back while it was still
+        # running on them. While the job runs, a plain --host job cannot
+        # have its node; once it has ended, it can.
+        out=$(RUN 'timeout 120 elastic spawnalloc node3:2 --leave --req-id detached -- sleep 30' 2>&1)
+        echo "$out" | grep -q 'LEAVING while the job runs' \
+            && ok "a spawn that obtained its own allocation can leave while its job runs" \
+            || bad "the detaching spawn did not launch: $(echo "$out" | tr '\n' ' ' | tail -c 300)"
+        sleep 4
+        ON 3 "pgrep $PSOPT -x sleep" >/dev/null 2>&1 \
+            && ok "the job runs on after the tool that spawned it has gone" \
+            || bad "the detached job is not running on node3"
+        out=$(RUN 'timeout 60 prun --host node3:1 -np 1 hostname' 2>&1)
+        echo "$out" | grep -q '^node3$' \
+            && bad "the job's allocation ended with the tool that spawned it: $(echo "$out" | tr '\n' ' ' | tail -c 200)" \
+            || ok "and keeps its allocation: a job with no allocation cannot have its node"
+        for _ in $(seq 60); do
+            ON 3 "pgrep $PSOPT -x sleep" >/dev/null 2>&1 || break
+            sleep 1
+        done
+        sleep 4
+        out=$(RUN 'timeout 60 prun --host node3:2 -np 2 hostname' 2>&1)
+        [ "$(echo "$out" | grep -c '^node3$')" = 2 ] \
+            && ok "the allocation ended with the job, and its node is free again" \
+            || bad "the allocation outlived its job: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
         RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
     else
         bad "could not start an elastic DVM for the PMIX_SPAWN_ALLOC test"

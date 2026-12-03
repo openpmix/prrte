@@ -1632,10 +1632,12 @@ next:
         file = NULL;
     }
 
-    /* The job is running, so an allocation obtained for it is now the job's
-     * to hold: drop the note that says we still owe it a release.  From here
-     * its disposition is the ordinary one for a reservation - the inheritance
-     * rules applied when the owning namespace ends. */
+    /* The job is running: drop the note that says we still owe its
+     * allocation a release.  A reservation made for the allocation has been
+     * the job's since it was made (ras_base_give_to_spawned_job), so from
+     * here it ends with the job by the ordinary rules for a reservation -
+     * the inheritance disposition applied when its owning namespace ends -
+     * however long whoever asked for the spawn stays. */
     prte_remove_attribute(&jdata->attributes, PRTE_JOB_SPAWN_ALLOC_ID);
 
     /* notify the spawn requestor - the status is a PMIx one, as every
