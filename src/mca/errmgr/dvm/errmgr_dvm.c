@@ -441,7 +441,9 @@ static void proc_errors(int fd, short args, void *cbdata)
              * DVM-shrink path relies on — its completion handler proactively
              * marks each target not-alive and sets its state to TERMINATED (see
              * ras_base_allocate.c), so the target's eventual real departure
-             * arrives here already handled.  The state test keeps this from
+             * arrives here already handled.  A rolled-back grow marks the
+             * started daemons it tells to leave the same way (grow_rollback
+             * in plm_base_launch_support.c).  The state test keeps this from
              * swallowing a FAILED_TO_START daemon (never alive, but its recorded
              * state is still below TERMINATED at this point) so that genuine
              * start failures are still handled below.  Gated on elastic mode so
