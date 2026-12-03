@@ -108,9 +108,14 @@ allocation's ``PMIX_ALLOC_ID``, naming the requester in
 The answer then only tells the requester what was granted. PRRTE finds the
 session the answer names, and finishes it from the request - what only the
 request says: the namespace that owns it (``PMIX_ALLOC_TARGET``, or the
-requester), what becomes of its nodes when that namespace ends
-(``PMIX_ALLOC_INHERITANCE``), and that it lives as long as its owner rather
-than standing on its own. A request that is not waiting
+requester), and what becomes of its nodes when that namespace ends
+(``PMIX_ALLOC_INHERITANCE``). The allocation stands on its own: it lasts
+until it is released, its time runs out or the scheduler ends it, and the
+tool that asked for it may leave as soon as it has its answer. It lasts
+only as long as its owner when the request asks for that - by naming
+``PMIX_ALLOC_INHERITANCE``, or with ``PMIX_SESSION_SEP`` set to false - and
+the allocation a spawn carries lasts as long as the job. A session made to
+run apps ends when they do. A request that is not waiting
 (``PMIX_ALLOC_NOT_WAITING``) is only acknowledged; its session is the one
 the scheduler's directive makes, when it is granted.
 

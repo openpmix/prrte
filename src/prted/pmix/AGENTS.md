@@ -1609,10 +1609,13 @@ The parts that matter when editing this file:
   Group membership is `prte_pmix_server_in_group()`, which looks the
   user's groups up afresh - including our own user's, for which no record
   is kept.
-- **A session created here is DETACHED by default**, unlike a reservation. A
-  reservation dies with the tool that took it; a session is named and
-  addressable and must outlive the request that created it, or its own jobs
-  would be reclaimed the moment the requesting tool exited.
+- **A session created here is DETACHED by default**, unlike a reservation
+  the DVM makes for itself without a scheduler, which dies with the tool
+  that took it. A session is named and addressable and must outlive the
+  request that created it, or its own jobs would be reclaimed the moment
+  the requesting tool exited. That holds when it was made for a request
+  PRRTE passed on, too (`prte_ras_base_adopt_session()`): it follows its
+  owner only if the request asked for that.
 - **Reclaiming a session is `reclaim_session()`, and it is not a terminate.**
   It runs when the last job of an auto-completing or terminating session
   retires (`prte_pmix_server_session_job_terminated()`, called from

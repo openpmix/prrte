@@ -4809,6 +4809,97 @@ test_sched_requests() {
     cleanup_swarm
 }
 
+# How long an allocation a scheduler grants through PRRTE lasts. One asked
+# for through the DVM stands on its own: it lasts until it is released or
+# its time runs out, and the tool that asked for it may leave as soon as it
+# has its answer - a job run later can still use it. It lasted only as long
+# as that tool, so the allocation was gone, and the scheduler told so,
+# before anything could run in it. A request may still ask for the old
+# lifetime, with PMIX_ALLOC_CHILD_SEP set to false.
+test_sched_lifetime() {
+    local dsenv prteargs uri ok_pool EL out sid fid c
+
+    banner "dsched: an allocation asked for through PRRTE outlives the tool that asked"
+    if ! RUN 'command -v dsched' >/dev/null 2>&1; then
+        skp "allocation lifetime: DynaSched is not installed -- re-run ./build.sh with DSCHED_SRC=<checkout>"
+        return 0
+    fi
+    dsenv="DSCHED_ALLOW_RUN_AS_ROOT=1 DSCHED_ALLOW_RUN_AS_ROOT_CONFIRM=1"
+    prteargs="--system-server --scheduler system --report-uri $PRTED_URI \
+              --hostfile $SEED_DIR/hosts --prtemca pmix_system_controller 1 \
+              --prtemca prte_elastic_mode 1 --prtemca ras_pmix_seed_pool 1"
+
+    cleanup_swarm
+    kill_stray 1 dsched
+    kill_stray 1 elastic
+    RUN "rm -rf $SEED_DIR $PRTED_URI; mkdir -p $SEED_DIR; \
+         printf 'node1 slots=2\nnode2 slots=2\nnode3 slots=2\n' > $SEED_DIR/hosts" \
+        >/dev/null 2>&1
+    RUN_BG "$SEED_DIR/ds.out" "env $dsenv dsched -v --report-uri $SEED_DIR/ds.uri"
+    sleep 2
+    RUN_BG "$SEED_DIR/prte.out" "prte $prteargs"
+    ok_pool=0
+    for _ in $(seq 1 20); do
+        RUN "grep -q 'node pool: 3 nodes' $SEED_DIR/ds.out" >/dev/null 2>&1 && { ok_pool=1; break; }
+        sleep 1
+    done
+    if [ "$ok_pool" != 1 ]; then
+        bad "allocation lifetime: the scheduler did not take the seeded pool"
+        cleanup_swarm; kill_stray 1 dsched
+        return 0
+    fi
+    uri=$(RUN "head -1 $PRTED_URI" 2>/dev/null | tr -d '\r\n')
+    EL="env PRTE_DVM_URI='$uri' elastic"
+
+    # S asks for one node and leaves with its answer
+    out=$(RUN "timeout 60 $EL new 1 --req-id standing --no-wait" 2>&1)
+    sid=$(echo "$out" | sed -n 's/^>>> ALLOC_ID //p' | tr -d '\r' | head -1)
+    [ -n "$sid" ] && ok "an allocation was granted, and the tool that asked for it left" \
+                  || bad "the allocation was not granted: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    sleep 3
+    if [ -n "$sid" ]; then
+        RUN "grep -q '($sid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 \
+            && bad "the allocation ended with the tool that asked for it" \
+            || ok "the allocation is still held after its requester has gone"
+        c=$(RUN "timeout 30 prun --dvm-uri file:$PRTED_URI --alloc-id $sid -n 1 hostname" \
+                2>/dev/null | tr -d '\r' | tail -1)
+        echo "$c" | grep -q '^node[0-9]' \
+            && ok "a job run later ran in it ($c)" \
+            || bad "no job could run in the allocation once its requester had gone ('$c')"
+        out=$(RUN "timeout 60 $EL release-id $sid --req-id rs --no-wait" 2>&1)
+        echo "$out" | grep -q "PHASE 1.*SUCCESS" \
+            && ok "another tool of the same user released it by its id" \
+            || bad "the release was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        c=0
+        for _ in $(seq 1 20); do
+            RUN "grep -q '($sid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 && { c=1; break; }
+            sleep 1
+        done
+        [ "$c" = 1 ] && ok "...and the scheduler was told it was over" \
+                     || bad "the scheduler never heard that $sid was released"
+    fi
+
+    # F asks to last only as long as itself, and leaves
+    out=$(RUN "timeout 60 $EL new 1 --req-id follow --child-sep false --no-wait" 2>&1)
+    fid=$(echo "$out" | sed -n 's/^>>> ALLOC_ID //p' | tr -d '\r' | head -1)
+    [ -n "$fid" ] && ok "an allocation asked to follow its requester was granted" \
+                  || bad "the following allocation was not granted: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    if [ -n "$fid" ]; then
+        c=0
+        for _ in $(seq 1 20); do
+            RUN "grep -q '($fid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 && { c=1; break; }
+            sleep 1
+        done
+        [ "$c" = 1 ] && ok "...and ended when its requester left (PMIX_ALLOC_CHILD_SEP false)" \
+                     || bad "the allocation $fid outlived the requester it asked to follow"
+    fi
+
+    RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
+    kill_stray 1 elastic
+    kill_stray 1 dsched
+    cleanup_swarm
+}
+
 # the id a held "roletool alloc" was given, from /tmp/rqalloc.out on the
 # head node - empty if it was not given one within 20 seconds
 rq_alloc_id() {
@@ -13005,6 +13096,8 @@ gcc -o /root/staged_marker /root/staged_marker.c' >/dev/null 2>&1
     phase test_seed_pool
 
     phase test_sched_requests
+
+    phase test_sched_lifetime
 
     phase test_requesters
 
