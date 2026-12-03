@@ -135,7 +135,8 @@ inherited `SLURM_HOSTFILE`.
 `fork()`s; the parent records the srun pid (the first one becomes the
 `primary_srun_pid`) and registers a `prte_wait_cb` (`srun_wait_cb`) on a
 dummy proc so it notices srun's exit. The wait callback's data is a
-`plm_slurm_srun_t` (the Slurm job id and the node file), freed by
+`plm_slurm_srun_t` (the Slurm job id, the node file, and the consecutive
+daemon vpids the srun launched), freed by
 `srun_release` on every path. The child:
 
 - **Purges `PMIX_*`/`PRTE_*` from the environment** — SLURM forwards the
@@ -161,6 +162,17 @@ meaningless (it's srun's, not the failed proc's). The callback:
 - Refuses to proceed against an `ancient` SLURM (`ancient-version`).
 - On non-zero exit → `srun-failed` help + activate
   `DAEMONS_TERMINATED`.
+- **Except** in elastic mode, when the step's daemons have left on purpose:
+  either `srun_daemons_departed()` - every daemon this srun launched is not
+  `ALIVE` and at or past `TERMINATED`, as a shrink, a rolled-back grow
+  (`grow_rollback` in `plm/base`) or errmgr/dvm marks it - or
+  `srun_exit_expected()`, which asks the same of the step's Slurm session
+  (released, or down to the HNP's node). Both are needed: a grow rolled back
+  inside the job the DVM already runs in (an activation) leaves its nodes in
+  that session, neither `DOWN` nor released, so only the first sees that
+  the step is over; and a departing daemon exits non-zero, so without it the
+  rolled-back grow took the DVM down. Neither applies while any daemon of the
+  step is still in the DVM, so the rule below stands.
 - On clean exit of the **primary** srun → `DAEMONS_TERMINATED` (set
   `num_terminated = num_procs` first to avoid a bogus error message) so
   `prun`/the HNP can exit. That is sound because **this component never
