@@ -275,12 +275,12 @@ static bool query_permitted(prte_pmix_server_op_caddy_t *cd, pmix_query_t *q, pr
  * belong to no reservation, or to the default session - or with a
  * reservation granted to a user, whose nodes no one else may use. So a
  * reservation, and the nodes in it, are told only to those who may
- * operate on it (prte_pmix_server_session_permitted: its owner, its
- * group's members where the group was named, root, our own user and the
- * scheduler), whether or not the query names it. Anyone else naming one
+ * use it (prte_pmix_server_session_usable: its owner, its group's members
+ * where the group was named, root, our own user and the scheduler),
+ * whether or not the query names it. Anyone else naming one
  * is refused with PMIX_ERR_NO_PERMISSIONS.
  *
- * Whether a caller may operate on a session can take a group lookup, so it
+ * Whether a caller may use a session can take a group lookup, so it
  * is decided once per session for the query (visible_build), not once per
  * node. Master-only, as the session table is.
  * ==================================================================== */
@@ -294,7 +294,7 @@ static bool session_visible(prte_pmix_server_op_caddy_t *cd, pmix_query_t *q,
                             prte_session_t *session)
 {
     return (NULL == session || prte_default_session == session ||
-            prte_pmix_server_session_permitted(session, &cd->proct, q->qualifiers, q->nqual));
+            prte_pmix_server_session_usable(session, &cd->proct, q->qualifiers, q->nqual));
 }
 
 static int visible_build(prte_pmix_server_op_caddy_t *cd, pmix_query_t *q,
@@ -1623,7 +1623,7 @@ static void _query(int sd, short args, void *cbdata)
                     goto done;
                 }
                 /* an allocation's properties are told to those who may
-                 * operate on it - as PMIX_QUERY_ALLOC_IDS lists it to them */
+                 * use it - as PMIX_QUERY_ALLOC_IDS lists it to them */
                 if (!session_visible(cd, q, session)) {
                     ret = PMIX_ERR_NO_PERMISSIONS;
                     goto done;
