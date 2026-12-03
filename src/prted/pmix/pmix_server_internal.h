@@ -100,6 +100,11 @@ typedef struct {
      * allocation a spawn carries - is answered only once it is granted,
      * since its caller reads phase one as the grant. */
     bool answer_when_queued;
+    /* the request is the allocation a spawn carries (PMIX_SPAWN_ALLOC): it
+     * is made in the name of whoever asked for the spawn, but for the job
+     * being spawned (jdata), which owns a reservation made for it and so
+     * keeps it for as long as it runs - see prte_ras_base_spawn_alloc() */
+    bool spawn_alloc;
     /* when the master received the allocation request, zero until then:
      * served as PMIX_ALLOC_SUBMIT_TIME (see prte_ras_base_modify) */
     struct timeval submitted;

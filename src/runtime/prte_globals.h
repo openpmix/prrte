@@ -316,7 +316,8 @@ typedef struct{
     pmix_pointer_array_t *nodes;
     pmix_pointer_array_t *jobs;
     /* The single namespace the reservation was created for (PMIX_ALLOC_TARGET,
-     * else the requester). Empty for the default session. Says where the
+     * else the job being spawned for the allocation a spawn carries, else the
+     * requester). Empty for the default session. Says where the
      * session's notifications go and whose subtree drains it; who may use
      * or change it is owner_uid's question, not this one's. */
     pmix_nspace_t owner;
