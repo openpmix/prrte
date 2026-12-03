@@ -158,9 +158,9 @@ int prte_plm_base_pack_state_update(pmix_data_buffer_t *alert, prte_job_t *jobda
 
 /* May a job owned by uid, asked for by requester, be placed on session's
  * nodes? The default session is for everyone and the scheduler may use any;
- * otherwise it is for whoever may operate on the session - root, our own
- * user, its owner and the members of the owner's group
- * (prte_pmix_server_session_permitted_uid). The job's owner is the user
+ * otherwise it is for whoever may use the session - root, our own user, its
+ * owner and, where the group was named for it, the members of the owner's
+ * group (prte_pmix_server_session_usable_uid). The job's owner is the user
  * recorded for the requester's job, so this is a question about who asked,
  * never about which namespace did. */
 static bool session_usable(prte_session_t *session, const pmix_proc_t *requestor, uid_t uid)
@@ -175,7 +175,7 @@ static bool session_usable(prte_session_t *session, const pmix_proc_t *requestor
         PMIX_CHECK_NSPACE(prte_pmix_server_globals.scheduler.nspace, requestor->nspace)) {
         return true;
     }
-    return prte_pmix_server_session_permitted_uid(session, uid);
+    return prte_pmix_server_session_usable_uid(session, uid);
 }
 
 /* Resolve the PRTE_JOB_SPAWN_TARGET list (a comma-delimited list of

@@ -208,11 +208,13 @@ unreserved pool; it is special-cased everywhere:
 - `prte_ras_base_release_allocation` returns immediately for it.
 
 **A reservation belongs to a user, not to a namespace.** It records
-`owner_uid` and `owner_gid`, and every question about it - may a job be
-placed on its nodes, may it be extended, released or terminated - is
-answered by `prte_pmix_server_session_permitted_uid()`: root, the DVM's own
-user, the owner, or a member of the owner's group (the scheduler, when one
-is attached, may use any). The group counts only when it was **named** for
+`owner_uid` and `owner_gid`, and every question about it is answered by
+user. Two rules answer them. May it be extended, released, cancelled or
+terminated - managed - is `prte_pmix_server_session_permitted_uid()`: root,
+the DVM's own user, or the owner. May a job be placed on its nodes, or may
+it be seen in a query - used - is `prte_pmix_server_session_usable_uid()`:
+those, and a member of the owner's group. The scheduler, when one is
+attached, may do either with any. The group counts only when it was **named** for
 the session - `PMIX_ALLOC_GID` on the allocation request, or the
 scheduler's on an instantiate - which `PRTE_SESSION_FLAG_GROUP_ACCESS`
 records. One filled in from the requester's own primary group

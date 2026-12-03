@@ -254,7 +254,9 @@ one on, and that is our user's, as the singleton is. `test_plm`'s
 
 Placing a job on a reservation is vetted here, by the job's owner - the
 uid recorded for its requester's job - through `session_usable()`, which
-asks `prte_pmix_server_session_permitted_uid()`. Nothing is granted to the
+asks `prte_pmix_server_session_usable_uid()` - the rule for using a
+reservation, which admits the owner's group where it was named, unlike
+the rule for managing one. Nothing is granted to the
 job's namespace: a reservation belongs to its user (see
 `src/runtime/AGENTS.md`).
 

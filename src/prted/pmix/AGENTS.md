@@ -891,7 +891,7 @@ Every node in the pool came either with the DVM's own allocation (or with
 nodes added to the general pool), which anyone may use, or with a
 reservation granted to a user, which no one else may. So a query tells its
 caller about a reservation, and about the nodes in it, only if
-`prte_pmix_server_session_permitted()` lets the caller operate on it -
+`prte_pmix_server_session_usable()` lets the caller use it -
 whether or not the query names it. `session_visible()` is that rule, and
 `visible_alloc_nodes()` applies it for the arms that report nodes:
 
@@ -1783,12 +1783,14 @@ no thread-shift, and no pointer from one side into the other.
   (`prte_pmix_server_session_permitted`): the scheduler (which identified
   itself when it connected - matched against the requester PMIx names,
   `req->tproc`, never a `PMIX_REQUESTOR` in the request's info), root, our
-  own user, the session's owner, or a member of the owner's group when that
-  group was named for it (`PRTE_SESSION_FLAG_GROUP_ACCESS`; a group filled
-  in from the requester's own grants nothing - see `src/runtime/AGENTS.md`)
-  (`session->owner_uid`/`owner_gid` - see "Session control" below for
-  where they come from). Placing a job on a session's nodes is answered by the same rule,
-  for the job's owner (`prte_pmix_server_session_permitted_uid`).
+  own user, or the session's owner (`session->owner_uid` - see "Session
+  control" below for where it comes from). The owner's group may not: its
+  members may *use* the session when the group was named for it
+  (`PRTE_SESSION_FLAG_GROUP_ACCESS`; a group filled in from the requester's
+  own grants nothing - see `src/runtime/AGENTS.md`), but what it holds is
+  the owner's to give back or change. Placing a job on a session's nodes,
+  and seeing it in a query, are using it: `prte_pmix_server_session_usable`
+  and, for the job's owner, `prte_pmix_server_session_usable_uid`.
 - **Creating a session** (`PMIX_SESSION_INSTANTIATE`) is a different kind of
   request: there is no session yet to be the owner of, and the new one takes
   nodes - out of the pool, or new ones the DVM grows onto - so it changes
