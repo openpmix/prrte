@@ -549,6 +549,11 @@ PRTE_EXPORT int prte_rml_route_lost(pmix_rank_t route);
 PRTE_EXPORT pmix_rank_t prte_rml_get_route(pmix_rank_t target);
 PRTE_EXPORT int prte_rml_get_subtree_index(pmix_rank_t target);
 PRTE_EXPORT bool prte_rml_is_node_up(pmix_rank_t node);
+/* Whether a send to this daemon must be refused as one to a down peer.  A
+ * routed send is refused unless prte_rml_is_node_up(); a direct one only when
+ * the daemon is marked failed, because it does not travel the tree and so
+ * the tree's size is no bound on it.  See rml_send.c. */
+PRTE_EXPORT bool prte_rml_send_refused(pmix_rank_t node, bool direct);
 
 /* This daemon's parent and children in the RELEASE tree - the low-radix tree
  * (prte_rml_base.radix2) a collective fans its release out over, as distinct

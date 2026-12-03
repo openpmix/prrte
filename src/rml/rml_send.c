@@ -72,8 +72,9 @@ static int send_buffer(pmix_rank_t rank,
         PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
         return PRTE_ERR_BAD_PARAM;
     }
-    if (!prte_rml_is_node_up(rank)) {
-        /* cannot send to a down peer */
+    /* cannot send to a down peer - which, for a direct send, does not mean
+     * one outside the routing tree (see prte_rml_send_refused) */
+    if (prte_rml_send_refused(rank, direct)) {
         PRTE_ERROR_LOG(PRTE_ERR_NODE_DOWN);
         return PRTE_ERR_NODE_DOWN;
     }
