@@ -676,10 +676,11 @@ static pmix_status_t parse_directives(prte_pmix_server_req_t *req,
 
 /*****   OPERATIONS   *****/
 
-/* True if the requester may operate on this session - grow, shrink,
- * release, terminate it. Who is asking is the whole question: the
- * scheduler, root, our own user, the session's owner or a member of its
- * group (prte_pmix_server_session_permitted). Which jobs are using the
+/* True if the requester may manage this session - grow, shrink, release,
+ * pause, signal, terminate it. Who is asking is the whole question: the
+ * scheduler, root, our own user or the session's owner
+ * (prte_pmix_server_session_permitted) - not its group, whose members may
+ * only use it. Which jobs are using the
  * session's resources has nothing to do with it. */
 #define AUTHORIZED(s, r) \
     prte_pmix_server_session_permitted((s), &(r)->tproc, (r)->info, (r)->ninfo)

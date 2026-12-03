@@ -1921,7 +1921,8 @@ static prte_session_t *create_reservation(const char *nspace, uint8_t inherit,
         s->owner_job = ownerjob;
     }
     /* The user owns the reservation: who may use or change it is decided by
-     * uid (prte_pmix_server_session_permitted_uid), since a tool's namespace
+     * uid (prte_pmix_server_session_usable_uid,
+     * prte_pmix_server_session_permitted_uid), since a tool's namespace
      * lives only as long as the command that made it */
     s->owner_uid = owner_uid;
     s->owner_gid = owner_gid;

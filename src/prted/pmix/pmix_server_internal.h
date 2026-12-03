@@ -1009,16 +1009,26 @@ PRTE_EXPORT int prte_pmix_server_scheduler_uids_resolve(void);
  * users prte_pmix_scheduler_uids names. */
 PRTE_EXPORT bool prte_pmix_server_scheduler_permitted(uid_t uid);
 
-/* May the requester an up-call's info names operate on session - grow,
- * shrink, release, terminate it? The scheduler, root, our own user, the
- * session's owner, or a member of the owner's group. Who is asking is all
- * that matters: which jobs use the session's resources does not. */
+/* May the requester an up-call's info names manage session - grow, shrink,
+ * release, cancel, terminate, pause or signal it? The scheduler, root, our
+ * own user, or the session's owner. The owner's group does not: it may use
+ * the session (prte_pmix_server_session_usable), but what the session holds
+ * is the owner's to give back or change. Who is asking is all that
+ * matters: which jobs use the session's resources does not. */
 PRTE_EXPORT bool prte_pmix_server_session_permitted(prte_session_t *session,
                                                     const pmix_proc_t *requestor,
                                                     const pmix_info_t *info, size_t ninfo);
-/* The same once the requester's uid is known: root, our own user, the
- * session's owner, or a member of the owner's group */
+/* The same once the requester's uid is known: root, our own user, or the
+ * session's owner */
 PRTE_EXPORT bool prte_pmix_server_session_permitted_uid(prte_session_t *session, uid_t uid);
+/* May the requester use session - run jobs on it, see it and its nodes in a
+ * query? Everyone who may manage it, and the members of the owner's group
+ * when the group was named for it (PRTE_SESSION_FLAG_GROUP_ACCESS) */
+PRTE_EXPORT bool prte_pmix_server_session_usable(prte_session_t *session,
+                                                 const pmix_proc_t *requestor,
+                                                 const pmix_info_t *info, size_t ninfo);
+/* The same once the requester's uid is known */
+PRTE_EXPORT bool prte_pmix_server_session_usable_uid(prte_session_t *session, uid_t uid);
 
 /* May uid act on something owned by owner (and, where one is known, owned
  * by the group group)? Root, our own user, the owner, or a member of the
