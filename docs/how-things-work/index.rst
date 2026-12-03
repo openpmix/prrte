@@ -13,6 +13,7 @@ find information on that subject here.
    per-app-mapping.rst
    preloading-files.rst
    publish-lookup.rst
+   pmix-registration.rst
    schedulers/index.rst
    state_machine.rst
    rml/index.rst
