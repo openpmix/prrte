@@ -242,13 +242,9 @@ static int resolve_spawn_targets(prte_job_t *jdata, pmix_proc_t *requestor,
                 }
             }
         }
-        /* The spawned job becomes an owner of the reservation it targets, so
-         * it may in turn spawn further jobs onto those nodes - but NOT here:
-         * the job has no namespace yet (the HNP assigns it in
-         * prte_plm_base_setup_job, which is also where the grant is now
-         * made). Recording it at this point wrote an EMPTY namespace into the
-         * owner set, and an empty namespace matches every other one, so the
-         * first job spawned into a reservation opened it to everybody. */
+        /* Nothing is recorded for the job on the reservation itself: who may
+         * spawn onto it - this job's own spawns included - is decided by
+         * user (session_usable), not by a list of namespaces. */
         start = p + 1;
     }
 

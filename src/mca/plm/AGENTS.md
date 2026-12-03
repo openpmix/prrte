@@ -182,7 +182,7 @@ spine of launch:
 
 | Handler | State it services → what it does |
 |---------|----------------------------------|
-| `prte_plm_base_setup_job` | `INIT` → enter the job in `prte_job_data` (it was *named* at the DVM's door, in the command processor; reaching `INIT` is what says it will actually be launched), record it as an owner of the reservation(s) it targets, arm spawn/job timeout timers, then `INIT_COMPLETE`. |
+| `prte_plm_base_setup_job` | `INIT` → enter the job in `prte_job_data` (it was *named* at the DVM's door, in the command processor; reaching `INIT` is what says it will actually be launched), arm spawn/job timeout timers, then `INIT_COMPLETE`. |
 | `prte_plm_base_allocation_complete` | `ALLOCATION_COMPLETE` → `LAUNCH_DAEMONS` (the component's handler). Has a bootstrap-DVM special case that stands up the VM directly. |
 | `prte_plm_base_daemons_launched` | `DAEMONS_LAUNCHED` → **deliberately a no-op**; we wait for daemons to phone home rather than advancing. |
 | `prte_plm_base_daemons_reported` | `DAEMONS_REPORTED` → size any node whose slot count was not given (`PRTE_NODE_FLAG_SLOTS_GIVEN`), sum the job's session nodes into `total_slots_alloc`, then `VM_READY`. |
