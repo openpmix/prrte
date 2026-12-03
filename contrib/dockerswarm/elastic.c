@@ -31,6 +31,10 @@
  *                   names the request to cancel this way too
  *   --hostfile <f>  hostfile to send as PMIX_HOSTFILE (activate only; may be
  *                   given with or instead of the host spec, which is then "")
+ *   --leave         once the spawned job is running, leave at once rather
+ *                   than waiting for it to end (spawnalloc only): what a
+ *                   launcher that detaches does. The allocation the spawn
+ *                   obtained is the job's, so it must outlive this tool
  *   --alloc-dir <d> directive for the spawn-carried request (spawnalloc only):
  *                   new (default), extend, release, reaquire, or "none" to
  *                   leave the directive out and see the request refused
@@ -343,7 +347,7 @@ static int spawn_into_reservation(char **cmd) {
  * Returns 0 on success.
  */
 static int spawn_with_alloc(const char *nodes, const char *req_id,
-                            const char *dirname, char **cmd) {
+                            const char *dirname, bool leave, char **cmd) {
     pmix_app_t app;
     pmix_info_t jinfo[2], *areq;
     pmix_data_array_t darray;
@@ -419,6 +423,11 @@ static int spawn_with_alloc(const char *nodes, const char *req_id,
         return 1;
     }
     fprintf(stderr, ">>> SPAWNED %s on its own allocation\n", nspace);
+    if (leave) {
+        /* detach: the job carries on without us, and so must its allocation */
+        fprintf(stderr, ">>> LEAVING while the job runs\n");
+        return 0;
+    }
 
     /* bounded wait for the job to finish so a caller can inspect its work */
     {
@@ -460,7 +469,8 @@ static void usage(const char *me) {
             "those nodes; --hold <n> stays connected n seconds once done.\n"
             "--alloc-id <id> names the allocation an extend extends, and\n"
             "--time <spec> how long a new or extended allocation may run;\n"
-            "\"-\" as an extend's nodes asks for none.\n", me);
+            "\"-\" as an extend's nodes asks for none. --leave makes spawnalloc\n"
+            "leave as soon as its job is running.\n", me);
 }
 
 int main(int argc, char **argv) {
@@ -487,6 +497,7 @@ int main(int argc, char **argv) {
     const char *alloc_time = NULL;
     const char *time_limit = NULL;
     long hold_secs = 0;
+    bool leave = false;         /* spawnalloc: do not wait for the job */
     const char *wait_env = getenv("ELASTIC_WAIT_SECS");
     int rcexit = 0, i;
 
@@ -517,6 +528,8 @@ int main(int argc, char **argv) {
             req_id = argv[++i];
         } else if (0 == strcmp(argv[i], "--hostfile") && i + 1 < argc) {
             hostfile = argv[++i];
+        } else if (0 == strcmp(argv[i], "--leave")) {
+            leave = true;
         } else if (0 == strcmp(argv[i], "--alloc-dir") && i + 1 < argc) {
             alloc_dir = argv[++i];
         } else if (0 == strcmp(argv[i], "--wait")) {
@@ -605,6 +618,10 @@ int main(int argc, char **argv) {
     if (0 <= wait_opt) {
         wait_phase2 = (1 == wait_opt);
     }
+    if (leave && 0 != strcmp(op, "spawnalloc")) {
+        fprintf(stderr, "--leave goes only with spawnalloc\n");
+        return 1;
+    }
     if (NULL != rel_nodes && 0 != strcmp(op, "release-id")) {
         fprintf(stderr, "--nodes goes only with release-id\n");
         return 1;
@@ -676,7 +693,7 @@ int main(int argc, char **argv) {
 
     /* the spawn-carried form never issues a request of its own */
     if (0 == strcmp(op, "spawnalloc")) {
-        rcexit = spawn_with_alloc(arg, req_id, alloc_dir, spawn_cmd);
+        rcexit = spawn_with_alloc(arg, req_id, alloc_dir, leave, spawn_cmd);
         goto done;
     }
 

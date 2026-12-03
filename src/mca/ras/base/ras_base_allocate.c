@@ -1937,6 +1937,44 @@ static prte_session_t *create_reservation(const char *nspace, uint8_t inherit,
     return s;
 }
 
+/* Give a reservation just made for the allocation a spawn carries
+ * (PMIX_SPAWN_ALLOC) to the job being spawned.
+ *
+ * The request is made in the name of whoever asked for the spawn, because
+ * that is who is asking - but the allocation is for the job, and a
+ * reservation lives as long as the namespace that owns it
+ * (prte_ras_base_check_reservations_on_term). Left with the requester, it
+ * ends when the requester does: a tool that spawns and leaves while its job
+ * runs takes the job's nodes with it, and a parent that outlives its child
+ * keeps the child's nodes held after the child is done. Owned by the job,
+ * it ends with the job, whoever asked for it and whenever they leave.
+ *
+ * The job is named when the DVM first receives it (prte_plm_base_receive),
+ * before its allocation is asked for, so it can own the reservation from
+ * the moment there is one. It is not yet in prte_job_data, so it is
+ * retained here rather than looked up. A job with no name, which should not
+ * happen, leaves the reservation with the requester as before: an empty
+ * namespace would match every other one.
+ *
+ * Only a reservation made for this request: an EXTEND of an existing one,
+ * or one the request named an owner for (PMIX_ALLOC_TARGET), is not the
+ * job's to take. */
+static void ras_base_give_to_spawned_job(prte_session_t *s, prte_pmix_server_req_t *req)
+{
+    if (!req->spawn_alloc || NULL == req->jdata ||
+        PMIX_NSPACE_INVALID(req->jdata->nspace)) {
+        return;
+    }
+    PMIX_LOAD_NSPACE(s->owner, req->jdata->nspace);
+    if (s->owner_job != req->jdata) {
+        if (NULL != s->owner_job) {
+            PMIX_RELEASE(s->owner_job);
+        }
+        PMIX_RETAIN(req->jdata);
+        s->owner_job = req->jdata;
+    }
+}
+
 /* Register the named nodes with the destination reservation: set each node's
  * session backpointer and store a retained reference in the reservation. The
  * node objects themselves live in the global pool, which is why this takes the
@@ -2649,6 +2687,9 @@ static pmix_status_t ras_base_prepare_grow(prte_pmix_server_req_t *req,
         if (NULL == dest) {
             return PMIX_ERR_OUT_OF_RESOURCE;
         }
+        if (NULL == target) {
+            ras_base_give_to_spawned_job(dest, req);
+        }
         *created = true;
     }
 
@@ -2986,6 +3027,10 @@ pmix_status_t prte_ras_base_adopt_session(prte_pmix_server_req_t *req, const cha
             PMIX_RETAIN(ownerjob);
             s->owner_job = ownerjob;
         }
+    }
+    /* ...unless it is the allocation a spawn carries, which is the job's */
+    if (NULL == r.target) {
+        ras_base_give_to_spawned_job(s, req);
     }
     PMIX_XFER_PROCID(&s->requestor, &req->tproc);
     prte_session_set_requested_by(s, &req->tproc);
@@ -3848,7 +3893,9 @@ int prte_ras_base_spawn_alloc(prte_job_t *jdata, bool *posted)
     req->info = info;
     req->ninfo = ninfo;
     req->copy = true;
-    /* ask in the name of whoever asked for the spawn */
+    /* ask in the name of whoever asked for the spawn - but for the job: a
+     * reservation made for it is the job's (ras_base_give_to_spawned_job) */
+    req->spawn_alloc = true;
     if (prte_get_attribute(&jdata->attributes, PRTE_JOB_LAUNCH_PROXY,
                            (void **) &proxy, PMIX_PROC) &&
         NULL != proxy) {
