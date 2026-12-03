@@ -343,6 +343,23 @@ of these occurs:
    or an administrative reclaim — which arrives as a scheduler-driven
    release for the allocation id.
 
+Separate reservations
+~~~~~~~~~~~~~~~~~~~~~
+
+A reservation may be **separate** from the namespace it was made for, and
+then only the triggers above, and its time limit, end it; the disposition
+below never fires for it. Two kinds are separate:
+
+* one a scheduler grants for a request PRRTE passed on, unless the request
+  asked to follow its requester - with ``PMIX_ALLOC_CHILD_SEP`` or
+  ``PMIX_SESSION_SEP`` set to false, or by naming
+  ``PMIX_ALLOC_INHERITANCE`` without saying it is separate;
+* one the DVM makes for itself, with no scheduler, for a request that sets
+  ``PMIX_ALLOC_CHILD_SEP`` to true.
+
+The allocation a spawn carries (``PMIX_SPAWN_ALLOC``) is never separate:
+it is owned by the job it was obtained for, and ends with that job.
+
 Namespace-termination disposition
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

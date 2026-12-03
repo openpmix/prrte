@@ -2779,6 +2779,14 @@ static pmix_status_t ras_base_prepare_grow(prte_pmix_server_req_t *req,
         if (NULL == target) {
             ras_base_give_to_spawned_job(dest, req);
         }
+        /* A reservation the DVM makes for itself lasts as long as the
+         * namespace it was made for - unless the request said outright that
+         * it is separate (PMIX_ALLOC_CHILD_SEP), when it stands until it is
+         * released, its time runs out or the DVM ends. The allocation a
+         * spawn carries is the job's, and follows the job whatever it says. */
+        if (r.have_child_sep && r.child_sep && !req->spawn_alloc) {
+            dest->flags |= PRTE_SESSION_FLAG_DETACHED;
+        }
         *created = true;
     }
 
