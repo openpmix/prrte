@@ -10316,6 +10316,38 @@ test_resize_elastic() {
         bad "could not start an elastic DVM for the part-failed grow test"
     fi
     cleanup_swarm
+
+    banner "plm: an elastic DVM whose daemon cannot start fails to start, as any DVM does"
+    # In elastic mode the DVM's own bring-up is recorded as a grow campaign,
+    # but it is not a grow: there is nothing to roll back to.  When it was
+    # treated as one, a daemon that failed to start rolled the whole bring-up
+    # back - the daemons that did start were told to leave - and the DVM
+    # carried on as the HNP alone: prterun failed its job for a node "not in
+    # the allocation", and a persistent DVM came up without a word, holding
+    # none of the nodes it was started with.  The agent fails node3 only.
+    w=$(mktemp)
+    printf '#!/bin/sh\ncase "$*" in *node3*) exit 1 ;; esac\nexec ssh "$@"\n' > "$w"
+    COPY_IN "$w" 1 /tmp/prte-failssh >/dev/null 2>&1
+    ON 1 'chmod +x /tmp/prte-failssh' >/dev/null 2>&1
+    rm -f "$w"
+    out=$(RUN 'timeout -k 5 60 prterun --prtemca prte_elastic_mode 1 --prtemca plm_ssh_agent /tmp/prte-failssh --host node1:1,node2:1,node3:1,node4:1 -n 4 hostname' 2>&1); rc=$?
+    [ "$rc" != 0 ] && [ "$rc" != 124 ] && ! echo "$out" | grep -qE '^node[1-4]$' \
+        && ok "elastic prterun failed when node3's daemon could not start (rc=$rc), running nothing" \
+        || bad "elastic prterun with a daemon that cannot start: rc=$rc: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    echo "$out" | grep -q 'not included in the current' \
+        && bad "...and blamed the allocation for a node whose daemon was told to leave" \
+        || ok "...and did not blame the allocation"
+    n=$(prted_settle 20 2 4)
+    [ "$n" = 0 ] && ok "...and left no daemon behind" || bad "$n daemons outlived the failed elastic launch"
+    cleanup_swarm
+    RUN 'nohup prte --daemonize --prtemca prte_elastic_mode 1 --prtemca plm_ssh_agent /tmp/prte-failssh --host node1:1,node2:1,node3:1,node4:1 >/tmp/prte.out 2>&1 & sleep 10' >/dev/null
+    gone=no
+    for _ in $(seq 20); do RUN 'pgrep -x prte >/dev/null' || { gone=yes; break; }; sleep 1; done
+    [ "$gone" = yes ] \
+        && ok "an elastic persistent DVM whose daemon cannot start does not come up" \
+        || bad "an elastic persistent DVM came up without node3's daemon: $(RUN 'timeout 20 prun -n 1 hostname' 2>&1 | tr '\n' ' ' | tail -c 200)"
+    RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+    cleanup_swarm
 }
 
 ########################################################################
