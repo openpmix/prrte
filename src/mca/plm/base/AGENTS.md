@@ -127,6 +127,12 @@ deliberately **not** called from `prte_plm_base_grow_drain(false)`, whose only
 caller is the DVM shutting down - releasing the cache there would launch jobs
 into a DVM on its way out.
 
+`grow_rollback` marks each started target it tells to leave as departed (not
+`ALIVE`, `TERMINATED`, out of `num_daemons`) as it sends the order - the way
+a shrink's completion marks its targets. The comm failure each exit raises is
+then the errmgr's echo, not a node that died, and an srun whose daemons have
+all gone this way has exited as expected (see `plm/slurm`).
+
 ### When the HNP's routing tree moves
 
 `setup_virtual_machine` updates `num_daemons` at once, but it recomputes the
