@@ -128,7 +128,8 @@ For the communication-loss family — `COMM_FAILED`, `HEARTBEAT_FAILED`,
    is already not-`ALIVE` with `state >= PRTE_PROC_STATE_TERMINATED`, this
    is a harmless late comm-failure for a daemon already torn out of the
    DVM (the collective shrink-completion handler in `ras_base_allocate.c`
-   proactively marked it) — ignore it, or we would double-decrement
+   proactively marked it, as `grow_rollback` in `plm/base` marks each
+   started target of a rolled-back grow) — ignore it, or we would double-decrement
    `num_daemons` and re-drive the abort logic. The `state >= TERMINATED`
    test is deliberate: it lets a genuine `FAILED_TO_START` daemon (never
    alive, but state still below TERMINATED) fall through and be handled.
