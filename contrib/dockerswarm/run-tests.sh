@@ -13041,6 +13041,30 @@ gcc -o /root/staged_marker /root/staged_marker.c' >/dev/null 2>&1
         [ "$(echo "$out" | grep -c '^node3$')" = 2 ] \
             && ok "the allocation ended with the job, and its node is free again" \
             || bad "the allocation outlived its job: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+
+        # A reservation the DVM makes for itself ends with the tool that
+        # asked for it - unless the request says it is separate
+        # (PMIX_ALLOC_CHILD_SEP), which used to be ignored: then it stands
+        # until it is released.
+        out=$(RUN 'timeout 120 elastic new node3:2 --req-id separate --child-sep true' 2>&1)
+        sid=$(echo "$out" | sed -n 's/^>>> ALLOC_ID //p' | tr -d '\r' | head -1)
+        [ -n "$sid" ] && ok "a separate allocation was granted, and its requester left" \
+                      || bad "the separate allocation was not granted: $(echo "$out" | tr '\n' ' ' | tail -c 300)"
+        sleep 3
+        out=$(RUN 'timeout 60 prun --host node3:1 -np 1 hostname' 2>&1)
+        echo "$out" | grep -q '^node3$' \
+            && bad "the separate allocation ended with its requester" \
+            || ok "...and is still held after it has gone"
+        if [ -n "$sid" ]; then
+            out=$(RUN "timeout 60 prun --alloc-id $sid -np 1 hostname" 2>&1)
+            echo "$out" | grep -q '^node3$' \
+                && ok "a job run later ran in it" \
+                || bad "no job could run in the separate allocation: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+            out=$(RUN "timeout 60 elastic release-id $sid --req-id rsep --no-wait" 2>&1)
+            echo "$out" | grep -q "PHASE 1.*SUCCESS" \
+                && ok "another tool released it by its id" \
+                || bad "the release was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        fi
         RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
     else
         bad "could not start an elastic DVM for the PMIX_SPAWN_ALLOC test"
