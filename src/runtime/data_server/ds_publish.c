@@ -191,8 +191,9 @@ static void resolve_publisher(prte_data_object_t *data)
     ui32ptr = &data->session_id;
     if (!prte_get_attribute(&jdata->attributes, PRTE_JOB_SESSION_ID,
                             (void **) &ui32ptr, PMIX_UINT32)) {
-        /* no allocation of its own: the default session, which ends when
-         * the DVM does and therefore never needs a purge of its own */
+        /* a job bound to no session (prte_set_job_session() records the
+         * id of any it is bound to - the default session's included, which
+         * ends when the DVM does and so is never purged on its own) */
         data->session_id = UINT32_MAX;
     }
 }

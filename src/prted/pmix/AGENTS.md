@@ -1261,7 +1261,10 @@ participating daemon hands each entry to `PMIx_server_register_nspace()` as
 an update to the namespace its first element names (`connect_release()`).
 The update is marked with `PMIX_NSPACE_UPDATE` when PMIx has
 `PMIX_CAP_NSPACE_UPDATE` (`PRTE_PMIX_NSPACE_UPDATE`), and with a negative
-`nlocalprocs` when it does not.
+`nlocalprocs` when it does not. Either way the count is negative: with the
+attribute a count of zero or more is this node's new number of the job's
+processes, and a connect moves none, so `0` would take the job's
+unregistered ranks out of the count.
 Those entries are not all PMIx's: a client's connect directives reach the
 host in the same array, under whatever key the client chose. Both ends
 therefore go through `connect_endpt_check()`: a data array of info, at
