@@ -770,8 +770,12 @@ bool prte_pmix_server_scheduler_permitted(uid_t uid)
     return false;
 }
 
-bool prte_pmix_server_session_permitted(prte_session_t *session, const pmix_proc_t *requestor,
-                                        const pmix_info_t *info, size_t ninfo)
+/* Who is asking about session, as an up-call's info says: the scheduler
+ * and a request we made of ourselves are decided here, anyone else by
+ * their uid - by the rule for managing the session or, if use, the rule
+ * for using it */
+static bool session_requester_permitted(prte_session_t *session, const pmix_proc_t *requestor,
+                                        const pmix_info_t *info, size_t ninfo, bool use)
 {
     uid_t uid;
 
@@ -792,7 +796,28 @@ bool prte_pmix_server_session_permitted(prte_session_t *session, const pmix_proc
          * prte_pmix_server_request_permitted */
         return (NULL != requestor && PMIX_CHECK_PROCID(requestor, PRTE_PROC_MY_NAME));
     }
-    return prte_pmix_server_session_permitted_uid(session, uid);
+    return use ? prte_pmix_server_session_usable_uid(session, uid)
+               : prte_pmix_server_session_permitted_uid(session, uid);
+}
+
+bool prte_pmix_server_session_permitted(prte_session_t *session, const pmix_proc_t *requestor,
+                                        const pmix_info_t *info, size_t ninfo)
+{
+    return session_requester_permitted(session, requestor, info, ninfo, false);
+}
+
+bool prte_pmix_server_session_usable(prte_session_t *session, const pmix_proc_t *requestor,
+                                     const pmix_info_t *info, size_t ninfo)
+{
+    return session_requester_permitted(session, requestor, info, ninfo, true);
+}
+
+/* a session with no recorded owner - the default session among them - is
+ * ours */
+static uid_t session_owner(const prte_session_t *session)
+{
+    return (PRTE_INVALID_UID == session->owner_uid) ? prte_process_info.euid
+                                                    : session->owner_uid;
 }
 
 bool prte_pmix_server_session_permitted_uid(prte_session_t *session, uid_t uid)
@@ -800,15 +825,23 @@ bool prte_pmix_server_session_permitted_uid(prte_session_t *session, uid_t uid)
     if (NULL == session) {
         return false;
     }
-    /* a session with no recorded owner - the default session among them -
-     * is ours. Its group's members may act on it only when the group was
-     * named for it: the requester's own primary group, filled in when it
-     * named none, is often one every user on the system is in, and saying
-     * nothing about groups is not asking to share */
-    return prte_pmix_server_user_permitted(uid,
-                                           (PRTE_INVALID_UID == session->owner_uid)
-                                               ? prte_process_info.euid
-                                               : session->owner_uid,
+    /* Managing a session - giving back its nodes or its time, adding to
+     * it, cancelling, terminating, pausing or signalling it - is for its
+     * owner, root and our own user. Its group's members may use it, but
+     * what it holds is the owner's to give back or change. */
+    return prte_pmix_server_user_permitted(uid, session_owner(session), PRTE_INVALID_GID);
+}
+
+bool prte_pmix_server_session_usable_uid(prte_session_t *session, uid_t uid)
+{
+    if (NULL == session) {
+        return false;
+    }
+    /* Its group's members may use it too, but only when the group was named
+     * for it: the requester's own primary group, filled in when it named
+     * none, is often one every user on the system is in, and saying nothing
+     * about groups is not asking to share */
+    return prte_pmix_server_user_permitted(uid, session_owner(session),
                                            PRTE_FLAG_TEST(session, PRTE_SESSION_FLAG_GROUP_ACCESS)
                                                ? session->owner_gid
                                                : PRTE_INVALID_GID);

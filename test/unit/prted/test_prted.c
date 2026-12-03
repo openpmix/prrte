@@ -5089,6 +5089,7 @@ static int test_access(void)
     session->owner_gid = (NULL != pw) ? pw->pw_gid : ACC_OWNGRP;
     PMIX_INFO_LOAD(&info[0], PMIX_USERID, &owner, PMIX_UINT32);
     CHECK("session/owner", prte_pmix_server_session_permitted(session, &other, info, 1));
+    CHECK("session/owner-use", prte_pmix_server_session_usable(session, &other, info, 1));
     PMIX_INFO_DESTRUCT(&info[0]);
     id = 0;
     PMIX_INFO_LOAD(&info[0], PMIX_USERID, &id, PMIX_UINT32);
@@ -5101,6 +5102,7 @@ static int test_access(void)
     id = ACC_STRANGER;
     PMIX_INFO_LOAD(&info[0], PMIX_USERID, &id, PMIX_UINT32);
     CHECK("session/stranger", !prte_pmix_server_session_permitted(session, &other, info, 1));
+    CHECK("session/stranger-use", !prte_pmix_server_session_usable(session, &other, info, 1));
     /* naming the owner's namespace changes nothing - only who is asking */
     PMIX_LOAD_PROCID(&other, "unit-test-access-owner-ns", 0);
     PMIX_LOAD_NSPACE(session->owner, other.nspace);
@@ -5115,9 +5117,19 @@ static int test_access(void)
         PMIX_INFO_LOAD(&info[0], PMIX_USERID, &id, PMIX_UINT32);
         CHECK("session/owner-group-not-named",
               !prte_pmix_server_session_permitted(session, &other, info, 1));
+        CHECK("session/owner-group-not-named-use",
+              !prte_pmix_server_session_usable(session, &other, info, 1));
         PRTE_FLAG_SET(session, PRTE_SESSION_FLAG_GROUP_ACCESS);
-        CHECK("session/owner-group-named",
-              prte_pmix_server_session_permitted(session, &other, info, 1));
+        CHECK("session/owner-group-named-use",
+              prte_pmix_server_session_usable(session, &other, info, 1));
+        /* ...but may not manage it: what it holds is the owner's to give
+         * back or change */
+        CHECK("session/owner-group-named-no-manage",
+              !prte_pmix_server_session_permitted(session, &other, info, 1));
+        CHECK("session/owner-group-named-no-manage-uid",
+              !prte_pmix_server_session_permitted_uid(session, pw->pw_uid));
+        CHECK("session/owner-group-named-use-uid",
+              prte_pmix_server_session_usable_uid(session, pw->pw_uid));
         PRTE_FLAG_UNSET(session, PRTE_SESSION_FLAG_GROUP_ACCESS);
         PMIX_INFO_DESTRUCT(&info[0]);
     }
