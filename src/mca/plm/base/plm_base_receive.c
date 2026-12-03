@@ -303,8 +303,8 @@ void prte_plm_base_spawn_alloc_granted(prte_job_t *jdata, const char *alloc_id)
          * it: this is what a later failure hands back, and a failure while
          * pointing the job at the allocation is exactly a failure that has to
          * hand it back.  Removed again once the job is running - from that
-         * point the allocation belongs to the job, and its disposition is the
-         * ordinary one for a reservation. */
+         * point the allocation ends with the job, which owns it, by the
+         * ordinary disposition for a reservation. */
         prte_set_attribute(&jdata->attributes, PRTE_JOB_SPAWN_ALLOC_ID,
                            PRTE_ATTR_LOCAL, (void *) alloc_id, PMIX_STRING);
 

@@ -89,7 +89,13 @@ would serve the standalone one, and only launches the job once it is granted
 rather than onto everything else. The two failures are kept apart: an
 allocation that is refused fails the spawn with ``PMIX_ERR_JOB_ALLOC_FAILED``
 and launches nothing, while a spawn that fails *after* the grant hands the
-allocation back before returning its own error. This saves a caller the
+allocation back before returning its own error. The request is made in the
+name of whoever asked for the spawn, but the allocation is the job's: it
+lasts as long as the job, and ends with it. A tool that spawns a job and
+leaves while it runs leaves the job its allocation, and a process whose
+spawned job finishes first does not keep that job's resources held. This
+holds for a new allocation; one that extends an existing allocation, or
+names its owner with ``PMIX_ALLOC_TARGET``, keeps that owner. This saves a caller the
 "request, wait, read the id, spawn into it" sequence, and closes the window
 in that sequence where resources are held for a job that does not exist.
 
