@@ -294,6 +294,24 @@ This is the crux of the whole framework. After a component starts a
    they are what differs). The attribute is consumed by the check, so a
    daemon that reports again is checked again. It all happens before
    `DAEMONS_REPORTED` is activated, so a refused node is never mapped onto.
+
+   **A refused grow costs the grow, not the DVM.** When every refused node
+   is the target of an in-flight grow campaign, and the DVM has formed
+   (`prte_dvm_started` — in elastic mode the bring-up is a campaign too,
+   and rolling it back would take every daemon with it), the message is
+   `uniform-nodes-cpus-mismatch-grow`, told to each requester by name
+   (`grow_refusal_tell()`: the campaign's API requesters, and the
+   command-line jobs parked in `prte_cache` when this empties the campaign
+   list) rather than in the DVM's namespace, which would tell every
+   connected tool and, through PMIx's duplicate suppression, nobody after
+   the first; and each such campaign is rolled back
+   through `grow_campaign_failed()`, the path a grow whose daemon failed to
+   start takes: the targets are told to leave, the requesters get
+   `PMIX_ERR_DVM_MOD`, and the jobs waiting on the grow are failed or
+   released. `progress_daemons()` then stops if no campaign remains, and
+   otherwise carries on for the grows that do. A refused node that is not a
+   grow target - a daemon of the DVM itself reporting again - still fails
+   the daemon job.
    Without `--uniform-nodes` none of this is needed: hwloc's diff calls two
    differently-confined topologies "too complex", so they are recorded
    separately and each node's `available` comes from its own cpus.

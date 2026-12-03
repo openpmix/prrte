@@ -310,6 +310,30 @@ against CPUs it may not use.
 
 Remove the option and let PRRTE discover each node's CPUs for itself.
 #
+[uniform-nodes-cpus-mismatch-grow]
+A node being added to the DVM may use different CPUs from the DVM's own
+nodes, although "--uniform-nodes" says that every node is the same:
+
+  Node:            %s
+  It may use:      %s
+  Compared with:   %s
+  Which may use:   %s
+
+(CPUs are numbered as the operating system numbers hardware threads.)
+
+"--uniform-nodes" (or the prte_uniform_nodes MCA parameter) asserts that
+every node is identical, and PRRTE acts on that rather than merely noting
+it: the new node would be given the DVM's description of its hardware,
+including which of its CPUs may be used, and its processes placed and bound
+against CPUs it may not use. Identical hardware does not make that true. A
+cgroup or cpuset can confine each node to a different set of CPUs: a Slurm
+job that does not hold whole nodes is confined, under task/cgroup, to the
+CPUs it was given on each one.
+
+The grow that brought the node in has been rolled back and has failed;
+the DVM carries on without it. Add nodes that may use the same CPUs, or
+start the DVM without the option.
+#
 [dvm-key-no-random]
 PRRTE could not obtain random data, which it needs to create the key that
 daemons of a DVM use to prove to one another that they belong to it:
