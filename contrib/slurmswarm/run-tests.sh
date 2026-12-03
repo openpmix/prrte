@@ -2775,6 +2775,68 @@ test_cpu_confinement() {
         && ok "the refusal names node5 and says its cpus differ" \
         || bad "refusal from inside the allocation was not the cpus one: $(echo "$out" | tr '\n' ' ' | tail -c 400)"
 
+    # A node refused while an elastic DVM grows costs the grow, not the DVM.
+    # The DVM forms on node2 alone, so there is nothing to refuse until node3
+    # - held by the same job, on different cpus because of the filler - is
+    # activated.  Both ways in: the API, whose requester is told the grow
+    # failed, and prun --activate, whose job is answered and not launched.
+    # Between them the second also shows the rolled-back node can be asked
+    # for again, and is refused again rather than wedging.  A running
+    # persistent DVM says nothing on its own output - its diagnostics go to
+    # the tools connected to it - so each requester is where the reason has
+    # to show up.  node3's daemon is in the DVM's own Slurm job, so when it
+    # leaves, its srun exits non-zero inside a session that is still there;
+    # that has to be read as the departure it is, not as the DVM failing.
+    banner "cpu confinement: --uniform-nodes refuses a grow onto different cpus, and the DVM carries on"
+    cleanup_cluster
+    ALLOC new --tag fill --nodelist node3 --tasks-per-node 3 >/dev/null
+    ALLOC new --tag a --nodelist node2,node3 --tasks-per-node 2 >/dev/null
+    ja=$(ALLOC jobid --tag a | tr -d '\r')
+    if [ -z "$ja" ] || [ "$(job_cpus "$ja" node2)" = "$(job_cpus "$ja" node3)" ]; then
+        bad "could not arrange a job holding different cpus on node2 and node3"
+    elif ! ALLOC_TAG=a dvm_start --uniform-nodes --prtemca prte_elastic_mode 1 --host node2:2; then
+        bad "could not start an elastic uniform-nodes DVM on node2"
+        ALLOC_TAG=a dvm_stop
+    else
+        out=$(ALLOC_TAG=a SA 'timeout 90 elastic activate node3 2>&1 | tr -d "\0"')
+        echo "$out" | grep -q 'did not happen' && ! echo "$out" | grep -q PMIX_DVM_IS_READY \
+            && ok "the activation of node3 was answered as failed" \
+            || bad "the activation of node3 was not answered as failed: $(echo "$out" | tr '\n' ' ' | tail -c 300)"
+        used=$(echo "$out" | sed -n 's/^ *It may use: *//p' | head -1)
+        echo "$out" | grep -q 'being added to the DVM may use different CPUs' && \
+        echo "$out" | grep -qE 'Node: +node3' && \
+        [ -n "$used" ] && [ "$(expand_cpus "$used")" = "$(job_cpus "$ja" node3)" ] \
+            && ok "...and its requester was told node3 was refused, with node3's cpus" \
+            || bad "the requester was not told why node3 was refused: $(echo "$out" | tr '\n' ' ' | tail -c 400)"
+        for _ in $(seq 20); do [ "$(prted_count 3)" = 0 ] && break; sleep 1; done
+        [ "$(prted_count 3)" = 0 ] \
+            && ok "...and node3's daemon was taken down" \
+            || bad "node3's daemon outlived the refused grow"
+        ALLOC_TAG=a SA 'cat /tmp/prte.out' 2>/dev/null | grep -q 'lost communication with a remote daemon' \
+            && bad "the DVM reported node3's daemon, which it told to leave, as lost" \
+            || ok "...without reporting it as a daemon it lost"
+
+        out=$(ALLOC_TAG=a SA "timeout 90 prun --activate node3 --host node3:2 -n 2 hostname; echo RC=\$?" 2>&1)
+        echo "$out" | grep -q 'RC=0' || echo "$out" | grep -q '^node3$' \
+            && bad "a job activating node3 ran: $(echo "$out" | tr '\n' ' ' | tail -c 300)" \
+            || ok "a job activating node3 again was refused, not run"
+        echo "$out" | grep -q 'RC=124' \
+            && bad "...by timing out - the job was left waiting on the grow" \
+            || ok "...and was answered, not left waiting"
+        echo "$out" | grep -q 'being added to the DVM may use different CPUs' && \
+        echo "$out" | grep -qE 'Node: +node3' \
+            && ok "...and its user was told why" \
+            || bad "prun --activate was not told why node3 was refused: $(echo "$out" | tr '\n' ' ' | tail -c 400)"
+
+        out=$(ALLOC_TAG=a SA 'timeout 60 prun -n 2 hostname' 2>&1); rc=$?
+        [ "$rc" = 0 ] && [ "$(echo "$out" | grep -c '^node2$')" = 2 ] \
+            && ok "the DVM still runs jobs on node2" \
+            || bad "DVM unusable after the refused grow (rc=$rc): $(echo "$out" | tr '\n' ' ' | tail -c 300)"
+        ALLOC_TAG=a SA 'timeout -k 5 30 pterm' >/dev/null 2>&1; rc=$?
+        [ "$rc" = 0 ] && ok "...and pterm takes it down" \
+                      || bad "pterm failed after the refused grow (rc=$rc)"
+    fi
+
     # And no refusal where there is nothing to refuse: two idle nodes give a
     # job the same cpus on each, which is what --uniform-nodes asserts.
     banner "cpu confinement: --uniform-nodes still works where the cpus agree"

@@ -116,8 +116,9 @@ it - `prte_plm_base_grow_target_failed()` claims no rank until
 errmgr/dvm as it does outside elastic mode.
 
 When a target fails to start, `prte_plm_base_grow_target_failed()` rolls its
-campaign back (`grow_rollback`), aborts the pre-map held jobs, and - once no
-campaign remains - calls `grow_failed_release_cache()`. That last step is the
+campaign back through `grow_campaign_failed()` (`grow_rollback`), aborts the
+pre-map held jobs, and - once no campaign remains - calls
+`grow_failed_release_cache()`. That last step is the
 failure half of `VM_READY`'s re-entry: an `--add-host`, `--add-hostfile` or
 `--activate` marks the DVM not-ready and parks its job in `prte_cache`, and
 nothing else would ever mark it ready again. It answers the cached jobs that
@@ -132,6 +133,11 @@ into a DVM on its way out.
 a shrink's completion marks its targets. The comm failure each exit raises is
 then the errmgr's echo, not a node that died, and an srun whose daemons have
 all gone this way has exited as expected (see `plm/slurm`).
+
+A grow whose daemons all came up can fail too: under `--uniform-nodes`,
+`uniform_topology()` refuses a node that may use different cpus, and calls
+`grow_campaign_failed()` with no trigger (`PMIX_RANK_INVALID`), so nothing is
+routed around.
 
 ### When the HNP's routing tree moves
 
