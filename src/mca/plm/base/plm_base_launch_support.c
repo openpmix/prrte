@@ -3866,8 +3866,11 @@ void prte_plm_base_reset_dvm_node(prte_node_t *node)
  * daemon actually came up:
  *
  *   - a target that started (PRTE_PROC_FLAG_ALIVE) is terminated using the same
- *     PRTE_DAEMON_SHRINK_CMD the DVM shrink path uses, sent to it directly; its
- *     departure is then reconciled on the normal daemon-loss path as it exits;
+ *     PRTE_DAEMON_SHRINK_CMD the DVM shrink path uses, sent to it directly.  It
+ *     is then marked departed, as a shrink's completion marks its targets, so
+ *     the comm failure its exit raises is the errmgr's harmless echo.  Left
+ *     alive, that exit would be taken for an unexpected loss: reported as a
+ *     node that died, the node marked down, and the departure counted then;
  *   - a target that never started has no daemon to signal, so its launch-time
  *     daemon-count bump is reverted here (no comm-failure event will arrive for
  *     it).
@@ -3912,7 +3915,8 @@ static void grow_rollback(prte_grow_campaign_t *camp, pmix_rank_t trigger)
         node = dproc->node;
         if (r != trigger) {
             if (PRTE_FLAG_TEST(dproc, PRTE_PROC_FLAG_ALIVE)) {
-                /* a started daemon — terminate it via the shrink command */
+                /* a started daemon — terminate it via the shrink command,
+                 * and count it gone once told (see below) */
                 kill[nkill++] = r;
             } else {
                 /* never started: no comm-failure event will arrive, so revert
@@ -3968,6 +3972,17 @@ static void grow_rollback(prte_grow_campaign_t *camp, pmix_rank_t trigger)
         if (PRTE_SUCCESS != rc) {
             PRTE_ERROR_LOG(rc);
             PMIX_DATA_BUFFER_RELEASE(msg);
+        }
+        /* Count it gone now that it has been told.  Marked as a shrink's
+         * completion marks its targets, the comm failure its exit raises is
+         * the errmgr's harmless echo (see above). */
+        dproc = (prte_proc_t *) pmix_pointer_array_get_item(daemons->procs, kill[t]);
+        if (NULL != dproc && PRTE_FLAG_TEST(dproc, PRTE_PROC_FLAG_ALIVE)) {
+            PRTE_FLAG_UNSET(dproc, PRTE_PROC_FLAG_ALIVE);
+            dproc->state = PRTE_PROC_STATE_TERMINATED;
+            if (0 < prte_process_info.num_daemons) {
+                --prte_process_info.num_daemons;
+            }
         }
     }
     free(kill);
