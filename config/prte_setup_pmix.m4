@@ -453,6 +453,19 @@ AC_DEFUN([PRTE_CHECK_PMIX],[
                        [$prte_pmix_dereg_departs],
                        [Whether PMIx_server_deregister_client takes the rank out of its job's collectives])
 
+    dnl PMIx_server_register_nspace takes PMIX_NSPACE_UPDATE set true as an
+    dnl update to a namespace it already holds. Without the capability, an
+    dnl update is made by passing a negative nlocalprocs.
+    AC_MSG_CHECKING([for PMIx namespace update attribute])
+    PRTE_CHECK_PMIX_CAP([NSPACE_UPDATE],
+                        [AC_MSG_RESULT([yes])
+                         prte_pmix_nspace_update=1],
+                        [AC_MSG_RESULT([no])
+                         prte_pmix_nspace_update=0])
+    AC_DEFINE_UNQUOTED([PRTE_PMIX_NSPACE_UPDATE],
+                       [$prte_pmix_nspace_update],
+                       [Whether PMIx_server_register_nspace takes PMIX_NSPACE_UPDATE to mark an update])
+
     AC_MSG_CHECKING([for LTO compatibility])
     PRTE_CHECK_PMIX_CAP([LTO],
                         [PRTE_PMIX_LTO_CAPABILITY=1
