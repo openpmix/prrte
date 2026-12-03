@@ -620,8 +620,11 @@ cpu-confinement phase skips. That phase arranges the shape with a filler job
 each node, and checks that both, run at once, bind every rank inside their own
 cpus; that `--uniform-nodes` over such nodes is refused, naming the node and
 its cpus, both from `node1` (outside the allocation) and from an `sbatch`
-script (inside it); and that `--uniform-nodes` still works where a job holds
-the same cpus on every node.
+script (inside it); that an elastic `--uniform-nodes` DVM refuses a grow onto
+a node of its own job held on different cpus - by `elastic activate` and by
+`prun --activate`, each requester told why - takes the grown daemon back down,
+and carries on; and that `--uniform-nodes` still works where a job holds the
+same cpus on every node.
 
 Every container sees the same cpus of the one docker VM, and `slurm.conf`
 claims eight cores a node whatever the VM has (§9). Confinement still works —

@@ -27,6 +27,10 @@ hold whole nodes is confined, under ``task/cgroup``, to the CPUs it was
 given on each node, and those are rarely the same CPUs on every node, so
 such a job generally cannot use this option.
 
+A node refused while an elastic DVM is growing costs only the grow: it
+is rolled back, the request that asked for it fails, and the DVM carries
+on with the nodes it had.
+
 .. note:: The runtime does not currently support mixes of chips with
           different endianness.
 
