@@ -1779,8 +1779,10 @@ static void connect_release(pmix_status_t status,
                     bool update = true;
                     reginfo[0] = infostat;
                     PMIX_INFO_LOAD(&reginfo[1], PMIX_NSPACE_UPDATE, &update, PMIX_BOOL);
+                    // a negative count: the update moves no process, so
+                    // this node's count of the job's procs is left as it is
                     rc = PMIx_server_register_nspace((NULL != procID) ? procID->nspace : nspace,
-                                                     0, reginfo, 2, NULL, NULL);
+                                                     -1, reginfo, 2, NULL, NULL);
 #else
                     rc = PMIx_server_register_nspace((NULL != procID) ? procID->nspace : nspace,
                                                      -1, &infostat, 1, NULL, NULL);

@@ -207,7 +207,10 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
     }
     topo.source = "hwloc";
 
-    /* pass the session ID */
+    /* pass the session ID. PMIx requires it (Standard v4.0 on) and cannot
+     * work it out: without it the job's session values are held as the
+     * job's alone and cannot be revised. Every job bound to a session
+     * carries it - prte_set_job_session() records it */
     ui32_ptr = &ui32;
     if (prte_get_attribute(&jdata->attributes, PRTE_JOB_SESSION_ID, (void **) &ui32_ptr,
                            PMIX_UINT32)) {
