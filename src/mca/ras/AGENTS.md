@@ -863,6 +863,33 @@ takes a node a reservation holds back into the general pool). Taking a node
 out of a DVM with no scheduler is a release of a general-pool node, which
 `ras_base_release_permitted()` holds to `prte_pmix_server_dvm_permitted()`.
 
+### Nothing shrinks the DVM while it is growing
+
+A shrink is broadcast to every daemon, and a daemon that has not reported
+home yet cannot be reached: its campaign would neither complete nor abort,
+and every later job would park at the `LAUNCH_APPS` hold (#2617).
+`prte_ras_base_dvm_is_growing()` says whether any daemon is still joining.
+
+- **A release asked of us** waits for the grow before it does anything:
+  `prte_ras_base_modify()` parks the whole request on
+  `prte_ras_base.deferred_releases`.
+- **Every shrink waits too, whatever decided it**: a scheduler's reduction
+  of a session (`PMIX_SESSION_REDUCE`), a session that ended and gives its
+  nodes back, a release. `ras_base_send_dvm_shrink()` holds one that would
+  go out mid-grow on `prte_ras_base.deferred_shrinks`, campaign and all.
+  Without that, a scheduler that granted a node and at once directed its
+  release - before the daemon the grant called up had started - sent a
+  shrink the new daemon never got. The daemon joined and stayed, and the
+  campaign reported the shrink done after its departure wait.
+- **Both are replayed when the grow drains**
+  (`prte_ras_base_replay_deferred_releases()`, from
+  `prte_plm_base_grow_drain()` on either outcome): held shrinks first, then
+  parked releases. A shrink replayed while another grow has started is held
+  again. On teardown, `prte_ras_base_flush_deferred_releases()` answers the
+  releases and aborts the shrinks.
+- **A held campaign's departure wait has not started**: that begins when
+  the broadcast completes (`shrink_campaign_complete`).
+
 ### Tearing a reservation down releases it — which is why the job side counts
 
 `prte_ras_base_teardown_reservation()` gives the nodes back, drops the owners
