@@ -53,6 +53,7 @@ prte_ras_base_t prte_ras_base = {
     .selected_modules = PMIX_LIST_STATIC_INIT(prte_ras_base.selected_modules),
     .scheduler_owned = false,
     .deferred_releases = PMIX_LIST_STATIC_INIT(prte_ras_base.deferred_releases),
+    .deferred_shrinks = PMIX_LIST_STATIC_INIT(prte_ras_base.deferred_shrinks),
     .total_slots_alloc = 0,
     .multiplier = 0,
     .launch_orted_on_hn = false,
@@ -109,6 +110,7 @@ static int prte_ras_base_close(void)
     }
     PMIX_LIST_DESTRUCT(&prte_ras_base.selected_modules);
     PMIX_LIST_DESTRUCT(&prte_ras_base.deferred_releases);
+    PMIX_LIST_DESTRUCT(&prte_ras_base.deferred_shrinks);
     PMIX_LIST_DESTRUCT(&prte_ras_base.departures);
 
     return pmix_mca_base_framework_components_close(&prte_ras_base_framework, NULL);
@@ -125,6 +127,7 @@ static int prte_ras_base_open(pmix_mca_base_open_flag_t flags)
      * to -- so both have to be constructed here before anything uses them. */
     PMIX_CONSTRUCT(&prte_ras_base.selected_modules, pmix_list_t);
     PMIX_CONSTRUCT(&prte_ras_base.deferred_releases, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_ras_base.deferred_shrinks, pmix_list_t);
     PMIX_CONSTRUCT(&prte_ras_base.departures, pmix_list_t);
 
     /* Open up all available components */

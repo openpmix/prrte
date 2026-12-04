@@ -611,6 +611,33 @@ typedef struct {
 } deferred_release_t;
 static PMIX_CLASS_INSTANCE(deferred_release_t, pmix_list_item_t, NULL, NULL);
 
+/* A shrink held until the DVM stops growing - see ras_base_send_dvm_shrink() */
+typedef struct {
+    pmix_list_item_t super;
+    prte_shrink_campaign_t *camp;   /* NULL outside elastic mode */
+    pmix_rank_t *ranks;
+    int32_t nranks;
+    bool report_xcast_failure;
+} deferred_shrink_t;
+static void dscon(deferred_shrink_t *p)
+{
+    p->camp = NULL;
+    p->ranks = NULL;
+    p->nranks = 0;
+    p->report_xcast_failure = false;
+}
+static void dsdes(deferred_shrink_t *p)
+{
+    free(p->ranks);
+}
+static PMIX_CLASS_INSTANCE(deferred_shrink_t, pmix_list_item_t, dscon, dsdes);
+
+static int ras_base_send_dvm_shrink(prte_shrink_campaign_t *camp,
+                                    pmix_rank_t *ranks, int32_t nranks,
+                                    bool report_xcast_failure);
+static void ras_base_abort_dvm_shrink(prte_shrink_campaign_t *camp,
+                                      bool notify, pmix_status_t status);
+
 /* Is any daemon still joining the DVM?
  *
  * A shrink cannot be started while one is.  The shrink is broadcast to the
@@ -696,6 +723,29 @@ void prte_ras_base_replay_deferred_releases(void)
         return;
     }
 
+    /* Shrinks first: they were decided before any release still parked, and
+     * a release replayed now re-selects against the DVM they leave. Each is
+     * taken off a list of its own before it is sent, because sending
+     * re-checks for a grow and holds the shrink again if one has started
+     * since - it must not land back on the list being drained. */
+    {
+        pmix_list_t held;
+        deferred_shrink_t *ds;
+        int ret;
+
+        PMIX_CONSTRUCT(&held, pmix_list_t);
+        pmix_list_join(&held, pmix_list_get_end(&held), &prte_ras_base.deferred_shrinks);
+        while (NULL != (ds = (deferred_shrink_t *) pmix_list_remove_first(&held))) {
+            ret = ras_base_send_dvm_shrink(ds->camp, ds->ranks, ds->nranks,
+                                           ds->report_xcast_failure);
+            if (PRTE_SUCCESS != ret) {
+                PRTE_ERROR_LOG(ret);
+            }
+            PMIX_RELEASE(ds);
+        }
+        PMIX_DESTRUCT(&held);
+    }
+
     while (NULL != (dr = (deferred_release_t *)
                              pmix_list_remove_first(&prte_ras_base.deferred_releases))) {
         prte_pmix_server_req_t *req = dr->req;
@@ -710,6 +760,17 @@ void prte_ras_base_replay_deferred_releases(void)
 void prte_ras_base_flush_deferred_releases(pmix_status_t status)
 {
     deferred_release_t *dr;
+    deferred_shrink_t *ds;
+
+    /* A shrink held behind the grow is never going to be sent: give its
+     * campaign up, telling whoever asked for it */
+    while (NULL != (ds = (deferred_shrink_t *)
+                             pmix_list_remove_first(&prte_ras_base.deferred_shrinks))) {
+        if (NULL != ds->camp) {
+            ras_base_abort_dvm_shrink(ds->camp, true, status);
+        }
+        PMIX_RELEASE(ds);
+    }
 
     /* The DVM is going away with requests still parked.  Answer each one - a
      * requester released nothing and must not be left waiting on an event that
@@ -3241,6 +3302,45 @@ static int ras_base_send_dvm_shrink(prte_shrink_campaign_t *camp,
              * drains, so do not let that depend on a caller far from here */
             ras_base_abort_dvm_shrink(camp, false, PMIX_SUCCESS);
         }
+        return PRTE_SUCCESS;
+    }
+
+    /* Not while the DVM is growing.  The broadcast cannot reach a daemon that
+     * has not reported home yet (prte_ras_base_dvm_is_growing()), and the
+     * daemon this shrink names may be that very one: a scheduler can direct
+     * the release of a node it has only just granted, while the daemon the
+     * grant called up is still starting.  Sent now, the shrink never reaches
+     * it - the daemon joins the DVM afterwards and stays, and the campaign
+     * reports the shrink done when it is not.  A release asked of us waits for
+     * the grow before it does anything (prte_ras_base_modify()); a shrink
+     * waits here, whatever decided it - a release, a scheduler's reduction,
+     * a session that ended - and goes out when the grow drains. */
+    if (prte_ras_base_dvm_is_growing()) {
+        deferred_shrink_t *ds = PMIX_NEW(deferred_shrink_t);
+
+        if (NULL == ds) {
+            if (NULL != camp) {
+                ras_base_abort_dvm_shrink(camp, true, PMIX_ERR_NOMEM);
+            }
+            return PRTE_ERR_OUT_OF_RESOURCE;
+        }
+        ds->ranks = (pmix_rank_t *) malloc(nranks * sizeof(pmix_rank_t));
+        if (NULL == ds->ranks) {
+            PMIX_RELEASE(ds);
+            if (NULL != camp) {
+                ras_base_abort_dvm_shrink(camp, true, PMIX_ERR_NOMEM);
+            }
+            return PRTE_ERR_OUT_OF_RESOURCE;
+        }
+        memcpy(ds->ranks, ranks, nranks * sizeof(pmix_rank_t));
+        ds->nranks = nranks;
+        ds->camp = camp;
+        ds->report_xcast_failure = report_xcast_failure;
+        pmix_list_append(&prte_ras_base.deferred_shrinks, &ds->super);
+        PMIX_OUTPUT_VERBOSE((2, prte_ras_base_framework.framework_output,
+                             "%s ras:base: holding a shrink of %d daemon(s) until the DVM "
+                             "stops growing",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), (int) nranks));
         return PRTE_SUCCESS;
     }
 
