@@ -62,6 +62,10 @@ typedef struct prte_ras_base_t {
      * when they arrived, in arrival order. See prte_ras_base_dvm_is_growing()
      * and prte_ras_base_replay_deferred_releases() below. */
     pmix_list_t deferred_releases;
+    /* Shrinks that would have been broadcast while the DVM was still
+     * growing, held until the grow drains - see ras_base_send_dvm_shrink()
+     * and prte_ras_base_replay_deferred_releases() below. */
+    pmix_list_t deferred_shrinks;
     int total_slots_alloc;
     int multiplier;
     bool launch_orted_on_hn;
@@ -116,13 +120,15 @@ PRTE_EXPORT void prte_ras_base_modify(int fd, short args, void *cbdata);
 PRTE_EXPORT bool prte_ras_base_dvm_is_growing(void);
 
 /* Re-drive every PMIX_ALLOC_RELEASE that prte_ras_base_modify parked because
- * the DVM was still growing when it arrived.  Called from
+ * the DVM was still growing when it arrived, and send every shrink that was
+ * held for the same reason.  Called from
  * prte_plm_base_grow_drain() on both of its outcomes: the requests are replayed
  * from scratch, so a grow that failed simply lets them re-evaluate against the
  * rolled-back DVM and fail through the ordinary error paths. */
 PRTE_EXPORT void prte_ras_base_replay_deferred_releases(void);
 
-/* Answer every parked release with the given status and drop it.  For teardown,
+/* Answer every parked release with the given status and drop it, and abort
+ * every held shrink.  For teardown,
  * where the grow that would have replayed them is never going to resolve. */
 PRTE_EXPORT void prte_ras_base_flush_deferred_releases(pmix_status_t status);
 
