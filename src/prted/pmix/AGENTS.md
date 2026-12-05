@@ -2102,6 +2102,13 @@ codes that has to survive grow, shrink and daemon loss.
   the user in its registration (`prte_pmix_server_register_nspace`, and
   the restart path in odls). It used to compare against our own euid, which
   was the same thing only while every process ran as the daemon.
+- **PMIx is told how large our module is.** `pmix_server_init()` calls
+  `PMIx_server_init2()` with `sizeof(pmix_server)`, and `configure`
+  requires `PMIX_CAP_SERVER_MODULE_SIZE`. The library takes that many
+  bytes of the module and treats every member past them as NULL, so a
+  PMIx built from newer headers than ours never reads beyond the end of
+  the structure we compiled. Add an upcall by adding it to the
+  initializer at the top of `pmix_server.c`; the size follows.
 - **Verbose output is free.** Everything here is behind
   `pmix_output_verbose(N, prte_pmix_server_globals.output, ...)`; add
   traces liberally at level 2.
