@@ -290,6 +290,19 @@ AC_DEFUN([PRTE_CHECK_PMIX],[
                          AC_MSG_WARN([conflicts with another setting of its parameter.])
                          AC_MSG_ERROR([Please update PMIx and configure again])])
 
+    dnl The daemon hands PMIx its server module with PMIx_server_init2,
+    dnl naming the size of the structure it was compiled with, so that a
+    dnl library newer than our headers never reads past the end of it.
+    AC_MSG_CHECKING([for PMIx_server_init2])
+    PRTE_CHECK_PMIX_CAP([SERVER_MODULE_SIZE],
+                        [AC_MSG_RESULT([yes])],
+                        [AC_MSG_RESULT([no])
+                         AC_MSG_WARN([PRRTE requires PMIx_server_init2(), which this PMIx])
+                         AC_MSG_WARN([does not provide. It tells the library the size of])
+                         AC_MSG_WARN([the server module PRRTE was compiled with, so the])
+                         AC_MSG_WARN([library reads no further than that.])
+                         AC_MSG_ERROR([Please update PMIx and configure again])])
+
     AC_MSG_CHECKING([for PMIx node-resource attributes])
     PRTE_CHECK_PMIX_CAP([NODE_RESOURCES],
                         [AC_MSG_RESULT([yes])],
