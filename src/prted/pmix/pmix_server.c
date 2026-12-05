@@ -1365,8 +1365,12 @@ int pmix_server_init(void)
     info = (pmix_info_t*)darray.array;
     ninfo = darray.size;
 
-    /* setup the local server */
-    if (PMIX_SUCCESS != (prc = PMIx_server_init(&pmix_server, info, ninfo))) {
+    /* setup the local server. Tell PMIx how large our module is, so it
+     * takes exactly the members we were compiled with - a library built
+     * from newer headers than ours treats any member past them as NULL
+     * rather than reading beyond the end of our structure. */
+    if (PMIX_SUCCESS != (prc = PMIx_server_init2(&pmix_server, sizeof(pmix_server),
+                                                 info, ninfo))) {
         /* pmix will provide a nice show_help output here */
         PMIX_INFO_FREE(info, ninfo);
         return prte_pmix_convert_status(prc);
