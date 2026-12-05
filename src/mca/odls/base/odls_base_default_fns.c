@@ -3486,10 +3486,14 @@ int prte_odls_base_default_kill_local_procs(pmix_pointer_array_t *procs,
 
             /* Since we are not going to wait for this process, make sure
              * we mark it as not-alive so that we don't wait for it
-             * in orted_cmd
-             */
+             * in orted_cmd. Not-alive is also what keeps anything from
+             * signalling the pid again once it may have been reused, so
+             * the pid itself is kept - as the reaper keeps it for a child
+             * that exited on its own - for the report of how the proc
+             * ended, which names it. Zeroing it here made a proc that
+             * called abort and was then killed with its job be reported
+             * as "PID 0". */
             PRTE_FLAG_UNSET(cd->child, PRTE_PROC_FLAG_ALIVE);
-            cd->child->pid = 0;
 
             if (prte_finalizing) {
                 continue;

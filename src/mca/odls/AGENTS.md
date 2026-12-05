@@ -908,13 +908,21 @@ computed proc state.
   rather than merely useless: `kill(0)` and `kill(-0)` are both "every
   process in the **caller's** group", i.e. the daemon signals *itself*, its
   other children, and under `prterun` the launching tool. A child sits at
-  pid 0 for real windows — before its fork, after a failed launch, and once
-  `kill_local_procs` has cleared it — and `prted_comm.c` asks the odls for
+  pid 0 for real windows — before its fork and after a failed launch — and
+  `prted_comm.c` asks the odls for
   **every local child of the named job, by name**, so those procs are
   handed to us as a matter of course. Both branches of
   `signal_local_procs` gate on `0 >= child->pid && ALIVE`, and both
   primitives refuse a non-positive pid on their own. Keep both layers: the
   cost of missing it once is a node's daemon killing itself.
+- **A child that is gone keeps its pid; `ALIVE` is what says it is gone.**
+  The reaper and the SIGKILL arm of `kill_local_procs` both clear
+  `PRTE_PROC_FLAG_ALIVE` and leave `child->pid` alone, because the report
+  of how the proc ended names it (`prte_quit.c`). That pid may by then
+  belong to an unrelated process, so anything that signals a child tests
+  `ALIVE` as well as the pid — `prte.c`'s `surekill()` included. The kill
+  path used to zero the pid instead, and an aborting rank was reported as
+  `PID 0`.
 - **A failing proc's `exit_code` is deliberately a *union* of the PMIx and
   PRRTE numbering schemes — do not "fix" it by converting.** Everything
   that reaches `PRTE_ODLS_SET_ERROR` (or sets `child->exit_code` directly)
