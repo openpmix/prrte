@@ -1596,7 +1596,10 @@ static void surekill(void)
     if (NULL != prte_local_children) {
         for (n=0; n < prte_local_children->size; n++) {
             child = (prte_proc_t*)pmix_pointer_array_get_item(prte_local_children, n);
-            if (NULL != child && 0 < child->pid) {
+            /* a child that is no longer alive keeps its pid for the
+             * record, and that pid may since belong to somebody else */
+            if (NULL != child && 0 < child->pid &&
+                PRTE_FLAG_TEST(child, PRTE_PROC_FLAG_ALIVE)) {
                 pid = child->pid;
 #if HAVE_SETPGID
                 {
