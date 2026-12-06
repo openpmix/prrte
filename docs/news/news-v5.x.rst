@@ -30,7 +30,10 @@ Highlights
 * **Elastic DVM.** A running DVM can add and release nodes through
   allocation requests passed via RAS to a scheduler. A grow that fails
   is rolled back, jobs are held until their nodes have daemons, and the
-  requester is told when the change completes.
+  requester is told when the change completes. A shrink is reported
+  complete only once its daemons have exited -- waiting at most
+  ``ras_base_departure_timeout`` seconds (default 5) for one it is not
+  told of -- so a node can be grown back onto at once.
 
 * **Slurm elastic support.** Expander jobs via ``salloc --no-shell``,
   release by node list or allocation id, and cancellation by request id.
@@ -41,7 +44,8 @@ Highlights
   reservation, required features, and excluded nodes
   (``ras_slurm_propagate_extra`` names further job record members), and
   a queued extend is named by its allocation id, so it can be cancelled
-  from another tool. The requester is told when Slurm granted its extend
+  from another tool. The requester is told when the DVM master received
+  its extend (``PMIX_ALLOC_SUBMIT_TIME``) and when Slurm granted it
   (``PMIX_ALLOC_GRANT_TIME``), and a cancel that arrives after the grant
   is answered with the allocation id to release. ``srun`` reads its
   node list from a file, so a launch is no longer bounded by the 128 KiB
@@ -50,17 +54,44 @@ Highlights
 * **Node reservation and session targeting.** A job may name the
   allocation it is to be mapped onto. Each allocation has one owner,
   access is decided by permissions, and its properties can be queried.
-  An allocation's id is the one its grantor gives it, a request id names
-  an allocation only to the job that made it, and the time an allocation
-  request asks for is applied.
+  An allocation's id is the one its grantor gives it, and a request id
+  names an allocation only to the job that made it. ``PMIX_ALLOC_TIME``
+  sets a new allocation's time limit, adds to it on an extend, and takes
+  from it on a release; ``PMIX_ALLOC_TIME_LIMIT`` sets it outright. A
+  release that names both an allocation and some of its nodes releases
+  only those nodes. An allocation requested with
+  ``PMIX_ALLOC_CHILD_SEP`` outlives its requester, and one obtained with
+  a spawn (``PMIX_SPAWN_ALLOC``) belongs to the spawned job and ends
+  with it.
+
+* **PMIx scheduler support.** ``prte --scheduler`` attaches a DVM to a
+  PMIx scheduler named by ``pid:``, ``uri:``, or ``ns:``, or to the
+  ``system`` scheduler, and either may be started first. The scheduler
+  grants, extends, and reduces (``PMIX_SESSION_REDUCE``) allocations by
+  session control before it answers the request; an allocation it
+  grants through the DVM outlives the tool that asked for it unless the
+  request says otherwise, and a grant of part of a node is refused. The
+  scheduler is told what has come back only once the DVM's daemons have
+  left those nodes: ``PMIX_SESSION_RETURNED`` for nodes leaving a
+  session that goes on, ``PMIX_SESSION_COMPLETE`` for a session that
+  ends. The answer to ``PMIX_QUERY_ALLOCATION`` waits until the DVM has
+  started and gives each node's usable cpus and how it differs from the
+  topology it shares. Resource-block definitions
+  (``PMIx_Resource_block()``) are passed on to the scheduler, and each
+  request passed on names the requester's session. The DVM's general
+  pool is session 0. For testing, ``ras_pmix_seed_pool`` starts the DVM
+  on its ``--host`` or ``--hostfile`` nodes for the scheduler to
+  allocate. See :doc:`/how-things-work/schedulers/index`.
 
 * **Sharing a DVM between users.** A DVM run as root with
   ``prte_pmix_no_foreign_tools 0`` accepts other users' tools at every
   daemon, starts each job's processes as the user the job belongs to,
   and opens the files a job names as that user. Who may act on a job,
   session, reservation, process set, or allocation, and who may grow
-  the DVM, is decided by user and group through PMIx's access rule. See
-  :doc:`/launching-apps/multi-user`.
+  the DVM, is decided by user and group through PMIx's access rule.
+  Members of a group named for an allocation (``PMIX_ALLOC_GID``) may
+  run jobs in it and see it in a query, but may not extend, release, or
+  end it. See :doc:`/launching-apps/multi-user`.
 
 * **Authenticated daemon connections.** Each daemon proves it holds the
   DVM key when it connects, and every message on the connection carries
@@ -169,7 +200,10 @@ Highlights
   their exit status. With PMIx v7, ``--report-uri`` takes ``tcp-`` and
   ``tcp+`` for the TCP URI that clients of earlier PMIx releases use;
   :doc:`/launching-apps/troubleshooting` says how to run those clients
-  with legacy peers.
+  with legacy peers. Every job is registered with PMIx under its
+  session, the default session included;
+  :doc:`/how-things-work/pmix-registration` describes what PRRTE
+  registers with its PMIx server, and when.
 
 * **prun matches prterun.** ``prun`` keeps quotes in application
   arguments, forwards exported ``PMIX_MCA_*`` / ``OMPI_MCA_*`` settings
@@ -190,9 +224,10 @@ Highlights
   is not suppressed. A launch refused before any daemon is started
   gives its reason without the checklist for daemons that fail to
   start, and a daemon's message from before it holds the DVM key is
-  printed on its own stderr rather than lost. A message about a tool's request goes only to that tool,
-  and the build checks every ``show_help`` call against its topic and
-  argument count.
+  printed on its own stderr rather than lost. The report of a process
+  that called abort gives its pid rather than 0. A message about a
+  tool's request goes only to that tool, and the build checks every
+  ``show_help`` call against its topic and argument count.
 
 * **Also new:** resource usage monitoring, ``ras/flux``, ``rmaps/lsf``,
   and ``--activate`` to start a daemon on an allocated node.
@@ -206,7 +241,8 @@ Highlights
 * **Testing.** Six harnesses, where v4.0.0 had none: ``make check``
   unit tests; ``make -C test/offline check-offline`` for over a thousand
   mapping, ranking, and binding cases; ``contrib/dockerswarm``, a
-  ten-node multi-node suite that also runs on a real cluster over ssh;
+  ten-node multi-node suite that also runs on a real cluster over ssh
+  and, given a DynaSched checkout, under a PMIx scheduler;
   ``contrib/slurmswarm`` and ``contrib/pbsswarm``, the same suite under
   a real Slurm and a real OpenPBS; and ``contrib/scaling`` for
   collective performance.
@@ -216,8 +252,12 @@ Compatibility notes
 
 .. rst-class:: open
 
-* **PMIx v7.0.0 or later** is required to build and run, including
-  ``pmix_cli_match()`` (the ``CLI_MATCH`` capability). Building from a
+* **PMIx v7.0.0 or later** is required to build and run. ``configure``
+  stops against a PMIx that lacks any of the capabilities PRRTE uses:
+  ``pmix_cli_match()`` (``CLI_MATCH``),
+  ``pmix_cmd_line_apply_shortcuts()`` (``CLI_SHORTCUTS``),
+  ``PMIx_server_init2()`` (``SERVER_MODULE_SIZE``), and the attributes
+  that describe a node's resources (``NODE_RESOURCES``). Building from a
   Git clone needs Python v3.6 or later and no longer needs flex.
 
 * **Every process in a DVM must come from the same PRRTE build.** There
@@ -234,6 +274,12 @@ Compatibility notes
 * **Ambiguous abbreviations are refused.** Spellings that were resolved
   silently before -- ``--bind-to n``, ``:s``, ``:i``, ``--rank-by s``,
   ``--output ta`` -- now produce an error naming the candidates.
+
+* ``--system-server`` is a command-line setting of
+  ``pmix_system_server``, as each form of ``--scheduler`` is of a
+  ``ras_pmix_*`` parameter. Giving the same parameter a different value
+  with ``--prtemca`` is refused, where ``--system-server`` used to
+  override it without a word.
 
 * **Daemon authentication cannot be turned off.**
   ``prte_oob_authenticate`` and ``prte_oob_authenticate_messages`` are
@@ -283,8 +329,15 @@ Compatibility notes
 * ``round_robin`` mapping is held to each node's ``max_slots``, which no
   oversubscribe directive lifts.
 
-* With ``--uniform-nodes``, a node whose topology differs fails the
-  launch rather than being mapped as something it is not.
+* With ``--uniform-nodes``, a node whose topology differs, or whose
+  usable cpus differ -- as they do when a cgroup or cpuset confines a
+  Slurm job that does not hold whole nodes -- fails the launch rather
+  than being mapped as something it is not. A node an elastic grow is
+  adding is refused by rolling the grow back, and the DVM carries on.
+
+* ``ras/slurm`` gives a node one slot per Slurm task and does not apply
+  Slurm's CPUs per task (``SLURM_CPUS_PER_TASK``); ask for them with
+  ``--map-by slot:pe=N``, as :doc:`/launching-apps/slurm` describes.
 
 * Each top-level session directory is now
   ``<tmpdir>/<prefix>.XXXXXX``, made by ``mkdtemp()``, so a directory
