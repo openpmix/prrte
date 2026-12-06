@@ -24,7 +24,7 @@ jobs:
       with:
         submodules: recursive
         repository: open-mpi/ompi
-        ref: main
+        ref: v6.0.x
         clean: false
 
     - name: Tweak OMPI
@@ -34,13 +34,12 @@ jobs:
     - name: Update PMIx
       run: |
         cd 3rd-party/openpmix
-        # The submodule is a shallow clone, so a commit that lands on
-        # master while the job is cloning looks like a divergence to
-        # "git pull". Fetch the tip and point master at it instead, then
-        # bring openpmix's own submodules (config/oac) to the commits
-        # that tip records.
-        git fetch --depth=1 origin master
-        git checkout --force -B master FETCH_HEAD
+        # Build against PMIx v7.0, the release this PRRTE series pairs
+        # with. The submodule is a shallow clone, so fetch the tip of
+        # v7.0 and check it out, then bring openpmix's own submodules
+        # (config/oac) to the commits that tip records.
+        git fetch --depth=1 origin v7.0
+        git checkout --force -B v7.0 FETCH_HEAD
         git submodule update --init --recursive --depth=1
 
     - name: Git clone PRRTE

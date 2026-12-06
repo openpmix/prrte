@@ -22,7 +22,7 @@ jobs:
             submodules: recursive
             repository: openpmix/openpmix
             path: openpmix/master
-            ref: master
+            ref: v7.0
     - name: Build PMIx
       run: |
         cd openpmix/master
