@@ -69,6 +69,11 @@
  *   --child-sep <true|false>
  *                   PMIX_ALLOC_CHILD_SEP (new only): whether the allocation
  *                   outlives this tool
+ *   --with-job      the command after "--" is a job for the allocation
+ *                   itself (new only): it goes on the request as
+ *                   PMIX_SESSION_APP, one proc, rather than being spawned
+ *                   into the allocation once it is granted. The allocation
+ *                   then lasts as long as that job
  *   --cancel-after-grant
  *                   once phase two reports the grow done, cancel the request
  *                   by its own req-id from this same job. There is nothing
@@ -477,7 +482,8 @@ static void usage(const char *me) {
             "--time <spec> how long a new or extended allocation may run;\n"
             "\"-\" as an extend's nodes asks for none. --leave makes spawnalloc\n"
             "leave as soon as its job is running. --child-sep <true|false> says\n"
-            "whether a new allocation outlives this tool.\n", me);
+            "whether a new allocation outlives this tool. --with-job puts the\n"
+            "command after \"--\" on a new request, as the job it is for.\n", me);
 }
 
 int main(int argc, char **argv) {
@@ -506,6 +512,8 @@ int main(int argc, char **argv) {
     const char *time_limit = NULL;
     long hold_secs = 0;
     bool leave = false;         /* spawnalloc: do not wait for the job */
+    bool with_job = false;      /* new: the command is the request's job */
+    pmix_app_t *japp = NULL;
     const char *wait_env = getenv("ELASTIC_WAIT_SECS");
     int rcexit = 0, i;
 
@@ -546,6 +554,8 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "--child-sep takes true or false\n");
                 return 1;
             }
+        } else if (0 == strcmp(argv[i], "--with-job")) {
+            with_job = true;
         } else if (0 == strcmp(argv[i], "--leave")) {
             leave = true;
         } else if (0 == strcmp(argv[i], "--alloc-dir") && i + 1 < argc) {
@@ -638,6 +648,10 @@ int main(int argc, char **argv) {
     }
     if (0 <= child_sep && 0 != strcmp(op, "new")) {
         fprintf(stderr, "--child-sep goes only with new\n");
+        return 1;
+    }
+    if (with_job && (0 != strcmp(op, "new") || NULL == spawn_cmd)) {
+        fprintf(stderr, "--with-job goes only with new, and needs \"-- <cmd>\"\n");
         return 1;
     }
     if (leave && 0 != strcmp(op, "spawnalloc")) {
@@ -747,7 +761,7 @@ int main(int argc, char **argv) {
 
         ninfo = (none ? 0 : 1) + (NULL != rel_nodes ? 1 : 0) + (NULL != ext_alloc_id ? 1 : 0) +
                 (NULL != alloc_time ? 1 : 0) + (NULL != time_limit ? 1 : 0) +
-                (0 <= child_sep ? 1 : 0) + 1;
+                (0 <= child_sep ? 1 : 0) + (with_job ? 1 : 0) + 1;
         PMIX_INFO_CREATE(info, ninfo);
         if (0 == strcmp(op, "release-id")) {
             PMIX_INFO_LOAD(&info[k++], PMIX_ALLOC_ID, arg, PMIX_STRING);
@@ -771,6 +785,21 @@ int main(int argc, char **argv) {
             bool sep = (1 == child_sep);
 
             PMIX_INFO_LOAD(&info[k++], PMIX_ALLOC_CHILD_SEP, &sep, PMIX_BOOL);
+        }
+        if (with_job) {
+            pmix_data_array_t jarray;
+            int j;
+
+            PMIX_APP_CREATE(japp, 1);
+            japp->cmd = strdup(spawn_cmd[0]);
+            for (j = 0; NULL != spawn_cmd[j]; j++) {
+                PMIx_Argv_append_nosize(&japp->argv, spawn_cmd[j]);
+            }
+            japp->maxprocs = 1;
+            jarray.type = PMIX_APP;
+            jarray.size = 1;
+            jarray.array = japp;
+            PMIX_INFO_LOAD(&info[k++], PMIX_SESSION_APP, &jarray, PMIX_DATA_ARRAY);
         }
 #if defined(PMIX_ALLOC_TIME_LIMIT)
         if (NULL != time_limit) {
@@ -843,8 +872,12 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (NULL != japp) {
+        PMIX_APP_FREE(japp, 1);
+    }
+
     /* only meaningful once the DVM actually reflects the new nodes */
-    if (NULL != spawn_cmd) {
+    if (NULL != spawn_cmd && !with_job) {
         if (PMIX_DVM_IS_READY == complete_lock.status) {
             rcexit = spawn_into_reservation(spawn_cmd);
         } else {
