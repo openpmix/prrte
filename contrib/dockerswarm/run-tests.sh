@@ -4900,6 +4900,84 @@ test_sched_lifetime() {
     cleanup_swarm
 }
 
+# An allocation may be asked for together with the job it is for
+# (PMIX_SESSION_APP on the request): the scheduler passes the job on when it
+# has PRRTE make the session, PRRTE starts it there, and the allocation lasts
+# as long as the job - not as long as the tool that asked, which may leave
+# with its answer, and not until it is released. The answer names the job.
+test_sched_alloc_job() {
+    local dsenv prteargs uri ok_pool EL out jid jns jnode c
+
+    banner "dsched: an allocation asked for with its job lasts as long as the job"
+    if ! RUN 'command -v dsched' >/dev/null 2>&1; then
+        skp "allocation with a job: DynaSched is not installed -- re-run ./build.sh with DSCHED_SRC=<checkout>"
+        return 0
+    fi
+    dsenv="DSCHED_ALLOW_RUN_AS_ROOT=1 DSCHED_ALLOW_RUN_AS_ROOT_CONFIRM=1"
+    prteargs="--system-server --scheduler system --report-uri $PRTED_URI \
+              --hostfile $SEED_DIR/hosts --prtemca pmix_system_controller 1 \
+              --prtemca prte_elastic_mode 1 --prtemca ras_pmix_seed_pool 1"
+
+    cleanup_swarm
+    kill_stray 1 dsched
+    kill_stray 1 elastic
+    RUN "rm -rf $SEED_DIR $PRTED_URI; mkdir -p $SEED_DIR; \
+         printf 'node1 slots=2\nnode2 slots=2\nnode3 slots=2\n' > $SEED_DIR/hosts" \
+        >/dev/null 2>&1
+    RUN_BG "$SEED_DIR/ds.out" "env $dsenv dsched -v --report-uri $SEED_DIR/ds.uri"
+    sleep 2
+    RUN_BG "$SEED_DIR/prte.out" "prte $prteargs"
+    ok_pool=0
+    for _ in $(seq 1 20); do
+        RUN "grep -q 'node pool: 3 nodes' $SEED_DIR/ds.out" >/dev/null 2>&1 && { ok_pool=1; break; }
+        sleep 1
+    done
+    if [ "$ok_pool" != 1 ]; then
+        bad "allocation with a job: the scheduler did not take the seeded pool"
+        cleanup_swarm; kill_stray 1 dsched
+        return 0
+    fi
+    uri=$(RUN "head -1 $PRTED_URI" 2>/dev/null | tr -d '\r\n')
+    EL="env PRTE_DVM_URI='$uri' elastic"
+
+    # J asks for one node to run "sleep 12" in, and leaves with its answer
+    out=$(RUN "timeout 60 $EL new 1 --req-id withjob --no-wait --with-job -- sleep 12" 2>&1)
+    jid=$(echo "$out" | sed -n 's/^>>> ALLOC_ID //p' | tr -d '\r' | head -1)
+    jns=$(echo "$out" | sed -n 's/.* pmix\.nspace = //p' | tr -d '\r' | head -1)
+    jnode=$(echo "$out" | sed -n 's/.* pmix\.alloc\.nlist = //p' | tr -d '\r' | head -1)
+    if [ -z "$jid" ]; then
+        bad "the allocation with a job was not granted: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    else
+        ok "an allocation asked for with its job was granted ($jid on $jnode)"
+        [ -n "$jns" ] && ok "...and the answer named the job ($jns)" \
+                      || bad "the answer did not name the job: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        c=""
+        if [ -n "$jnode" ]; then
+            for _ in $(seq 1 10); do
+                ON "${jnode#node}" 'pgrep -x sleep >/dev/null' && { c=1; break; }
+                sleep 1
+            done
+        fi
+        [ "$c" = 1 ] && ok "...the job runs on the node it was granted, after the tool left" \
+                     || bad "the job is not running on $jnode"
+        RUN "grep -q '($jid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 \
+            && bad "the allocation ended while its job was still running" \
+            || ok "...and the allocation stands while its job runs"
+        c=0
+        for _ in $(seq 1 40); do
+            RUN "grep -q '($jid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 && { c=1; break; }
+            sleep 1
+        done
+        [ "$c" = 1 ] && ok "...and it ended when its job did" \
+                     || bad "the allocation $jid outlived its job"
+    fi
+
+    RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
+    kill_stray 1 elastic
+    kill_stray 1 dsched
+    cleanup_swarm
+}
+
 # the id a held "roletool alloc" was given, from /tmp/rqalloc.out on the
 # head node - empty if it was not given one within 20 seconds
 rq_alloc_id() {
@@ -13122,6 +13200,7 @@ gcc -o /root/staged_marker /root/staged_marker.c' >/dev/null 2>&1
     phase test_sched_requests
 
     phase test_sched_lifetime
+    phase test_sched_alloc_job
 
     phase test_requesters
 
