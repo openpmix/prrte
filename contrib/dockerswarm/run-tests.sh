@@ -4906,7 +4906,7 @@ test_sched_lifetime() {
 # as long as the job - not as long as the tool that asked, which may leave
 # with its answer, and not until it is released. The answer names the job.
 test_sched_alloc_job() {
-    local dsenv prteargs uri ok_pool EL out jid jns jnode c wid
+    local dsenv prteargs uri ok_pool EL out jid jns jnode c wid n dsuri bid bns bnode rid
 
     banner "dsched: an allocation asked for with its job lasts as long as the job"
     if ! RUN 'command -v dsched' >/dev/null 2>&1; then
@@ -4998,6 +4998,70 @@ test_sched_alloc_job() {
     c=$(RUN "grep 'which it does not run for us' $SEED_DIR/ds.out" 2>/dev/null | tr -d '\r')
     [ -z "$c" ] && ok "...and the scheduler was not told the refused session completed" \
                 || bad "the scheduler was told a session it never ran completed: $(echo "$c" | tr '\n' ' ' | tail -c 250)"
+
+    # B asks the scheduler directly, not through the DVM, for a node to run
+    # a job in. The DVM never heard of B's tool, so the job's output has
+    # nowhere to go but files: by default prte.<nspace>.<rank>.out and .err
+    # in the job's working directory, which is the tool's. Its stdin is
+    # empty - the job reads it to the end, and would wait forever on one
+    # nothing writes to - and nothing is copied to the DVM's own output.
+    for n in 1 2 3; do
+        ON $n "rm -rf $SEED_DIR/batch; mkdir -p $SEED_DIR/batch; \
+               printf '#!/bin/sh\necho BATCH-OUT \$(cat)\necho BATCH-ERR >&2\n' > $SEED_DIR/batch/batch.sh; \
+               printf '#!/bin/sh\nsleep 3\necho BATCH-OUT\necho BATCH-ERR >&2\n' > $SEED_DIR/batch/job.sh; \
+               chmod +x $SEED_DIR/batch/batch.sh $SEED_DIR/batch/job.sh" >/dev/null 2>&1
+    done
+    dsuri=$(RUN "head -1 $SEED_DIR/ds.uri" 2>/dev/null | tr -d '\r\n')
+    out=$(RUN "cd $SEED_DIR/batch && timeout 60 env PRTE_DVM_URI='$dsuri' \
+               ELASTIC_TOOL_NSPACE=elastic-batch elastic new 1 --req-id batch --no-wait \
+               --with-job -- $SEED_DIR/batch/batch.sh" 2>&1)
+    bid=$(echo "$out" | sed -n 's/^>>> ALLOC_ID //p' | tr -d '\r' | head -1)
+    bns=$(echo "$out" | sed -n 's/.* pmix\.nspace = //p' | tr -d '\r' | head -1)
+    bnode=$(echo "$out" | sed -n 's/.* pmix\.alloc\.nlist = //p' | tr -d '\r' | head -1)
+    if [ -z "$bid" ] || [ -z "$bns" ] || [ -z "$bnode" ]; then
+        bad "a job asked for directly of the scheduler was not run: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    else
+        ok "a job asked for directly of the scheduler was granted ($bid, job $bns on $bnode)"
+        c=0
+        for _ in $(seq 1 30); do
+            RUN "grep -q '($bid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 && { c=1; break; }
+            sleep 1
+        done
+        [ "$c" = 1 ] && ok "...and the allocation ended with it" \
+                     || bad "the allocation $bid outlived its batch job"
+        c=$(ON "${bnode#node}" "cat '$SEED_DIR/batch/prte.$bns'.*.out 2>/dev/null" | tr -d '\r')
+        [ "$c" = "BATCH-OUT" ] \
+            && ok "...its output went to prte.$bns.<rank>.out in its working directory, with nothing on stdin" \
+            || bad "the batch job's stdout file on $bnode holds '$c': $(ON "${bnode#node}" "ls $SEED_DIR/batch" | tr '\n' ' ')"
+        c=$(ON "${bnode#node}" "cat '$SEED_DIR/batch/prte.$bns'.*.err 2>/dev/null" | tr -d '\r')
+        [ "$c" = "BATCH-ERR" ] \
+            && ok "...and its stderr to the matching .err" \
+            || bad "the batch job's stderr file on $bnode holds '$c'"
+        RUN "grep -q 'BATCH-' $SEED_DIR/prte.out" >/dev/null 2>&1 \
+            && bad "the batch job's output was copied to the DVM's own output" \
+            || ok "...and none of it was copied to the DVM's own output"
+    fi
+
+    # R asks through the DVM for the same, and stays to watch it: the DVM
+    # knows R's tool, so R can have the job's output, as a launcher would,
+    # and no file is written. (The job waits a moment, so R has asked for
+    # its output before it makes any.)
+    for n in 1 2 3; do
+        ON $n "rm -f $SEED_DIR/batch/prte.*" >/dev/null 2>&1
+    done
+    out=$(RUN "cd $SEED_DIR/batch && timeout 60 $EL new 1 --req-id relayed --no-wait --hold 10 \
+               --with-job --pull-output -- $SEED_DIR/batch/job.sh" 2>&1)
+    rid=$(echo "$out" | sed -n 's/^>>> ALLOC_ID //p' | tr -d '\r' | head -1)
+    if [ -z "$rid" ]; then
+        bad "a job asked for through the DVM was not run: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    else
+        echo "$out" | grep -q '^IOF BATCH-OUT' \
+            && ok "a job asked for through the DVM has its output forwarded to the tool that asked" \
+            || bad "the output of a job asked for through the DVM did not reach its tool: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        c=$( (ON 1 "ls $SEED_DIR/batch"; ON 2 "ls $SEED_DIR/batch"; ON 3 "ls $SEED_DIR/batch") 2>/dev/null | grep '^prte\.' | tr -d '\r')
+        [ -z "$c" ] && ok "...and writes no output file" \
+                    || bad "a job whose tool is connected wrote output files: $c"
+    fi
 
     RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
     kill_stray 1 elastic

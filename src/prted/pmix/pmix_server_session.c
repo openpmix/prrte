@@ -28,6 +28,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <pwd.h>
 #include <time.h>
 #include <signal.h>
 #include <string.h>
@@ -44,6 +45,7 @@
 #include "src/runtime/prte_globals.h"
 #include "src/runtime/prte_wait.h"
 #include "src/util/name_fns.h"
+#include "src/util/pmix_os_path.h"
 #include "src/util/pmix_show_help.h"
 #include "src/util/prte_show_help.h"
 
@@ -1079,6 +1081,98 @@ static pmix_status_t session_reduce(prte_session_t *session, prte_sessctrl_t *ct
 
 /*****   INSTANTIATION   *****/
 
+/* Make a path the request gave, or the site default, absolute. A batch job's
+ * output files are opened by the daemons where its processes run, whose own
+ * working directory is nothing to do with the job, so a relative name is
+ * taken against the job's: its first app's working directory, or else its
+ * owner's home, which is where the job itself would start. */
+static pmix_status_t batch_output_path(prte_job_t *jdata, prte_session_t *session,
+                                       const char *name, char **path)
+{
+    prte_app_context_t *app;
+    struct passwd pwd, *pwp = NULL;
+    char pwbuf[4096];
+    const char *base = NULL;
+
+    *path = NULL;
+    if ('/' == name[0]) {
+        *path = strdup(name);
+        return (NULL == *path) ? PMIX_ERR_NOMEM : PMIX_SUCCESS;
+    }
+    app = (prte_app_context_t *) pmix_pointer_array_get_item(jdata->apps, 0);
+    if (NULL != app && NULL != app->cwd && '/' == app->cwd[0]) {
+        base = app->cwd;
+    } else if (0 == getpwuid_r(session->owner_uid, &pwd, pwbuf, sizeof(pwbuf), &pwp) &&
+               NULL != pwp && NULL != pwp->pw_dir && '/' == pwp->pw_dir[0]) {
+        base = pwp->pw_dir;
+    } else {
+        return PMIX_ERR_NOT_FOUND;
+    }
+    *path = pmix_os_path(false, base, name, NULL);
+    return (NULL == *path) ? PMIX_ERR_NOMEM : PMIX_SUCCESS;
+}
+
+/* A job whose requester is not connected to us is a batch job. The request
+ * reached the scheduler some other way - straight from a tool that never
+ * connected to this DVM - so there is nobody to forward the job's output to
+ * and no stdin to give it. Its output
+ * goes to files: where the request said, or where prte_pmix_batch_output
+ * says. The originator stays the requester, for who asked, not for where
+ * output goes. */
+static pmix_status_t setup_batch_job(prte_job_t *jdata, prte_session_t *session)
+{
+    prte_attribute_key_t key;
+    char *name = NULL, *path = NULL;
+    pmix_status_t rc;
+
+    /* nothing will ever write to its stdin, so a process reading it would
+     * wait for the life of the job */
+    jdata->stdin_target = PMIX_RANK_INVALID;
+
+    if (prte_get_attribute(&jdata->attributes, PRTE_JOB_OUTPUT_TO_FILE, (void **) &name,
+                           PMIX_STRING) && NULL != name) {
+        key = PRTE_JOB_OUTPUT_TO_FILE;
+    } else if (prte_get_attribute(&jdata->attributes, PRTE_JOB_OUTPUT_TO_DIRECTORY,
+                                  (void **) &name, PMIX_STRING) && NULL != name) {
+        key = PRTE_JOB_OUTPUT_TO_DIRECTORY;
+    } else if (NULL != prte_pmix_server_globals.batch_output &&
+               '\0' != prte_pmix_server_globals.batch_output[0]) {
+        key = PRTE_JOB_OUTPUT_TO_FILE;
+        name = strdup(prte_pmix_server_globals.batch_output);
+        if (NULL == name) {
+            return PMIX_ERR_NOMEM;
+        }
+    } else {
+        /* the site wants no default: the output goes wherever this DVM
+         * puts the output of a job nobody is attached to */
+        return PMIX_SUCCESS;
+    }
+
+    rc = batch_output_path(jdata, session, name, &path);
+    if (PMIX_SUCCESS != rc) {
+        pmix_output_verbose(2, prte_pmix_server_globals.output,
+                            "%s session ctrl: no place to write the output of session %u's "
+                            "job \"%s\": %s",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), session->session_id, name,
+                            PMIx_Error_string(rc));
+        free(name);
+        return rc;
+    }
+    free(name);
+    prte_set_attribute(&jdata->attributes, key, PRTE_ATTR_GLOBAL, path, PMIX_STRING);
+    free(path);
+
+    /* "copy" would send it to the terminal of a tool that is not there.
+     * The request may still ask for it, and then it goes wherever this DVM
+     * puts output nobody is attached to. */
+    if (PRTE_ATTR_NOT_SET == prte_get_bool_attribute(&jdata->attributes,
+                                                     PRTE_JOB_OUTPUT_NOCOPY)) {
+        prte_set_bool_attribute(&jdata->attributes, PRTE_JOB_OUTPUT_NOCOPY,
+                                PRTE_ATTR_GLOBAL, true);
+    }
+    return PMIX_SUCCESS;
+}
+
 /* Build the job described by the request's PMIX_SESSION_APP/PMIX_SESSION_JOB
  * directives. Mirrors interim() in pmix_server_dyn.c, and in the same order:
  * the apps have to exist before the personality's default runtime options can
@@ -1192,7 +1286,19 @@ static prte_job_t *build_session_job(prte_sessctrl_t *ctl, prte_session_t *sessi
         prte_set_attribute(&jdata->attributes, PRTE_JOB_OWNER_GID, PRTE_ATTR_GLOBAL,
                            &id, PMIX_UINT32);
     }
+    /* collect the apps' output - what forwards it to a tool, and equally
+     * what writes it to a batch job's files */
     PRTE_FLAG_SET(jdata, PRTE_JOB_FLAG_FORWARD_OUTPUT);
+
+    if (NULL == prte_get_job_data_object(ctl->requestor.nspace)) {
+        /* the requester is neither a job of ours nor a tool connected to
+         * us - every such tool has a job object here, on the master - so
+         * the job is a batch job */
+        *status = setup_batch_job(jdata, session);
+        if (PMIX_SUCCESS != *status) {
+            goto error;
+        }
+    }
 
     return jdata;
 
