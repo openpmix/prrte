@@ -432,6 +432,11 @@ typedef uint16_t prte_session_flags_t;
                                                // allocation but not granted it: the session holds
                                                // no nodes, and only the lookups that say so find
                                                // it (see prte_get_pending_session)
+#define PRTE_SESSION_FLAG_LAUNCHING     0x0400 // the job the scheduler instantiated the session
+                                               // with is being launched, and the scheduler has
+                                               // not yet been answered: the answer, not a
+                                               // completion report, settles the session until
+                                               // then (instantiate_spawn_cb)
 
 
 /*** FLAG OPS ***/

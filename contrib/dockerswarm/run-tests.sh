@@ -4906,7 +4906,7 @@ test_sched_lifetime() {
 # as long as the job - not as long as the tool that asked, which may leave
 # with its answer, and not until it is released. The answer names the job.
 test_sched_alloc_job() {
-    local dsenv prteargs uri ok_pool EL out jid jns jnode c
+    local dsenv prteargs uri ok_pool EL out jid jns jnode c wid
 
     banner "dsched: an allocation asked for with its job lasts as long as the job"
     if ! RUN 'command -v dsched' >/dev/null 2>&1; then
@@ -4971,6 +4971,33 @@ test_sched_alloc_job() {
         [ "$c" = 1 ] && ok "...and it ended when its job did" \
                      || bad "the allocation $jid outlived its job"
     fi
+
+    # K asks for a node to run a job that cannot start. The refusal is the
+    # whole of the scheduler's answer: the node is its own again, and it is
+    # not told afterwards that the session it was refused - one it never ran
+    # - has completed
+    out=$(RUN "timeout 60 $EL new 1 --req-id badjob --no-wait --with-job -- /nonexistent/prte-no-such-cmd" 2>&1)
+    if echo "$out" | grep -q '^>>> ALLOC_ID '; then
+        bad "an allocation whose job cannot start was granted: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    elif echo "$out" | grep -q '^>>> REJECTED'; then
+        ok "an allocation whose job cannot start is refused"
+    else
+        bad "no answer to an allocation whose job cannot start: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+    # every node can be had at once only if the refused one came back
+    out=$(RUN "timeout 60 $EL new 3 --req-id whole --no-wait" 2>&1)
+    wid=$(echo "$out" | sed -n 's/^>>> ALLOC_ID //p' | tr -d '\r' | head -1)
+    if [ -n "$wid" ]; then
+        ok "...its node went back to the scheduler: the whole pool was granted"
+        RUN "timeout 60 $EL release-id $wid --req-id rw --no-wait" >/dev/null 2>&1
+    else
+        bad "the whole pool could not be had after the refusal: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+    # the report, were one made, follows the shrink that returns the node
+    sleep 5
+    c=$(RUN "grep 'which it does not run for us' $SEED_DIR/ds.out" 2>/dev/null | tr -d '\r')
+    [ -z "$c" ] && ok "...and the scheduler was not told the refused session completed" \
+                || bad "the scheduler was told a session it never ran completed: $(echo "$c" | tr '\n' ' ' | tail -c 250)"
 
     RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
     kill_stray 1 elastic
