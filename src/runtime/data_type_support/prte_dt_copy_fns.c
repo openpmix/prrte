@@ -108,6 +108,68 @@ int prte_node_copy(prte_node_t **dest, prte_node_t *src)
 
     return PRTE_SUCCESS;
 }
+int prte_setop_copy(prte_setop_t **dest, prte_setop_t *src){
+    size_t n, k;
+    prte_setop_t *setop;
+    pmix_info_t *src_info, *dst_info;
+
+    setop = PMIX_NEW(prte_setop_t);
+    
+    setop->state = src->state;
+    setop->op = src->op;
+    setop->alloc_id = strdup(src->alloc_id);
+    setop->input_names = (char **) malloc(src->n_input_names * sizeof(char*));
+    setop->n_input_names = src->n_input_names;
+    for(n = 0; n < setop->n_input_names; n++){
+        setop->input_names[n] = strdup(src->input_names[n]);
+    }
+    setop->output_names = (char **) malloc(src->n_output_names * sizeof(char*));
+    setop->n_output_names = src->n_output_names;
+    for(n = 0; n < setop->n_output_names; n++){
+        setop->output_names[n] = strdup(src->output_names[n]);
+    }
+    setop->n_col = src->n_col;
+    PMIX_INFO_CREATE(setop->col, setop->n_col);
+    for(n = 0; n < setop->n_col; n++){
+        PMIX_INFO_XFER(&setop->col[n], &src->col[n]);
+    }
+
+    setop->nset_info_arrays = src->nset_info_arrays;
+    setop->set_info_arrays = (pmix_data_array_t *) malloc(setop->nset_info_arrays * sizeof(pmix_data_array_t));
+    for(n = 0; n < setop->nset_info_arrays; n++){
+        PMIX_DATA_ARRAY_CONSTRUCT(&setop->set_info_arrays[n], src->set_info_arrays[n].size, PMIX_INFO);
+        for(k = 0; k < src->set_info_arrays[n].size; k++){
+            dst_info = (pmix_info_t *) setop->set_info_arrays[n].array;
+            src_info = (pmix_info_t *) src->set_info_arrays[n].array; 
+            PMIX_INFO_XFER(&dst_info[k], &src_info[k]);
+        }
+    }
+
+    PMIX_LOAD_NSPACE(setop->nspace, src->nspace);
+    
+    setop->idx = src->idx;
+    setop->n_procs_launch = src->n_procs_launch;
+    setop->n_procs_term = src->n_procs_term;
+    setop->n_procs_launched = src->n_procs_launched;
+    setop->n_procs_terminated = src->n_procs_terminated;
+
+    *dest = setop;
+
+    return PRTE_SUCCESS;
+}
+
+int prte_pset_copy(prte_pset_t **dest, prte_pset_t *src){
+    *dest = PMIX_NEW(prte_pset_t);
+    strcpy((*dest)->name, src->name);
+    (*dest)->num_members = src->num_members;
+    (*dest)->members = PMIx_Proc_create((*dest)->num_members);
+    memcpy((*dest)->members, src->members, (*dest)->num_members * sizeof(pmix_proc_t));
+    strcpy((*dest)->range_specifier, src->range_specifier);
+    PRTE_FLAG_SET(*dest, src->flags);
+
+    return PRTE_SUCCESS;
+}
+
 
 /**
  * PROC
@@ -139,6 +201,7 @@ int prte_app_copy(prte_app_context_t **dest, prte_app_context_t *src)
     if (NULL != src->app) {
         (*dest)->app = strdup(src->app);
     }
+
     (*dest)->num_procs = src->num_procs;
     (*dest)->state = src->state;
     (*dest)->first_rank = src->first_rank;

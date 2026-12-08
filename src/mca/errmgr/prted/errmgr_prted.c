@@ -340,10 +340,12 @@ static void proc_errors(int fd, short args, void *cbdata)
     prte_job_t *jdata;
     pmix_proc_t *proc;
     prte_proc_state_t state;
-    prte_proc_t *child;
+    prte_proc_t *child, *ptr;
     pmix_data_buffer_t *alert;
     prte_plm_cmd_flag_t cmd;
     int rc = PRTE_SUCCESS;
+    int i;
+    char *tmp;
     prte_wait_tracker_t *t2;
     PRTE_HIDE_UNUSED_PARAMS(fd, args);
 
@@ -484,8 +486,9 @@ static void proc_errors(int fd, short args, void *cbdata)
                  "%s errmgr:prted:proc_errors comm_failed to non-daemon - handling as waitpid",
                  PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
             /* get the proc_t */
+            /* EDIT: Account for rank dynamicity */
             if (NULL
-                == (child = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs,
+                == (child = (prte_proc_t *) prte_get_proc_object_by_rank(jdata,
                                                                         proc->rank))) {
                 PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
                 PRTE_ACTIVATE_JOB_STATE(NULL, PRTE_JOB_STATE_FORCED_EXIT);
@@ -503,6 +506,15 @@ static void proc_errors(int fd, short args, void *cbdata)
         PMIX_OUTPUT_VERBOSE((2, prte_errmgr_base_framework.framework_output,
                              "%s errmgr:default:prted daemon %s exited",
                              PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(proc)));
+
+        ptr = (prte_proc_t *) prte_get_proc_object_by_rank(jdata, proc->rank);
+        if (NULL == ptr) {
+            PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
+            goto cleanup;
+        }
+        if(prte_get_attribute(&ptr->attributes, PRTE_PROC_SUB_SETOP, (void **)&tmp, PMIX_STRING)){
+            goto cleanup;
+        }
 
         if (prte_prteds_term_ordered) {
             /* are any of my children still alive */
@@ -527,9 +539,11 @@ static void proc_errors(int fd, short args, void *cbdata)
         goto cleanup;
     }
 
-    if (NULL == (child = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, proc->rank))) {
+    /* EDIT: Account for rank dynamicity */
+    if (NULL == (child = (prte_proc_t *) prte_get_proc_object_by_rank(jdata, proc->rank))) {
         PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
-        PRTE_ACTIVATE_JOB_STATE(NULL, PRTE_JOB_STATE_FORCED_EXIT);
+        /* FIXME: Prevent forced exit. Is this still needed? */
+        //PRTE_ACTIVATE_JOB_STATE(NULL, PRTE_JOB_STATE_FORCED_EXIT);
         goto cleanup;
     }
 

@@ -58,7 +58,12 @@
 #include "src/util/prte_cmd_line.h"
 
 #include "src/prted/pmix/pmix_server.h"
+#include "src/mca/ras/base/base.h"
+#include "src/runtime/prte_setop_server.h"
 #include "src/prted/pmix/pmix_server_internal.h"
+#include "src/mca/odls/base/base.h"
+
+size_t cur_alloc_reservation_number = 0;
 
 void pmix_server_notify_spawn(pmix_nspace_t jobid, int room, pmix_status_t ret)
 {
@@ -193,6 +198,7 @@ static void spawn(int sd, short args, void *cbdata)
     /* send it to the HNP for processing - might be myself! */
     PRTE_RML_RELIABLE_SEND(rc, PRTE_PROC_MY_HNP->rank, buf, PRTE_RML_TAG_PLM);
     if (PRTE_SUCCESS != rc) {
+
         PRTE_ERROR_LOG(rc);
         pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, req->local_index, NULL);
         PMIX_DATA_BUFFER_RELEASE(buf);
@@ -415,8 +421,25 @@ int prte_pmix_xfer_job_info(prte_job_t *jdata,
                                                              : info->value.data.string);
             return PRTE_ERR_NOT_SUPPORTED;
 
-            /***   DISPLAY ALLOCATION   ***/
-        } else if (PMIX_CHECK_KEY(info, PMIX_DISPLAY_ALLOCATION)) {
+        /*** JOB ID***/
+        } else if(PMIX_CHECK_KEY(info, PMIX_NSPACE)){
+            strcpy(jdata->nspace, info->value.data.string);
+        }
+
+        /*** PROCESS SET NAME ***/
+        else if (PMIX_CHECK_KEY(info, PMIX_PSET_NAME)){
+            prte_set_attribute(&jdata->attributes, PRTE_JOB_PSET_NAME, PRTE_ATTR_GLOBAL,
+                   info->value.data.string, PMIX_STRING);
+        }
+
+        /*** PROCESS SETOP ID ***/
+        else if (PMIX_CHECK_KEY(info, PMIX_PSETOP_ID)){
+            prte_set_attribute(&jdata->attributes, PRTE_JOB_PSETOP_ID, PRTE_ATTR_GLOBAL,
+                   info->value.data.string, PMIX_STRING);
+        }
+
+        /***   DISPLAY ALLOCATION   ***/
+        else if (PMIX_CHECK_KEY(info, PMIX_DISPLAY_ALLOCATION)) {
             flag = PMIX_INFO_TRUE(info);
             prte_set_bool_attribute(&jdata->attributes, PRTE_JOB_DISPLAY_ALLOC, PRTE_ATTR_GLOBAL, flag);
 
@@ -1323,6 +1346,14 @@ int prte_pmix_xfer_app(prte_job_t *jdata, pmix_app_t *papp)
                                           PRTE_ATTR_GLOBAL,
                                           &envar, PMIX_ENVAR);
                 }
+
+
+#ifdef PMIX_FWD_ENVIRONMENT
+            } else if (PMIX_CHECK_KEY(info, PMIX_FWD_ENVIRONMENT)) {
+            flag = PMIX_INFO_TRUE(info);
+            prte_set_attribute(&jdata->attributes, PRTE_JOB_FWD_ENVIRONMENT, PRTE_ATTR_GLOBAL,
+                               &flag, PMIX_BOOL);
+#endif
 
             } else if (PMIX_CHECK_KEY(info, PMIX_PSET_NAME)) {
                 prte_set_attribute(&app->attributes, PRTE_APP_PSET_NAME, PRTE_ATTR_GLOBAL,

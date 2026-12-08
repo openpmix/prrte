@@ -31,7 +31,7 @@
 #include "src/event/event-internal.h"
 #include "src/pmix/pmix-internal.h"
 #include "src/util/pmix_argv.h"
-
+#include "src/mca/odls/odls_types.h"
 #include "src/mca/errmgr/errmgr.h"
 #include "src/mca/iof/base/base.h"
 #include "src/mca/plm/plm.h"
@@ -39,6 +39,7 @@
 #include "src/grpcomm/grpcomm.h"
 #include "src/rml/rml.h"
 #include "src/prted/pmix/pmix_server_internal.h"
+#include "src/runtime/prte_setop_server.h"
 #include "src/runtime/data_server/prte_data_server.h"
 #include "src/runtime/prte_globals.h"
 #include "src/threads/pmix_threads.h"
@@ -338,6 +339,133 @@ void prte_state_base_print_proc_state_machine(void)
          item != pmix_list_get_end(&prte_proc_states); item = pmix_list_get_next(item)) {
         st = (prte_state_t *) item;
         pmix_output(0, "\tState: %s cbfunc: %s", prte_proc_state_to_str(st->proc_state),
+                    (NULL == st->cbfunc) ? "NULL" : "DEFINED");
+    }
+}
+
+/****    SETOP STATE MACHINE    ****/
+void prte_state_base_activate_setop_state(prte_setop_t *setop, prte_setop_state_t state)
+{
+    pmix_list_item_t *itm, *any = NULL, *error = NULL;
+    prte_state_t *s;
+    prte_state_caddy_t *caddy;
+    for (itm = pmix_list_get_first(&prte_setop_states); itm != pmix_list_get_end(&prte_setop_states);
+         itm = pmix_list_get_next(itm)) {
+        s = (prte_state_t *) itm;
+        if (s->setop_state == PRTE_SETOP_STATE_ANY) {
+            /* save this place */
+            any = itm;
+        }
+        if (s->setop_state == PRTE_SETOP_STATE_ERROR) {
+            error = itm;
+        }
+        if (s->setop_state == state) {
+            PRTE_REACHING_SETOP_STATE(setop, state);
+            if (NULL == s->cbfunc) {
+                PMIX_OUTPUT_VERBOSE((1, prte_state_base_framework.framework_output,
+                                     "%s NULL CBFUNC FOR SETOP %s STATE %s",
+                                     PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), setop->alloc_id,
+                                     prte_setop_state_to_str(state)));
+                return;
+            }
+            caddy = PMIX_NEW(prte_state_caddy_t);
+            caddy->setop = setop;
+            caddy->setop_state = state;
+            PRTE_PMIX_THREADSHIFT(caddy, prte_event_base, s->cbfunc);
+            return;
+        }
+    }
+    /* if we get here, then the state wasn't found, so execute
+     * the default handler if it is defined
+     */
+    if (PRTE_PROC_STATE_ERROR < state && NULL != error) {
+        s = (prte_state_t *) error;
+    } else if (NULL != any) {
+        s = (prte_state_t *) any;
+    } else {
+        PMIX_OUTPUT_VERBOSE((1, prte_state_base_framework.framework_output,
+                             "INCREMENT: ANY STATE NOT FOUND"));
+        return;
+    }
+    if (NULL == s->cbfunc) {
+        PMIX_OUTPUT_VERBOSE((1, prte_state_base_framework.framework_output,
+                             "ACTIVATE: ANY STATE HANDLER NOT DEFINED"));
+        return;
+    }
+    caddy = PMIX_NEW(prte_state_caddy_t);
+    caddy->setop = setop;
+    caddy->proc_state = state;
+    PRTE_REACHING_SETOP_STATE(setop, state);
+    PRTE_PMIX_THREADSHIFT(caddy, prte_event_base, s->cbfunc);
+}
+
+int prte_state_base_add_setop_state(prte_setop_state_t state, prte_state_cbfunc_t cbfunc)
+{
+    pmix_list_item_t *item;
+    prte_state_t *st;
+
+    /* check for uniqueness */
+    for (item = pmix_list_get_first(&prte_setop_states);
+         item != pmix_list_get_end(&prte_setop_states); item = pmix_list_get_next(item)) {
+        st = (prte_state_t *) item;
+        if (st->setop_state == state) {
+            PMIX_OUTPUT_VERBOSE((1, prte_state_base_framework.framework_output,
+                                 "DUPLICATE STATE DEFINED: %s", prte_setop_state_to_str(state)));
+            return PRTE_ERR_BAD_PARAM;
+        }
+    }
+
+    st = PMIX_NEW(prte_state_t);
+    st->setop_state = state;
+    st->cbfunc = cbfunc;
+    pmix_list_append(&prte_setop_states, &(st->super));
+
+    return PRTE_SUCCESS;
+}
+
+int prte_state_base_set_setop_state_callback(prte_setop_state_t state, prte_state_cbfunc_t cbfunc)
+{
+    pmix_list_item_t *item;
+    prte_state_t *st;
+
+    for (item = pmix_list_get_first(&prte_setop_states);
+         item != pmix_list_get_end(&prte_setop_states); item = pmix_list_get_next(item)) {
+        st = (prte_state_t *) item;
+        if (st->setop_state == state) {
+            st->cbfunc = cbfunc;
+            return PRTE_SUCCESS;
+        }
+    }
+    return PRTE_ERR_NOT_FOUND;
+}
+
+int prte_state_base_remove_setop_state(prte_setop_state_t state)
+{
+    pmix_list_item_t *item;
+    prte_state_t *st;
+
+    for (item = pmix_list_get_first(&prte_setop_states);
+         item != pmix_list_get_end(&prte_setop_states); item = pmix_list_get_next(item)) {
+        st = (prte_state_t *) item;
+        if (st->setop_state == state) {
+            pmix_list_remove_item(&prte_setop_states, item);
+            PMIX_RELEASE(item);
+            return PRTE_SUCCESS;
+        }
+    }
+    return PRTE_ERR_NOT_FOUND;
+}
+
+void prte_state_base_print_setop_state_machine(void)
+{
+    pmix_list_item_t *item;
+    prte_state_t *st;
+
+    pmix_output(0, "PRTE_SETOP_STATE_MACHINE:");
+    for (item = pmix_list_get_first(&prte_setop_states);
+         item != pmix_list_get_end(&prte_setop_states); item = pmix_list_get_next(item)) {
+        st = (prte_state_t *) item;
+        pmix_output(0, "\tState: %s cbfunc: %s", prte_setop_state_to_str(st->setop_state),
                     (NULL == st->cbfunc) ? "NULL" : "DEFINED");
     }
 }
@@ -697,8 +825,12 @@ void prte_state_base_track_procs(int fd, short argc, void *cbdata)
     prte_job_t *jdata;
     prte_proc_t *pdata;
     prte_app_context_t *app;
-    int i;
+    prte_setop_t *setop;
+    pmix_proc_t target;
+    prte_pmix_lock_t lock;
     pmix_rank_t threshold;
+    int i;
+    char *tmp;
     PRTE_HIDE_UNUSED_PARAMS(fd, argc);
 
     PMIX_ACQUIRE_OBJECT(caddy);
@@ -742,7 +874,8 @@ void prte_state_base_track_procs(int fd, short argc, void *cbdata)
         goto cleanup;
     }
 
-    pdata = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, proc->rank);
+    /* Account for rank dynamicity */
+    pdata = (prte_proc_t *) prte_get_proc_object_by_rank(jdata, proc->rank);
     if (NULL == pdata) {
         goto cleanup;
     }
@@ -763,6 +896,27 @@ void prte_state_base_track_procs(int fd, short argc, void *cbdata)
         /* update the proc state */
         if (pdata->state < PRTE_PROC_STATE_TERMINATED) {
             pdata->state = state;
+        }
+        if(prte_setop_server_initialized()){
+            /* If all processes of a set operation were launched, set state to pending */
+            if(prte_get_attribute(&pdata->attributes, PRTE_PROC_ADD_SETOP, (void **) &tmp, PMIX_STRING)){
+                prte_remove_attribute(&pdata->attributes, PRTE_PROC_ADD_SETOP);
+                setop = prte_get_setop_object(tmp);
+                if(NULL == setop){
+                    PMIX_OUTPUT_VERBOSE((2, prte_state_base_framework.framework_output,
+                                 "%s state:base all local %s procs on node %s ready for debug",
+                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                                 proc->nspace, prte_process_info.nodename));                
+                    PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
+                }else{
+                    ++setop->n_procs_launched;
+                    if(setop->n_procs_launched == setop->n_procs_launch){
+                        PRTE_ACTIVATE_SETOP_STATE(setop, PRTE_SETOP_STATE_PENDING);
+                    }
+
+                }
+                free(tmp); 
+            }
         }
         jdata->num_reported++;
         if (jdata->num_reported == jdata->num_procs) {
@@ -892,9 +1046,38 @@ void prte_state_base_track_procs(int fd, short argc, void *cbdata)
             }
         }
 
+        /* Check if this process terminated due to a set operation
+         * If all processes of the setop have terminated we need to progress the state machine
+         */
+        if(prte_setop_server_initialized()){
+            if(prte_get_attribute(&pdata->attributes, PRTE_PROC_SUB_SETOP, (void **) &tmp, PMIX_STRING)){
+                prte_remove_attribute(&pdata->attributes, PRTE_PROC_SUB_SETOP);
+                setop = prte_get_setop_object(tmp);
+                if(NULL == setop){
+                    PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
+                }else{
+                    ++setop->n_procs_terminated;
+                    pmix_output_verbose(5, prte_state_base_framework.framework_output,
+                                     "%s [state:base] Proc %s terminated in Setop %s => (%ld/%ld)",
+                                     PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(&pdata->name),
+                                     setop->alloc_id, setop->n_procs_terminated, setop->n_procs_term);
+                    if(setop->n_procs_terminated == setop->n_procs_term){
+                        PRTE_ACTIVATE_SETOP_STATE(setop, PRTE_SETOP_STATE_SUB_PROCS);
+                    }
+                }
+                free(tmp);
+            }
+        }
+
         /* track job status */
         jdata->num_terminated++;
+        pmix_output_verbose(50, prte_state_base_framework.framework_output,
+                                 "%s [state:base] Proc in job %s terminated (%d/%d)",
+                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), jdata->nspace, jdata->num_terminated, jdata->num_procs );
         if (jdata->num_terminated == jdata->num_procs) {
+            pmix_output_verbose(5, prte_state_base_framework.framework_output,
+                                 "%s [state:base] All Procs in job %s terminated (%d/%d)",
+                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), jdata->nspace, jdata->num_terminated, jdata->num_procs );
             /* if requested, check fd status for leaks */
             if (prte_state_base.run_fdcheck) {
                 prte_state_base_check_fds(jdata);

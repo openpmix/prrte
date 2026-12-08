@@ -76,6 +76,11 @@ PRTE_EXPORT void prte_state_base_print_job_state_machine(void);
 
 PRTE_EXPORT void prte_state_base_print_proc_state_machine(void);
 
+PRTE_EXPORT void prte_state_base_print_setop_state_machine(void);
+
+PRTE_EXPORT int prte_state_base_set_default_rto(prte_job_t *jdata,
+                                                prte_rmaps_options_t *options);
+
 PRTE_EXPORT int prte_state_base_set_runtime_options(prte_job_t *jdata, char *spec);
 PRTE_EXPORT bool prte_state_base_report_child_sep(const char *spec);
 
@@ -99,6 +104,19 @@ PRTE_EXPORT int prte_state_base_set_proc_state_callback(prte_proc_state_t state,
                                                         prte_state_cbfunc_t cbfunc);
 
 PRTE_EXPORT int prte_state_base_remove_proc_state(prte_proc_state_t state);
+
+PRTE_EXPORT void prte_util_print_proc_state_machine(void);
+
+PRTE_EXPORT void prte_state_base_activate_setop_state(prte_setop_t *setop, prte_setop_state_t state);
+
+PRTE_EXPORT int prte_state_base_add_setop_state(prte_setop_state_t state, prte_state_cbfunc_t cbfunc);
+
+PRTE_EXPORT int prte_state_base_set_setop_state_callback(prte_setop_state_t state,
+                                                        prte_state_cbfunc_t cbfunc);
+
+PRTE_EXPORT int prte_state_base_remove_setop_state(prte_setop_state_t state);
+
+PRTE_EXPORT void prte_util_print_setop_state_machine(void);
 
 /* common state processing functions */
 PRTE_EXPORT void prte_state_base_local_launch_complete(int fd, short argc, void *cbdata);

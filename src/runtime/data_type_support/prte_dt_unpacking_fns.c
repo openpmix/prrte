@@ -122,6 +122,7 @@ static int unpack_layout(pmix_data_buffer_t *bkt, prte_job_t *jptr,
     prte_proc_t *proc;
     prte_app_context_t *app;
     pmix_status_t prc;
+    pmix_rank_t span;
 
     prc = PMIx_Data_unpack(NULL, bkt, &nnodes, &cnt, PMIX_INT32);
     if (PMIX_SUCCESS != prc) {
@@ -133,11 +134,19 @@ static int unpack_layout(pmix_data_buffer_t *bkt, prte_job_t *jptr,
          * rmaps yet - carries no placement at all */
         return PRTE_SUCCESS;
     }
+    /* DPP: the rank span (largest rank + 1).  A job that was shrunk and
+     * grown again is sparse: its live ranks can exceed num_procs. */
+    cnt = 1;
+    prc = PMIx_Data_unpack(NULL, bkt, &span, &cnt, PMIX_PROC_RANK);
+    if (PMIX_SUCCESS != prc) {
+        PMIX_ERROR_LOG(prc);
+        return prte_pmix_convert_status(prc);
+    }
     /* A mapped job names every one of its procs in the maps below and
      * then unpacks each proc's own fields, so the bytes left must cover at
      * least one per proc. The proc array and each app's rank list are
      * sized by this count. */
-    if (!prte_pmix_count_fits(bkt, jptr->num_procs)) {
+    if (span < jptr->num_procs || !prte_pmix_count_fits(bkt, jptr->num_procs)) {
         PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
         return PRTE_ERR_BAD_PARAM;
     }
@@ -205,7 +214,7 @@ static int unpack_layout(pmix_data_buffer_t *bkt, prte_job_t *jptr,
                  * is not a number has to be caught here or it lands on rank
                  * 0.  end is never NULL; it is *end that says where it
                  * stopped. */
-                if (end == ranks[i] || '\0' != *end || jptr->num_procs <= rank) {
+                if (end == ranks[i] || '\0' != *end || span <= rank) {
                     PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
                     rc = PRTE_ERR_BAD_PARAM;
                     goto cleanup;
@@ -261,12 +270,11 @@ static int unpack_layout(pmix_data_buffer_t *bkt, prte_job_t *jptr,
     }
 
     /* and now what the maps could not say, in rank order */
-    for (j = 0; j < (int) jptr->num_procs; j++) {
+    for (j = 0; j < (int) span; j++) {
         proc = (prte_proc_t *) pmix_pointer_array_get_item(jptr->procs, j);
         if (NULL == proc) {
-            PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
-            rc = PRTE_ERR_NOT_FOUND;
-            goto cleanup;
+            /* DPP: a rank of a sparse job that no longer exists */
+            continue;
         }
         rc = prte_proc_unpack(bkt, proc, devices, mode);
         if (PRTE_SUCCESS != rc) {
@@ -967,4 +975,119 @@ int prte_map_unpack(pmix_data_buffer_t *bkt, struct prte_job_map_t **mp)
 
     *mp = map;
     return PRTE_SUCCESS;
+}
+
+int prte_setop_unpack(pmix_data_buffer_t *bkt, prte_setop_t **setop){
+    int rc;
+    char *tmp;
+    int32_t n;
+    prte_setop_t * s;
+
+    s = PMIX_NEW(prte_setop_t);
+    n = 1;
+
+    if(PMIX_SUCCESS != (rc = PMIx_Data_unpack(NULL, bkt, &s->state, &n, PMIX_INT32))){
+        PMIX_ERROR_LOG(rc);
+        return prte_pmix_convert_status(rc);
+    }
+
+    if(PMIX_SUCCESS != (rc = PMIx_Data_unpack(NULL, bkt, &s->alloc_id, &n, PMIX_STRING))){
+        PMIX_ERROR_LOG(rc);
+        return prte_pmix_convert_status(rc);
+    }
+    n = 1;
+    if(PMIX_SUCCESS != (rc = PMIx_Data_unpack(NULL, bkt, &s->nspace, &n, PMIX_PROC_NSPACE))){
+        PMIX_ERROR_LOG(rc);
+        return prte_pmix_convert_status(rc);
+    }
+    n = 1;
+    if(PMIX_SUCCESS != (rc = PMIx_Data_unpack(NULL, bkt, &s->op, &n, PMIX_UINT8))){
+        PMIX_ERROR_LOG(rc);
+        return prte_pmix_convert_status(rc);
+    }
+    if(PMIX_SUCCESS != (rc = PMIx_Data_unpack(NULL, bkt, &tmp, &n, PMIX_STRING))){
+        PMIX_ERROR_LOG(rc);
+        return prte_pmix_convert_status(rc);
+    }
+    s->input_names = prte_dpp_split_names(tmp);
+    s->n_input_names = PMIx_Argv_count(s->input_names);
+    free(tmp);
+    if(PMIX_SUCCESS != (rc = PMIx_Data_unpack(NULL, bkt, &tmp, &n, PMIX_STRING))){
+        PMIX_ERROR_LOG(rc);
+        return prte_pmix_convert_status(rc);
+    }
+    s->output_names = prte_dpp_split_names(tmp);
+    s->n_output_names = PMIx_Argv_count(s->output_names);
+    free(tmp);
+
+    *setop = s;
+    return PRTE_SUCCESS;
+}
+
+int prte_pset_unpack(pmix_data_buffer_t *bkt, prte_pset_t **pset){
+    int n, ret;
+    int32_t num_procs;
+    pmix_proc_t *pptr;
+    pmix_nspace_t nspace;
+    prte_pset_flags_t flags;
+    char *name;        
+    // get number of target procs
+    n = 1;
+
+    n = 1;
+    ret = PMIx_Data_unpack(NULL, bkt, &name, &n, PMIX_STRING);
+    if (PMIX_SUCCESS != ret) {
+        PRTE_ERROR_LOG(ret);
+        return ret;
+    }
+
+    ret = PMIx_Data_unpack(NULL, bkt, &num_procs, &n, PMIX_INT32);
+    if (PMIX_SUCCESS != ret) {
+        PRTE_ERROR_LOG(ret);
+        free(name);
+        return ret;
+    }
+    
+    pptr = NULL;
+    // unpack the targets
+    if(0 < num_procs){
+        // create space for them
+        pptr = PMIx_Proc_create(num_procs);
+        if (NULL == pptr) {
+            PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
+            free(name);
+            return PRTE_ERR_OUT_OF_RESOURCE;
+        }
+        n = num_procs;
+        ret = PMIx_Data_unpack(NULL, bkt, pptr, &n, PMIX_PROC);
+        if (PMIX_SUCCESS != ret) {
+            PRTE_ERROR_LOG(ret);
+            free(name);
+            return ret;
+        }
+    }
+    /* unpack the PSet flags */
+    if(PMIX_SUCCESS != (ret = PMIx_Data_unpack(NULL, bkt, &flags, &n, PMIX_UINT16))){
+        PRTE_ERROR_LOG(ret);
+        PMIX_PROC_FREE(pptr, num_procs);
+        free(name);
+        return ret;
+    }
+    /* unpack the PSet range specifier */
+    if(PMIX_SUCCESS != (ret = PMIx_Data_unpack(NULL, bkt, &nspace, &n, PMIX_PROC_NSPACE))){
+        PRTE_ERROR_LOG(ret);
+        PMIX_PROC_FREE(pptr, num_procs);
+        free(name);
+        return ret;
+    }
+
+    (*pset) = PMIX_NEW(prte_pset_t);
+    (*pset)->name = strdup(name);
+    (*pset)->num_members = num_procs;
+    (*pset)->members = pptr;
+    (*pset)->flags = flags;
+    strcpy((*pset)->range_specifier, nspace);
+
+    return PRTE_SUCCESS;
+
 }

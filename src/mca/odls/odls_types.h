@@ -89,6 +89,12 @@ typedef uint8_t prte_daemon_cmd_flag_t;
 #define PRTE_DAEMON_DVM_CLEANUP_JOB_CMD (prte_daemon_cmd_flag_t) 34
 
 #define PRTE_DAEMON_SHRINK_CMD (prte_daemon_cmd_flag_t) 35
+/* sub procs from the DVM */
+#define PRTE_DAEMON_DVM_SUB_PROCS (prte_daemon_cmd_flag_t) 36
+
+/* sub procs from the DVM */
+#define PRTE_DAEMON_UPDATE_SETOP_CMD (prte_daemon_cmd_flag_t) 37
+
 
 /*
  * Identifies which point in the child's setup/exec sequence failed. The

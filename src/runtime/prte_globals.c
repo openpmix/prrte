@@ -62,6 +62,7 @@
 /* State Machine */
 pmix_list_t prte_job_states = PMIX_LIST_STATIC_INIT(prte_job_states);
 pmix_list_t prte_proc_states = PMIX_LIST_STATIC_INIT(prte_proc_states);
+pmix_list_t prte_setop_states = PMIX_LIST_STATIC_INIT(prte_setop_states);
 
 /* a clean output channel without prefix */
 int prte_clean_output = -1;
@@ -196,6 +197,8 @@ int prte_stack_trace_wait_timeout = 30;
 pmix_pointer_array_t *prte_sessions = NULL;
 pmix_pointer_array_t *prte_job_data = NULL;
 pmix_pointer_array_t *prte_node_pool = NULL;
+pmix_pointer_array_t *prte_setops = NULL;
+pmix_pointer_array_t *prte_psets = NULL;
 pmix_pointer_array_t *prte_node_topologies = NULL;
 pmix_pointer_array_t *prte_local_children = NULL;
 pmix_rank_t prte_total_procs = 0;
@@ -211,6 +214,7 @@ bool prte_default_hostfile_given = false;
 int prte_num_allocated_nodes = 0;
 char *prte_default_dash_host = NULL;
 prte_session_t *prte_default_session = NULL;
+int prte_num_setops = 0;
 
 /* tool communication controls */
 bool prte_report_events = false;
@@ -375,6 +379,178 @@ int prte_set_job_data_object(prte_job_t *jdata)
         return PRTE_ERROR;
     }
     return PRTE_SUCCESS;
+}
+
+int prte_set_or_replace_job_data_object(prte_job_t *jdata)
+{
+    prte_job_t *jptr;
+    int i, save = -1, exists = -1;
+
+    /* if the job data wasn't setup, we cannot set the data */
+    if (NULL == prte_job_data) {
+        return PRTE_ERROR;
+    }
+    /* if the nspace is invalid, then that's an error */
+    if (PMIX_NSPACE_INVALID(jdata->nspace)) {
+        return PRTE_ERROR;
+    }
+    /* verify that we don't already have this object */
+    for (i = 0; i < prte_job_data->size; i++) {
+        if (NULL == (jptr = (prte_job_t *) pmix_pointer_array_get_item(prte_job_data, i))) {
+            if (0 > save) {
+                save = i;
+            }
+            continue;
+        }
+        if (PMIX_CHECK_NSPACE(jptr->nspace, jdata->nspace)) {
+            
+            exists = i;
+            break;
+        }
+    }
+
+    if(-1 < exists){
+        jdata->index = exists;
+        jptr = (prte_job_t *) pmix_pointer_array_get_item(prte_job_data, exists);
+        jptr->index = -1;
+        pmix_pointer_array_set_item(prte_job_data, exists, jdata);
+        PMIX_RELEASE(jptr);
+        jptr = (prte_job_t *) pmix_pointer_array_get_item(prte_job_data, exists);
+    }
+    else if (-1 == save) {
+        jdata->index = pmix_pointer_array_add(prte_job_data, jdata);
+    } else {
+        jdata->index = save;
+        pmix_pointer_array_set_item(prte_job_data, save, jdata);
+    }
+    if (0 > jdata->index) {
+        return PRTE_ERROR;
+    }
+    return PRTE_SUCCESS;
+}
+
+prte_proc_t *prte_get_proc_object_by_rank(const prte_job_t *jdata, pmix_rank_t rank)
+{
+    prte_proc_t *proct;
+    int pr;
+    bool found = false;
+    if (NULL == jdata) {
+        return NULL;
+    }
+    /* Do a linear search */
+    for(pr = 0 ; pr < jdata->procs->size; pr++){
+        if(NULL == (proct = pmix_pointer_array_get_item(jdata->procs, pr))){
+            continue;
+        }
+        if(proct->name.rank == rank){
+            found = true;
+            break;
+        }
+    }
+    if(!found){
+        proct = NULL;
+    }
+    return proct;
+}
+
+char **prte_dpp_split_names(const char *names)
+{
+    char **argv = NULL;
+
+    if (NULL == names) {
+        return NULL;
+    }
+    if ('\0' == names[0]) {
+        PMIx_Argv_append_nosize(&argv, "");
+        return argv;
+    }
+    return PMIx_Argv_split_with_empty(names, ',');
+}
+
+pmix_status_t prte_set_pset_object(prte_pset_t *pset){
+    prte_pset_t *pset_ptr;
+    int i, save = -1;
+    for(i = 0; i < prte_psets->size; i++){
+        if(NULL == (pset_ptr = (prte_pset_t *) pmix_pointer_array_get_item(prte_psets, i))){
+            if (0 > save) {
+                save = i;
+            }
+            continue;
+        }
+        if(0 == strcmp(pset_ptr->name, pset->name)){
+            return PRTE_EXISTS;
+        }
+    }
+    if (-1 == save) {
+        pset->idx = pmix_pointer_array_add(prte_psets, pset);
+    } else {
+        pset->idx = save;
+        pmix_pointer_array_set_item(prte_psets, save, pset);
+    }
+    if (0 > pset->idx) {
+        return PRTE_ERROR;
+    }
+    return PRTE_SUCCESS;
+}
+
+prte_pset_t * prte_get_pset_object(char * pset_name){
+    prte_pset_t *pset;
+    int i;
+    for(i = 0; i < prte_psets->size; i++){
+        if(NULL == (pset = (prte_pset_t *) pmix_pointer_array_get_item(prte_psets, i))){
+            continue;
+        }
+        if(0 == strcmp(pset->name, pset_name)){
+            return pset;
+        }
+
+    }
+    return NULL;
+}
+
+prte_setop_t * prte_get_setop_object(char * id){
+    prte_setop_t *setop;
+    int i;
+    for(i = 0; i < prte_setops->size; i++){
+        if(NULL == (setop = pmix_pointer_array_get_item(prte_setops, i))){
+            continue;
+        }
+        if(0 == strcmp(setop->alloc_id, id)){
+            return setop;
+        }
+
+    }
+    return NULL;
+}
+
+int prte_set_setop_object(prte_setop_t *setop){
+    setop->idx = pmix_pointer_array_add(prte_setops, setop);
+    if(-1 < setop->idx){
+        prte_num_setops++;
+        return PRTE_SUCCESS;
+    }
+    return PRTE_ERROR;
+}
+
+prte_setop_t * prte_remove_setop_object(char * id){
+    prte_setop_t *setop;
+    int i, rc;
+    for(i = 0; i < prte_setops->size; i++){
+        if(NULL == (setop = pmix_pointer_array_get_item(prte_setops, i))){
+            continue;
+        }
+        if(0 == strcmp(setop->alloc_id, id)){
+            rc = pmix_pointer_array_set_item(prte_setops, i, NULL);
+            if(rc != PMIX_SUCCESS){
+                PRTE_ERROR_LOG(rc);
+                return NULL;
+            }
+            prte_num_setops--;
+            return setop;
+        }
+
+    }
+    return NULL;
 }
 
 /* The registered session whose session id is session_id, pending or not */
@@ -1456,6 +1632,77 @@ static void session_des(prte_session_t *s)
 PMIX_CLASS_INSTANCE(prte_session_t,
                     pmix_object_t,
                     session_con, session_des);
+
+static void pscon(prte_pset_t *p)
+{
+    p->name = NULL;
+    p->members = NULL;
+    p->num_members = 0;
+    p->flags = PRTE_PSET_FLAG_NONE;
+    p->idx = 0;
+}
+static void psdes(prte_pset_t *p)
+{
+    if (NULL != p->name) {
+        free(p->name);
+    }
+    if (NULL != p->members) {
+        free(p->members);
+    }
+}
+
+PMIX_CLASS_INSTANCE(prte_pset_t, pmix_list_item_t, pscon, psdes);
+
+
+/* PRTE SETOP */
+static void prte_setop_con(prte_setop_t *setop){
+    setop->op = PMIX_PSETOP_NULL;
+    setop->alloc_id = NULL;
+    setop->idx = -1;
+    setop->state = PRTE_SETOP_STATE_UNDEF;
+    setop->input_names = NULL;
+    setop->n_input_names = 0;
+    setop->output_names = NULL;
+    setop->n_output_names = 0;
+    setop->col = NULL;
+    setop->n_col = 0;
+    setop->set_info_arrays = NULL;
+    setop->nset_info_arrays = 0;
+    setop->n_procs_launch = 0;
+    setop->n_procs_term = 0;
+    setop->n_procs_launched = 0;
+    setop->n_procs_terminated = 0;
+    setop->error_code = PMIX_SUCCESS;
+    setop->shrink_dvm = false;
+    setop->finalize_queued = false;
+    PMIX_LOAD_NSPACE(setop->nspace, NULL);
+    PMIX_CONSTRUCT(&setop->attributes, pmix_list_t);
+}
+static void prte_setop_des(prte_setop_t *setop){
+    size_t n;
+
+    if(NULL != setop->alloc_id){
+        free(setop->alloc_id);
+    }
+
+    if(0 < setop->nset_info_arrays && NULL != setop->set_info_arrays){
+        for(n = 0; n < setop->nset_info_arrays; n++){
+            PMIX_DATA_ARRAY_DESTRUCT(&setop->set_info_arrays[n]);    
+        }
+        free(setop->set_info_arrays);
+    }
+    if(0 < setop->n_col && NULL != setop->col){
+        PMIX_INFO_FREE(setop->col, setop->n_col);
+    }
+    if(0 < setop->n_output_names && NULL != setop->output_names){
+        PMIx_Argv_free(setop->output_names);
+    }
+    if(0 < setop->n_input_names && NULL != setop->input_names){
+        PMIx_Argv_free(setop->input_names);
+    }
+    PMIX_LIST_DESTRUCT(&setop->attributes);
+}
+PMIX_CLASS_INSTANCE(prte_setop_t, pmix_list_item_t, prte_setop_con, prte_setop_des);
 
 #if PRTE_PICKY_COMPILERS
 void prte_hide_unused_params(int x, ...)

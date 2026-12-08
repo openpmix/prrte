@@ -59,6 +59,8 @@ int prte_finalize(void)
     prte_app_context_t *app;
     prte_proc_t *p;
     prte_node_t *node;
+    prte_pset_t *pset;
+    prte_setop_t * setop;
     prte_topology_t *topo;
     prte_session_t *session;
 
@@ -134,6 +136,27 @@ int prte_finalize(void)
      * Nodes survive this loop regardless: the pool holds its own reference on
      * every one of them, so a job map releasing its nodes here cannot be the
      * last word on any of them. */
+
+    for (n = 0; n < prte_setops->size; n++) {
+        setop = (prte_setop_t *) pmix_pointer_array_get_item(prte_setops, n);
+        if (NULL == setop) {
+            continue;
+        }
+        pmix_pointer_array_set_item(prte_setops, n, NULL);
+        PMIX_RELEASE(setop);
+    }
+    PMIX_RELEASE(prte_setops);
+
+    for (n = 0; n < prte_psets->size; n++) {
+        pset = (prte_pset_t *) pmix_pointer_array_get_item(prte_psets, n);
+        if (NULL == pset) {
+            continue;
+        }
+        pmix_pointer_array_set_item(prte_psets, n, NULL);
+        PMIX_RELEASE(pset);
+    }
+    PMIX_RELEASE(prte_psets);
+
     for (n = 0; n < prte_job_data->size; n++) {
         jdata = (prte_job_t *) pmix_pointer_array_get_item(prte_job_data, n);
         if (NULL == jdata) {

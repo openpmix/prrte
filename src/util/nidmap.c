@@ -716,6 +716,114 @@ static bool catchup_worthy(prte_job_t *jptr, prte_job_t *exclude)
     return true;
 }
 
+/* DPP: pack the setop and pset registries - a count, then each entry */
+static int pack_dpp_catchup(pmix_data_buffer_t *buffer)
+{
+    prte_setop_t *setop;
+    prte_pset_t *pset;
+    pmix_status_t rc;
+    int32_t cnt;
+    int i;
+
+    cnt = 0;
+    for (i = 0; i < prte_setops->size; i++) {
+        if (NULL != pmix_pointer_array_get_item(prte_setops, i)) {
+            ++cnt;
+        }
+    }
+    rc = PMIx_Data_pack(NULL, buffer, &cnt, 1, PMIX_INT32);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+        return prte_pmix_convert_status(rc);
+    }
+    for (i = 0; i < prte_setops->size; i++) {
+        setop = (prte_setop_t *) pmix_pointer_array_get_item(prte_setops, i);
+        if (NULL == setop) {
+            continue;
+        }
+        rc = prte_setop_pack(buffer, setop);
+        if (PRTE_SUCCESS != rc) {
+            PRTE_ERROR_LOG(rc);
+            return rc;
+        }
+    }
+
+    cnt = 0;
+    for (i = 0; i < prte_psets->size; i++) {
+        if (NULL != pmix_pointer_array_get_item(prte_psets, i)) {
+            ++cnt;
+        }
+    }
+    rc = PMIx_Data_pack(NULL, buffer, &cnt, 1, PMIX_INT32);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+        return prte_pmix_convert_status(rc);
+    }
+    for (i = 0; i < prte_psets->size; i++) {
+        pset = (prte_pset_t *) pmix_pointer_array_get_item(prte_psets, i);
+        if (NULL == pset) {
+            continue;
+        }
+        rc = prte_pset_pack(buffer, pset);
+        if (PRTE_SUCCESS != rc) {
+            PRTE_ERROR_LOG(rc);
+            return rc;
+        }
+    }
+    return PRTE_SUCCESS;
+}
+
+/* DPP: the counterpart of pack_dpp_catchup - adopt what we do not know yet */
+static int decode_dpp_catchup(pmix_data_buffer_t *buffer)
+{
+    prte_setop_t *setop;
+    prte_pset_t *pset;
+    pmix_status_t rc;
+    int32_t cnt, n, num;
+    int ret;
+
+    cnt = 1;
+    rc = PMIx_Data_unpack(NULL, buffer, &num, &cnt, PMIX_INT32);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+        return prte_pmix_convert_status(rc);
+    }
+    for (n = 0; n < num; n++) {
+        setop = NULL;
+        ret = prte_setop_unpack(buffer, &setop);
+        if (PRTE_SUCCESS != ret) {
+            PRTE_ERROR_LOG(ret);
+            return ret;
+        }
+        if (NULL != prte_get_setop_object(setop->alloc_id)) {
+            PMIX_RELEASE(setop);
+        } else {
+            prte_set_setop_object(setop);
+        }
+    }
+
+    cnt = 1;
+    rc = PMIx_Data_unpack(NULL, buffer, &num, &cnt, PMIX_INT32);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+        return prte_pmix_convert_status(rc);
+    }
+    for (n = 0; n < num; n++) {
+        pset = NULL;
+        ret = prte_pset_unpack(buffer, &pset);
+        if (PRTE_SUCCESS != ret) {
+            PRTE_ERROR_LOG(ret);
+            return ret;
+        }
+        if (NULL != prte_get_pset_object(pset->name)) {
+            PMIX_RELEASE(pset);
+        } else if (PRTE_SUCCESS != prte_set_pset_object(pset)) {
+            PMIX_RELEASE(pset);
+        }
+    }
+    return PRTE_SUCCESS;
+}
+
 int prte_util_pack_job_catchup(pmix_data_buffer_t *buffer, prte_job_t *exclude)
 {
     prte_job_t *jptr;
@@ -738,11 +846,8 @@ int prte_util_pack_job_catchup(pmix_data_buffer_t *buffer, prte_job_t *exclude)
         PMIX_ERROR_LOG(rc);
         return prte_pmix_convert_status(rc);
     }
-    if (0 == njobs) {
-        return PRTE_SUCCESS;
-    }
 
-    for (i = 1; i < prte_job_data->size; i++) {
+    for (i = 1; 0 < njobs && i < prte_job_data->size; i++) {
         jptr = (prte_job_t *) pmix_pointer_array_get_item(prte_job_data, i);
         if (!catchup_worthy(jptr, exclude)) {
             continue;
@@ -764,7 +869,9 @@ int prte_util_pack_job_catchup(pmix_data_buffer_t *buffer, prte_job_t *exclude)
         }
     }
 
-    return PRTE_SUCCESS;
+    /* DPP: the set operations and process sets known to the master, which
+     * a daemon that just joined has never seen */
+    return pack_dpp_catchup(buffer);
 }
 
 int prte_util_decode_job_catchup(pmix_data_buffer_t *buffer)
@@ -783,7 +890,8 @@ int prte_util_decode_job_catchup(pmix_data_buffer_t *buffer)
         return prte_pmix_convert_status(rc);
     }
     if (0 == njobs) {
-        return PRTE_SUCCESS;
+        /* DPP: the setop and pset registries follow the jobs */
+        return decode_dpp_catchup(buffer);
     }
 
     /* the nidmap was decoded ahead of us, so every daemon named in it now has
@@ -859,5 +967,6 @@ int prte_util_decode_job_catchup(pmix_data_buffer_t *buffer)
         }
     }
 
-    return PRTE_SUCCESS;
+    /* DPP: the setop and pset registries follow the jobs */
+    return decode_dpp_catchup(buffer);
 }

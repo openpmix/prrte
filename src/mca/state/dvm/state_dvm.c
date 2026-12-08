@@ -41,11 +41,13 @@
 #include "src/mca/plm/base/base.h"
 #include "src/mca/plm/base/plm_private.h"
 #include "src/mca/ras/base/base.h"
+#include "src/util/dash_host/dash_host.h"
 #include "src/mca/rmaps/base/base.h"
 #include "src/rml/rml.h"
 #include "src/runtime/data_server/prte_data_server.h"
 #include "src/runtime/prte_quit.h"
 #include "src/runtime/prte_wait.h"
+#include "src/runtime/prte_setop_server.h"
 #include "src/threads/pmix_threads.h"
 
 #include "src/mca/state/base/base.h"
@@ -64,6 +66,15 @@ static void check_complete(int fd, short args, void *cbdata);
 static void cleanup_job(int fd, short args, void *cbdata);
 static void job_started(int fd, short args, void *cbata);
 static void ready_for_debug(int fd, short args, void *cbata);
+static void prte_state_setop_init(int sd, short args, void *cbdata);
+static void prte_state_setop_mark_sub_procs(int sd, short args, void *cbdata);
+static void prte_state_setop_pending(int sd, short args, void *cbdata);
+static void prte_state_setop_add_hosts(int sd, short args, void *cbdata);
+static void prte_state_setop_add_procs(int sd, short args, void *cbdata);
+static void prte_state_setop_sub_procs(int sd, short args, void *cbdata);
+static void prte_state_setop_in_finalization(int sd, short args, void *cbdata);
+static void prte_state_setop_finalized(int sd, short args, void *cbdata);
+static void prte_state_setop_report_error(int sd, short args, void *cbdata);
 
 /******************
  * DVM module - used when mpirun is persistent
@@ -78,7 +89,11 @@ prte_state_base_module_t prte_state_dvm_module = {
     .activate_proc_state = prte_state_base_activate_proc_state,
     .add_proc_state = prte_state_base_add_proc_state,
     .set_proc_state_callback = prte_state_base_set_proc_state_callback,
-    .remove_proc_state = prte_state_base_remove_proc_state
+    .remove_proc_state = prte_state_base_remove_proc_state,
+    .activate_setop_state = prte_state_base_activate_setop_state,
+    .add_setop_state = prte_state_base_add_setop_state,
+    .set_setop_state_callback = prte_state_base_set_setop_state_callback,
+    .remove_setop_state = prte_state_base_remove_setop_state
 };
 
 static void dvm_notify(int sd, short args, void *cbdata);
@@ -155,6 +170,28 @@ static prte_state_cbfunc_t proc_callbacks[] = {
     prte_state_base_track_procs
 };
 
+static prte_setop_state_t setop_states[] = {
+    PRTE_SETOP_STATE_INIT,
+    PRTE_SETOP_STATE_MARK_SUB_PROCS,
+    PRTE_SETOP_STATE_ADD_HOSTS,
+    PRTE_SETOP_STATE_ADD_PROCS,
+    PRTE_SETOP_STATE_PENDING,
+    PRTE_SETOP_STATE_SUB_PROCS,
+    PRTE_SETOP_STATE_IN_FINALIZATION,
+    PRTE_SETOP_STATE_FINALIZED
+};
+
+static prte_state_cbfunc_t setops_callbacks[] = {
+    prte_state_setop_init,
+    prte_state_setop_mark_sub_procs,
+    prte_state_setop_add_hosts,
+    prte_state_setop_add_procs,
+    prte_state_setop_pending,
+    prte_state_setop_sub_procs,
+    prte_state_setop_in_finalization,
+    prte_state_setop_finalized
+};
+
 static void force_quit(int fd, short args, void *cbdata)
 {
     PRTE_HIDE_UNUSED_PARAMS(fd, args);
@@ -171,6 +208,29 @@ static void force_quit(int fd, short args, void *cbdata)
 static bool terminate_dvm = false;
 static bool dvm_terminated = false;
 
+/* The policy of an FT setop, NULL if it is not one or has none */
+static const char *setop_ft_policy(prte_setop_t *setop)
+{
+    size_t i;
+
+    if (PMIX_PSETOP_FT != setop->op) {
+        return NULL;
+    }
+    for (i = 0; i < setop->n_col; i++) {
+        if (PMIX_CHECK_KEY(&setop->col[i], PMIX_PSETOP_FT_POLICY)
+            && PMIX_STRING == setop->col[i].value.type) {
+            return setop->col[i].value.data.string;
+        }
+    }
+    return NULL;
+}
+
+static bool setop_ft_policy_is(prte_setop_t *setop, const char *policy)
+{
+    const char *ft_policy = setop_ft_policy(setop);
+
+    return NULL != ft_policy && 0 == strcmp(ft_policy, policy);
+}
 
 /************************
  * API Definitions
@@ -183,6 +243,7 @@ static int init(void)
     /* setup the state machines */
     PMIX_CONSTRUCT(&prte_job_states, pmix_list_t);
     PMIX_CONSTRUCT(&prte_proc_states, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_setop_states, pmix_list_t);
 
     /* setup the job state machine */
     num_states = sizeof(launch_states) / sizeof(prte_job_state_t);
@@ -226,6 +287,23 @@ static int init(void)
         prte_state_base_print_proc_state_machine();
     }
 
+    /* setup the setop state machine */
+    num_states = sizeof(setop_states) / sizeof(prte_setop_state_t);
+    for (i = 0; i < num_states; i++) {
+        if (PRTE_SUCCESS
+            != (rc = prte_state.add_setop_state(setop_states[i], setops_callbacks[i]))) {
+            PRTE_ERROR_LOG(rc);
+        }
+    }
+    /* add a default error response */
+    rc = prte_state.add_setop_state(PRTE_SETOP_STATE_ERROR, prte_state_setop_report_error);
+    if (PRTE_SUCCESS != rc) {
+        PRTE_ERROR_LOG(rc);
+    }
+    if (5 < pmix_output_get_verbosity(prte_state_base_framework.framework_output)) {
+        prte_state_base_print_setop_state_machine();
+    }
+
     return PRTE_SUCCESS;
 }
 
@@ -234,6 +312,7 @@ static int finalize(void)
     /* cleanup the state machines */
     PMIX_LIST_DESTRUCT(&prte_proc_states);
     PMIX_LIST_DESTRUCT(&prte_job_states);
+    PMIX_LIST_DESTRUCT(&prte_setop_states);
 
     return PRTE_SUCCESS;
 }
@@ -241,10 +320,24 @@ static int finalize(void)
 static void files_ready(int status, void *cbdata)
 {
     prte_job_t *jdata = (prte_job_t *) cbdata;
+    prte_setop_t *setop;
 
     if (PRTE_SUCCESS != status) {
         PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_FILES_POSN_FAILED);
     } else {
+        /* Check if we are here due to a set operation 
+         * In this case let the setop state machine do the mapping 
+         */
+        for(int i = 0; i < prte_setops->size; i++){
+            if(NULL == (setop = pmix_pointer_array_get_item(prte_setops, i))){
+                continue;
+            }
+            if( 0 == strcmp(setop->nspace, jdata->nspace) &&
+                setop->state == PRTE_SETOP_STATE_ADD_HOSTS){
+                PRTE_ACTIVATE_SETOP_STATE(setop, PRTE_SETOP_STATE_ADD_PROCS); 
+                return;  
+            }
+        }
         PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_MAP);
     }
 }
@@ -291,6 +384,7 @@ static void vm_ready(int fd, short args, void *cbdata)
             /* send the daemon map to every daemon in this DVM - we
              * do this here so we don't have to do it for every
              * job we are going to launch */
+
             PMIX_DATA_BUFFER_CONSTRUCT(&buf);
             rc = prte_util_nidmap_create(prte_node_pool, &buf);
             if (PRTE_SUCCESS != rc) {
@@ -670,6 +764,60 @@ static bool report_child_jobs_separately(void)
     return PRTE_ATTR_IS_TRUE(&djob->attributes, PRTE_JOB_REPORT_CHILD_SEP);
 }
 
+/* Return the CPUs a terminated or removed proc of jdata was bound to on node to
+ * node->available, mirroring how the mapper marked them in use: either all of the
+ * bound CPUs (pes-per-proc, user or sequential mapping) or only the first object
+ * of the binding type. Returns false if the proc was not bound or the CPUs could
+ * not be determined. */
+static bool release_proc_cpus(prte_job_t *jdata, prte_node_t *node, prte_proc_t *proc,
+                              hwloc_cpuset_t boundcpus)
+{
+    hwloc_obj_type_t type;
+    hwloc_obj_t obj;
+    hwloc_cpuset_t tgt;
+    bool takeall = false;
+    int rc;
+
+    if (NULL == proc->cpuset || NULL == node->available || NULL == node->topology ||
+        NULL == node->topology->topo || NULL == jdata->map) {
+        return false;
+    }
+    if (prte_get_attribute(&jdata->attributes, PRTE_JOB_HWT_CPUS, NULL, PMIX_BOOL)) {
+        type = HWLOC_OBJ_PU;
+    } else {
+        type = HWLOC_OBJ_CORE;
+    }
+    if (prte_get_attribute(&jdata->attributes, PRTE_JOB_PES_PER_PROC, NULL, PMIX_UINT16) ||
+        PRTE_MAPPING_BYUSER == PRTE_GET_MAPPING_POLICY(jdata->map->mapping) ||
+        PRTE_MAPPING_SEQ == PRTE_GET_MAPPING_POLICY(jdata->map->mapping)) {
+        takeall = true;
+    }
+    if (0 != (rc = hwloc_bitmap_list_sscanf(boundcpus, proc->cpuset))) {
+        pmix_output(0, "hwloc_bitmap_sscanf returned %s for the string %s",
+                    prte_strerror(rc), proc->cpuset);
+        return false;
+    }
+    if (takeall) {
+        tgt = boundcpus;
+    } else {
+        /* we only want to restore the first CPU of whatever region
+         * the proc was bound to, so we have to first narrow the
+         * bitmap down to only that region */
+        hwloc_bitmap_andnot(prte_rmaps_base.available, boundcpus, node->available);
+        /* the set bits in the result are the bound cpus that are still
+         * marked as in-use */
+        obj = hwloc_get_obj_inside_cpuset_by_type(node->topology->topo,
+                                                  prte_rmaps_base.available, type, 0);
+        if (NULL == obj) {
+            pmix_output(0, "COULD NOT GET BOUND CPU FOR RESOURCE RELEASE");
+            return false;
+        }
+        tgt = obj->cpuset;
+    }
+    hwloc_bitmap_or(node->available, node->available, tgt);
+    return true;
+}
+
 static void check_complete(int fd, short args, void *cbdata)
 {
     prte_state_caddy_t *caddy = (prte_state_caddy_t *) cbdata;
@@ -1004,8 +1152,8 @@ release:
                 prte_state_base_cpu_release_policy(jdata, app, &type, &takeall);
                 if (!PRTE_FLAG_TEST(app, PRTE_APP_FLAG_TOOL) &&
                     !PRTE_FLAG_TEST(jdata, PRTE_JOB_FLAG_TOOL)) {
-                    node->slots_inuse--;
                     node->num_procs--;
+                    node->slots_inuse--;
                 }
                 /* release the resources held by the proc - only the first
                  * cpu in the proc's cpuset was used to mark usage.  The
@@ -1318,10 +1466,8 @@ static void dvm_notify(int sd, short args, void *cbdata)
         PMIX_PROC_RELEASE(proc);
     }
 
+
     if (notify) {
-        PMIX_OUTPUT_VERBOSE((2, prte_state_base_framework.framework_output,
-                             "%s state:dvm:dvm_notify notification requested",
-                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
         /* if it was an abnormal termination, then construct an appropriate
          * error message */
         if (PRTE_SUCCESS != rc) {
@@ -1453,9 +1599,7 @@ static void dvm_notify(int sd, short args, void *cbdata)
             PMIX_RELEASE(caddy);
             return;
         }
-        PMIX_OUTPUT_VERBOSE((2, prte_state_base_framework.framework_output,
-                             "%s state:dvm:dvm_notify notification sent",
-                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
+
         PMIX_DATA_BUFFER_RELEASE(reply);
     }
 
@@ -1501,6 +1645,949 @@ static void dvm_notify(int sd, short args, void *cbdata)
      * along with its registry slot, for the life of the DVM. That is why
      * nothing could safely ask. */
     PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_NOTIFIED);
+
+    PMIX_RELEASE(caddy);
+}
+
+static pmix_status_t send_setop_update(prte_setop_t *setop){
+    pmix_status_t rc;
+    pmix_data_buffer_t buf;
+    prte_daemon_cmd_flag_t command = PRTE_DAEMON_UPDATE_SETOP_CMD;
+    
+    PMIX_DATA_BUFFER_CONSTRUCT(&buf);
+
+    /* pack the command */
+    rc = PMIx_Data_pack(NULL, &buf, &command, 1, PMIX_UINT8);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+        PMIX_DATA_BUFFER_DESTRUCT(&buf);
+        return rc;
+    }
+    rc = prte_setop_pack(&buf, setop);
+    if(rc != PMIX_SUCCESS){
+        PMIX_ERROR_LOG(rc);
+        PMIX_DATA_BUFFER_DESTRUCT(&buf);
+        return rc;
+    }
+    /* xcast it to everyone */
+    if (PRTE_SUCCESS != (rc = prte_grpcomm_xcast(PRTE_RML_TAG_DAEMON, &buf))) {
+        PMIX_ERROR_LOG(rc);
+        PMIX_DATA_BUFFER_DESTRUCT(&buf);
+        return rc;
+    }
+    PMIX_DATA_BUFFER_DESTRUCT(&buf);
+
+    return PRTE_SUCCESS;
+}
+
+/* Add setop to global array, inform daemons, progress state machine */
+static void prte_state_setop_init(int sd, short args, void *cbdata){
+    pmix_status_t rc;
+    prte_state_caddy_t *caddy = (prte_state_caddy_t *) cbdata;
+    prte_setop_t *setop = caddy->setop;
+    prte_pset_t *pset;
+    bool is_ftop = PMIX_PSETOP_FT == setop->op;
+    bool is_ftop_policy_ignore = setop_ft_policy_is(setop, PMIX_PSETOP_FT_POLICY_IGNORE);
+
+    PRTE_HIDE_UNUSED_PARAMS(sd, args);
+
+    setop->state = caddy->setop_state;
+
+    if(PRTE_SUCCESS != (rc = prte_set_setop_object(setop))){
+        PRTE_ERROR_LOG(rc);
+        setop->error_code = rc;
+        PRTE_ACTIVATE_SETOP_STATE(setop, PRTE_SETOP_STATE_ERROR);
+        PMIX_RELEASE(caddy);
+        return;
+    }
+
+    if(PRTE_SUCCESS != (rc = send_setop_update(setop))){
+        PRTE_ERROR_LOG(rc);
+        setop->error_code = rc;
+        PRTE_ACTIVATE_SETOP_STATE(setop, PRTE_SETOP_STATE_ERROR);
+        PMIX_RELEASE(caddy);
+        return;
+    }
+
+    /* Progress to next state depending on necessary resource actions */
+    if(setop->op == PMIX_PSETOP_SUB || setop->op == PMIX_PSETOP_SHRINK || setop->op == PMIX_PSETOP_REPLACE
+        || (is_ftop && !is_ftop_policy_ignore && 0 != strcmp(setop->output_names[1], ""))){
+        PRTE_ACTIVATE_SETOP_STATE(setop, PRTE_SETOP_STATE_MARK_SUB_PROCS);
+    }else if(setop->op == PMIX_PSETOP_ADD || setop->op == PMIX_PSETOP_GROW){
+        if(NULL != (pset = prte_get_pset_object(setop->input_names[0])) && !PRTE_FLAG_TEST(pset, PRTE_PSET_FLAG_NULL)){
+            PRTE_ACTIVATE_SETOP_STATE(setop, PRTE_SETOP_STATE_ADD_HOSTS);
+        }
+    }else if(setop->op == PMIX_PSETOP_CANCEL || setop->op == PMIX_PSETOP_UPDATE){
+        /* We do not support CANCEL and UPDATE OPERATIONS WITHOUT SCHEDULER (yet) */
+        if(!prte_pmix_server_globals.scheduler_connected){
+            setop->error_code = PMIX_ERR_ALLOC_CANCELED;
+            PRTE_ACTIVATE_SETOP_STATE(setop, PRTE_SETOP_STATE_ERROR);
+        }else{
+            PRTE_SETOP_ACTIVATE_FINALIZED(setop);
+        }
+    }else{
+        PRTE_SETOP_ACTIVATE_FINALIZED(setop);
+    } 
+
+    PMIX_RELEASE(caddy);   
+}
+
+/* Mark procs with PRTE_PROC_SUB_SETOP for tracking their termination */
+static void prte_state_setop_mark_sub_procs(int sd, short args, void *cbdata){
+    int n;
+    size_t i;
+    prte_proc_t *proc, *daemon_proc;
+    prte_job_t *jdata, *dvm;
+    prte_pset_t *pset = NULL;
+    pmix_status_t rc;
+    prte_state_caddy_t *caddy = (prte_state_caddy_t *) cbdata;
+    prte_setop_t *setop = caddy->setop;
+    
+    PRTE_HIDE_UNUSED_PARAMS(sd, args);
+
+    setop->state = caddy->setop_state;
+
+    if( PMIX_PSETOP_SUB == setop->op && 
+        0 == strcmp("", setop->output_names[0])){
+        
+        pset = prte_get_pset_object(setop->input_names[0]);
+    }else if (  PMIX_PSETOP_SUB == setop->op || 
+                PMIX_PSETOP_SHRINK == setop->op || 
+                PMIX_PSETOP_REPLACE == setop->op){
+        
+        pset = prte_get_pset_object(setop->output_names[0]);
+    }else if (PMIX_PSETOP_FT == setop->op){
+        pset = prte_get_pset_object(setop->output_names[1]);
+    }
+
+    /* Mark procs to terminate */
+    if(NULL != pset && 0 < pset->num_members){
+        jdata = prte_get_job_data_object(setop->nspace);
+        dvm = prte_get_job_data_object(PRTE_PROC_MY_NAME->nspace);
+        for(n = 0; n < jdata->procs->size; n++){
+            if(NULL == (proc = pmix_pointer_array_get_item(jdata->procs, n))){
+                continue;
+            }
+            for(i = 0; i < pset->num_members; i++){
+                if(PMIX_CHECK_PROCID(&proc->name, &pset->members[i])){
+                    /* FT: only procs still running have a termination to wait for.
+                     * Those that already terminated never report again. */
+                    if(PMIX_PSETOP_FT == setop->op && !prte_setop_server_proc_running(proc)){
+                        break;
+                    }
+                    prte_set_attribute(&proc->attributes, PRTE_PROC_SUB_SETOP, PRTE_ATTR_LOCAL, (void *) setop->alloc_id, PMIX_STRING);
+                    ++setop->n_procs_term;
+                    if(setop->shrink_dvm){
+                        daemon_proc = prte_get_proc_object_by_rank(dvm, proc->parent);
+                        PMIX_OUTPUT_VERBOSE(
+                            (2, prte_state_base_framework.framework_output,
+                             "%s state:dvm:mark_sub_procs setop %s -> daemon (%d) = %p",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), setop->alloc_id, proc->parent, daemon_proc));
+                        if(NULL != daemon_proc){
+                            prte_set_attribute(&daemon_proc->attributes, PRTE_PROC_SUB_SETOP, PRTE_ATTR_LOCAL, (void *) setop->alloc_id, PMIX_STRING);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if((setop->op == PMIX_PSETOP_REPLACE && 0 != strcmp(setop->output_names[1], ""))){
+        PRTE_ACTIVATE_SETOP_STATE(setop, PRTE_SETOP_STATE_ADD_HOSTS);
+    }else if(setop->op == PMIX_PSETOP_FT){
+        if(0 == setop->n_procs_term){
+            PRTE_ACTIVATE_SETOP_STATE(setop, PRTE_SETOP_STATE_SUB_PROCS);
+        }else{
+            /* Kill the running procs that go (hung procs, or the other procs on
+             * the node of a failed proc). Killing them only now ensures they are
+             * tracked, and removing them only once they terminated ensures their
+             * daemons do not lose track of them. track_procs activates SUB_PROCS
+             * when the last one terminated. */
+            PMIX_OUTPUT_VERBOSE((2, prte_state_base_framework.framework_output,
+                                 "%s state:dvm:mark_sub_procs setop %s kills %ld running procs",
+                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), setop->alloc_id, setop->n_procs_term));
+            if(PMIX_SUCCESS != (rc = prte_setop_server_kill_procs(pset->members, pset->num_members))){
+                PRTE_ERROR_LOG(rc);
+                setop->error_code = rc;
+                PRTE_ACTIVATE_SETOP_STATE(setop, PRTE_SETOP_STATE_ERROR);
+            }
+        }
+    }
+    else{
+        PRTE_ACTIVATE_SETOP_STATE(setop, PRTE_SETOP_STATE_PENDING);
+    }
+    PMIX_RELEASE(caddy);    
+}
+
+/* Add host to the nodepool as defined by the setop */
+/* DPP: put the hosts a setop adds into the node pool synchronously and mark
+ * the job to extend the DVM, so that the LAUNCH_DAEMONS this setop activates
+ * for the job is the one and only grow.  prte_ras_base_add_hosts() can not be
+ * used for this any more: it now posts an asynchronous ADDHOSTS request whose
+ * handler runs a grow of its own on the daemon job.  The two then race, and
+ * the second finds no new daemon to wait for, declares the VM ready before
+ * the new daemon has reported, fails to get its URI and forces the DVM down. */
+static int dpp_setop_insert_hosts(prte_job_t *jdata, char *hosts)
+{
+    pmix_list_t nodes;
+    prte_node_t *node, *next, *nptr;
+    int n, rc;
+
+    PMIX_CONSTRUCT(&nodes, pmix_list_t);
+    rc = prte_util_add_dash_host_nodes(&nodes, hosts, NULL, 0);
+    if (PRTE_SUCCESS != rc) {
+        PMIX_LIST_DESTRUCT(&nodes);
+        return rc;
+    }
+    /* node_insert does not check for duplicates */
+    PMIX_LIST_FOREACH_SAFE(node, next, &nodes, prte_node_t) {
+        node->state = PRTE_NODE_STATE_ADDED;
+        for (n = 0; n < prte_node_pool->size; n++) {
+            nptr = (prte_node_t *) pmix_pointer_array_get_item(prte_node_pool, n);
+            if (NULL != nptr && 0 == strcmp(node->name, nptr->name)) {
+                nptr->slots = node->slots;
+                pmix_list_remove_item(&nodes, &node->super);
+                PMIX_RELEASE(node);
+                break;
+            }
+        }
+    }
+    if (!pmix_list_is_empty(&nodes)) {
+        rc = prte_ras_base_node_insert(&nodes, jdata);
+        /* an updated nidmap must be communicated to the existing daemons */
+        prte_nidmap_communicated = false;
+        prte_set_bool_attribute(&jdata->attributes, PRTE_JOB_EXTEND_DVM, PRTE_ATTR_LOCAL, true);
+    }
+    PMIX_LIST_DESTRUCT(&nodes);
+    return rc;
+}
+
+static void prte_state_setop_add_hosts(int sd, short args, void *cbdata){
+    int n, i;
+    pmix_status_t rc;
+    prte_job_t *jdata;
+    prte_node_t *node;
+    prte_state_caddy_t *caddy = (prte_state_caddy_t *) cbdata;
+    prte_setop_t *setop = caddy->setop;
+    prte_app_context_t *app;
+
+    int num_spec_nodes = 0;
+    char **nodes = NULL, **ppr = NULL, **nodes_add = NULL;
+    char *tmp, *tmp2;
+    char *cmd = NULL, **argv = NULL;
+    bool found;
+
+    PRTE_HIDE_UNUSED_PARAMS(sd, args);
+
+    /* Update state */
+    setop->state = caddy->setop_state;
+
+    jdata = prte_get_job_data_object(setop->nspace);
+
+    /* Get the list of nodes */
+    for(n = 0; n < (int) setop->n_col; n++){
+        if(PMIX_CHECK_KEY(&setop->col[n], PMIX_NODE_LIST)){
+            nodes = pmix_argv_split(setop->col[n].value.data.string, ',');
+            num_spec_nodes = pmix_argv_count(nodes);
+        }else if(PMIX_CHECK_KEY(&setop->col[n], PMIX_PPR)){
+            ppr = pmix_argv_split(setop->col[n].value.data.string, ',');
+        }else if(PMIX_CHECK_KEY(&setop->col[n], "PMIX_APP_COMMAND")){
+            cmd = setop->col[n].value.data.string;
+        }else if(PMIX_CHECK_KEY(&setop->col[n], "PMIX_APP_ARGV")){
+            argv = pmix_argv_split(setop->col[n].value.data.string, ',');
+        }
+    }
+
+    if(NULL != cmd){
+        app = PMIX_NEW(prte_app_context_t);
+        app->app = strdup(cmd);
+        app->job = (struct prte_job_t *) jdata;
+        app->idx = pmix_pointer_array_add(jdata->apps, app);
+        jdata->num_apps++;
+        PMIX_ARGV_APPEND(rc, app->argv, cmd);
+        
+        if(NULL != argv){
+            rc = PMIx_Argv_count(argv);
+            for(n = 0; n < rc; n++){
+                PMIx_Argv_append_nosize(&app->argv, argv[n]);
+            }
+            PMIx_Argv_free(argv);
+        }
+    }else{
+        app = jdata->apps->addr[0]; // TODO: multi app support (is there a better default)
+    }
+
+    prte_set_attribute(&setop->attributes, PRTE_SETOP_APP_IDX, PRTE_ATTR_LOCAL, &app->idx,
+                   PMIX_INT);
+
+    /* Find nodes that will be added to the node pool */
+    for(n = 0; n < num_spec_nodes; n++){
+        found = false;
+        for(i = 0; i < prte_node_pool->size; i++){
+            if(NULL == (node = (prte_node_t *) pmix_pointer_array_get_item(prte_node_pool, i))){
+                continue;
+            }
+            if( 0 == strcmp(nodes[n], node->name)){
+                /* If they want to add the hnp. Just set the slot count */
+                if(!prte_hnp_is_allocated && i == 0){
+                PMIX_OUTPUT_VERBOSE(
+                    (2, prte_state_base_framework.framework_output,
+                     "%s setop_state_add_hosts: Adding HNP to allocation",
+                     PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
+                    prte_hnp_is_allocated = true;
+                    node->slots = atoi(ppr[n]);
+                }
+                found = true;
+                break;
+            }
+        }
+        if(!found){
+            tmp = malloc(strlen(nodes[n]) + strlen(":") + strlen(ppr[n]) + 1);
+            strcpy(tmp, nodes[n]);
+            strcat(tmp, ":");
+            strcat(tmp, ppr[n]);
+            PMIx_Argv_append_unique_nosize(&nodes_add, tmp);
+            free(tmp);
+        }
+    }
+
+    /* If there are no new nodes to add go ahead and add the new processes */
+    if(0 == PMIx_Argv_count(nodes_add)){
+        PRTE_ACTIVATE_SETOP_STATE(setop, PRTE_SETOP_STATE_ADD_PROCS);
+        
+        PMIx_Argv_free(nodes);
+        PMIx_Argv_free(ppr);
+        PMIX_RELEASE(caddy);
+        return;
+    }
+
+    /* Add any new node to the node pool */
+    if(0 < PMIx_Argv_count(nodes_add)){
+        /* Update the dash_host list */
+        tmp = PMIx_Argv_join(nodes_add, ',');
+        if(prte_get_attribute(&app->attributes, PRTE_APP_DASH_HOST, (void **) &tmp2, PMIX_STRING)){
+            tmp2 = realloc(tmp2, strlen(tmp2) + strlen(",") + strlen(tmp) + 1);
+            strcat(tmp2, ",");
+            strcat(tmp2, tmp);
+        }else{
+            tmp2 = strdup(tmp);
+        }
+        prte_set_attribute(&app->attributes, PRTE_APP_DASH_HOST, PRTE_ATTR_LOCAL,
+                       (void *) tmp2, PMIX_STRING);
+        free(tmp2);
+
+        rc = dpp_setop_insert_hosts(jdata, tmp);
+        free(tmp);
+        if(PRTE_SUCCESS != rc){
+            PRTE_ERROR_LOG(rc);
+            goto ERROR;
+        }
+    }
+
+    /* Launch deamons on the new nodes*/
+    PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_LAUNCH_DAEMONS);
+    
+    PMIx_Argv_free(nodes_add);
+    PMIx_Argv_free(nodes);
+    PMIx_Argv_free(ppr);
+    PMIX_RELEASE(caddy);
+    return;
+
+ERROR:
+    setop->error_code = rc;
+    PRTE_ACTIVATE_SETOP_STATE(setop, PRTE_SETOP_STATE_ERROR);
+
+    PMIx_Argv_free(nodes_add);
+    PMIx_Argv_free(nodes);
+    PMIx_Argv_free(ppr);
+    PMIX_RELEASE(caddy);
+    return;    
+}
+
+/* Procs removed by a setop leave holes in the local/node/app ranks (e.g. the dead
+ * procs an FT setop releases before adding their replacements), so counters like
+ * slots_inuse or app->num_procs may hand out a rank a remaining proc still holds.
+ * These return the lowest rank that is not taken instead. */
+static uint16_t lowest_free_rank_on_node(prte_node_t *node, prte_job_t *jdata, bool local)
+{
+    prte_proc_t *p;
+    uint16_t r;
+    int i;
+    bool taken;
+
+    for (r = 0; r < UINT16_MAX; ++r) {
+        taken = false;
+        for (i = 0; i < node->procs->size && !taken; i++) {
+            if (NULL == (p = pmix_pointer_array_get_item(node->procs, i))) {
+                continue;
+            }
+            if (local) {
+                taken = PMIX_CHECK_NSPACE(p->name.nspace, jdata->nspace) && p->local_rank == r;
+            } else {
+                taken = p->node_rank == r;
+            }
+        }
+        if (!taken) {
+            break;
+        }
+    }
+    return r;
+}
+
+static int32_t lowest_free_app_rank(prte_job_t *jdata, prte_app_idx_t app_idx)
+{
+    prte_proc_t *p;
+    int32_t r;
+    int i;
+    bool taken;
+
+    for (r = 0; r < INT32_MAX; ++r) {
+        taken = false;
+        for (i = 0; i < jdata->procs->size && !taken; i++) {
+            if (NULL == (p = pmix_pointer_array_get_item(jdata->procs, i))) {
+                continue;
+            }
+            taken = p->app_idx == app_idx && p->app_rank == r;
+        }
+        if (!taken) {
+            break;
+        }
+    }
+    return r;
+}
+
+/* Add processes to the job as defined by the setop and activate PRTE_JOB_STATE_LAUNCH_APPS */
+static void prte_state_setop_add_procs(int sd, short args, void *cbdata){
+    int n, i, j, k, slots_req;
+    size_t planned_procs = 0;
+    char *count_end;
+    long requested;
+    pmix_status_t rc;
+    prte_job_t *jdata;
+    prte_node_t *node;
+    prte_state_caddy_t *caddy = (prte_state_caddy_t *) cbdata;
+    prte_setop_t *setop = caddy->setop;
+    prte_proc_t *proc;
+    prte_app_context_t *app;
+
+    prte_pset_t *delta_pset = NULL;
+    int num_spec_nodes = 0, app_idx = 0, *iptr;
+    char **nodes = NULL, **ppr = NULL;
+
+
+    PRTE_HIDE_UNUSED_PARAMS(sd, args);
+
+    /* Update state */
+    setop->state = caddy->setop_state;
+
+    jdata = prte_get_job_data_object(setop->nspace);
+    iptr = &app_idx;
+    prte_get_attribute(&setop->attributes, PRTE_SETOP_APP_IDX, (void **) &iptr, PMIX_INT);
+    app = jdata->apps->addr[app_idx];
+
+    if(PMIX_PSETOP_ADD == setop->op || PMIX_PSETOP_GROW == setop->op){
+        delta_pset = prte_get_pset_object(setop->output_names[0]);
+    }else if(PMIX_PSETOP_REPLACE == setop->op){
+        delta_pset = prte_get_pset_object(setop->output_names[1]);
+    }else if(PMIX_PSETOP_FT == setop->op){
+        delta_pset = prte_get_pset_object(setop->output_names[2]);
+    }
+    else{
+        rc = PMIX_ERR_BAD_PARAM;
+        PRTE_ERROR_LOG(PMIX_ERR_BAD_PARAM);
+        goto ERROR;
+    }
+
+    /* Get the list of nodes */
+    for(n = 0; n < (int) setop->n_col; n++){
+        if(PMIX_CHECK_KEY(&setop->col[n], PMIX_NODE_LIST)){
+            nodes = pmix_argv_split(setop->col[n].value.data.string, ',');
+            num_spec_nodes = pmix_argv_count(nodes);
+        }else if(PMIX_CHECK_KEY(&setop->col[n], PMIX_PPR)){
+            ppr = pmix_argv_split(setop->col[n].value.data.string, ',');
+        }
+    }
+
+
+    /* Mark all nodes as mapped so we know if it needs to be added */
+    for(n = 0; n < jdata->map->nodes->size; n++){
+        if(NULL == (node = pmix_pointer_array_get_item(jdata->map->nodes, n))){
+            continue;
+        }
+        PRTE_FLAG_SET(node, PRTE_NODE_FLAG_MAPPED);
+    }
+
+    k = 0;
+    for(n = 0; n < num_spec_nodes; n++){
+        /* Find the node in the node_pool */
+        /* Find a node from the DVM that is not yet assigned to the job */
+        for(i = 0; i < prte_node_pool->size; i++){
+            if(NULL == (node = pmix_pointer_array_get_item(prte_node_pool, i))){
+                continue;
+            }
+            if(0 != strcmp(node->name, nodes[n])){
+                continue;
+            }
+            slots_req = atoi(ppr[n]);
+            if(slots_req > node->slots - node->slots_inuse){
+            PMIX_OUTPUT_VERBOSE(
+            (2, prte_state_base_framework.framework_output,
+             "%s state:dvm:add_procs node=%s, req=%d, node_slots=%d, inuse=%d",
+             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), node->name, slots_req, node->slots, node->slots_inuse));
+                PMIX_ERROR_LOG(PMIX_ERR_OUT_OF_RESOURCE);
+                goto ERROR;
+            }
+
+            for(j = 0; j < slots_req; j++){
+
+                /* Create proc */
+                proc = PMIX_NEW(prte_proc_t);
+                PMIX_LOAD_NSPACE(proc->name.nspace, delta_pset->members[k].nspace);
+                proc->name.rank = delta_pset->members[k].rank;
+                /* FT replacements take the app ranks the dead procs left */
+                proc->app_rank = lowest_free_app_rank(jdata, app_idx);
+                proc->app_idx = app_idx;
+                proc->state = PRTE_PROC_STATE_INIT;
+                proc->parent = node->daemon->name.rank;
+                prte_set_attribute(&proc->attributes, PRTE_PROC_ADD_SETOP, PRTE_ATTR_LOCAL, setop->alloc_id, PMIX_STRING);
+                ++setop->n_procs_launch;
+                /* set node info */
+                PMIX_RETAIN(node);
+                proc->node = node;
+                proc->node_rank = lowest_free_rank_on_node(node, jdata, false);
+                proc->local_rank = lowest_free_rank_on_node(node, jdata, true);
+
+                /* add proc to node */
+                PMIX_RETAIN(proc);
+                pmix_pointer_array_add(node->procs, proc);
+                node->num_procs++;
+                node->slots_inuse++;
+                node->slots_available--;
+
+                /* add proc to job - at the index of its rank, which is
+                 * where prte_get_proc_object() and friends look for it */
+                PMIX_RETAIN(proc);
+                pmix_pointer_array_set_item(jdata->procs, (int) proc->name.rank, proc);
+                jdata->num_procs++;
+                app->num_procs++;
+
+                /* add node to job if not yet mapped*/
+                if(!PRTE_FLAG_TEST(node, PRTE_NODE_FLAG_MAPPED)){
+                    PMIX_RETAIN(node);
+                    pmix_pointer_array_add(jdata->map->nodes, node);
+                    jdata->total_slots_alloc += node->slots_available;
+                    jdata->map->num_nodes++;
+                    jdata->num_daemons_reported++;
+                    PRTE_FLAG_SET(node, PRTE_NODE_FLAG_MAPPED);
+                }
+
+                k++;
+            }
+
+        }
+    }
+
+    /* TODO: cleanly exit setop handler. NOTE: This should not happen as we check and reserve the resources before */
+    if(k != (int) delta_pset->num_members){
+        fprintf(stderr, "prte_state_setop_add_procs: created=%d, members=%zu, nodes=%d\n",
+                k, delta_pset->num_members, num_spec_nodes);
+        rc = PMIX_ERR_OUT_OF_RESOURCE;
+        PMIX_ERROR_LOG(PMIX_ERR_OUT_OF_RESOURCE);
+        goto ERROR;
+    }
+
+    /* Reset mapped flag */
+    for(n = 0; n < jdata->map->nodes->size; n++){
+        if(NULL == (node = pmix_pointer_array_get_item(jdata->map->nodes, n))){
+            continue;
+        }
+        PRTE_FLAG_UNSET(node, PRTE_NODE_FLAG_MAPPED);
+    }
+
+    if(PRTE_SUCCESS != (rc = send_setop_update(setop))){
+        PRTE_ERROR_LOG(rc);
+        goto ERROR;
+    }
+
+
+    /* Launch the new processes */
+    PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_LAUNCH_APPS);
+
+    PMIx_Argv_free(nodes);
+    PMIx_Argv_free(ppr);
+    PMIX_RELEASE(caddy);
+    return;
+ERROR:
+    setop->error_code = rc;
+    PRTE_ACTIVATE_SETOP_STATE(setop, PRTE_SETOP_STATE_ERROR);
+
+    PMIx_Argv_free(nodes);
+    PMIx_Argv_free(ppr);
+    PMIX_RELEASE(caddy);
+    return;    
+}
+
+/* Progresses the setop server as we might need to send an alloc response 
+ * Setop is in pending state until:
+    - receiving a PMIX_SETOP_FINALIZE event, or
+    - all specified processes have terminated 
+ */
+static void prte_state_setop_pending(int sd, short args, void *cbdata){
+    pmix_status_t rc;
+    prte_pset_t *pset;
+    prte_state_caddy_t *caddy = (prte_state_caddy_t *) cbdata;
+    prte_setop_t *setop = caddy->setop;
+    PRTE_HIDE_UNUSED_PARAMS(sd, args);
+    
+    setop->state = caddy->setop_state;
+
+    if(PRTE_SUCCESS != (rc = send_setop_update(setop))){
+        PRTE_ERROR_LOG(rc);
+        setop->error_code = rc;
+        PRTE_ACTIVATE_SETOP_STATE(setop, PRTE_SETOP_STATE_ERROR);
+        PMIX_RELEASE(caddy);
+        return;
+    }
+    
+    /* A setop is pending: 
+     * Progress the setop server in case we can answer the request */
+    prte_setop_server_progress(setop, 1);
+
+    /* If this was a launch PSetOp finalize it immediately */
+    pset = prte_get_pset_object(setop->input_names[0]);
+    if(PRTE_FLAG_TEST(pset, PRTE_PSET_FLAG_NULL)){
+        PRTE_SETOP_ACTIVATE_FINALIZED(setop);
+    }
+
+    PMIX_RELEASE(caddy);
+}
+
+static pmix_status_t remove_procs(prte_setop_t * setop){
+    prte_job_t * jdata;
+    prte_node_t * node;
+    prte_pset_t * pset;
+    prte_app_context_t *app;
+    prte_proc_t *job_proc;
+    pmix_proc_t *proc;
+    hwloc_cpuset_t boundcpus = NULL;
+    int n, i, k, count;
+    
+
+    if(PMIX_PSETOP_SUB == setop->op && 0 == strcmp("", setop->output_names[0])){
+        pset = prte_get_pset_object(setop->input_names[0]);
+    }else if (PMIX_PSETOP_SUB == setop->op || PMIX_PSETOP_SHRINK == setop->op || PMIX_PSETOP_REPLACE == setop->op){
+        pset = prte_get_pset_object(setop->output_names[0]);
+    }else if (PMIX_PSETOP_FT == setop->op){
+        pset = prte_get_pset_object(setop->output_names[1]);
+    }else{
+        PRTE_ERROR_LOG(PMIX_ERR_BAD_PARAM);
+        return PMIX_ERR_BAD_PARAM;
+    }
+
+    /* It is not an error if we do not find the job data object
+     * It might have been already released as all local procs have terminated
+     */
+    jdata = prte_get_job_data_object(setop->nspace);
+    if(NULL == jdata || 0 == jdata->num_procs){
+        return PMIX_SUCCESS;        
+    }
+    for(n = 0; n < (int) pset->num_members; n++){
+        proc = &pset->members[n];
+        PMIX_OUTPUT_VERBOSE((2, prte_state_base_framework.framework_output,
+             "%s Checking Pset proc %s in job proc arry of size %d\n",
+             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(proc), jdata->procs->size));
+        /* update top level job data */
+        for(i = 0; i < jdata->procs->size; i++){
+            if(NULL == (job_proc = pmix_pointer_array_get_item(jdata->procs, i))){
+                continue;
+            }
+            PMIX_OUTPUT_VERBOSE((2, prte_state_base_framework.framework_output,
+                 "%s Checking Pset proc %s vs %s\n",
+                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(proc), PRTE_NAME_PRINT(&job_proc->name)));
+            if(PMIX_CHECK_PROCID(proc, &job_proc->name)){
+                /* An FT setop removes hung procs before they reach an error state */
+                if(PMIX_PSETOP_FT == setop->op || PRTE_PROC_STATE_ERROR <= job_proc->state){
+                    pmix_status_t rc = prte_setop_server_record_failed_proc(proc);
+
+                    if(PMIX_SUCCESS != rc){
+                        return rc;
+                    }
+                }
+                /* as we remove the process we need to update both, num_procs and num terminated */
+                --jdata->num_procs;
+                --jdata->num_terminated;
+                --jdata->num_reported;
+                if(PMIX_CHECK_RANK(PRTE_PROC_MY_NAME->rank, job_proc->parent)){
+                    --jdata->num_local_procs;
+                }
+                pmix_pointer_array_set_item(jdata->procs, i, NULL);
+                /* Also update the number of procs in the app contexts */
+                for(k = 0; k < jdata->apps->size; k++){
+                    if(NULL == (app = pmix_pointer_array_get_item(jdata->apps, k))){
+                        continue;
+                    }
+                    if(app->idx == job_proc->app_idx){
+                        app->num_procs--;
+                    }
+                }
+                PMIX_RELEASE(job_proc);
+                /* remove it from our child list */
+                for(k = 0; k < prte_local_children->size; k++){
+                    if(NULL == (job_proc = pmix_pointer_array_get_item(prte_local_children, k))){
+                        continue;
+                    }
+                    if(PMIX_CHECK_PROCID(proc, &job_proc->name)){
+                        pmix_pointer_array_set_item(prte_local_children, k, NULL);
+                        PMIX_RELEASE(job_proc);
+                    }
+                }
+            }
+
+        }
+        /* Update the job map */
+        for(i = 0; i < jdata->map->nodes->size; i++){
+            if(NULL == (node = pmix_pointer_array_get_item(jdata->map->nodes, i))){
+                continue;
+            }
+            PMIX_OUTPUT_VERBOSE((2, prte_state_base_framework.framework_output,
+                 "%s Remove node %s from dvm? (proc %d in %s) node daemon rank %d vs pset daemon %d\n",
+                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), node->name, n, jdata->nspace, node->daemon->name.rank, proc->rank));
+            /* Daemon is gone, so remove node */
+            if(0 == strcmp(jdata->nspace, PRTE_PROC_MY_NAME->nspace)){
+                
+                if(node->daemon->name.rank == proc->rank){
+                    node->daemon = NULL;
+                    PMIX_OUTPUT_VERBOSE((2, prte_state_base_framework.framework_output,
+                         "%s Remove node %s from dvm\n",
+                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), node->name));
+                    pmix_pointer_array_set_item(jdata->map->nodes, i, NULL);
+                    --jdata->map->num_nodes;
+                    for(k = 0; k < prte_node_pool->size; k++){
+                        if(node == pmix_pointer_array_get_item(prte_node_pool, k)){
+                        PMIX_OUTPUT_VERBOSE((2, prte_state_base_framework.framework_output,
+                         "%s Remove node %s from nodepool\n",
+                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), node->name));
+                            pmix_pointer_array_set_item(prte_node_pool, k, NULL);
+                            break;
+                        }
+                    }
+                    PMIX_RELEASE(node);
+                }
+            
+            }else{
+                /* update node */
+                for(k = 0; k < node->procs->size; k++){
+                    if(NULL == (job_proc = pmix_pointer_array_get_item(node->procs, k))){
+                        continue;
+                    }
+                    if(PMIX_CHECK_PROCID(proc, &job_proc->name)){
+                        /* return the CPUs it was bound to, like a job termination does,
+                         * so later jobs (and co-scheduled ones) can bind there again */
+                        if (NULL == boundcpus) {
+                            boundcpus = hwloc_bitmap_alloc();
+                        }
+                        (void) release_proc_cpus(jdata, node, job_proc, boundcpus);
+                        pmix_pointer_array_set_item(node->procs, k, NULL);
+                        PMIX_RELEASE(job_proc);
+                        --node->num_procs;
+                        --node->slots_inuse;
+                        ++node->slots_available;
+                    }
+                }
+                /* If there are no procs of this job on the node anymore remove it  */
+                count = 0;
+                for(k = 0; k < node->procs->size; k++){
+                    if(NULL == (job_proc = pmix_pointer_array_get_item(node->procs, k))){
+                        continue;
+                    }
+                    if(PMIX_CHECK_NSPACE(job_proc->name.nspace, pset->members[0].nspace)){
+                        ++count;
+                        break;
+                    }
+                }
+                if(0 == count){
+                    PMIX_RELEASE(node);
+                    pmix_pointer_array_set_item(jdata->map->nodes, i, NULL);                
+                    --jdata->map->num_nodes;
+                }
+            }
+        }
+    }
+    PMIX_OUTPUT_VERBOSE((2, prte_state_base_framework.framework_output,
+         "%s After remove procs %d procs in jdata %s\n",
+         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), jdata->num_procs, jdata->nspace));
+    if (NULL != boundcpus) {
+        hwloc_bitmap_free(boundcpus);
+    }
+    return PMIX_SUCCESS;
+}
+
+/* Remove the terminated processes from the job and update pmix nspace in server */
+static void prte_state_setop_sub_procs(int sd, short args, void *cbdata){
+    prte_state_caddy_t *caddy = (prte_state_caddy_t *) cbdata;
+    prte_setop_t *setop = caddy->setop;
+    prte_job_t *jdata;
+    pmix_status_t rc;
+
+    PRTE_HIDE_UNUSED_PARAMS(sd, args);
+
+    setop->state = caddy->setop_state;
+
+    /* If all processes in the job terminated we don't need to remove processes */
+    if(NULL !=  (jdata = prte_get_job_data_object(setop->nspace)) &&
+                !(jdata->num_terminated == jdata->num_procs)){
+        /* Remove processes from jdata */
+        if(PRTE_SUCCESS != (rc = remove_procs(setop))){
+            PRTE_ERROR_LOG(rc);
+            setop->error_code = rc;
+            PRTE_ACTIVATE_SETOP_STATE(setop, PRTE_SETOP_STATE_ERROR);
+            PMIX_RELEASE(caddy);
+            return;
+        }
+
+        /* register the updated jdata */
+        jdata = prte_get_job_data_object(setop->nspace);
+        if(PRTE_SUCCESS != (rc = prte_pmix_server_register_nspace(jdata, NULL, NULL))){
+            PRTE_ERROR_LOG(rc);
+            setop->error_code = rc;
+            PRTE_ACTIVATE_SETOP_STATE(setop, PRTE_SETOP_STATE_ERROR);
+            PMIX_RELEASE(caddy);
+            return;
+        }
+    }
+    /* Send the setop update */
+    if(PRTE_SUCCESS != (rc = send_setop_update(setop))){
+        PRTE_ERROR_LOG(rc);
+        setop->error_code = rc;
+        PRTE_ACTIVATE_SETOP_STATE(setop, PRTE_SETOP_STATE_ERROR);
+        PMIX_RELEASE(caddy);
+        return;
+    }
+
+    if(setop_ft_policy_is(setop, PMIX_PSETOP_FT_POLICY_REPLACE)){
+        PRTE_ACTIVATE_SETOP_STATE(setop, PRTE_SETOP_STATE_ADD_HOSTS);
+    }else{
+        PRTE_SETOP_ACTIVATE_FINALIZED(setop);
+    }
+
+    PMIX_RELEASE(caddy);
+}
+
+/* We received a PMIX_SETOP_FINALIZE event but not all processes are terminated yet */
+static void prte_state_setop_in_finalization(int sd, short args, void *cbdata){
+    pmix_status_t rc;
+    prte_state_caddy_t *caddy = (prte_state_caddy_t *) cbdata;
+    prte_setop_t *setop = caddy->setop;
+
+    PRTE_HIDE_UNUSED_PARAMS(sd, args);
+
+    if(setop->state != PRTE_SETOP_STATE_PENDING){
+        return;
+    }
+
+    setop->state = caddy->setop_state;
+
+    if(PRTE_SUCCESS != (rc = send_setop_update(setop))){
+        PRTE_ERROR_LOG(rc);
+        setop->error_code = rc;
+        PRTE_ACTIVATE_SETOP_STATE(setop, PRTE_SETOP_STATE_ERROR);
+        PMIX_RELEASE(caddy);
+        return;
+    }
+
+    PMIX_RELEASE(caddy);
+
+}
+
+/* Progresses the setop server */
+static void prte_state_setop_finalized(int sd, short args, void *cbdata){
+    prte_state_caddy_t *caddy = (prte_state_caddy_t *) cbdata;
+    prte_setop_t *setop = caddy->setop;
+    pmix_info_t *event_info;
+    pmix_status_t rc;
+    bool non_default = true;
+    char *tmp;
+
+    PRTE_HIDE_UNUSED_PARAMS(sd, args);
+
+    setop->state = caddy->setop_state;
+
+    if(PRTE_SUCCESS != (rc = send_setop_update(setop))){
+        PRTE_ERROR_LOG(rc);
+        setop->error_code = rc;
+        PRTE_ACTIVATE_SETOP_STATE(setop, PRTE_SETOP_STATE_ERROR);
+        PMIX_RELEASE(caddy);
+        return;
+    }
+
+    //if(0 != strcmp(setop->nspace, PRTE_PROC_MY_NAME->nspace)){
+        /* Notify local clients about the finalization */
+        PMIX_INFO_CREATE(event_info, 5);
+        PMIX_INFO_LOAD(&event_info[0], PMIX_EVENT_NON_DEFAULT, &non_default, PMIX_BOOL);
+        PMIX_INFO_LOAD(&event_info[1], PMIX_PSET_NAME, setop->input_names[0], PMIX_STRING);
+        PMIX_INFO_LOAD(&event_info[2], PMIX_ALLOC_ID, setop->alloc_id, PMIX_STRING);
+        PMIX_INFO_LOAD(&event_info[3], "prte.notify.donotloop2", NULL, PMIX_BOOL);
+        tmp = pmix_argv_join(setop->output_names, ',');
+        PMIX_INFO_LOAD(&event_info[4], PMIX_PSETOP_OUTPUT, tmp, PMIX_STRING);
+        free(tmp);
+        if(PRTE_SUCCESS != (rc = PMIx_Notify_event(PMIX_PSETOP_FINALIZED, PRTE_PROC_MY_NAME, PMIX_RANGE_LOCAL, event_info, 5, NULL, NULL))){
+            PRTE_ERROR_LOG(rc);
+        }
+        PMIX_INFO_FREE(event_info, 5);
+    //}
+ 
+    if(setop->shrink_dvm && 0 != strcmp(setop->nspace, PRTE_PROC_MY_NAME->nspace) &&
+        ((setop->op == PMIX_PSETOP_SHRINK || setop->op == PMIX_PSETOP_REPLACE) &&
+        0 != strcmp("", setop->output_names[0]) || 
+        setop->op == PMIX_PSETOP_SUB ||
+        (setop->op == PMIX_PSETOP_FT && !setop_ft_policy_is(setop, PMIX_PSETOP_FT_POLICY_IGNORE)))){
+        
+        if(PRTE_SUCCESS != (rc = prte_setop_create_dvm_shrink_op(prte_get_job_data_object(PRTE_PROC_MY_NAME->nspace), setop))){
+            PRTE_ERROR_LOG(rc);
+            setop->error_code = rc;
+            PRTE_ACTIVATE_SETOP_STATE(setop, PRTE_SETOP_STATE_ERROR);
+            PMIX_RELEASE(caddy);
+            return;
+        }
+    }
+
+    /* Progress the setop server. This will:
+     *  - start to process new requests if requests waited on this setop 
+     *  - release the request and the corresponding setops if all setops are finalized/errored 
+     */
+    prte_setop_server_progress(setop, 1);
+
+    PMIX_RELEASE(caddy);
+
+}
+
+static void prte_state_setop_report_error(int sd, short args, void *cbdata){
+    pmix_status_t rc;
+    prte_state_caddy_t *caddy = (prte_state_caddy_t *) cbdata;
+    prte_setop_t *setop = caddy->setop;
+
+    PRTE_HIDE_UNUSED_PARAMS(sd, args);
+
+    setop->state = PRTE_SETOP_STATE_ERROR;
+
+    char *setop_string = NULL;
+    prte_setop_print(&setop_string, setop);
+    PMIX_OUTPUT_VERBOSE((2, prte_state_base_framework.framework_output,
+                     "%s [SETOP ERROR] reported for setop: %s\n",
+                     PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), setop_string));
+    free(setop_string);
+
+    if(PRTE_SUCCESS != (rc = send_setop_update(setop))){
+        PRTE_ERROR_LOG(rc);
+        setop->error_code = rc;
+        PRTE_ACTIVATE_SETOP_STATE(setop, PRTE_SETOP_STATE_ERROR);
+        PMIX_RELEASE(caddy);
+        return;
+    }
+
+    /* A Setop was finalized: 
+     * Progress the setop server so we can answer/remove the request */
+    prte_setop_server_progress(setop, 1);
 
     PMIX_RELEASE(caddy);
 }

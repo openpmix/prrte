@@ -266,3 +266,31 @@ const char *prte_node_state_to_str(prte_node_state_t state)
         return "UNKNOWN STATE!";
     }
 }
+
+const char *prte_setop_state_to_str(prte_setop_state_t state)
+{
+    switch (state) {
+    case PRTE_SETOP_STATE_UNDEF:
+        return "UNDEF";
+    case PRTE_SETOP_STATE_INIT:
+        return "INIT";
+    case PRTE_SETOP_STATE_MARK_SUB_PROCS:
+        return "MARK_SUB_PROCS";
+    case PRTE_SETOP_STATE_ADD_HOSTS:
+        return "ADD_HOSTS";
+    case PRTE_SETOP_STATE_ADD_PROCS:
+        return "ADD_PROCS";
+    case PRTE_SETOP_STATE_PENDING:
+        return "PENDING";
+    case PRTE_SETOP_STATE_SUB_PROCS:
+        return "SUB_PROCS";
+    case PRTE_SETOP_STATE_IN_FINALIZATION:
+        return "IN_FINALIZATION";
+    case PRTE_SETOP_STATE_FINALIZED:
+        return "FINALIZED";
+    case PRTE_SETOP_STATE_ERROR:
+        return "ERROR";
+    default:
+        return "UNKNOWN STATE!";
+    }
+}

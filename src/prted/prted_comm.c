@@ -300,10 +300,13 @@ void prte_daemon_recv(int status, pmix_proc_t *sender,
     int ret;
     int32_t n;
     int32_t signal;
+    uint16_t flags;
     pmix_nspace_t job;
     pmix_data_buffer_t data, *answer;
     prte_job_t *jdata;
     pmix_proc_t proc, *pptr;
+    prte_pset_t *pset;
+    prte_setop_t *setop;
     int32_t i, num_replies;
     pmix_pointer_array_t procarray;
     prte_proc_t *proct;
@@ -491,13 +494,28 @@ void prte_daemon_recv(int status, pmix_proc_t *sender,
             pmix_output(0, "%s prted_cmd: received add_local_procs",
                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME));
         }
-
         /* launch the processes */
         if (PRTE_SUCCESS != (ret = prte_odls.launch_local_procs(buffer))) {
             PMIX_OUTPUT_VERBOSE((1, prte_debug_output,
                                  "%s prted:comm:add_procs failed to launch on error %s",
                                  PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_ERROR_NAME(ret)));
         }
+        break;
+    case PRTE_DAEMON_UPDATE_SETOP_CMD:
+        /* The master has already updated the setop */
+        if(PRTE_PROC_IS_MASTER){
+            break;
+        }
+
+        if (PRTE_SUCCESS != (ret = prte_setop_unpack(buffer, &setop))){
+            PMIX_OUTPUT_VERBOSE((1, prte_debug_output,
+                                 "%s prted:comm:update_setop failed on error %s",
+                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_ERROR_NAME(ret)));
+            break;
+        }
+
+        PRTE_ACTIVATE_SETOP_STATE(setop, setop->state);
+
         break;
 
         /****    DEFINE PSET    ****/
@@ -517,33 +535,72 @@ void prte_daemon_recv(int status, pmix_proc_t *sender,
             free(cmd_str);
             goto CLEANUP;
         }
-        // create space for them
-        pptr = PMIx_Proc_create(num_procs);
-        if (NULL == pptr) {
-            PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
+        pptr = NULL;
+        if(0 < num_procs){
+            // create space for them
+            pptr = PMIx_Proc_create(num_procs);
+            if (NULL == pptr) {
+                PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
+                free(cmd_str);
+                goto CLEANUP;
+            }
+            // unpack the targets - all of them, or the set is not the one sent
+            n = num_procs;
+            ret = PMIx_Data_unpack(NULL, buffer, pptr, &n, PMIX_PROC);
+            if (PMIX_SUCCESS == ret && n != num_procs) {
+                ret = PMIX_ERR_UNPACK_READ_PAST_END_OF_BUFFER;
+            }
+            if (PMIX_SUCCESS != ret) {
+                PMIX_ERROR_LOG(ret);
+                free(cmd_str);
+                PMIx_Proc_free(pptr, num_procs);
+                goto CLEANUP;
+            }
+        }
+        /* unpack the PSet flags */
+        n = 1;
+        if(PMIX_SUCCESS != (ret = PMIx_Data_unpack(NULL, buffer, &flags, &n, PMIX_UINT16))){
+            PRTE_ERROR_LOG(ret);
             free(cmd_str);
+            if (NULL != pptr) {
+                PMIx_Proc_free(pptr, num_procs);
+            }
             goto CLEANUP;
         }
-        // unpack the targets - all of them, or the set is not the one sent
-        n = num_procs;
-        ret = PMIx_Data_unpack(NULL, buffer, pptr, &n, PMIX_PROC);
-        if (PMIX_SUCCESS == ret && n != num_procs) {
-            ret = PMIX_ERR_UNPACK_READ_PAST_END_OF_BUFFER;
-        }
-        if (PMIX_SUCCESS != ret) {
-            PMIX_ERROR_LOG(ret);
+        /* unpack the PSet range specifier */
+        n = 1;
+        if(PMIX_SUCCESS != (ret = PMIx_Data_unpack(NULL, buffer, &job, &n, PMIX_PROC_NSPACE))){
+            PRTE_ERROR_LOG(ret);
             free(cmd_str);
+            if (NULL != pptr) {
+                PMIx_Proc_free(pptr, num_procs);
+            }
+            goto CLEANUP;
+        }
+
+        if(NULL == (pset = prte_get_pset_object(cmd_str))){
+            pset = PMIX_NEW(prte_pset_t);
+            pset->name = strdup(cmd_str);
+            pset->num_members = num_procs;
+            pset->members = pptr;
+            pset->flags = flags;
+            strcpy(pset->range_specifier, job);
+
+            ret = prte_set_pset_object(pset);
+            if (PMIX_SUCCESS != ret) {
+                PMIX_ERROR_LOG(ret);
+            }
+
+            ret = PMIx_server_define_process_set(pptr, num_procs, cmd_str);
+            if (PMIX_SUCCESS != ret) {
+                PMIX_ERROR_LOG(ret);
+            }
+        }else{
+            /* We already have this PSet so we don't need the members array */
             PMIx_Proc_free(pptr, num_procs);
-            goto CLEANUP;
         }
-        // define the pset
-        ret = PMIx_server_define_process_set(pptr, num_procs, cmd_str);
         free(cmd_str);
         cmd_str = NULL;
-        PMIx_Proc_free(pptr, num_procs);
-        if (PMIX_SUCCESS != ret) {
-            PMIX_ERROR_LOG(ret);
-        }
         break;
 
         /****    EXIT COMMAND    ****/
@@ -744,6 +801,58 @@ void prte_daemon_recv(int status, pmix_proc_t *sender,
         prte_pmix_server_access_job_done(job);
         PMIx_server_deregister_nspace(job, _daemon_cont_cbfunc, cd);
 
+        /* release the resources */
+        if (NULL != jdata->map) {
+            PMIX_OUTPUT_VERBOSE((2, prte_state_base_framework.framework_output,
+                     "%s comm:prted release job %s?",
+                     PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), job));
+            prte_job_map_t * map = jdata->map;
+            for (int idx = 0; idx < map->nodes->size; idx++) {
+                prte_node_t * node = (prte_node_t *) pmix_pointer_array_get_item(map->nodes, idx);
+                if (NULL == node) {
+                    continue;
+                }
+                PMIX_OUTPUT_VERBOSE((2, prte_state_base_framework.framework_output,
+                                     "%s comm:prted releasing procs from node %s",
+                                     PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), node->name));
+                for (i = 0; i < node->procs->size; i++) {
+                   prte_proc_t * ppptr = (prte_proc_t *) pmix_pointer_array_get_item(node->procs, i);
+                    if (NULL == ppptr) {
+                        continue;
+                    }
+                    if (!PMIX_CHECK_NSPACE(ppptr->name.nspace, jdata->nspace)) {
+                        /* skip procs from another job */
+                        continue;
+                    }
+                    prte_app_context_t *app = (prte_app_context_t*) pmix_pointer_array_get_item(jdata->apps, ppptr->app_idx);
+                    if (!PRTE_FLAG_TEST(app, PRTE_APP_FLAG_TOOL) &&
+                        !PRTE_FLAG_TEST(jdata, PRTE_JOB_FLAG_TOOL)) {
+                        node->slots_inuse--;
+                        node->num_procs--;
+                    }
+                    PMIX_OUTPUT_VERBOSE((2, prte_state_base_framework.framework_output,
+                                         "%s comm:prted releasing proc %s from node %s",
+                                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                                         PRTE_NAME_PRINT(&ppptr->name), node->name));
+                    /* set the entry in the node array to NULL */
+                    pmix_pointer_array_set_item(node->procs, i, NULL);
+                    /* release the proc once for the map entry */
+                    PMIX_RELEASE(ppptr);
+                }
+                /* set the node location to NULL */
+                pmix_pointer_array_set_item(map->nodes, idx, NULL);
+                /* maintain accounting */
+                PMIX_RELEASE(node);
+                /* flag that the node is no longer in a map */
+                PRTE_FLAG_UNSET(node, PRTE_NODE_FLAG_MAPPED);
+            }
+            PMIX_RELEASE(map);
+            jdata->map = NULL;
+        }
+        /* cleanup the job info */
+        pmix_pointer_array_set_item(prte_job_data, jdata->index, NULL);
+        PMIX_RELEASE(jdata);
+
         break;
 
     case PRTE_DAEMON_GET_STACK_TRACES:
@@ -873,6 +982,7 @@ void prte_daemon_recv(int status, pmix_proc_t *sender,
         break;
 
     default:
+        printf("recvd command %d\n", command);
         PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
     }
 
@@ -955,6 +1065,9 @@ static const char *get_prted_comm_cmd_str(int command)
     case PRTE_DAEMON_DVM_ADD_PROCS:
         return "PRTE_DAEMON_DVM_ADD_PROCS";
 
+    case PRTE_DAEMON_DVM_SUB_PROCS:
+        return strdup("PRTE_DAEMON_DVM_SUB_PORCS");
+
     case PRTE_DAEMON_GET_STACK_TRACES:
         return "PRTE_DAEMON_GET_STACK_TRACES";
 
@@ -966,6 +1079,9 @@ static const char *get_prted_comm_cmd_str(int command)
 
     case PRTE_DAEMON_SHRINK_CMD:
         return "PRTE_DAEMON_SHRINK_CMD";
+
+    case PRTE_DAEMON_UPDATE_SETOP_CMD:
+        return "PRTE_DAEMON_UPDATE_SETOP_CMD";
 
     default:
         return "Unknown Command!";

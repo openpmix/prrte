@@ -60,7 +60,7 @@ BEGIN_C_DECLS
 /* object for tracking requests so we can
  * correctly route the eventual reply */
 typedef struct {
-    pmix_object_t super;
+    pmix_list_item_t super;
     prte_event_t ev;
     bool event_active;
     prte_event_t cycle;
@@ -126,6 +126,11 @@ typedef struct {
     size_t ndirs;
     char *data;
     size_t sz;
+    /* DPP PSet monitoring: request id, and the master's tracker (not owned) */
+    char *id;
+    void *pset_monitor;
+    /* DPP: data holds sz prte_setop_t that are also listed in prte_setops */
+    bool setops;
     uint32_t ndaemons;
     uint32_t nreported;
     uint32_t nsuccess;
@@ -266,6 +271,23 @@ PMIX_CLASS_DECLARATION(prte_pmix_server_op_caddy_t);
         PMIX_POST_OBJECT(_cd);                                                     \
         prte_event_active(&(_cd->ev), PRTE_EV_WRITE, 1);                           \
     } while (0);
+
+/* DPP PSet monitoring (pmix_server_pset_monitor.c) */
+PRTE_EXPORT extern pmix_status_t prte_pmix_server_pset_monitor_fn(const pmix_proc_t *requestor,
+                                                                  const pmix_info_t *monitor, pmix_status_t error,
+                                                                  const pmix_info_t directives[], size_t ndirs,
+                                                                  pmix_info_cbfunc_t cbfunc, void *cbdata);
+PRTE_EXPORT extern void prte_pmix_server_process_pset_monitor_request(int status, pmix_proc_t *sender,
+                                                                      pmix_data_buffer_t *buffer,
+                                                                      prte_rml_tag_t tg, void *cbdata);
+PRTE_EXPORT extern void prte_pmix_server_process_pset_monitor_update(int status, pmix_proc_t *sender,
+                                                                     pmix_data_buffer_t *buffer,
+                                                                     prte_rml_tag_t tg, void *cbdata);
+PRTE_EXPORT extern void prte_pmix_server_pset_monitor_update_handler(size_t evhdlr_registration_id, pmix_status_t status,
+                                                                     const pmix_proc_t *source,
+                                                                     pmix_info_t info[], size_t ninfo,
+                                                                     pmix_info_t results[], size_t nresults,
+                                                                     pmix_event_notification_cbfunc_fn_t cbfunc, void *cbdata);
 
 #define PRTE_SERVER_PMIX_THREADSHIFT(p, s, st, m, pl, pn, fn, cf, cb)              \
     do {                                                                           \
@@ -470,6 +492,10 @@ PRTE_EXPORT extern void pmix_server_keyval_client(int status, pmix_proc_t *sende
                                                   pmix_data_buffer_t *buffer, prte_rml_tag_t tg,
                                                   void *cbdata);
 
+PRTE_EXPORT extern void pmix_server_dynres( int status, pmix_proc_t *sender,
+                                            pmix_data_buffer_t *buffer, prte_rml_tag_t tg,
+                                            void *cbdata);
+
 PRTE_EXPORT extern void pmix_server_notify(int status, pmix_proc_t *sender,
                                            pmix_data_buffer_t *buffer, prte_rml_tag_t tg,
                                            void *cbdata);
@@ -628,6 +654,10 @@ PRTE_EXPORT void prte_pmix_server_session_change_limit(prte_session_t *session,
 PRTE_EXPORT extern void
 prte_pmix_server_session_ctrl_local(prte_pmix_server_req_t *req);
 
+
+PRTE_EXPORT void info_cb_release(void *cbdata);
+
+//#define PRTE_JOB_FLAG_ERR_REPORTED      0x4000 // error report for job has been output
 
 /* exposed shared variables */
 typedef struct {

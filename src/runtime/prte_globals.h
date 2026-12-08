@@ -169,6 +169,7 @@ PRTE_EXPORT extern int prte_exit_status;
 /* State Machine lists */
 PRTE_EXPORT extern pmix_list_t prte_job_states;
 PRTE_EXPORT extern pmix_list_t prte_proc_states;
+PRTE_EXPORT extern pmix_list_t prte_setop_states;
 
 /* a clean output channel without prefix */
 PRTE_EXPORT extern int prte_clean_output;
@@ -652,6 +653,63 @@ struct prte_proc_t {
 typedef struct prte_proc_t prte_proc_t;
 PRTE_EXPORT PMIX_CLASS_DECLARATION(prte_proc_t);
 
+typedef struct {
+    pmix_list_item_t super;
+    char *name;
+    pmix_proc_t *members;
+    size_t num_members;
+    prte_pset_flags_t flags;
+    pmix_nspace_t range_specifier;
+    int idx;
+} prte_pset_t;
+PMIX_CLASS_DECLARATION(prte_pset_t);
+
+typedef struct prte_setop{
+    pmix_list_item_t super;
+    prte_setop_state_t state;
+    pmix_alloc_directive_t op;
+    char * alloc_id;
+    char ** input_names;
+    size_t n_input_names;
+    char ** output_names;
+    size_t n_output_names;
+
+    pmix_info_t *col;
+    size_t n_col;
+
+    pmix_data_array_t * set_info_arrays; 
+    size_t nset_info_arrays;
+    
+    pmix_nspace_t nspace;
+    
+    int idx;
+    int error_code;
+    size_t n_procs_launch;
+    size_t n_procs_launched;
+    size_t n_procs_term;
+    size_t n_procs_terminated;
+    /* list of prte_value_t attributes */
+    pmix_list_t attributes;
+    bool shrink_dvm;
+    /* the FINALIZED state was already activated (local only, not packed).
+     * Finalizing releases the request and frees its setops, so a second
+     * FINALIZED event for the same setop would run on freed memory. */
+    bool finalize_queued;
+}prte_setop_t;
+PMIX_CLASS_DECLARATION(prte_setop_t);
+
+/* Activate the FINALIZED state of a setop at most once. Several finalize
+ * upcalls can arrive for the same PSet (one per process/daemon) before the
+ * first FINALIZED event has run. Needs PRTE_ACTIVATE_SETOP_STATE
+ * (mca/state/state.h) at the place of use. */
+#define PRTE_SETOP_ACTIVATE_FINALIZED(s)                                  \
+    do {                                                                  \
+        if (!(s)->finalize_queued) {                                      \
+            (s)->finalize_queued = true;                                  \
+            PRTE_ACTIVATE_SETOP_STATE((s), PRTE_SETOP_STATE_FINALIZED);   \
+        }                                                                 \
+    } while (0)
+
 /** Get session object.
  *
  * None of the lookups below returns a session flagged
@@ -788,6 +846,25 @@ PRTE_EXPORT int prte_job_unpack(pmix_data_buffer_t *bkt, prte_job_t **job,
                                 prte_job_pack_mode_t *mode);
 PRTE_EXPORT int prte_job_copy(prte_job_t **dest, prte_job_t *src);
 PRTE_EXPORT void prte_job_print(char **output, prte_job_t *jdata);
+/**
+ * Set or replace a job data object - returns an error if it cannot add the object
+ * to the array
+ */
+PRTE_EXPORT int prte_set_or_replace_job_data_object(prte_job_t *jdata);
+
+
+PRTE_EXPORT int prte_set_setop_object(prte_setop_t *setop);
+PRTE_EXPORT prte_setop_t * prte_get_setop_object(char * id);
+PRTE_EXPORT prte_setop_t * prte_remove_setop_object(char * id);
+
+/* DPP: split a comma-separated list of pset names. Unlike
+ * PMIx_Argv_split_with_empty, an empty string yields an array holding one
+ * empty name (the "no pset" placeholder setops use), never NULL */
+PRTE_EXPORT char **prte_dpp_split_names(const char *names);
+
+PRTE_EXPORT pmix_status_t prte_set_pset_object(prte_pset_t *pset);
+PRTE_EXPORT prte_pset_t * prte_get_pset_object(char * pset_name);
+
 
 /** Pack/unpack an app-context */
 PRTE_EXPORT int prte_app_pack(pmix_data_buffer_t *bkt, prte_app_context_t *app);
@@ -819,10 +896,24 @@ PRTE_EXPORT int prte_node_unpack(pmix_data_buffer_t *bkt, prte_node_t **node);
 PRTE_EXPORT int prte_node_copy(prte_node_t **dest, prte_node_t *src);
 PRTE_EXPORT void prte_node_print(char **output, prte_job_t *jdata, prte_node_t *src);
 
+PRTE_EXPORT int prte_setop_pack(pmix_data_buffer_t *bkt, prte_setop_t *setop);
+PRTE_EXPORT int prte_setop_unpack(pmix_data_buffer_t *bkt, prte_setop_t **setop);
+PRTE_EXPORT int prte_setop_copy(prte_setop_t **dest, prte_setop_t *src);
+PRTE_EXPORT void prte_setop_print(char **output, prte_setop_t *setop);
+
+PRTE_EXPORT int prte_pset_pack(pmix_data_buffer_t *bkt, prte_pset_t *pset);
+PRTE_EXPORT int prte_pset_unpack(pmix_data_buffer_t *bkt, prte_pset_t **pset);
+PRTE_EXPORT int prte_pset_copy(prte_pset_t **dest, prte_pset_t *src);
+PRTE_EXPORT void prte_pset_print(char **output, prte_pset_t *setop);
 /**
  * Get a proc data object
  */
 PRTE_EXPORT prte_proc_t *prte_get_proc_object(const pmix_proc_t *proc);
+
+/**
+ * Get a proc data object by rank
+ */
+PMIX_EXPORT prte_proc_t *prte_get_proc_object_by_rank(const prte_job_t *jdata, pmix_rank_t rank);
 
 /**
  * Get the daemon vpid hosting a given proc
@@ -985,6 +1076,8 @@ PRTE_EXPORT extern prte_timer_t *prte_mpiexec_timeout;
 PRTE_EXPORT extern pmix_pointer_array_t *prte_sessions;
 PRTE_EXPORT extern pmix_pointer_array_t *prte_job_data;
 PRTE_EXPORT extern pmix_pointer_array_t *prte_node_pool;
+PRTE_EXPORT extern pmix_pointer_array_t *prte_setops;
+PRTE_EXPORT extern pmix_pointer_array_t *prte_psets;
 PRTE_EXPORT extern pmix_pointer_array_t *prte_node_topologies;
 PRTE_EXPORT extern pmix_pointer_array_t *prte_local_children;
 PRTE_EXPORT extern pmix_rank_t prte_total_procs;
@@ -1000,6 +1093,7 @@ PRTE_EXPORT extern bool prte_default_hostfile_given;
 PRTE_EXPORT extern int prte_num_allocated_nodes;
 PRTE_EXPORT extern char *prte_default_dash_host;
 PRTE_EXPORT extern prte_session_t *prte_default_session;
+PRTE_EXPORT extern int prte_num_setops;
 
 /* tool communication controls */
 PRTE_EXPORT extern bool prte_report_events;
@@ -1048,6 +1142,8 @@ PMIX_EXPORT void prte_hide_unused_params(int x, ...);
 #else
 #define PRTE_HIDE_UNUSED_PARAMS(...)
 #endif
+
+extern bool dynamic_scheduler_connected;
 
 END_C_DECLS
 

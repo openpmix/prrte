@@ -869,3 +869,54 @@ void prte_map_print(char **output, prte_job_t *jdata)
 
     return;
 }
+
+void prte_setop_print(char **output, prte_setop_t *setop)
+{
+    char **argv = NULL;
+    char *tmp;
+
+    pmix_asprintf(&tmp, "\nSETOP: %s", setop->alloc_id);
+    PMIx_Argv_append_nosize(&argv, tmp);
+    free(tmp);
+
+    pmix_asprintf(&tmp, "   op = : %d", setop->op);
+    PMIx_Argv_append_nosize(&argv, tmp);
+    free(tmp);
+
+    if(0 < setop->n_input_names){
+        pmix_asprintf(&tmp, "   input[0] = : %s", setop->input_names[0]);
+        PMIx_Argv_append_nosize(&argv, tmp);
+        free(tmp);
+    }
+
+    *output = PMIx_Argv_join(argv, '\n');
+    return;
+       
+}
+
+PRTE_EXPORT void prte_pset_print(char **output, prte_pset_t *pset){
+    char **argv = NULL;
+    char *tmp;
+    size_t n;
+
+    pmix_asprintf(&tmp, "\nPSET: %s", pset->name);
+    PMIx_Argv_append_nosize(&argv, tmp);
+    free(tmp);
+
+    pmix_asprintf(&tmp, "   range = : %s", pset->range_specifier);
+    PMIx_Argv_append_nosize(&argv, tmp);
+    free(tmp);
+
+    pmix_asprintf(&tmp, "   size = : %ld", pset->num_members);
+    PMIx_Argv_append_nosize(&argv, tmp);
+    free(tmp);
+
+    for(n = 0; n < pset->num_members; n++){
+        pmix_asprintf(&tmp, "       member[%ld] = : %s", n, PRTE_NAME_PRINT(&pset->members[n]));
+        PMIx_Argv_append_nosize(&argv, tmp);
+        free(tmp);
+    }
+
+    *output = PMIx_Argv_join(argv, '\n');
+    return;    
+}

@@ -515,6 +515,24 @@ int prte_init(int *pargc, char ***pargv, prte_proc_type_t flags)
         error = "setup node array";
         goto error;
     }
+    prte_setops = PMIX_NEW(pmix_pointer_array_t);
+    ret = pmix_pointer_array_init(prte_setops, PRTE_GLOBAL_ARRAY_BLOCK_SIZE,
+                                  PRTE_GLOBAL_ARRAY_MAX_SIZE,
+                                  PRTE_GLOBAL_ARRAY_BLOCK_SIZE);
+    if (PMIX_SUCCESS != ret) {
+        PMIX_ERROR_LOG(ret);
+        error = "setup setops array";
+        goto error;
+    }
+    prte_psets = PMIX_NEW(pmix_pointer_array_t);
+    ret = pmix_pointer_array_init(prte_psets, PRTE_GLOBAL_ARRAY_BLOCK_SIZE,
+                                  PRTE_GLOBAL_ARRAY_MAX_SIZE,
+                                  PRTE_GLOBAL_ARRAY_BLOCK_SIZE);
+    if (PMIX_SUCCESS != ret) {
+        PMIX_ERROR_LOG(ret);
+        error = "setup psets array";
+        goto error;
+    }
     prte_sessions = PMIX_NEW(pmix_pointer_array_t);
     ret = pmix_pointer_array_init(prte_sessions,
                                   PRTE_GLOBAL_ARRAY_BLOCK_SIZE,
@@ -532,6 +550,7 @@ int prte_init(int *pargc, char ***pargv, prte_proc_type_t flags)
      * session" */
     prte_default_session = PMIX_NEW(prte_session_t);
     prte_default_session->session_id = 0;
+    prte_default_session->alloc_refid = strdup("prte://session/default");
     PMIX_RELEASE(prte_default_session->nodes);
     prte_default_session->nodes = prte_node_pool;
     ret = prte_set_session_object(prte_default_session);

@@ -102,16 +102,20 @@
 #include "src/rml/rml.h"
 #include "src/mca/schizo/base/base.h"
 #include "src/mca/state/base/base.h"
+#include "src/mca/ras/base/base.h"
 #include "src/runtime/prte_globals.h"
 #include "src/runtime/prte_wait.h"
 #include "src/runtime/runtime.h"
 #include "src/util/prte_dvm_key.h"
 #include "src/util/prte_output_file.h"
+#include "src/runtime/prte_setop_server.h"
 
 #include "src/prted/pmix/pmix_server.h"
 #include "src/prted/pmix/pmix_server_internal.h"
 #include "src/prted/prted.h"
 #include "include/prte.h"
+
+//#include "dmr-prte.h"
 
 typedef struct {
     prte_pmix_lock_t lock;
@@ -796,7 +800,7 @@ PRTE_EXPORT int prte(int argc, char *argv[])
 
     /* default to a persistent DVM */
     prte_persistent = true;
-
+ 
     /* if we are told to daemonize, then we cannot have apps */
     if (!pmix_cmd_line_is_taken(&results, PRTE_CLI_DAEMONIZE)) {
         /* see if they want to run an application - let's parse
@@ -950,6 +954,7 @@ PRTE_EXPORT int prte(int argc, char *argv[])
         PRTE_UPDATE_EXIT_STATUS(PRTE_ERR_FATAL);
         goto DONE;
     }
+	
     /* ess/hnp also should have created a daemon "app" */
     if (NULL == (dapp = (prte_app_context_t *) pmix_pointer_array_get_item(jdata->apps, 0))) {
         prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prun.txt", "bad-app-object", true, prte_tool_basename);
@@ -1412,6 +1417,7 @@ PRTE_EXPORT int prte(int argc, char *argv[])
     /* convert the apps to an array */
     napps = pmix_list_get_size(&apps);
     PMIX_APP_CREATE(papps, napps);
+
     n = 0;
     PMIX_LIST_FOREACH(app, &apps, prte_pmix_app_t)
     {
@@ -1447,6 +1453,7 @@ PRTE_EXPORT int prte(int argc, char *argv[])
     /* let the PMIx server handle it for us so that all the job infos
      * get properly recorded - e.g., forwarding IOF */
     PRTE_PMIX_CONSTRUCT_LOCK(&lock);
+	
     ret = PMIx_Spawn_nb(iptr, ninfo, papps, napps, spcbfunc, &lock);
     if (PMIX_SUCCESS != ret) {
         /* SILENT means the DVM has already explained itself through
@@ -1459,6 +1466,7 @@ PRTE_EXPORT int prte(int argc, char *argv[])
         PRTE_UPDATE_EXIT_STATUS(rc);
         goto DONE;
     }
+   
     /* we have to cycle the event library here so we can process
      * the spawn request */
     while (prte_event_base_active && lock.active) {
@@ -1543,6 +1551,8 @@ PRTE_EXPORT int prte(int argc, char *argv[])
         PMIX_INFO_FREE(iptr2, 1);
     }
 
+
+
 proceed:
     /* loop the event lib until an exit event is detected */
     while (prte_event_base_active) {
@@ -1572,6 +1582,7 @@ proceed:
     PMIX_INFO_DESTRUCT(&info);
 
 DONE:
+    prte_setop_server_close();
     /* cleanup and leave */
     prte_finalize();
 
@@ -1886,3 +1897,7 @@ static void epipe_signal_callback(int fd, short args, void *cbdata)
 
     return;
 }
+
+
+
+

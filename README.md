@@ -1,32 +1,30 @@
-# PMIx Reference RunTime Environment (PRRTE)
+# Time-X EuroHPC project: Dynamic Runtime Environment Extensions (based on PRRTE)
 
-PRRTE is [the PMIx Reference RunTime
-Environment](https://github.com/openpmix/prrte)
+This repository is based on an [prrte](https://github.com/openpmix/prrte) fork and provides extensions to support the [Time-X Dynamic MPI Interface](https://gitlab.inria.fr/dynres/dyn-procs/ompi) 
 
-## Official documentation
+Documentation of the DynRes extensions (installation with DynPkgs or by hand, interface, usage example, tests run by CI): [`dynres_docs/`](dynres_docs/index.rst). It is a separate Sphinx project with its own Read the Docs config, `dynres_docs/.readthedocs.yaml` (set it as the config file path of the Read the Docs project); the upstream documentation stays in `docs/`.
 
-The PRRTE documentation can be viewed in the following ways:
 
-1. Online at https://docs.prrte.org/
-1. In self-contained (i.e., suitable for local viewing, without an
-   internet connection) in official distribution tarballs under
-   `docs/_build/html/index.html`.
+This project is in no way affiliated with teh official ompi project. It is distributed under the original license (see LINCENSE file).
 
-## Building the documentation locally
+## Installation
+ 
+To setup the dynamic Runtime Environment Extensions with the [Time-X Dynmic MPI Interface](https://gitlab.inria.fr/dynres/dyn-procs/ompi) and the [Time-X Dynamic PMIx Extensions](https://gitlab.inria.fr/dynres/dyn-procs/openpmix) it is strongly recommended to use the descriptions and setup scripts provided in the following repo:
 
-The source code for PRRTE's docs can be found in the PRRTE Git
-repository under the `docs` folder.
+https://gitlab.inria.fr/dynres/dyn-procs/dyn_procs_setup 
+ 
+For a manual setup, run the following commands:
 
-Developers who clone the PRRTE Git repository will not have the
-HTML documentation and man pages by default; it must be built.
-Instructions for how to build the PRRTE documentation can be found
-here:
-https://docs.prrte.org/en/latest/developers/sphinx.html
+Generate the configure scripts:
+`./autogen.pl`
 
-## Security policy
+Run the configure script:
+`./configure --prefix=/path/for/pmix/install -with-pmix=/path/to/timex/dynamic/pmix --with-hwloc=/path/to/hwloc --disable-werror`
 
-The PRRTE security policy is in [SECURITY.md](SECURITY.md), and is rendered
-online at https://docs.prrte.org/en/latest/security.html.
+Run make:
+`make -j all install`
 
-NOTE: any potential security issue should be reported privately, using GitHub's
-"Report a vulnerability" form: https://github.com/openpmix/prrte/security/advisories/new
+Also see the HACKING.md file for more information on building and installing PRRTE.
+
+## Copyright
+This repository is based on a fork of the prrte repository. For copyright information see the README_original file. 

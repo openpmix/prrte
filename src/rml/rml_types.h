@@ -253,6 +253,9 @@ typedef void (*prte_rml_buffer_callback_fn_t)(int status, pmix_proc_t *peer,
 #define PRTE_RML_TAG_GROUP_EXPIRE         88
 /* the same, for a fence, connect or disconnect */
 #define PRTE_RML_TAG_FENCE_EXPIRE         89
+/* DPP PSet monitoring: request to the master, and metric updates */
+#define PRTE_RML_TAG_PSET_MONITOR_REQ     90
+#define PRTE_RML_TAG_PSET_MONITOR_UPDATE  91
 
 #define PRTE_RML_TAG_MAX                 100
 

@@ -23,7 +23,6 @@
 AM_LDFLAGS = $(prte_hwloc_LDFLAGS) $(prte_libevent_LDFLAGS) $(prte_pmix_LDFLAGS)
 AM_CFLAGS = \
             -DPRTE_CONFIGURE_USER="\"@PRTE_CONFIGURE_USER@\"" \
-            -DPRTE_CONFIGURE_HOST="\"@PRTE_CONFIGURE_HOST@\"" \
             -DPRTE_CONFIGURE_DATE="\"@PRTE_CONFIGURE_DATE@\"" \
             -DPRTE_BUILD_USER="\"$$USER\"" \
             -DPRTE_BUILD_HOST="\"$${HOSTNAME:-`(hostname || uname -n) | sed 1q`}\"" \
@@ -35,7 +34,10 @@ AM_CFLAGS = \
             -DPRTE_CC_ABSOLUTE="\"@PRTE_CC_ABSOLUTE@\"" \
             -DPRTE_GREEK_VERSION="\"@PRTE_GREEK_VERSION@\"" \
             -DPRTE_REPO_REV="\"@PRTE_REPO_REV@\"" \
-            -DPMIX_RELEASE_DATE="\"@PMIX_RELEASE_DATE@\""
+            -DPMIX_RELEASE_DATE="\"@PMIX_RELEASE_DATE@\"" \
+			-I../../../DMR-PRTE
+			
+#-I/home/bsc21/bsc21334/apps/install/slurm/include
 
 bin_PROGRAMS = prte
 
@@ -46,7 +48,11 @@ prte_LDADD = \
     $(prte_libevent_LIBS) \
     $(prte_hwloc_LIBS) \
     $(prte_pmix_LIBS) \
-	$(top_builddir)/src/libprrte.la
+	$(top_builddir)/src/libprrte.la \
+	#-L../../../DMR-PRTE -ldmr-prte \
+	#-L/home/bsc21/bsc21334/apps/install/slurm/lib -lslurm	
+	
+#-L/home/bsc21/bsc21334/apps/install/slurm/lib -lslurm			
 
 install-exec-hook:
 	(cd $(DESTDIR)$(bindir); rm -f prterun$(EXEEXT); $(LN_S) prte$(EXEEXT) prterun$(EXEEXT))

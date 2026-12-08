@@ -112,6 +112,21 @@ PRTE_EXPORT extern pmix_mca_base_framework_t prte_state_base_framework;
         prte_state.activate_proc_state(shadow, (s));                                 \
     } while (0);
 
+#define PRTE_ACTIVATE_SETOP_STATE(o, s)                                              \
+    do {                                                                             \
+        prte_setop_t *shadow = (o);                                                  \
+        if (prte_state_base_framework.framework_verbose > 0) {                       \
+            double timestamp = 0.0;                                                  \
+            PRTE_STATE_GET_TIMESTAMP(timestamp);                                     \
+            pmix_output_verbose(1, prte_state_base_framework.framework_output,       \
+                                "%s [%f] ACTIVATE SETOP %s STATE %s AT %s:%d",       \
+                                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), timestamp,       \
+                                (NULL == shadow) ? "NULL" : shadow->alloc_id,            \
+                                prte_setop_state_to_str((s)), __FILE__, __LINE__);   \
+        }                                                                            \
+        prte_state.activate_setop_state(shadow, (s));                                \
+    } while (0);
+
 /* Called when actually arriving (reaching) the state with priority k */
 #define PRTE_REACHING_JOB_STATE(j, s)                                                         \
     do {                                                                                      \
@@ -138,6 +153,20 @@ PRTE_EXPORT extern pmix_mca_base_framework_t prte_state_base_framework;
                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), timestamp,       \
                                 (NULL == shadow) ? "NULL" : PRTE_NAME_PRINT(shadow), \
                                 prte_proc_state_to_str((s)));                        \
+        }                                                                            \
+    } while (0);
+
+#define PRTE_REACHING_SETOP_STATE(o, s)                                               \
+    do {                                                                             \
+        prte_setop_t *shadow = (o);                                                   \
+        if (prte_state_base_framework.framework_verbose > 0) {                       \
+            double timestamp = 0.0;                                                  \
+            PRTE_STATE_GET_TIMESTAMP(timestamp);                                     \
+            pmix_output_verbose(1, prte_state_base_framework.framework_output,       \
+                                "%s [%f] ACTIVATING SETOP %s STATE %s",              \
+                                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), timestamp,       \
+                                (NULL == shadow) ? "NULL" : shadow->alloc_id,            \
+                                prte_setop_state_to_str((s)));                       \
         }                                                                            \
     } while (0);
 
@@ -255,6 +284,55 @@ typedef int (*prte_state_base_module_set_proc_state_callback_fn_t)(prte_proc_sta
  */
 typedef int (*prte_state_base_module_remove_proc_state_fn_t)(prte_proc_state_t state);
 
+/****    SETOP STATE APIs    ****/
+/* Setop states are accessed via prte_setop_t objects as they are only
+ * used in PRTE tools and not application processes. APIs are provided
+ * for assembling and editing the state machine, as well as activating
+ * a specific job state
+ *
+ * Note the inherent assumption in this design that any customization
+ * of the state machine will at least start with the base states - i.e.,
+ * that one would start with the default machine and edit it to add,
+ * remove, or modify callbacks as required. Alternatively, one could
+ * just clear the list entirely and assemble a fully custom state
+ * machine - both models are supported.
+ */
+
+/* Activate a state in the job state machine.
+ *
+ * Creates and activates an event with the callback corresponding to the
+ * specified job state. If the specified state is not found:
+ *
+ * 1. if a state machine entry for PRTE_SETOP_STATE_ERROR was given, and
+ *    the state is an error state (i.e., PRTE_SETOP_STATE_ERROR <= state),
+ *    then the callback for the ERROR state will be used
+ *
+ * 2. if a state machine entry for PRTE_SETOP_STATE_ANY was given, and
+ *    the state is not an error state (i.e., state < PRTE_SETOP_STATE_ERROR),
+ *    then the callback for the ANY state will be used
+ *
+ * 3. if neither of the above is true, then the call will be ignored.
+ */
+typedef void (*prte_state_base_module_activate_setop_state_fn_t)(prte_setop_t *setop,
+                                                               prte_setop_state_t state);
+
+/* Add a state to the job state machine.
+ *
+ */
+typedef int (*prte_state_base_module_add_setop_state_fn_t)(prte_setop_state_t state,
+                                                         prte_state_cbfunc_t cbfunc);
+
+/* Set the callback function for a state in the job state machine.
+ *
+ */
+typedef int (*prte_state_base_module_set_setop_state_callback_fn_t)(prte_setop_state_t state,
+                                                                  prte_state_cbfunc_t cbfunc);
+
+/* Remove a state from the job state machine.
+ *
+ */
+typedef int (*prte_state_base_module_remove_setop_state_fn_t)(prte_setop_state_t state);
+
 /*
  * Module Structure
  */
@@ -273,6 +351,11 @@ struct prte_state_base_module_1_0_0_t {
     prte_state_base_module_add_proc_state_fn_t add_proc_state;
     prte_state_base_module_set_proc_state_callback_fn_t set_proc_state_callback;
     prte_state_base_module_remove_proc_state_fn_t remove_proc_state;
+    /* Setop state APIs */
+    prte_state_base_module_activate_setop_state_fn_t activate_setop_state;
+    prte_state_base_module_add_setop_state_fn_t add_setop_state;
+    prte_state_base_module_set_setop_state_callback_fn_t set_setop_state_callback;
+    prte_state_base_module_remove_setop_state_fn_t remove_setop_state;
 };
 typedef struct prte_state_base_module_1_0_0_t prte_state_base_module_1_0_0_t;
 typedef prte_state_base_module_1_0_0_t prte_state_base_module_t;

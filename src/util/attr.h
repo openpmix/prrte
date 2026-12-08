@@ -345,6 +345,10 @@ typedef uint16_t prte_job_flags_t;
                                                                        // linked into its requester's spawn tree, connected to it,
                                                                        // or told it has a PMIX_PARENT_ID
 #define PRTE_JOB_MAP_NIC                    (PRTE_JOB_START_KEY + 140) // uint16_t - NICs from its GPU's root complex given to each proc
+/* DynMPI Sessions related */
+#define PRTE_JOB_PSET_NAME                  (PRTE_JOB_START_KEY + 141) // char* - PSet name for this job
+#define PRTE_JOB_PSETOP_ID                  (PRTE_JOB_START_KEY + 142) // char* - PSetOp ID for the job launch   
+
 
 #define PRTE_JOB_MAX_KEY (PRTE_JOB_START_KEY + 200)
 
@@ -367,7 +371,6 @@ typedef uint16_t prte_proc_flags_t;
 #define PRTE_PROC_FLAG_TERM_REPORTED    0x4000 // proc termination has been reported
 #define PRTE_PROC_FLAG_KILL_PENDING     0x8000 // ordered to die while its fork was still in flight
 
-
 /***   PROCESS ATTRIBUTE KEYS   ***/
 #define PRTE_PROC_START_KEY PRTE_JOB_MAX_KEY
 
@@ -383,8 +386,36 @@ typedef uint16_t prte_proc_flags_t;
 #define PRTE_PROC_CGROUP            (PRTE_PROC_START_KEY + 13) // string - name of cgroup this proc shall be assigned to
 #define PRTE_PROC_NBEATS            (PRTE_PROC_START_KEY + 14) // int32 - number of heartbeats in current window
 #define PRTE_PROC_DEVICE_ID         (PRTE_PROC_START_KEY + 15) // pmix_data_array_t of pmix_device_t - the devices this proc was mapped against, always an array even for one
+#define PRTE_PROC_SUB_SETOP         (PRTE_PROC_START_KEY + 16) // void* - pointer to the prte_psetop_t requiring proc termination 
+#define PRTE_PROC_ADD_SETOP         (PRTE_PROC_START_KEY + 17) // void* - pointer to the prte_psetop_t requiring proc launch
 
 #define PRTE_PROC_MAX_KEY (PRTE_PROC_START_KEY + 100)
+
+/*** PSETOP ATTRIBUTE KEYS ***/
+#define PRTE_SETOP_START_KEY PRTE_PROC_MAX_KEY
+
+#define PRTE_SETOP_APP_IDX         (PRTE_SETOP_START_KEY + 1) // int  - index of app created by this setop
+
+
+/*** PSET FLAGS - To store some important properties ***/
+typedef uint16_t prte_pset_flags_t;
+#define PRTE_PSET_FLAGS_T PRTE_UINT16
+#define PRTE_PSET_FLAG_NONE             0x0000 // none
+#define PRTE_PSET_FLAG_ADD              0x0001 // pset represents a resource addition
+#define PRTE_PSET_FLAG_SUB              0x0004 // pset represents a resource substraction
+
+#define PRTE_PSET_FLAG_UNION            0x0008 // pset represents an union operation
+#define PRTE_PSET_FLAG_DIFFERENCE       0x0020 // pset represents a difference operation
+#define PRTE_PSET_FLAG_INTERSECTION     0x0040 // pset represents an intersection operation
+#define PRTE_PSET_FLAG_ORIGIN           0x0080 // pset is the origin pset of a job
+
+#define PRTE_PSET_FLAG_DEFINE           0x0100 // pset was defined from given membership
+#define PRTE_PSET_FLAG_SPLIT            0x0200 // pset respresents a split operation 
+#define PRTE_PSET_FLAG_REPLACE          0x0400 // pset represents a replacement, i.e. difference + union
+#define PRTE_PSET_FLAG_NULL             0x0800 // pset is the NULL PSet
+#define PRTE_PSET_FLAG_RANGE_SESSION    0x1000 // pset is defined in range session
+#define PRTE_PSET_FLAG_RANGE_NAMESPACE  0x2000 // pset is defined in range namespace
+
 
 /*** RML ATTRIBUTE keys ***/
 #define PRTE_RML_START_KEY              PRTE_PROC_MAX_KEY

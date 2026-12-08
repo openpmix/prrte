@@ -82,6 +82,17 @@ PRTE_EXPORT extern prte_event_t prte_allocate_event;
 typedef int (*prte_ras_base_module_init_fn_t)(void);
 
 /**
+ * Allocate resources to a job using non-blocking PMIx Allocate semantics
+ */
+typedef int (*prte_ras_base_module_pmix_alloc_fn_t)(
+                            pmix_alloc_directive_t directive, 
+                            pmix_info_t *info,
+                            size_t ninfo,
+                            pmix_info_cbfunc_t cbfunc,
+                            void *cbdata
+                );
+
+/**
  * Allocate resources to a job.
  */
 typedef int (*prte_ras_base_module_allocate_fn_t)(prte_job_t *jdata, pmix_list_t *nodes);
