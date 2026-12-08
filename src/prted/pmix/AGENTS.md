@@ -1639,6 +1639,24 @@ The parts that matter when editing this file:
   no `PMIX_SESSION_COMPLETE` follows the refusal, and the failed job's later
   retirement does not reclaim it again. A failure before the launch is
   treated the same way, at the end of `session_instantiate()`.
+- **A session's job whose requester is not connected here is a batch job.**
+  A scheduler may be asked for an allocation and its job directly, by a tool
+  that never connected to this DVM. `build_session_job()` tells by looking the
+  requester up: every job of ours and every tool connected to any of our
+  daemons has a job object on the master, where instantiation runs, and
+  the scheduler's own connection does not. A batch job gets no stdin
+  (`stdin_target` is `PMIX_RANK_INVALID`, so a process reading it sees end
+  of file rather than waiting forever on a pipe nobody writes to), and its
+  output goes to files: where the request's `PMIX_SESSION_JOB` said
+  (`PMIX_OUTPUT_TO_FILE`/`_DIRECTORY`), or else to the stem
+  `prte_pmix_batch_output` names (default `prte`), giving PMIx's usual
+  `<stem>.<nspace>.<rank>.out`/`.err`. A relative name is taken against the
+  job's working directory, or its owner's home if it has none, because the
+  daemons that open the files have working directories of their own. Not
+  copied to the terminal unless the request asked (`OUTPUT_NOCOPY`).
+  `PRTE_JOB_FLAG_FORWARD_OUTPUT` stays set: it is what collects the output
+  at all, for files as for a tool; without it the apps' output goes to
+  `/dev/null`. An empty `prte_pmix_batch_output` turns the default off.
 - **The completion report is accumulated, not gathered.** `PMIX_SESSION_COMPLETE`
   must carry every job's termination status, and the job objects do not survive
   to the end of the session — so each one is recorded on `session->results` as

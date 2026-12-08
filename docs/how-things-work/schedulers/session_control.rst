@@ -104,6 +104,24 @@ instantiation). The job is launched into the new session. If the DVM had to
 be extended across newly-named nodes, the job waits until those daemons are
 up before it is mapped.
 
+A job whose requester is not connected to this DVM is a *batch job*. That is
+the case when the allocation and its job were asked of the scheduler directly,
+by a tool that never connected to the DVM. Such a job has nobody to forward
+its output to, so:
+
+* its output goes to files: where the job's ``PMIX_SESSION_JOB`` directives
+  say (``PMIX_OUTPUT_TO_FILE`` or ``PMIX_OUTPUT_TO_DIRECTORY``) or, if they
+  say nothing, to ``prte.<namespace>.<rank>.out`` and ``.err``. The stem
+  ``prte`` is the ``prte_pmix_batch_output`` MCA parameter, which a site may
+  change, or set empty to have no default. A relative name is taken against
+  the job's working directory (the ``cwd`` of its first app), or its owner's
+  home directory if it has none. The output is not also copied to the DVM's
+  own output unless the job's directives ask for that.
+* its standard input is empty.
+
+A job whose requester is connected — a request passed on by this DVM from one
+of its own tools or jobs — has its output forwarded as usual.
+
 The answer carries ``PMIX_SESSION_ID``, the session's ``PMIX_ALLOC_ID``, and — when apps were given — the ``PMIX_NSPACE`` of the launched job.
 For a request that named apps, the answer is deferred until the launch
 completes, so a successful return means the job is running.

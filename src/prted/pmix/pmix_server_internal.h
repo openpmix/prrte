@@ -789,6 +789,10 @@ typedef struct {
     char *scheduler_uids;
     uint32_t *sched_uids;
     size_t nsched_uids;
+    /* where a batch job's output goes when its request did not say: a file
+     * stem, relative to the job's working directory unless absolute. Empty
+     * for no default (prte_pmix_batch_output) */
+    char *batch_output;
     /* who may act on the DVM itself - a pmix_access_t, made from the
      * --rtos users=/groups= the DVM was started with */
     void *dvm_access;

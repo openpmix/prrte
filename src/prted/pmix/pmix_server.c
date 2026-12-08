@@ -597,6 +597,20 @@ void pmix_server_register_params(void)
                                       PMIX_MCA_BASE_VAR_TYPE_STRING,
                                       &prte_pmix_server_globals.scheduler_uids);
 
+    /* where a batch job's output goes by default - see setup_batch_job()
+     * in pmix_server_session.c */
+    prte_pmix_server_globals.batch_output = "prte";
+    (void) pmix_mca_base_var_register("prte", "pmix", NULL, "batch_output",
+                                      "Where the output of a batch job goes when its request "
+                                      "names no place: a scheduler-instantiated session's job "
+                                      "whose requester is not connected to this DVM. A file "
+                                      "stem, relative to the job's working directory (its "
+                                      "owner's home directory if it has none) unless absolute; "
+                                      "each process writes <stem>.<namespace>.<rank>.out and "
+                                      ".err. Empty for no default (default: prte)",
+                                      PMIX_MCA_BASE_VAR_TYPE_STRING,
+                                      &prte_pmix_server_globals.batch_output);
+
     /* whether or not to generate device distances */
     (void) pmix_mca_base_var_register("prte", "pmix", NULL, "generate_distances",
                                       "Device types whose distances are to be provided (default=fabric,gpu,network)",
