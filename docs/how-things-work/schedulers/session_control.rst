@@ -276,6 +276,14 @@ one a scheduler has to ask for rather than the one it gets by saying nothing.
 The DVM master's own node is never shrunk out of its own DVM, even when it is
 a member of the reservation being handed back.
 
+The disposition is taken from the instantiation, so a scheduler that was asked
+for one should pass it on there: a session made to run a job may end before
+the request it was made for is answered. When such a session's job fails to
+start and its nodes go back to the scheduler, the instantiation is refused
+only once they have been shrunk out, so that the scheduler, which takes them
+back on hearing the refusal, does not grant them again while they are still
+leaving.
+
 Handing nodes back shrinks the DVM, so it needs a scheduler to hand them to
 and a DVM that can change size (``prte_elastic_mode``). Without either, the
 nodes go back to the DVM's general pool instead, daemons and all, whatever

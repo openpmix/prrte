@@ -82,8 +82,12 @@ Files:
     follow its owner (`PMIX_ALLOC_INHERITANCE`, or `PMIX_SESSION_SEP`
     false) or is the allocation a spawn carries, which follows the job. The scheduler's
     answer is then passed on as it is - it tells the requester what was
-    granted. An answer naming no session the scheduler made is refused
-    (`ras-base:grant-not-instantiated`); a session that is not the
+    granted. A session made to run a job may already be over when the
+    answer arrives, since the job can finish first: an answer that names
+    the job (`PMIX_NSPACE`) and a session that no longer exists is passed
+    on without adopting anything, its disposition having come with the
+    instantiation. An answer naming no session the scheduler made is
+    refused (`ras-base:grant-not-instantiated`); a session that is not the
     request's (made for another user) is given back by tearing it down,
     which reports it complete to the scheduler. A request carrying
     `PMIX_ALLOC_NOT_WAITING` has only been acknowledged: its answer is

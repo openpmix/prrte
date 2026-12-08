@@ -1634,11 +1634,25 @@ The parts that matter when editing this file:
   complete before it heard the session existed. `instantiate_spawn_cb()`
   reclaims the session itself, after answering, if the job has gone by then.
   If the launch failed, the answer *is* the report: the scheduler takes the
-  resources back on hearing it. So the session is reclaimed with
-  `PRTE_SESSION_FLAG_SCHEDULER` and `PRTE_SESSION_FLAG_AUTO_COMPLETE` cleared:
-  no `PMIX_SESSION_COMPLETE` follows the refusal, and the failed job's later
-  retirement does not reclaim it again. A failure before the launch is
-  treated the same way, at the end of `session_instantiate()`.
+  resources back on hearing it. So no `PMIX_SESSION_COMPLETE` follows the
+  refusal, and with `PRTE_SESSION_FLAG_AUTO_COMPLETE` cleared the failed
+  job's later retirement does not reclaim the session again. Where the
+  disposition gives the nodes back to the scheduler, the refusal also has to
+  wait for them: the scheduler may grant them again the moment it is
+  refused, while they are still being shrunk out. So the request is parked on
+  `pending_refusals`, `PRTE_SESSION_FLAG_SCHEDULER` is left set, and the
+  teardown's completion report - made once the shrink campaign is done, as
+  for any session - finds it there (`answer_refusal()` in
+  `prte_pmix_server_session_complete()`) and gives the refusal in its place.
+  Otherwise the flag is cleared and the refusal given at once. A failure
+  before the launch is answered at once, at the end of
+  `session_instantiate()`: nothing has grown, so nothing is shrunk.
+- **The disposition is in force from the instantiation.** A scheduler that
+  was asked for one passes `PMIX_ALLOC_INHERITANCE` on the
+  `PMIX_SESSION_INSTANTIATE` directive, and `session_instantiate()` sets it
+  then. It has to: a session made to run a job may end - by the job
+  finishing, or failing to start - before the request PRRTE passed on is
+  answered, and so before `prte_ras_base_adopt_session()` would set it.
 - **A session's job whose requester is not connected here is a batch job.**
   A scheduler may be asked for an allocation and its job directly, by a tool
   that never connected to this DVM. `build_session_job()` tells by looking the
