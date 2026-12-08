@@ -22,6 +22,7 @@
  *   roletool <uri> purge <nspace> <rank>
  *   roletool <uri> notify <nspace>
  *   roletool <uri> allocids
+ *   roletool <uri> namespaces
  *   roletool <uri> instantiate-for <session-id> <hosts> <nspace> <rank>
  *   roletool <uri> instantiate-owned <session-id> <hosts> <uid> <gid>
  *   roletool <uri> sched-instantiate <session-id> <hosts> [<uid> <gid> [cmd...]]
@@ -55,6 +56,8 @@
  *   notify       raise PMIX_ERR_PROC_ABORTED across the whole DVM, naming
  *                rank 0 of <nspace> as the process affected
  *   allocids     ask which allocations the DVM holds
+ *   namespaces   ask which jobs the DVM holds (PMIX_QUERY_NAMESPACES),
+ *                leaving out this tool's own
  *   instantiate-for  create session <session-id> holding <hosts>, naming
  *                <nspace>:<rank> as the requester (PMIX_REQUESTOR)
  *   instantiate-owned  create session <session-id> holding <hosts>, naming
@@ -180,7 +183,7 @@ static void usage(const char *name)
             "usage: %s <uri> scheduler | spawn | parent <nspace> <rank> |"
             " instantiate <session-id> <hosts> | pset <name> <nspace> <rank> |"
             " claim <nspace> <rank> | purge <nspace> <rank> | notify <nspace> |"
-            " allocids | instantiate-for <session-id> <hosts> <nspace> <rank> |"
+            " allocids | namespaces | instantiate-for <session-id> <hosts> <nspace> <rank> |"
             " instantiate-owned <session-id> <hosts> <uid> <gid> |"
             " sched-instantiate <session-id> <hosts> [<uid> <gid> [cmd...]] |"
             " terminate <session-id> | extend <session-id> <hosts|-> [<time>] |"
@@ -783,6 +786,37 @@ int main(int argc, char **argv)
         rc = PMIX_ERR_NOT_SUPPORTED;
         printf("ROLE ALLOCIDS %s\n", PMIx_Error_string(rc));
 #endif
+
+    } else if (0 == strcmp(op, "namespaces")) {
+        pmix_query_t query;
+        pmix_info_t *results = NULL;
+        size_t nresults = 0, n;
+        char **nss;
+        int k;
+
+        PMIX_QUERY_CONSTRUCT(&query);
+        query.keys = (char **) calloc(2, sizeof(char *));
+        query.keys[0] = strdup(PMIX_QUERY_NAMESPACES);
+        rc = PMIx_Query_info(&query, 1, &results, &nresults);
+        for (n = 0; PMIX_SUCCESS == rc && n < nresults; n++) {
+            if (!PMIX_CHECK_KEY(&results[n], PMIX_QUERY_NAMESPACES) ||
+                PMIX_STRING != results[n].value.type ||
+                NULL == results[n].value.data.string) {
+                continue;
+            }
+            nss = PMIx_Argv_split(results[n].value.data.string, ',');
+            for (k = 0; NULL != nss && NULL != nss[k]; k++) {
+                if (!PMIX_CHECK_NSPACE(nss[k], myproc.nspace)) {
+                    printf("ROLE NS %s\n", nss[k]);
+                }
+            }
+            PMIx_Argv_free(nss);
+        }
+        printf("ROLE NAMESPACES %s\n", PMIx_Error_string(rc));
+        if (NULL != results) {
+            PMIX_INFO_FREE(results, nresults);
+        }
+        PMIX_QUERY_DESTRUCT(&query);
 
     } else if (0 == strcmp(op, "pset")) {
         PMIX_LOAD_PROCID(&member, argv[4], (pmix_rank_t) strtoul(argv[5], NULL, 10));

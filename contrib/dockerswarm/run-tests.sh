@@ -8689,7 +8689,7 @@ test_ess() {
 }
 
 test_errmgr() {
-    local out rc n c
+    local out rc n c uri left
 
     banner "errmgr: an aborting rank kills its job and leaves the DVM standing"
     # PMIx_Abort on the last rank (node4, not the head node) arrives at its
@@ -9085,6 +9085,42 @@ test_errmgr() {
     for n in 2 3; do
         EXEC_SH "$n" 'rm -f /tmp/partial-app' >/dev/null 2>&1
     done
+    cleanup_swarm
+
+    banner "errmgr: a job that cannot start on the DVM's own node is retired"
+    # A proc that never launched has no output for the IOF to finish reading.
+    # A daemon marks its own such procs IOF-complete (errmgr/prted's
+    # failed_start); errmgr/dvm did so only for procs on other nodes. A job
+    # that failed to start on the HNP's own node was therefore never counted
+    # as terminated, and stayed in the DVM for as long as the DVM did - seen
+    # by nobody, since the tool had its answer, but held: its namespace, its
+    # job object, and for a job a scheduler's session was made to run, the
+    # session it should have ended. The query is what shows it.
+    cleanup_swarm
+    if ! RUN "test -x $ROLETOOL"; then
+        skp "roletool not installed -- re-run ./build.sh"
+    elif ! prted_dvm_start 'node1:1,node2:1'; then
+        bad "could not start a DVM for the failed-start retirement test"
+    else
+        uri=$(RUN "head -1 $PRTED_URI" 2>/dev/null | tr -d '\r\n')
+        PRUN "--host node1:1 -np 1 /no/such/executable" >/dev/null 2>&1
+        PRUN "--host node2:1 -np 1 /no/such/executable" >/dev/null 2>&1
+        left=""
+        for _ in $(seq 1 10); do
+            out=$(RUN "timeout 30 $ROLETOOL '$uri' namespaces" 2>&1 | tr -d '\r')
+            left=$(echo "$out" | sed -n 's/^ROLE NS //p' | tr '\n' ' ')
+            echo "$out" | grep -q '^ROLE NAMESPACES PMIX_SUCCESS' && [ -z "$left" ] && break
+            sleep 1
+        done
+        if ! echo "$out" | grep -q '^ROLE NAMESPACES PMIX_SUCCESS'; then
+            bad "the DVM could not be asked which jobs it holds: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        elif [ -z "$left" ]; then
+            ok "jobs that could not start, on the HNP's node and on another, are both retired"
+        else
+            bad "the DVM still holds jobs that never started: $left"
+        fi
+        RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
+    fi
     cleanup_swarm
 
     banner "errmgr: a launch refused before any daemon starts is not called a daemon failure"
