@@ -1626,6 +1626,19 @@ The parts that matter when editing this file:
   `prte_ras_base_teardown_reservation` never shrinks the master's own daemon
   out of the DVM — a single-node DVM whose whole allocation is one session
   would otherwise terminate itself when that session ended.
+- **Until the scheduler has its answer, the session is not reclaimed.** A
+  session instantiated with a job is `PRTE_SESSION_FLAG_LAUNCHING` from the
+  launch until `instantiate_spawn_cb()` answers the instantiation. Meanwhile
+  `prte_pmix_server_session_job_terminated()` records the job's end but does
+  not reclaim the session, since the scheduler would hear the session was
+  complete before it heard the session existed. `instantiate_spawn_cb()`
+  reclaims the session itself, after answering, if the job has gone by then.
+  If the launch failed, the answer *is* the report: the scheduler takes the
+  resources back on hearing it. So the session is reclaimed with
+  `PRTE_SESSION_FLAG_SCHEDULER` and `PRTE_SESSION_FLAG_AUTO_COMPLETE` cleared:
+  no `PMIX_SESSION_COMPLETE` follows the refusal, and the failed job's later
+  retirement does not reclaim it again. A failure before the launch is
+  treated the same way, at the end of `session_instantiate()`.
 - **The completion report is accumulated, not gathered.** `PMIX_SESSION_COMPLETE`
   must carry every job's termination status, and the job objects do not survive
   to the end of the session — so each one is recorded on `session->results` as

@@ -875,6 +875,19 @@ static bool returns_to_scheduler(prte_session_t *session)
     return false;
 }
 
+/* True if none of the session's jobs is left */
+static bool session_drained(prte_session_t *session)
+{
+    int k;
+
+    for (k = 0; k < session->jobs->size; k++) {
+        if (NULL != pmix_pointer_array_get_item(session->jobs, k)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Reclaim a session whose jobs have all retired: give up its hold on its
  * nodes and, if the scheduler instantiated it, tell the scheduler it is done.
  * Runs on the PRRTE progress thread. */
@@ -1322,6 +1335,9 @@ static void instantiate_spawn_cb(pmix_status_t status, pmix_nspace_t nspace,
     prte_sessctrl_t ctl;
 
     session = prte_get_session_object(req->sessionID);
+    if (NULL != session) {
+        session->flags &= ~PRTE_SESSION_FLAG_LAUNCHING;
+    }
 
     if (PMIX_SUCCESS != status) {
         pmix_output_verbose(2, prte_pmix_server_globals.output,
@@ -1329,8 +1345,14 @@ static void instantiate_spawn_cb(pmix_status_t status, pmix_nspace_t nspace,
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), req->sessionID,
                             PMIx_Error_string(status));
         /* the session exists only to run this job, so give the resources back
-         * rather than leave them held by a session that will never run */
+         * rather than leave them held by a session that will never run.
+         * The scheduler is told of the failure in our answer, and takes the
+         * session's resources back on hearing it - so, as when an
+         * instantiation fails before it launches anything, this is no session
+         * of its to report complete. Nor is it reclaimed a second time when
+         * the job that failed retires. */
         if (NULL != session) {
+            session->flags &= ~(PRTE_SESSION_FLAG_SCHEDULER | PRTE_SESSION_FLAG_AUTO_COMPLETE);
             reclaim_session(session);
         }
         answer_request(req, status);
@@ -1345,6 +1367,16 @@ static void instantiate_spawn_cb(pmix_status_t status, pmix_nspace_t nspace,
     sessctrl_destruct(&ctl);
 
     answer_request(req, PMIX_SUCCESS);
+
+    /* A job that ran its course before this answer could be given was not
+     * allowed to end the session (prte_pmix_server_session_job_terminated):
+     * the scheduler would have been told it was complete before it was told
+     * it existed. Now that it has been, end it. */
+    if (NULL != session &&
+        (session->flags & (PRTE_SESSION_FLAG_AUTO_COMPLETE | PRTE_SESSION_FLAG_TERMINATING)) &&
+        session_drained(session)) {
+        reclaim_session(session);
+    }
 }
 
 /* Instantiate a new session: create it, give it its resources, and start
@@ -1524,6 +1556,7 @@ static pmix_status_t session_instantiate(prte_pmix_server_req_t *req,
         }
         req->key = strdup(ctl->ctrl_id);
     }
+    session->flags |= PRTE_SESSION_FLAG_LAUNCHING;
     prte_pmix_server_launch_job(jdata, instantiate_spawn_cb, req);
     return PMIX_OPERATION_IN_PROGRESS;
 
@@ -1999,7 +2032,6 @@ void prte_pmix_server_session_job_terminated(prte_session_t *session,
     pmix_data_array_t darray;
     pmix_info_t jinfo[2];
     pmix_status_t jstatus;
-    int k;
 
     if (NULL == session || session == prte_default_session || NULL == jdata) {
         return;
@@ -2035,10 +2067,15 @@ void prte_pmix_server_session_job_terminated(prte_session_t *session,
                             PRTE_SESSION_FLAG_TERMINATING))) {
         return;
     }
-    for (k = 0; k < session->jobs->size; k++) {
-        if (NULL != pmix_pointer_array_get_item(session->jobs, k)) {
-            return;     /* still running */
-        }
+    /* ...but not before the scheduler has had its answer to the
+     * instantiation. Whether the job launched or not, that answer comes from
+     * instantiate_spawn_cb, which ends the session itself if its job is gone
+     * by then */
+    if (session->flags & PRTE_SESSION_FLAG_LAUNCHING) {
+        return;
+    }
+    if (!session_drained(session)) {
+        return;     /* still running */
     }
 
     reclaim_session(session);
