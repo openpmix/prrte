@@ -69,6 +69,12 @@
  *   --child-sep <true|false>
  *                   PMIX_ALLOC_CHILD_SEP (new only): whether the allocation
  *                   outlives this tool
+ *   --inherit <none|child|default|child-default>
+ *                   PMIX_ALLOC_INHERITANCE (new only): what becomes of the
+ *                   allocation's nodes when it ends. "none" and "child"
+ *                   give them back to whoever granted them - under a
+ *                   scheduler, the DVM shrinks off them - where the
+ *                   default leaves them in the DVM's general pool
  *   --pull-output   with --with-job: once granted, ask for the job's
  *                   output and print each line as "IOF <line>" on stdout,
  *                   as a launcher that stays to watch its job would. A
@@ -509,7 +515,9 @@ static void usage(const char *me) {
             "--time <spec> how long a new or extended allocation may run;\n"
             "\"-\" as an extend's nodes asks for none. --leave makes spawnalloc\n"
             "leave as soon as its job is running. --child-sep <true|false> says\n"
-            "whether a new allocation outlives this tool. --with-job puts the\n"
+            "whether a new allocation outlives this tool, and --inherit <none|\n"
+            "child|default|child-default> what becomes of its nodes when it\n"
+            "ends. --with-job puts the\n"
             "command after \"--\" on a new request, as the job it is for;\n"
             "--pull-output then prints that job's output, as \"IOF <line>\".\n", me);
 }
@@ -537,6 +545,7 @@ int main(int argc, char **argv) {
     const char *ext_alloc_id = NULL;
     const char *alloc_time = NULL;
     int child_sep = -1;         /* new: PMIX_ALLOC_CHILD_SEP, if given */
+    int inherit = -1;           /* new: PMIX_ALLOC_INHERITANCE, if given */
     const char *time_limit = NULL;
     long hold_secs = 0;
     bool leave = false;         /* spawnalloc: do not wait for the job */
@@ -583,6 +592,25 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "--child-sep takes true or false\n");
                 return 1;
             }
+        } else if (0 == strcmp(argv[i], "--inherit") && i + 1 < argc) {
+            ++i;
+#if defined(PMIX_ALLOC_INHERITANCE)
+            if (0 == strcmp(argv[i], "none")) {
+                inherit = PMIX_ALLOC_INHERIT_NONE;
+            } else if (0 == strcmp(argv[i], "child")) {
+                inherit = PMIX_ALLOC_INHERIT_CHILD;
+            } else if (0 == strcmp(argv[i], "default")) {
+                inherit = PMIX_ALLOC_INHERIT_DEFAULT;
+            } else if (0 == strcmp(argv[i], "child-default")) {
+                inherit = PMIX_ALLOC_INHERIT_CHILD_DEFAULT;
+            } else {
+                fprintf(stderr, "--inherit takes none, child, default or child-default\n");
+                return 1;
+            }
+#else
+            fprintf(stderr, "--inherit: this PMIx has no PMIX_ALLOC_INHERITANCE\n");
+            return 1;
+#endif
         } else if (0 == strcmp(argv[i], "--with-job")) {
             with_job = true;
         } else if (0 == strcmp(argv[i], "--pull-output")) {
@@ -679,6 +707,10 @@ int main(int argc, char **argv) {
     }
     if (0 <= child_sep && 0 != strcmp(op, "new")) {
         fprintf(stderr, "--child-sep goes only with new\n");
+        return 1;
+    }
+    if (0 <= inherit && 0 != strcmp(op, "new")) {
+        fprintf(stderr, "--inherit goes only with new\n");
         return 1;
     }
     if (with_job && (0 != strcmp(op, "new") || NULL == spawn_cmd)) {
@@ -796,7 +828,7 @@ int main(int argc, char **argv) {
 
         ninfo = (none ? 0 : 1) + (NULL != rel_nodes ? 1 : 0) + (NULL != ext_alloc_id ? 1 : 0) +
                 (NULL != alloc_time ? 1 : 0) + (NULL != time_limit ? 1 : 0) +
-                (0 <= child_sep ? 1 : 0) + (with_job ? 1 : 0) + 1;
+                (0 <= child_sep ? 1 : 0) + (0 <= inherit ? 1 : 0) + (with_job ? 1 : 0) + 1;
         PMIX_INFO_CREATE(info, ninfo);
         if (0 == strcmp(op, "release-id")) {
             PMIX_INFO_LOAD(&info[k++], PMIX_ALLOC_ID, arg, PMIX_STRING);
@@ -821,6 +853,13 @@ int main(int argc, char **argv) {
 
             PMIX_INFO_LOAD(&info[k++], PMIX_ALLOC_CHILD_SEP, &sep, PMIX_BOOL);
         }
+#if defined(PMIX_ALLOC_INHERITANCE)
+        if (0 <= inherit) {
+            pmix_alloc_inheritance_t ih = (pmix_alloc_inheritance_t) inherit;
+
+            PMIX_INFO_LOAD(&info[k++], PMIX_ALLOC_INHERITANCE, &ih, PMIX_ALLOC_INHERIT);
+        }
+#endif
         if (with_job) {
             pmix_data_array_t jarray;
             int j;

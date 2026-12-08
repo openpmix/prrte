@@ -4907,6 +4907,7 @@ test_sched_lifetime() {
 # with its answer, and not until it is released. The answer names the job.
 test_sched_alloc_job() {
     local dsenv prteargs uri ok_pool EL out jid jns jnode c wid n dsuri bid bns bnode rid
+    local h1id h2id w2id
 
     banner "dsched: an allocation asked for with its job lasts as long as the job"
     if ! RUN 'command -v dsched' >/dev/null 2>&1; then
@@ -4999,6 +5000,51 @@ test_sched_alloc_job() {
     [ -z "$c" ] && ok "...and the scheduler was not told the refused session completed" \
                 || bad "the scheduler was told a session it never ran completed: $(echo "$c" | tr '\n' ' ' | tail -c 250)"
 
+    # K2 is K again, on a node other than the DVM master's, and asking for
+    # its nodes to go back to the scheduler when its session ends (--inherit
+    # none), which is what makes the DVM shrink off a node when a session
+    # ends. W2 waits for the same node behind it. When K2 is refused, the
+    # scheduler hands node2 straight to W2, so whatever the refusal left
+    # node2 in has to be something a new session can run on.
+    RUN_BG "$SEED_DIR/h2.out" "env PRTE_DVM_URI='$uri' elastic new node2 --req-id h2 --no-wait --hold 120"
+    h2id=$(seed_wait h2 20)
+    if [ -z "$h2id" ]; then
+        bad "node2 could not be held to queue the requests behind: $(RUN "cat $SEED_DIR/h2.out" 2>&1 | tr '\n' ' ' | tail -c 250)"
+    else
+        RUN_BG "$SEED_DIR/k2.out" "env PRTE_DVM_URI='$uri' elastic new node2 --req-id k2 --no-wait \
+                --inherit none --with-job -- /nonexistent/prte-no-such-cmd"
+        sleep 2
+        RUN_BG "$SEED_DIR/w2.out" "env PRTE_DVM_URI='$uri' elastic new node2 --req-id w2 --no-wait --hold 60"
+        sleep 2
+        [ -z "$(seed_answer k2)$(seed_answer w2)" ] \
+            && ok "two requests for a held node wait for it" \
+            || bad "a request for a held node was granted while it was held"
+        RUN "timeout 60 $EL release-id $h2id --req-id rh2 --no-wait" >/dev/null 2>&1
+        c=0
+        for _ in $(seq 1 30); do
+            RUN "grep -q '^>>> REJECTED' $SEED_DIR/k2.out" >/dev/null 2>&1 && { c=1; break; }
+            sleep 1
+        done
+        [ "$c" = 1 ] && ok "a job that cannot start on node2, with its nodes to go back, is refused" \
+                     || bad "no refusal for the job that cannot start on node2: $(RUN "cat $SEED_DIR/k2.out" 2>&1 | tr '\n' ' ' | tail -c 250)"
+        w2id=$(seed_wait w2 30)
+        [ -n "$w2id" ] && ok "...and the request waiting behind it was granted node2 ($w2id)" \
+                       || bad "the request waiting for node2 was not granted: $(RUN "cat $SEED_DIR/w2.out" 2>&1 | tr '\n' ' ' | tail -c 250)"
+        if [ -n "$w2id" ]; then
+            c=""
+            for _ in $(seq 1 15); do
+                c=$(RUN "timeout 20 prun --dvm-uri file:$PRTED_URI --alloc-id $w2id -n 1 --host node2 hostname" \
+                        2>/dev/null | tr -d '\r' | tail -1)
+                [ "$c" = node2 ] && break
+                sleep 1
+            done
+            [ "$c" = node2 ] && ok "...and a job runs there, in that allocation" \
+                             || bad "no job ran on node2 in the allocation granted after the refusal ('$c')"
+            RUN "timeout 60 $EL release-id $w2id --req-id rw2 --no-wait" >/dev/null 2>&1
+        fi
+        kill_stray 1 elastic
+    fi
+
     # B asks the scheduler directly, not through the DVM, for a node to run
     # a job in. The DVM never heard of B's tool, so the job's output has
     # nowhere to go but files: by default prte.<nspace>.<rank>.out and .err
@@ -5012,6 +5058,11 @@ test_sched_alloc_job() {
                chmod +x $SEED_DIR/batch/batch.sh $SEED_DIR/batch/job.sh" >/dev/null 2>&1
     done
     dsuri=$(RUN "head -1 $SEED_DIR/ds.uri" 2>/dev/null | tr -d '\r\n')
+    # The master's node is held meanwhile, so the job runs on another node,
+    # whose own daemon writes the files there
+    RUN_BG "$SEED_DIR/h1.out" "env PRTE_DVM_URI='$uri' elastic new node1 --req-id h1 --no-wait --hold 120"
+    h1id=$(seed_wait h1 20)
+    [ -n "$h1id" ] || bad "the master's node could not be held: $(RUN "cat $SEED_DIR/h1.out" 2>&1 | tr '\n' ' ' | tail -c 250)"
     out=$(RUN "cd $SEED_DIR/batch && timeout 60 env PRTE_DVM_URI='$dsuri' \
                ELASTIC_TOOL_NSPACE=elastic-batch elastic new 1 --req-id batch --no-wait \
                --with-job -- $SEED_DIR/batch/batch.sh" 2>&1)
@@ -5022,6 +5073,8 @@ test_sched_alloc_job() {
         bad "a job asked for directly of the scheduler was not run: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     else
         ok "a job asked for directly of the scheduler was granted ($bid, job $bns on $bnode)"
+        [ "$bnode" != node1 ] && ok "...on a node other than the master's" \
+                              || bad "the batch job ran on the master's node, which was held"
         c=0
         for _ in $(seq 1 30); do
             RUN "grep -q '($bid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 && { c=1; break; }
@@ -5041,6 +5094,9 @@ test_sched_alloc_job() {
             && bad "the batch job's output was copied to the DVM's own output" \
             || ok "...and none of it was copied to the DVM's own output"
     fi
+
+    [ -n "$h1id" ] && RUN "timeout 60 $EL release-id $h1id --req-id rh1 --no-wait" >/dev/null 2>&1
+    kill_stray 1 elastic
 
     # R asks through the DVM for the same, and stays to watch it: the DVM
     # knows R's tool, so R can have the job's output, as a launcher would,
