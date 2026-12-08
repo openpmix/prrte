@@ -654,8 +654,18 @@ keep_going:
     /* if this is a remote proc, we won't hear anything more about it
      * as the default behavior would be to terminate the job. So be sure to
      * mark the IOF as having completed too so we correctly mark this proc
-     * as dead and notify everyone as required */
-    if (!PRTE_FLAG_TEST(pptr, PRTE_PROC_FLAG_LOCAL)) {
+     * as dead and notify everyone as required.
+     *
+     * The same holds for a proc of our own that never launched: it has no
+     * output for the IOF to finish reading, so nothing else will ever say its
+     * IOF is complete. Without this it is never counted as terminated, and a
+     * job that failed to start on this node - and only on this node, since
+     * a daemon does this for its own procs (errmgr/prted's failed_start) -
+     * is never retired. A duplicate completion is harmless: track_procs
+     * counts a proc once (PRTE_PROC_FLAG_RECORDED). */
+    if (!PRTE_FLAG_TEST(pptr, PRTE_PROC_FLAG_LOCAL) ||
+        PRTE_PROC_STATE_FAILED_TO_START == state ||
+        PRTE_PROC_STATE_FAILED_TO_LAUNCH == state) {
         PRTE_ACTIVATE_PROC_STATE(&pptr->name, PRTE_PROC_STATE_IOF_COMPLETE);
     }
 
