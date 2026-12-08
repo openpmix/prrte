@@ -1121,18 +1121,41 @@ int pmix_server_init(void)
         return rc;
     }
 
-      /* tell the server whether or not to enable tool connections */
+    /* Tell the server whether or not to enable tool connections and session-level support.
+     *
+     * With PMIx v7+, only one server can hold a given PMIx server role on a node at a time.
+     * When ras_base_launch_orted_on_hn=1, an orted is launched on the same node as the HNP.
+     * Both would try to claim the same namespace-based rendezvous files, causing a collision.
+     *
+     * Since we cannot reliably determine at daemon init time whether the HNP is on the same
+     * node (the daemon job object isn't fully populated yet), we use a simple rule:
+     * only the master (HNP) provides tool support and session-server roles. Regular daemons
+     * decline these roles to avoid collisions.
+     */
+    bool tool_support = prte_pmix_server_globals.tool_support;
+    if (!PRTE_PROC_IS_MASTER && tool_support) {
+        pmix_output_verbose(2, prte_pmix_server_globals.output,
+                            "%s declining tool-support role: non-master daemon",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME));
+        tool_support = false;
+    }
     PMIX_INFO_LIST_ADD(prc, ilist, PMIX_SERVER_TOOL_SUPPORT,
-                       (void*)&prte_pmix_server_globals.tool_support, PMIX_BOOL);
+                       (void*)&tool_support, PMIX_BOOL);
     if (PMIX_SUCCESS != prc) {
         PMIX_INFO_LIST_RELEASE(ilist);
         rc = prte_pmix_convert_status(prc);
         return rc;
     }
 
-    /* tell the server whether or not to drop a session-level PMIx connection point */
+    bool session_server = prte_pmix_server_globals.session_server;
+    if (!PRTE_PROC_IS_MASTER && session_server) {
+        pmix_output_verbose(2, prte_pmix_server_globals.output,
+                            "%s declining session-server role: non-master daemon",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME));
+        session_server = false;
+    }
     PMIX_INFO_LIST_ADD(prc, ilist, PMIX_SERVER_SESSION_SUPPORT,
-                       &prte_pmix_server_globals.session_server, PMIX_BOOL);
+                       &session_server, PMIX_BOOL);
     if (PMIX_SUCCESS != prc) {
         PMIX_INFO_LIST_RELEASE(ilist);
         rc = prte_pmix_convert_status(prc);
@@ -1146,7 +1169,7 @@ int pmix_server_init(void)
      * clients and tools read as such. A server told to be a session server
      * without an ID cannot be, and says so rather than run as something
      * else */
-    if (prte_pmix_server_globals.session_server) {
+    if (session_server) {
         if (PRTE_PROC_IS_MASTER && UINT_MAX == prte_pmix_server_globals.session_rndz_id) {
             prte_pmix_server_globals.session_rndz_id =
                 prte_pmix_server_compute_rndz_id(PRTE_PROC_MY_NAME->nspace, getpid());
