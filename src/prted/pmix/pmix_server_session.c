@@ -1431,6 +1431,59 @@ static void answer_request(prte_pmix_server_req_t *req, pmix_status_t status)
     PMIX_RELEASE(req);
 }
 
+/* An instantiation refused once the session's nodes have gone back to the
+ * scheduler. The scheduler takes a refused session's resources back the
+ * moment it hears the refusal, and may grant them again at once - so where
+ * returning them means shrinking them out of the DVM, the refusal has to
+ * wait until they are out, as a completion report does. Kept here, rather
+ * than on the session, because the answer is a request of this layer's. */
+typedef struct {
+    pmix_list_item_t super;
+    prte_session_t *session;        /* retained */
+    prte_pmix_server_req_t *req;    /* answered with status */
+    pmix_status_t status;
+} prte_sessctrl_refusal_t;
+
+static void refusal_con(prte_sessctrl_refusal_t *p)
+{
+    p->session = NULL;
+    p->req = NULL;
+    p->status = PMIX_SUCCESS;
+}
+static void refusal_des(prte_sessctrl_refusal_t *p)
+{
+    if (NULL != p->session) {
+        PMIX_RELEASE(p->session);
+    }
+}
+static PMIX_CLASS_INSTANCE(prte_sessctrl_refusal_t, pmix_list_item_t,
+                           refusal_con, refusal_des);
+
+static pmix_list_t pending_refusals = PMIX_LIST_STATIC_INIT(pending_refusals);
+
+/* If the session's end is the refusal of its instantiation, give that
+ * refusal now, and say so: the scheduler was never told the session
+ * existed, so there is no completion to report */
+static bool answer_refusal(prte_session_t *session)
+{
+    prte_sessctrl_refusal_t *rf;
+
+    PMIX_LIST_FOREACH(rf, &pending_refusals, prte_sessctrl_refusal_t) {
+        if (rf->session == session) {
+            pmix_list_remove_item(&pending_refusals, &rf->super);
+            pmix_output_verbose(2, prte_pmix_server_globals.output,
+                                "%s session ctrl: session %u has given back its nodes - "
+                                "refusing its instantiation: %s",
+                                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), session->session_id,
+                                PMIx_Error_string(rf->status));
+            answer_request(rf->req, rf->status);
+            PMIX_RELEASE(rf);
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Completion of the job launched by a session instantiation. Runs on the
  * PRRTE progress thread (pmix_server_launch_resp is an RML receive). */
 static void instantiate_spawn_cb(pmix_status_t status, pmix_nspace_t nspace,
@@ -1457,10 +1510,30 @@ static void instantiate_spawn_cb(pmix_status_t status, pmix_nspace_t nspace,
          * instantiation fails before it launches anything, this is no session
          * of its to report complete. Nor is it reclaimed a second time when
          * the job that failed retires. */
-        if (NULL != session) {
-            session->flags &= ~(PRTE_SESSION_FLAG_SCHEDULER | PRTE_SESSION_FLAG_AUTO_COMPLETE);
-            reclaim_session(session);
+        if (NULL == session) {
+            answer_request(req, status);
+            return;
         }
+        session->flags &= ~PRTE_SESSION_FLAG_AUTO_COMPLETE;
+        if (returns_to_scheduler(session)) {
+            /* Its nodes go back to the scheduler, which means shrinking them
+             * out of the DVM - and the scheduler, hearing the refusal, would
+             * grant them again before they were out. So the refusal goes
+             * where the completion report would have gone: the teardown
+             * gives it once the nodes have left, in place of the report
+             * (prte_pmix_server_session_complete). */
+            prte_sessctrl_refusal_t *rf = PMIX_NEW(prte_sessctrl_refusal_t);
+
+            PMIX_RETAIN(session);
+            rf->session = session;
+            rf->req = req;
+            rf->status = status;
+            pmix_list_append(&pending_refusals, &rf->super);
+            reclaim_session(session);
+            return;
+        }
+        session->flags &= ~PRTE_SESSION_FLAG_SCHEDULER;
+        reclaim_session(session);
         answer_request(req, status);
         return;
     }
@@ -2000,6 +2073,12 @@ void prte_pmix_server_session_complete(prte_session_t *session)
     }
     /* report it exactly once */
     session->flags &= ~PRTE_SESSION_FLAG_SCHEDULER;
+
+    /* a session whose job never started ends in the refusal of its
+     * instantiation, held until now (instantiate_spawn_cb) */
+    if (answer_refusal(session)) {
+        return;
+    }
 
     rc = prte_pmix_set_scheduler();
     if (PMIX_SUCCESS != rc) {

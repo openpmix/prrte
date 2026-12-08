@@ -578,6 +578,7 @@ static void take_answer(prte_pmix_server_req_t *req, pmix_info_t *ans, size_t na
 static void new_answered(prte_pmix_server_req_t *req, prte_ras_pmix_caddy_t *cd)
 {
     const char *alloc_id = NULL;
+    bool ran_job = false;
     pmix_status_t rc;
     size_t n;
 
@@ -586,12 +587,27 @@ static void new_answered(prte_pmix_server_req_t *req, prte_ras_pmix_caddy_t *cd)
             if (PMIx_Check_key(cd->info[n].key, PMIX_ALLOC_ID) &&
                 PMIX_STRING == cd->info[n].value.type) {
                 alloc_id = cd->info[n].value.data.string;
+            } else if (PMIx_Check_key(cd->info[n].key, PMIX_NSPACE)) {
+                ran_job = true;
             }
         }
-        rc = prte_ras_base_adopt_session(req, alloc_id);
-        if (PMIX_SUCCESS != rc) {
-            req->status = rc;
-            req->pstatus = rc;
+        if (ran_job && NULL != alloc_id && NULL == prte_get_session_object_from_id(alloc_id)) {
+            /* The session was made to run a job (the answer names the job
+             * we launched in it), and is already over: a job may finish
+             * before its requester is answered. There is nothing left to
+             * adopt. What becomes of its nodes was settled when it was
+             * made (PMIX_ALLOC_INHERITANCE on the directive), so the
+             * requester is told what it was granted, and that is all. */
+            pmix_output_verbose(2, prte_ras_base_framework.framework_output,
+                                "%s ras:pmix: allocation %s ended with its job before "
+                                "its requester was answered",
+                                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), alloc_id);
+        } else {
+            rc = prte_ras_base_adopt_session(req, alloc_id);
+            if (PMIX_SUCCESS != rc) {
+                req->status = rc;
+                req->pstatus = rc;
+            }
         }
     }
     if (PMIX_SUCCESS == req->pstatus) {

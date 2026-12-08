@@ -4907,7 +4907,7 @@ test_sched_lifetime() {
 # with its answer, and not until it is released. The answer names the job.
 test_sched_alloc_job() {
     local dsenv prteargs uri ok_pool EL out jid jns jnode c wid n dsuri bid bns bnode rid
-    local h1id h2id w2id
+    local h1id h2id w2id i sid
 
     banner "dsched: an allocation asked for with its job lasts as long as the job"
     if ! RUN 'command -v dsched' >/dev/null 2>&1; then
@@ -5003,9 +5003,12 @@ test_sched_alloc_job() {
     # K2 is K again, on a node other than the DVM master's, and asking for
     # its nodes to go back to the scheduler when its session ends (--inherit
     # none), which is what makes the DVM shrink off a node when a session
-    # ends. W2 waits for the same node behind it. When K2 is refused, the
-    # scheduler hands node2 straight to W2, so whatever the refusal left
-    # node2 in has to be something a new session can run on.
+    # ends. The scheduler passes that on with the grant, so it is in force
+    # when the job fails to start: node2 is shrunk out of the DVM, and only
+    # then is the scheduler refused - it takes node2 back on hearing the
+    # refusal. W2 waits for the same node behind it, so the scheduler hands
+    # node2 straight to W2, and whatever the refusal left node2 in has to be
+    # something a new session can run on.
     RUN_BG "$SEED_DIR/h2.out" "env PRTE_DVM_URI='$uri' elastic new node2 --req-id h2 --no-wait --hold 120"
     h2id=$(seed_wait h2 20)
     if [ -z "$h2id" ]; then
@@ -5044,6 +5047,79 @@ test_sched_alloc_job() {
         fi
         kill_stray 1 elastic
     fi
+
+    # K3 is K2 with nobody waiting for node2: by the time the refusal is
+    # heard, node2 has been shrunk out of the DVM, as --inherit none asks,
+    # and it is the scheduler's to grant again
+    out=$(RUN "timeout 60 $EL new node2 --req-id k3 --no-wait --inherit none \
+               --with-job -- /nonexistent/prte-no-such-cmd" 2>&1)
+    if echo "$out" | grep -q '^>>> REJECTED'; then
+        ok "a job that cannot start on node2 again is refused"
+        c=1
+        for _ in $(seq 1 3); do
+            ON 2 'pgrep -x prted >/dev/null' 2>/dev/null || { c=0; break; }
+            sleep 1
+        done
+        [ "$c" = 0 ] && ok "...and node2 had been shrunk out of the DVM when it was (--inherit none)" \
+                     || bad "node2 still has a daemon after the refusal: the refused session's --inherit none was not applied"
+        out=$(RUN "timeout 60 $EL new node2 --req-id back2 --no-wait" 2>&1)
+        c=$(echo "$out" | sed -n 's/^>>> ALLOC_ID //p' | tr -d '\r' | head -1)
+        if [ -n "$c" ]; then
+            ok "...and the scheduler has node2 back to grant again ($c)"
+            RUN "timeout 60 $EL release-id $c --req-id rb2 --no-wait" >/dev/null 2>&1
+        else
+            bad "node2 could not be had after the refusal: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        fi
+    else
+        bad "no refusal for the job that cannot start on node2 again: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+
+    # S asks through the DVM for node3, to run a job that is over at once,
+    # with its nodes to go back to the scheduler when the allocation ends
+    # (--inherit none). The job may well be over before S is answered - the
+    # session then ends before the DVM has had the scheduler's answer to
+    # pass on - and either way round the same must hold: S is told what it
+    # was granted, node3 is shrunk out of the DVM, and the scheduler hears
+    # once that the allocation is over and has node3 back. Three times,
+    # since which way round it goes is the system's choice.
+    for i in 1 2 3; do
+        out=$(RUN "timeout 60 $EL new node3 --req-id short$i --no-wait --inherit none \
+                   --with-job -- true" 2>&1)
+        sid=$(echo "$out" | sed -n 's/^>>> ALLOC_ID //p' | tr -d '\r' | head -1)
+        if [ -z "$sid" ] || ! echo "$out" | grep -q ' pmix\.nspace = '; then
+            bad "short job $i: the allocation with a job that ends at once was not granted: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            continue
+        fi
+        ok "short job $i: granted ($sid), and the answer names its job"
+        c=0
+        for _ in $(seq 1 30); do
+            RUN "grep -q '($sid) is complete' $SEED_DIR/ds.out" >/dev/null 2>&1 && { c=1; break; }
+            sleep 1
+        done
+        [ "$c" = 1 ] && ok "...the allocation ended with its job" \
+                     || bad "short job $i: the scheduler never heard that $sid ended"
+        c=1
+        for _ in $(seq 1 15); do
+            ON 3 'pgrep -x prted >/dev/null' 2>/dev/null || { c=0; break; }
+            sleep 1
+        done
+        [ "$c" = 0 ] && ok "...node3 was shrunk out of the DVM (--inherit none)" \
+                     || bad "short job $i: node3 still has a daemon after $sid ended with --inherit none"
+        c=$(RUN "grep -c '($sid) is complete' $SEED_DIR/ds.out" 2>/dev/null | tr -d '\r')
+        [ "$c" = 1 ] && ok "...and the scheduler heard so once" \
+                     || bad "short job $i: the scheduler heard $sid end $c times"
+    done
+    out=$(RUN "timeout 60 $EL new node3 --req-id back3 --no-wait" 2>&1)
+    c=$(echo "$out" | sed -n 's/^>>> ALLOC_ID //p' | tr -d '\r' | head -1)
+    if [ -n "$c" ]; then
+        ok "...and the scheduler has node3 back to grant again ($c)"
+        RUN "timeout 60 $EL release-id $c --req-id rb3 --no-wait" >/dev/null 2>&1
+    else
+        bad "node3 could not be had after the short jobs: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+    c=$(RUN "grep 'which it does not run for us' $SEED_DIR/ds.out" 2>/dev/null | tr -d '\r')
+    [ -z "$c" ] && ok "...and was told of no session it does not run" \
+                || bad "the scheduler was told of a session it does not run: $(echo "$c" | tr '\n' ' ' | tail -c 250)"
 
     # B asks the scheduler directly, not through the DVM, for a node to run
     # a job in. The DVM never heard of B's tool, so the job's output has
