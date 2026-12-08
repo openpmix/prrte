@@ -215,7 +215,14 @@ corrupts every branch below.
 
 Then it always marks the waitpid fired
 (`PRTE_ACTIVATE_PROC_STATE(WAITPID_FIRED)`) and, for a **remote** proc,
-also marks `IOF_COMPLETE` (we'll hear nothing more about it). It computes
+also marks `IOF_COMPLETE` (we'll hear nothing more about it). So it does
+for a **local** proc that never launched (`FAILED_TO_START`,
+`FAILED_TO_LAUNCH`): it has no output for the IOF to finish reading, and
+without the mark it is never counted as terminated, so a job that failed
+to start on the HNP's own node is never retired. A daemon does the same
+for its own procs (errmgr/prted's `failed_start()`). A duplicate
+completion is harmless: `track_procs` counts a proc once
+(`PRTE_PROC_FLAG_RECORDED`). It computes
 `flag = RECOVERABLE || CONTINUOUS` from the job attributes — the pivot
 between "notify and keep going" and "abort the job":
 
