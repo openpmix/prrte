@@ -68,6 +68,7 @@
 #include "src/mca/state/state.h"
 #include "src/runtime/prte_globals.h"
 #include "src/runtime/prte_locks.h"
+#include "src/runtime/prte_setop_server.h"
 #include "src/runtime/prte_quit.h"
 #include "src/runtime/runtime.h"
 #include "src/threads/pmix_threads.h"
@@ -171,6 +172,7 @@ void prte_plm_base_set_slots(prte_node_t *node)
 
 void prte_plm_base_daemons_reported(int fd, short args, void *cbdata)
 {
+	
     prte_state_caddy_t *caddy = (prte_state_caddy_t *) cbdata;
     prte_topology_t *t;
     prte_node_t *node;
@@ -925,6 +927,7 @@ void prte_plm_base_setup_job(int fd, short args, void *cbdata)
 
 void prte_plm_base_complete_setup(int fd, short args, void *cbdata)
 {
+    pmix_status_t rc;
     prte_job_t *jdata;
     prte_state_caddy_t *caddy = (prte_state_caddy_t *) cbdata;
     PRTE_HIDE_UNUSED_PARAMS(fd, args);
@@ -945,6 +948,14 @@ void prte_plm_base_complete_setup(int fd, short args, void *cbdata)
 
     /* convenience */
     jdata = caddy->jdata;
+    
+    if(prte_setop_server_initialized()){
+        if(PRTE_SUCCESS != (rc = prte_setop_create_launch_op(jdata))){
+            PRTE_ERROR_LOG(rc);
+            PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_NEVER_LAUNCHED);
+            return;
+        }
+    }
 
     /* set the job state to the next position */
     PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_LAUNCH_APPS);
@@ -967,7 +978,7 @@ void prte_plm_base_launch_apps(int fd, short args, void *cbdata)
     /* convenience */
     jdata = caddy->jdata;
 
-    if (PRTE_JOB_STATE_LAUNCH_APPS != caddy->job_state) {
+    if (PRTE_JOB_STATE_LAUNCH_APPS != caddy->job_state ) {
         PRTE_ACTIVATE_JOB_STATE(caddy->jdata, PRTE_JOB_STATE_NEVER_LAUNCHED);
         PMIX_RELEASE(caddy);
         return;
@@ -990,7 +1001,7 @@ void prte_plm_base_launch_apps(int fd, short args, void *cbdata)
     PMIX_OUTPUT_VERBOSE((5, prte_plm_base_framework.framework_output,
                          "%s plm:base:launch_apps for job %s", PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
                          PRTE_JOBID_PRINT(jdata->nspace)));
-
+    
     /* pack the appropriate add_local_procs command */
     if (PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_FIXED_DVM)) {
         command = PRTE_DAEMON_DVM_ADD_PROCS;
@@ -1004,13 +1015,12 @@ void prte_plm_base_launch_apps(int fd, short args, void *cbdata)
         PMIX_RELEASE(caddy);
         return;
     }
-
     /* get the local launcher's required data */
     if (PRTE_SUCCESS != (rc = prte_odls.get_add_procs_data(&jdata->launch_msg, jdata->nspace))) {
         PRTE_ERROR_LOG(rc);
         PRTE_ACTIVATE_JOB_STATE(caddy->jdata, PRTE_JOB_STATE_NEVER_LAUNCHED);
     }
-
+    
     PMIX_RELEASE(caddy);
     return;
 }
@@ -2965,6 +2975,7 @@ static void notify_pending_requesters(bool success, pmix_status_t cause)
 
 static int setup_virtual_machine(prte_job_t *jdata)
 {
+	
     prte_node_t *node, *nptr;
     prte_proc_t *proc, *pptr;
     prte_job_map_t *map = NULL;
@@ -3130,10 +3141,11 @@ static int setup_virtual_machine(prte_job_t *jdata)
             singleton = true;
         }
         for (i = 1; i < prte_node_pool->size; i++) {
-            if (NULL == (node = (prte_node_t *) pmix_pointer_array_get_item(prte_node_pool, i))) {
-                continue;
+			if (NULL == (node = (prte_node_t *) pmix_pointer_array_get_item(prte_node_pool, i))) {
+				continue;
             }
-            /* only add in nodes marked as "added" */
+			
+			/* only add in nodes marked as "added" */
             if (!singleton && PRTE_NODE_STATE_ADDED != node->state) {
                 PMIX_OUTPUT_VERBOSE((10, prte_plm_base_framework.framework_output,
                                      "%s plm_base:setup_vm NODE %s WAS NOT ADDED",

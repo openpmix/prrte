@@ -59,6 +59,8 @@
 #include "src/prted/prted.h"
 #include "src/prted/pmix/pmix_server_internal.h"
 
+bool dynamic_scheduler_connected = false;
+
 static void pmix_server_stdin_push(int sd, short args, void *cbdata);
 
 static void _client_conn(int sd, short args, void *cbdata)
@@ -321,8 +323,9 @@ release:
     /* release the caller */
     if (NULL != cd->cbfunc) {
         cd->cbfunc(PMIX_SUCCESS, cd->cbdata);
-    }
+     }
     PMIX_RELEASE(cd);
+
 }
 
 pmix_status_t pmix_server_client_finalized_fn(const pmix_proc_t *proc, void *server_object,
@@ -548,6 +551,7 @@ static void _toolconn(int sd, short args, void *cbdata)
     int rc;
     uint32_t u32;
     size_t n;
+    bool scheduler = false;
     pmix_data_buffer_t *buf;
     prte_plm_cmd_flag_t command = PRTE_PLM_TOOL_ATTACHED_CMD;
     pmix_status_t xrc = PMIX_SUCCESS, trc;

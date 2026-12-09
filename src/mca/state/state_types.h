@@ -60,6 +60,7 @@ typedef struct {
     pmix_list_item_t super;
     prte_job_state_t job_state;
     prte_proc_state_t proc_state;
+    prte_setop_state_t setop_state;
     prte_state_cbfunc_t cbfunc;
 } prte_state_t;
 PRTE_EXPORT PMIX_CLASS_DECLARATION(prte_state_t);
@@ -72,6 +73,8 @@ typedef struct {
     prte_job_state_t job_state;
     pmix_proc_t name;
     prte_proc_state_t proc_state;
+    prte_setop_t *setop;
+    prte_setop_state_t setop_state;
 } prte_state_caddy_t;
 PRTE_EXPORT PMIX_CLASS_DECLARATION(prte_state_caddy_t);
 

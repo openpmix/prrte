@@ -43,5 +43,7 @@ PRTE_EXPORT const char *prte_proc_state_to_str(prte_proc_state_t state);
 
 PRTE_EXPORT const char *prte_node_state_to_str(prte_node_state_t state);
 
+PRTE_EXPORT const char *prte_setop_state_to_str(prte_setop_state_t state);
+
 END_C_DECLS
 #endif

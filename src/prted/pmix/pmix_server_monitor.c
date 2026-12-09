@@ -352,6 +352,13 @@ pmix_status_t pmix_server_monitor_fn(const pmix_proc_t *requestor,
         return PMIX_ERR_BAD_PARAM;
     }
 
+    /* DPP PSet monitoring has its own path through the master */
+    if (PMIX_CHECK_KEY(monitor, PMIX_MONITOR_PSET) ||
+        PMIX_CHECK_KEY(monitor, PMIX_SEND_PSET_MONITOR)) {
+        return prte_pmix_server_pset_monitor_fn(requestor, monitor, error, directives, ndirs,
+                                                cbfunc, cbdata);
+    }
+
     // create a tracking object
     req = PMIX_NEW(prte_pmix_server_req_t);
     if (NULL == req) {

@@ -55,6 +55,7 @@
 #include "src/runtime/prte_globals.h"
 #include "src/runtime/prte_quit.h"
 #include "src/util/error.h"
+#include "src/runtime/prte_setop_server.h"
 #include "src/util/error_strings.h"
 #include "src/util/name_fns.h"
 #include "src/util/proc_info.h"
@@ -583,6 +584,7 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
     prte_plm_cmd_flag_t command;
     int32_t count;
     pmix_nspace_t job;
+    prte_setop_t *setop;
     prte_session_t *session;
     /* jdata MUST start NULL: the ANSWER_LAUNCH error path reads it, and we
      * can reach that path before (or without) it ever being assigned - e.g.,
@@ -608,7 +610,7 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
     gid_t toolgid = PRTE_INVALID_GID;
     bool debugging, found;
     int i, room, *rmptr = &room;
-    char *tmp;
+    char *prefix_dir, *tmp;
     pmix_value_t pidval = PMIX_VALUE_STATIC_INIT;
     PRTE_HIDE_UNUSED_PARAMS(status, tag, cbdata);
 
@@ -1142,7 +1144,7 @@ moveon:
             !PMIX_CHECK_NSPACE(parent->nspace, PRTE_PROC_MY_NAME->nspace)) {
             if (NULL == parent->bookmark) {
                 /* find the sender's node in the job map */
-                proc = (prte_proc_t *) pmix_pointer_array_get_item(parent->procs, sender->rank);
+                proc = (prte_proc_t *) prte_get_proc_object_by_rank(jdata, sender->rank);
                 if (NULL != proc) {
                     /* set the bookmark so the child starts from that place - this means
                      * that the first child process could be co-located with the proc
@@ -1286,6 +1288,9 @@ moveon:
             rc = PMIx_Data_unpack(NULL, buffer, &vpid, &count, PMIX_PROC_RANK);
             while (PMIX_SUCCESS == rc) {
                 if (PMIX_RANK_INVALID == vpid) {
+                    PMIX_OUTPUT_VERBOSE((5, prte_plm_base_framework.framework_output,
+                                "%s plm:base:receive got update_proc_state for job %s INVALID VPID",
+                                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_JOBID_PRINT(job)));
                     /* flag indicates that this job is complete - move on */
                     break;
                 }
@@ -1304,6 +1309,7 @@ moveon:
                     PMIX_ERROR_LOG(rc);
                     goto CLEANUP;
                 }
+
                 /* unpack the exit code */
                 count = 1;
                 rc = PMIx_Data_unpack(NULL, buffer, &exit_code, &count, PMIX_INT32);
@@ -1319,11 +1325,18 @@ moveon:
 
                 if (NULL != jdata) {
                     /* get the proc data object */
-                    proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, vpid);
-                    if (NULL == proc) {
+
+                    /* FIXME: This is a workaround to avoid abortion if proc not found
+                     * This already accounts for dynamicity of ranks in jdata
+                     * Still sometimes the proc is not found
+                     * --> this is a weird bug and hard to track down.
+                     */
+                    
+                    if (NULL == (proc = (prte_proc_t *) prte_get_proc_object_by_rank(jdata, vpid))){
                         PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
-                        PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_FORCED_EXIT);
-                        goto CLEANUP;
+                        //PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_FORCED_EXIT);
+                        //goto CLEANUP;
+                        continue;
                     }
                     /* NEVER update the proc state before activating the state machine - let
                      * the state cbfunc update it as it may need to compare this
@@ -1395,7 +1408,7 @@ moveon:
                  * nothing to record, but we must keep unpacking so the rest
                  * of the buffer stays parseable */
                 if (NULL != jdata) {
-                    proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, vpid);
+                    proc = (prte_proc_t *) prte_get_proc_object_by_rank(jdata, vpid);
                     if (NULL == proc) {
                         PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
                         PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_FORCED_EXIT);
@@ -1452,7 +1465,8 @@ moveon:
             PMIX_OUTPUT_VERBOSE((5, prte_plm_base_framework.framework_output,
                                  "%s plm:base:receive got registered for vpid %u",
                                  PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), vpid));
-            proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, vpid);
+            //proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, vpid);
+            proc = prte_get_proc_object_by_rank(jdata, vpid);
             if (NULL == proc) {
                 PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
                 PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_FORCED_EXIT);
@@ -1461,6 +1475,23 @@ moveon:
             proc->state = PRTE_PROC_STATE_REGISTERED;
             jdata->num_reported++;
             count = 1;
+
+            if(prte_setop_server_initialized()){
+                /* If all processes of a set operation were launched, set state to pending */
+                if(prte_get_attribute(&proc->attributes, PRTE_PROC_ADD_SETOP, (void **)&tmp, PMIX_STRING)){
+                    setop = prte_get_setop_object(tmp);
+                    if(NULL == setop){
+                        PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
+                    }else{
+                        ++setop->n_procs_launched;
+                        if(setop->n_procs_launched == setop->n_procs_launch){
+                            PRTE_ACTIVATE_SETOP_STATE(setop, PRTE_SETOP_STATE_PENDING);
+                        }
+
+                    }
+                    free(tmp); 
+                }
+            }
         }
         if (jdata->num_reported == jdata->num_procs) {
             PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_REGISTERED);
@@ -1518,7 +1549,8 @@ moveon:
             PMIX_OUTPUT_VERBOSE((5, prte_plm_base_framework.framework_output,
                                  "%s plm:base:receive got local launch complete for vpid %s",
                                  PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_VPID_PRINT(vpid)));
-            proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, vpid);
+            //proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, vpid);
+            proc = (prte_proc_t*) prte_get_proc_object_by_rank(jdata, vpid);
             if (NULL == proc) {
                 PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
                 PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_FORCED_EXIT);

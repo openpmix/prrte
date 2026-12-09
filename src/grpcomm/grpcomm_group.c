@@ -923,6 +923,21 @@ static bool group_lost_member(prte_grpcomm_group_t *coll)
  * whole namespace, so it stays in the membership even when some of that
  * namespace has gone, and expanding it here would change what the caller
  * asked for. */
+/* Returns true only for an explicitly named member whose PRRTE process
+ * object says it terminated abnormally (FT). Preserve wildcard membership
+ * semantics: a wildcard is not expanded or pruned here. */
+static bool member_terminated_in_error(const pmix_proc_t *member)
+{
+    prte_proc_t *proc;
+
+    if (PMIX_RANK_WILDCARD == member->rank) {
+        return false;
+    }
+
+    proc = prte_get_proc_object(member);
+    return NULL != proc && PRTE_PROC_STATE_ERROR <= proc->state;
+}
+
 static bool member_is_departed(prte_grpcomm_group_t *coll, const pmix_proc_t *member)
 {
     size_t n;
@@ -2132,7 +2147,8 @@ static void check_complete(prte_grpcomm_group_t *coll)
             PMIX_CONSTRUCT(&nmlist, pmix_list_t);
             // sadly, an exhaustive search
             for (m=0; m < coll->sig->nmembers; m++) {
-                if (member_is_departed(coll, &coll->sig->members[m])) {
+                if (member_is_departed(coll, &coll->sig->members[m]) ||
+                    member_terminated_in_error(&coll->sig->members[m])) {
                     continue;
                 }
                 found = false;
@@ -2155,7 +2171,8 @@ static void check_complete(prte_grpcomm_group_t *coll)
             }
             // now check any added members
             for (m=0; m < coll->sig->naddmembers; m++) {
-                if (member_is_departed(coll, &coll->sig->addmembers[m])) {
+                if (member_is_departed(coll, &coll->sig->addmembers[m]) ||
+                    member_terminated_in_error(&coll->sig->addmembers[m])) {
                     continue;
                 }
                 found = false;

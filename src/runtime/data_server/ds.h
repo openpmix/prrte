@@ -89,6 +89,10 @@ typedef struct {
      * because we may (if persistence is set to "first-read")
      * remove them upon read */
     pmix_list_t info;
+    /* DPP: the PSet this data was published for (PMIX_PSET_NAME), or NULL.
+     * PSet-scoped data only collides with, and is only found by, requests
+     * naming the same PSet */
+    char *pset_name;
 } prte_data_object_t;
 PMIX_CLASS_DECLARATION(prte_data_object_t);
 
@@ -112,6 +116,8 @@ typedef struct {
      * them, which is also the Standard's default */
     size_t nwait;
     char **keys;
+    /* DPP: the PSet named by the request (PMIX_PSET_NAME), or NULL */
+    char *pset_name;
 } prte_data_req_t;
 PMIX_CLASS_DECLARATION(prte_data_req_t);
 
@@ -356,6 +362,9 @@ PRTE_EXPORT void prte_ds_check_requestor(pmix_proc_t *owner,
  * accessor list widens who may READ an item and confers no removal; an
  * owner whose own accessor list excludes it may remove what it cannot
  * read. */
+/* DPP: true if both name the same PSet, or neither names one */
+PRTE_EXPORT bool prte_ds_same_pset(const char *a, const char *b);
+
 PRTE_EXPORT bool prte_data_server_owns(uint32_t uid, uint32_t gid,
                                        prte_data_object_t *data);
 

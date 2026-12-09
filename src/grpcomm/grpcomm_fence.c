@@ -2511,6 +2511,14 @@ static int create_dmns(prte_grpcomm_fence_signature_t *sig,
                 rc = PRTE_ERR_NOT_FOUND;
                 goto done;
             }
+            if (PRTE_PROC_STATE_ERROR < proc->state) {
+                /* a dead proc (FT) does not contribute - do not wait for its daemon */
+                PMIX_OUTPUT_VERBOSE((5, prte_grpcomm_globals.output,
+                                     "%s grpcomm:fence:create_dmns proc %s is dead",
+                                     PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                                     PRTE_NAME_PRINT(&proc->name)));
+                continue;
+            }
             vpid = proc->node->daemon->name.rank;
             found = false;
             PMIX_LIST_FOREACH(nm, &ds, prte_namelist_t)

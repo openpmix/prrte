@@ -459,6 +459,10 @@ void prte_ras_base_allocate(int fd, short args, void *cbdata)
         prte_hnp_is_allocated = true;
     }
 
+    /* DPP: remember how many nodes the allocation holds, whichever source
+     * (RM, hostfile, --host or the local node) provided them */
+    prte_num_allocated_nodes = pmix_list_get_size(&nodes);
+
     /* store the results in the global resource pool - this removes the
      * list items
      */

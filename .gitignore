@@ -270,3 +270,4 @@ __pycache__
 venv
 py??
 docs-venv
+dynres_docs/_build/

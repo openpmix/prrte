@@ -221,6 +221,22 @@ typedef int8_t prte_node_state_t;
  */
 #define PRTE_NODE_STATE_DYNAMIC 100
 
+#define PRTE_SETOP_STATE_ANY 0xffff
+
+typedef int32_t prte_setop_state_t;
+#define PRTE_SETOP_STATE_UNDEF              0
+#define PRTE_SETOP_STATE_INIT               1
+#define PRTE_SETOP_STATE_MARK_SUB_PROCS     2
+#define PRTE_SETOP_STATE_ADD_HOSTS          3
+#define PRTE_SETOP_STATE_ADD_PROCS          4
+#define PRTE_SETOP_STATE_PENDING            5
+#define PRTE_SETOP_STATE_SUB_PROCS          6
+#define PRTE_SETOP_STATE_IN_FINALIZATION    7
+#define PRTE_SETOP_STATE_FINALIZED          8
+#define PRTE_SETOP_STATE_ERROR              50
+
+#define PRTE_SETOP_STATE_DYNAMIC            100
+
 /*
  * PLM commands
  */

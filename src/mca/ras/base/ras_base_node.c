@@ -297,7 +297,6 @@ static int insert_list(pmix_list_t *nodes, prte_job_t *djob, prte_node_t *hnp_no
             }
         }
     }
-
     return PRTE_SUCCESS;
 }
 

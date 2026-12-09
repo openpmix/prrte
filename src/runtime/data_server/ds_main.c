@@ -508,6 +508,14 @@ void prte_ds_check_requestor(pmix_proc_t *owner, uint32_t *uid, uint32_t *gid,
     }
 }
 
+bool prte_ds_same_pset(const char *a, const char *b)
+{
+    if (NULL == a || NULL == b) {
+        return (NULL == a && NULL == b);
+    }
+    return (0 == strcmp(a, b));
+}
+
 bool prte_data_server_owns(uint32_t uid, uint32_t gid, prte_data_object_t *data)
 {
     /* An identity we do not have is not an identity that matches.  PMIx
@@ -963,6 +971,7 @@ static void construct(prte_data_object_t *ptr)
     ptr->last_access = time(NULL);
     ptr->nbytes = 0;
     PMIX_CONSTRUCT(&ptr->info, pmix_list_t);
+    ptr->pset_name = NULL;
 }
 
 static void destruct(prte_data_object_t *ptr)
@@ -974,6 +983,7 @@ static void destruct(prte_data_object_t *ptr)
         free(ptr->agids);
     }
     PMIX_LIST_DESTRUCT(&ptr->info);
+    free(ptr->pset_name);
 }
 
 PMIX_CLASS_INSTANCE(prte_data_object_t,
@@ -994,6 +1004,7 @@ static void rqcon(prte_data_req_t *p)
      * same default the publish side carries */
     p->range = PMIX_RANGE_SESSION;
     p->nwait = 0;
+    p->pset_name = NULL;
 }
 static void rqdes(prte_data_req_t *p)
 {
@@ -1005,6 +1016,7 @@ static void rqdes(prte_data_req_t *p)
         p->timer_active = false;
     }
     PMIx_Argv_free(p->keys);
+    free(p->pset_name);
 }
 PMIX_CLASS_INSTANCE(prte_data_req_t,
                     pmix_list_item_t,

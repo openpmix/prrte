@@ -758,7 +758,8 @@ static int apply_cpuset_slice(prte_job_t *jdata, pmix_data_buffer_t *buffer)
             PMIX_ERROR_LOG(rc);
             return prte_pmix_convert_status(rc);
         }
-        proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, (int) rank);
+        /* DPP: after a set operation, procs are not indexed by rank */
+        proc = prte_get_proc_object_by_rank(jdata, rank);
         if (NULL == proc) {
             /* the slice and the job it belongs to disagree about which
              * procs exist - the two are packed from the same job object on
@@ -997,14 +998,150 @@ static bool slice_rendezvous(prte_odls_jcaddy_t *cd)
     return true;
 }
 
+/* DPP: a launch message for a job this daemon already runs carries procs
+ * that a set operation (e.g. ADD/GROW/REPLACE) added to it.  Merge the new
+ * job description into the existing one: take over the job-level counters
+ * and add the new procs, wiring them to their nodes and our child list.
+ * TODO: This implementation is NOT SCALABLE - it walks all procs. */
+static int update_job_data(prte_job_t *original_job, prte_job_t *new_job)
+{
+    int n, i;
+    bool found;
+    prte_proc_t *pptr, *dmn;
+    prte_node_t *original_node;
+    prte_job_t *daemons;
+    prte_app_context_t *original_app, *new_app;
+
+    PMIX_OUTPUT_VERBOSE((5, prte_odls_base_framework.framework_output,
+                         "%s odls:update_job_data %s",
+                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), original_job->nspace));
+
+    original_job->offset = new_job->offset;
+    original_job->total_slots_alloc = new_job->total_slots_alloc;
+    original_job->num_procs = new_job->num_procs;
+    original_job->bookmark = new_job->bookmark;
+    original_job->state = new_job->state;
+    /* TODO: Do we ever need to unset flags? */
+    original_job->flags = original_job->flags | new_job->flags;
+    if (NULL == original_job->map) {
+        original_job->map = PMIX_NEW(prte_job_map_t);
+    }
+    if (NULL != new_job->map) {
+        original_job->map->binding = new_job->map->binding;
+        original_job->map->mapping = new_job->map->mapping;
+        original_job->map->ranking = new_job->map->ranking;
+        original_job->map->num_nodes = new_job->map->num_nodes;
+    }
+    /* Update number of procs in apps.  TODO: Add/Remove apps */
+    for (n = 0; n < new_job->apps->size; n++) {
+        new_app = (prte_app_context_t *) pmix_pointer_array_get_item(new_job->apps, n);
+        if (NULL == new_app) {
+            continue;
+        }
+        original_app = (prte_app_context_t *) pmix_pointer_array_get_item(original_job->apps, n);
+        if(NULL == original_app){
+            prte_app_context_t *app = PMIX_NEW(prte_app_context_t);
+            app->app = strdup(new_app->app);
+            app->argv = PMIx_Argv_copy(new_app->argv);
+            app->idx = pmix_pointer_array_add(original_job->apps, app);
+            app->job = (struct prte_job_t *) original_job;
+            continue;
+        }
+        original_app->num_procs = new_app->num_procs;
+    }
+    /* Add new procs and new nodes */
+    daemons = prte_get_job_data_object(PRTE_PROC_MY_NAME->nspace);
+    for (n = 0; n < new_job->procs->size; n++) {
+        if (NULL == (pptr = (prte_proc_t *) pmix_pointer_array_get_item(new_job->procs, n))) {
+            continue;
+        }
+        if (PRTE_PROC_STATE_UNDEF == pptr->state) {
+            /* not ready for use yet */
+            continue;
+        }
+        /* only procs we do not know yet are new */
+        if (NULL != prte_get_proc_object_by_rank(original_job, pptr->name.rank)) {
+            continue;
+        }
+        if (PMIX_RANK_INVALID == pptr->parent) {
+            PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
+            return PRTE_ERR_BAD_PARAM;
+        }
+        /* connect the proc to its node object */
+        dmn = (prte_proc_t *) pmix_pointer_array_get_item(daemons->procs, pptr->parent);
+        if (NULL == dmn || NULL == dmn->node) {
+            PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
+            return PRTE_ERR_NOT_FOUND;
+        }
+        pmix_output_verbose(10, prte_odls_base_framework.framework_output,
+                            "%s Adding new proc %s with parent %s and local rank %d",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(&pptr->name),
+                            PRTE_VPID_PRINT(pptr->parent), pptr->local_rank);
+        /* add it to the job - at the index of its rank, which is where
+         * prte_get_proc_object() and friends look for it */
+        PMIX_RETAIN(pptr);
+        pmix_pointer_array_set_item(original_job->procs, (int) pptr->name.rank, pptr);
+        /* the node backpointer is borrowed, not retained */
+        pptr->node = dmn->node;
+        /* add this proc to that node */
+        PMIX_RETAIN(pptr);
+        pmix_pointer_array_add(pptr->node->procs, pptr);
+        pptr->node->num_procs++;
+        /* if we don't have this node in the job map add it now */
+        found = false;
+        for (i = 0; i < original_job->map->nodes->size; i++) {
+            original_node = (prte_node_t *) pmix_pointer_array_get_item(original_job->map->nodes, i);
+            if (NULL == original_node) {
+                continue;
+            }
+            if (0 == strcmp(original_node->name, pptr->node->name)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            PMIX_RETAIN(pptr->node);
+            pmix_pointer_array_add(original_job->map->nodes, pptr->node);
+            original_job->map->num_nodes++;
+            PRTE_FLAG_SET(pptr->node, PRTE_NODE_FLAG_MAPPED);
+        }
+        /* see if it belongs to us */
+        if (pptr->parent == PRTE_PROC_MY_NAME->rank) {
+            /* is this child on our current list of children */
+            if (!PRTE_FLAG_TEST(pptr, PRTE_PROC_FLAG_LOCAL)) {
+                PMIX_OUTPUT_VERBOSE((10, prte_odls_base_framework.framework_output,
+                                     "%s[%s:%d] adding proc %s to my local list of size %d",
+                                     PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), __FILE__, __LINE__,
+                                     PRTE_NAME_PRINT(&pptr->name), original_job->num_local_procs));
+                /* keep tabs of the number of local procs */
+                original_job->num_local_procs++;
+                /* add this proc to our child list */
+                PMIX_RETAIN(pptr);
+                PRTE_FLAG_SET(pptr, PRTE_PROC_FLAG_LOCAL);
+                pmix_pointer_array_add(prte_local_children, pptr);
+            }
+            /* mark that this app_context is being used on this node */
+            original_app = (prte_app_context_t *) pmix_pointer_array_get_item(original_job->apps,
+                                                                              pptr->app_idx);
+            if (NULL == original_app) {
+                PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
+                return PRTE_ERR_NOT_FOUND;
+            }
+            PRTE_FLAG_SET(original_app, PRTE_APP_FLAG_USED_ON_NODE);
+        }
+    }
+    return PRTE_SUCCESS;
+}
+
 int prte_odls_base_default_construct_child_list(pmix_data_buffer_t *buffer, pmix_nspace_t *job,
                                                 prte_odls_base_fork_local_proc_fn_t fork_local)
 {
     int rc;
     int32_t cnt;
-    prte_job_t *jdata = NULL, *daemons;
+    prte_job_t *jdata = NULL, *daemons, *jdata_orig;
     prte_node_t *node;
     int32_t n;
+    bool update = false;
     prte_proc_t *pptr, *dmn;
     prte_app_context_t *app;
     prte_odls_jcaddy_t *cd;
@@ -1075,6 +1212,18 @@ int prte_odls_base_default_construct_child_list(pmix_data_buffer_t *buffer, pmix
             rc = PRTE_ERR_NOT_FOUND;
             goto REPORT_ERROR;
         }
+    } else if (NULL != (jdata_orig = prte_get_job_data_object(jdata->nspace))) {
+        /* DPP: not a new job but procs added to one we already run - merge
+         * them into the existing job object and drop this copy */
+        rc = update_job_data(jdata_orig, jdata);
+        jdata->index = -1;
+        PMIX_RELEASE(jdata);
+        jdata = jdata_orig;
+        if (PRTE_SUCCESS != rc) {
+            PRTE_ERROR_LOG(rc);
+            goto REPORT_ERROR;
+        }
+        update = true;
     } else {
         /* The launch message is what gives a daemon this job, so the
          * namespace has to be free.  If it is not, the copy we just unpacked
@@ -1215,8 +1364,8 @@ int prte_odls_base_default_construct_child_list(pmix_data_buffer_t *buffer, pmix
 
     /* now that the node array in the job map and jdata are completely filled out,
      * we need to "wireup" the procs to their nodes so other utilities can
-     * locate them */
-    for (n = 0; n < jdata->procs->size; n++) {
+     * locate them.  DPP: an update has wired its new procs already */
+    for (n = 0; !update && n < jdata->procs->size; n++) {
         if (NULL == (pptr = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, n))) {
             continue;
         }
@@ -1995,15 +2144,14 @@ void prte_odls_base_spawn_proc(int fd, short sd, void *cbdata)
         state = PRTE_PROC_STATE_FAILED_TO_START;
         goto errorout;
     }
-    if (PRTE_PROC_IS_MASTER) {
-        /* locally store the pid */
-        pidval.type = PMIX_PID;
-        pidval.data.pid = child->pid;
-        /* store the PID for later retrieval */
-        rc = PMIx_Store_internal(&child->name, PMIX_PROC_PID, &pidval);
-        if (PMIX_SUCCESS != rc) {
-            PMIX_ERROR_LOG(rc);
-        }
+    /* locally store the pid - on every daemon, as the PSet monitoring of
+     * the local PMIx server (psensor/pset_monitor) needs it (DPP) */
+    pidval.type = PMIX_PID;
+    pidval.data.pid = child->pid;
+    /* store the PID for later retrieval */
+    rc = PMIx_Store_internal(&child->name, PMIX_PROC_PID, &pidval);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
     }
     spawn_report(child, PRTE_PROC_STATE_RUNNING, PRTE_SUCCESS);
     PMIX_RELEASE(cd);
@@ -3194,9 +3342,10 @@ void prte_odls_base_default_wait_local_proc(int fd, short sd, void *cbdata)
             }
             /* if no child has registered, then it is possible that
              * none of them will. This is considered acceptable. Still
-             * flag it as abnormal if the exit code was non-zero
+             * flag it as abnormal if the exit code was non-zero.
+             * DPP: regardless of PRTE_JOB_ERROR_NONZERO_EXIT
              */
-            if (0 != proc->exit_code && flag) {
+            if (0 != proc->exit_code) {
                 state = PRTE_PROC_STATE_TERM_NON_ZERO;
             } else {
                 state = PRTE_PROC_STATE_WAITPID_FIRED;

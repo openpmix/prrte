@@ -107,6 +107,8 @@ static pmix_status_t process_job_ctrl(const pmix_proc_t *requestor, const pmix_p
     pmix_status_t rc;
     int prc, j;
     int32_t signum, ntgts;
+    uint16_t psflags;
+    pmix_nspace_t psrange;
     size_t m, n;
     prte_proc_t *proc;
     pmix_pointer_array_t parray, *ptrarray;
@@ -332,6 +334,22 @@ static pmix_status_t process_job_ctrl(const pmix_proc_t *requestor, const pmix_p
             }
             // pack the targets
             rc = PMIx_Data_pack(NULL, cmd, (void*)targets, ntargets, PMIX_PROC);
+            if (PMIX_SUCCESS != rc) {
+                PMIX_ERROR_LOG(rc);
+                PMIX_DATA_BUFFER_RELEASE(cmd);
+                return rc;
+            }
+            /* DPP: pack the PSet flags and range specifier, which the
+             * PRTE_DAEMON_DEFINE_PSET receiver expects after the targets */
+            psflags = 0;
+            rc = PMIx_Data_pack(NULL, cmd, &psflags, 1, PMIX_UINT16);
+            if (PMIX_SUCCESS != rc) {
+                PMIX_ERROR_LOG(rc);
+                PMIX_DATA_BUFFER_RELEASE(cmd);
+                return rc;
+            }
+            PMIX_LOAD_NSPACE(psrange, (0 < ntargets) ? targets[0].nspace : NULL);
+            rc = PMIx_Data_pack(NULL, cmd, &psrange, 1, PMIX_PROC_NSPACE);
             if (PMIX_SUCCESS != rc) {
                 PMIX_ERROR_LOG(rc);
                 PMIX_DATA_BUFFER_RELEASE(cmd);

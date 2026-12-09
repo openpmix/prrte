@@ -10,6 +10,7 @@
 #include "prte_config.h"
 
 #include "src/pmix/pmix-internal.h"
+#include "src/runtime/prte_setop_server.h"
 #include "src/prted/pmix/pmix_server_internal.h"
 #include "src/rml/rml.h"
 #include "src/util/dash_host/dash_host.h"
@@ -333,6 +334,54 @@ pmix_status_t prte_server_send_request(uint8_t cmd, prte_pmix_server_req_t *req)
     return PMIX_SUCCESS;
 }
 
+/* DPP: the setop server answers a set operation request on our progress
+ * thread or from its own callbacks - shift the answer onto the progress
+ * thread and hand it to the requestor */
+static void setop_passthru(int sd, short args, void *cbdata)
+{
+    prte_pmix_server_req_t *req = (prte_pmix_server_req_t *) cbdata;
+    PRTE_HIDE_UNUSED_PARAMS(sd, args);
+
+    PMIX_ACQUIRE_OBJECT(req);
+    pmix_output_verbose(2, prte_pmix_server_globals.output,
+                        "%s Sending setop response with status %d",
+                        PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), req->status);
+    if (NULL != req->infocbfunc) {
+        // call the requestor's callback with the returned info
+        req->infocbfunc(req->status, req->info, req->ninfo, req->cbdata,
+                        req->rlcbfunc, req->rlcbdata);
+    } else if (NULL != req->rlcbfunc) {
+        // let them cleanup
+        req->rlcbfunc(req->rlcbdata);
+    }
+    // the answer's info array belongs to the setop server, not to us
+    req->info = NULL;
+    req->ninfo = 0;
+    req->copy = false;
+    pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, req->local_index, NULL);
+    PMIX_RELEASE(req);
+}
+
+static void setop_infocbfunc(pmix_status_t status, pmix_info_t *info, size_t ninfo,
+                             void *cbdata, pmix_release_cbfunc_t rel, void *relcbdata)
+{
+    prte_pmix_server_req_t *req = (prte_pmix_server_req_t *) cbdata;
+
+    PMIX_ACQUIRE_OBJECT(req);
+    req->status = status;
+    if (req->copy && NULL != req->info) {
+        PMIX_INFO_FREE(req->info, req->ninfo);
+        req->copy = false;
+    }
+    req->info = info;
+    req->ninfo = ninfo;
+    req->rlcbfunc = rel;
+    req->rlcbdata = relcbdata;
+    prte_event_set(prte_event_base, &req->ev, -1, PRTE_EV_WRITE, setop_passthru, req);
+    PMIX_POST_OBJECT(req);
+    prte_event_active(&req->ev, PRTE_EV_WRITE, 1);
+}
+
 static void _alloc_request(int sd, short args, void *cbdata)
 {
     prte_pmix_server_req_t *req = (prte_pmix_server_req_t *) cbdata;
@@ -349,6 +398,16 @@ static void _alloc_request(int sd, short args, void *cbdata)
          * this request to the master for processing */
         rc = prte_server_send_request(PRTE_PMIX_ALLOC_REQ, req);
         if (PRTE_SUCCESS != rc) {
+            goto callback;
+        }
+        return;
+    }
+
+    /* DPP: set operations go to our setop server */
+    if (PMIX_ALLOC_SETOP == req->allocdir) {
+        rc = prte_setop_alloc_request_nb(req->allocdir, req->info, req->ninfo,
+                                         setop_infocbfunc, req);
+        if (PMIX_SUCCESS != rc) {
             goto callback;
         }
         return;

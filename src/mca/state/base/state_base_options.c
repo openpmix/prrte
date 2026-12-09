@@ -414,6 +414,11 @@ int prte_state_base_set_runtime_options(prte_job_t *jdata, char *spec)
                 }
                 prte_set_attribute(&jdata->attributes, PRTE_JOB_OUTPUT_PROCTABLE,
                                     PRTE_ATTR_GLOBAL, ptr, PMIX_STRING);
+            
+            } else if (PMIX_CHECK_CLI_OPTION(options[n], PRTE_CLI_FWD_ENVIRON)) {
+                flag = PMIX_CHECK_TRUE(&value);
+                prte_set_attribute(&jdata->attributes, PRTE_JOB_FWD_ENVIRONMENT, PRTE_ATTR_GLOBAL,
+                                   &flag, PMIX_BOOL);
 
             } else if (PRTE_RTOS_FWD_ENVIRON == tag) {
                 flag = PMIX_CHECK_TRUE(&value);

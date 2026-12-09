@@ -161,6 +161,71 @@ static void lookup_timeout(int sd, short args, void *cbdata)
     PMIX_RELEASE(req);
 }
 
+/* DPP: gather every key/value published for req->pset_name that the
+ * requestor may see into one PMIX_PSET_INFO answer holding a data array.
+ * Returns whether anything was found; with answers == NULL it only checks.
+ * Nothing is consumed: FIRST_READ applies to explicitly requested keys. */
+static bool collect_pset_info(prte_data_req_t *req, pmix_list_t *answers)
+{
+    prte_data_object_t *data, *first = NULL;
+    prte_info_item_t *ds1;
+    prte_ds_info_t *rinfo;
+    pmix_data_array_t darray;
+    void *ilist = NULL;
+    pmix_status_t rc;
+    size_t nitems = 0;
+    int k;
+
+    if (NULL != answers) {
+        ilist = PMIx_Info_list_start();
+    }
+    for (k = 0; k < prte_data_store.store.size; k++) {
+        data = (prte_data_object_t *) pmix_pointer_array_get_item(&prte_data_store.store, k);
+        if (NULL == data || !prte_ds_same_pset(req->pset_name, data->pset_name)) {
+            continue;
+        }
+        if (PMIX_SUCCESS != prte_data_server_check_access(req, data) ||
+            PMIX_SUCCESS != prte_data_server_check_range(req, data) ||
+            PMIX_SUCCESS != prte_data_server_check_search_range(req, data)) {
+            continue;
+        }
+        PMIX_LIST_FOREACH(ds1, &data->info, prte_info_item_t) {
+            if (NULL == answers) {
+                return true;
+            }
+            rc = PMIx_Info_list_xfer(ilist, &ds1->info);
+            if (PMIX_SUCCESS != rc) {
+                PMIX_ERROR_LOG(rc);
+                continue;
+            }
+            ++nitems;
+        }
+        if (NULL == first) {
+            first = data;
+        }
+        data->last_access = time(NULL);
+    }
+    if (NULL == answers) {
+        return false;
+    }
+    if (0 == nitems) {
+        PMIx_Info_list_release(ilist);
+        return false;
+    }
+    rc = PMIx_Info_list_convert(ilist, &darray);
+    PMIx_Info_list_release(ilist);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+        return false;
+    }
+    rinfo = PMIX_NEW(prte_ds_info_t);
+    memcpy(&rinfo->source, &first->owner, sizeof(pmix_proc_t));
+    PMIX_INFO_LOAD(&rinfo->info, PMIX_PSET_INFO, &darray, PMIX_DATA_ARRAY);
+    PMIX_DATA_ARRAY_DESTRUCT(&darray);
+    pmix_list_append(answers, &rinfo->super);
+    return true;
+}
+
 size_t prte_ds_collect(prte_data_req_t *req, char **keys, pmix_list_t *answers,
                        bool *denied)
 {
@@ -175,6 +240,13 @@ size_t prte_ds_collect(prte_data_req_t *req, char **keys, pmix_list_t *answers,
         pmix_output_verbose(10, prte_data_store.output,
                             "%s data server: looking for %s",
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), keys[i]);
+        /* DPP: PMIX_PSET_INFO returns everything published for the PSet */
+        if (NULL != req->pset_name && PMIx_Check_key(keys[i], PMIX_PSET_INFO)) {
+            if (collect_pset_info(req, answers)) {
+                nfound++;
+            }
+            continue;
+        }
         found = false;
         /* cycle across the stored data, looking for a match */
         for (k = 0; k < prte_data_store.store.size && !found; k++) {
@@ -205,6 +277,10 @@ size_t prte_ds_collect(prte_data_req_t *req, char **keys, pmix_list_t *answers,
             /* ...and the requestor's own range constrains which publishers
              * it asked us to search at all */
             if (PMIX_SUCCESS != prte_data_server_check_search_range(req, data)) {
+                continue;
+            }
+            /* DPP: PSet-scoped data is only found by requests for its PSet */
+            if (!prte_ds_same_pset(req->pset_name, data->pset_name)) {
                 continue;
             }
             /* see if we have this key */
@@ -330,6 +406,7 @@ pmix_status_t prte_ds_lookup(pmix_proc_t *sender, int room_number,
     uint8_t u8;
     bool wait = false;
     bool denied = false;
+    char *pset_name = NULL;
     /* the default range for a lookup is SESSION - see the PMIx
      * retrieval rules for published data */
     pmix_data_range_t range = PMIX_RANGE_SESSION;
@@ -415,6 +492,12 @@ pmix_status_t prte_ds_lookup(pmix_proc_t *sender, int room_number,
                 if (PMIX_SUCCESS != PMIx_Value_get_number(&info[n].value, &nwait, PMIX_SIZE)) {
                     nwait = 0;
                 }
+            } else if (PMIx_Check_key(info[n].key, PMIX_PSET_NAME)) {
+                /* DPP: look up data published for this PSet */
+                if (PMIX_STRING == info[n].value.type && NULL != info[n].value.data.string) {
+                    free(pset_name);
+                    pset_name = strdup(info[n].value.data.string);
+                }
             } else if (PMIx_Check_key(info[n].key, PMIX_RANGE)) {
                 if (PMIX_SUCCESS != prte_ds_get_named_uint8(&info[n].value, PMIX_DATA_RANGE, &u8)) {
                     /* the search would be over a set of processes we cannot
@@ -422,6 +505,7 @@ pmix_status_t prte_ds_lookup(pmix_proc_t *sender, int room_number,
                     PMIX_ERROR_LOG(PMIX_ERR_BAD_PARAM);
                     PMIX_INFO_FREE(info, ninfo);
                     PMIx_Argv_free(keys);
+                    free(pset_name);
                     return PMIX_ERR_BAD_PARAM;
                 }
                 range = u8;
@@ -446,6 +530,8 @@ pmix_status_t prte_ds_lookup(pmix_proc_t *sender, int room_number,
     rq.uid = uid;
     rq.gid = gid;
     rq.nwait = nwait;
+    /* rq owns it now and frees it on destruct */
+    rq.pset_name = pset_name;
 
     /* A lookup that is prepared to wait, and cannot yet be given what it is
      * waiting for, is parked with ALL of its keys and takes nothing from the
@@ -468,6 +554,9 @@ pmix_status_t prte_ds_lookup(pmix_proc_t *sender, int room_number,
         req->gid = gid;
         req->range = range;
         req->nwait = nwait;
+        if (NULL != rq.pset_name) {
+            req->pset_name = strdup(rq.pset_name);
+        }
         req->keys = keys;
         keys = NULL;
         if (!prte_ds_park(req)) {

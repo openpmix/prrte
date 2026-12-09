@@ -335,12 +335,14 @@ static void proc_errors(int fd, short args, void *cbdata)
 {
     prte_state_caddy_t *caddy = (prte_state_caddy_t *) cbdata;
     prte_job_t *jdata;
+    prte_setop_t *setop;
     prte_proc_t *pptr, *proct;
     pmix_proc_t *proc;
     prte_proc_state_t state;
     int i;
     int32_t i32, *i32ptr;
     bool flag;
+    char *tmp;
     PRTE_HIDE_UNUSED_PARAMS(fd, args);
 
     /* nothing in the caddy may be read before this: it is the barrier
@@ -373,7 +375,8 @@ static void proc_errors(int fd, short args, void *cbdata)
         PMIX_RELEASE(caddy);
         return;
     }
-    pptr = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, proc->rank);
+    pptr = (prte_proc_t *) prte_get_proc_object_by_rank(jdata, proc->rank);
+    //pptr = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, proc->rank);
     if (NULL == pptr) {
         PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
         goto cleanup;
@@ -487,6 +490,31 @@ static void proc_errors(int fd, short args, void *cbdata)
              * out of the DVM proactively when the shrink broadcast completes, so
              * by the time the target's real comm-failure arrives it has already
              * been marked not-alive and is caught by the guard above. */
+
+            if(prte_get_attribute(&pptr->attributes, PRTE_PROC_SUB_SETOP, (void **)&tmp, PMIX_STRING)){
+                
+                PMIX_OUTPUT_VERBOSE((5, prte_errmgr_base_framework.framework_output,
+                     "%s Comm failure: daemon %s in setop %s terminating",
+                    PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(proc), tmp));
+
+                setop = prte_get_setop_object(tmp);
+                free(tmp);
+
+                if(NULL == setop){
+                    PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
+                    goto cleanup;
+                }
+                /* If all daemons of this setop terminated progress the state machine */
+                setop->n_procs_terminated++;
+                PMIX_OUTPUT_VERBOSE((5, prte_errmgr_base_framework.framework_output,
+                     "%s Comm failure: daemon %s in setop %s terminating (%d/%d)",
+                     PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(proc), setop->alloc_id, 
+                     setop->n_procs_terminated, setop->n_procs_term));
+                if(setop->n_procs_terminated >= setop->n_procs_term){
+                    PRTE_ACTIVATE_SETOP_STATE(setop, PRTE_SETOP_STATE_SUB_PROCS);
+                }
+                goto cleanup;
+            }
             /* if we have ordered prteds to terminate or abort
              * is in progress, record it */
             if (prte_prteds_term_ordered || prte_abnormal_term_ordered) {

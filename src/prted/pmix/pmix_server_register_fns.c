@@ -53,6 +53,8 @@
 #include "src/mca/rmaps/base/base.h"
 #include "src/runtime/prte_globals.h"
 #include "src/runtime/prte_wait.h"
+#include "src/runtime/prte_setop_server.h"
+
 #include "src/util/name_fns.h"
 #include "src/util/session_dir.h"
 
@@ -158,6 +160,7 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
     prte_namelist_t *nm;
     size_t nmsize;
     prte_pmix_server_pset_t *pset, *psptr;
+    prte_pset_t *dpset;
     pmix_cpuset_t cpuset;
     uint32_t ui32, *ui32_ptr;
     pmix_data_array_t *devarray;
@@ -308,7 +311,6 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
         prte_remove_attribute(&jdata->attributes, PRTE_JOB_INFO_CACHE);
         PMIX_RELEASE(cache);
     }
-
     /* assemble the node and proc map info */
     list = NULL;
     procs = NULL;
@@ -316,7 +318,9 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
     PMIX_LOAD_NSPACE(pproc.nspace, jdata->nspace);
     PMIX_CONSTRUCT(&local_procs, pmix_list_t);
     for (i = 0; i < map->nodes->size; i++) {
+        
         if (NULL != (node = (prte_node_t *) pmix_pointer_array_get_item(map->nodes, i))) {
+            
             micro = NULL;
             tmp = NULL;
             vpid = PMIX_RANK_VALID;
@@ -325,6 +329,7 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
             /* assemble all the ranks for this job that are on this node */
             for (k = 0; k < node->procs->size; k++) {
                 if (NULL != (pptr = (prte_proc_t *) pmix_pointer_array_get_item(node->procs, k))) {
+                    
                     if (PMIX_CHECK_NSPACE(jdata->nspace, pptr->name.nspace)) {
                         PMIx_Argv_append_nosize(&micro, PRTE_VPID_PRINT(pptr->name.rank));
                         if (pptr->name.rank < vpid) {
@@ -334,6 +339,7 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
                     }
                     if (PRTE_PROC_MY_NAME->rank == node->daemon->name.rank) {
                         /* track all procs on our node */
+                        
                         nm = PMIX_NEW(prte_namelist_t);
                         PMIX_LOAD_PROCID(&nm->name, pptr->name.nspace, pptr->name.rank);
                         pmix_list_append(&local_procs, &nm->super);
@@ -345,8 +351,18 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
                              * registration's own and the rank is on record before
                              * the register_nspace at the bottom tells PMIx how
                              * many to expect. */
-                            ret = PMIx_server_register_client(&pptr->name, uid, gid,
-                                                              (void*)pptr, NULL, NULL);
+                            /* DPP: a setop re-registers the job with its updated
+                             * map, which brings us back here for local ranks that
+                             * have long connected. PMIx already holds them (with
+                             * this same proc object) and would log every one of
+                             * them as a duplicate, so only register ranks that
+                             * have not connected yet. */
+                            if (PRTE_FLAG_TEST(pptr, PRTE_PROC_FLAG_REG)) {
+                                ret = PMIX_SUCCESS;
+                            } else {
+                                ret = PMIx_server_register_client(&pptr->name, uid, gid,
+                                                                  (void*)pptr, NULL, NULL);
+                            }
                             /* A rank we already hold is not a failure - it is
                              * the state we wanted.  A daemon registers a given
                              * namespace once (dmodex_req()'s wildcard arm is
@@ -429,6 +445,8 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
              * client is told is num_procs with heap garbage in its upper
              * half. */
             nodesize = node->num_procs;
+            /* DPP: also pass the number of slots on the node */
+            PMIX_INFO_LIST_ADD(ret, iarray, PMIX_NUM_SLOTS, &node->slots, PMIX_UINT32);
             PMIX_INFO_LIST_ADD(ret, iarray, PMIX_NODE_SIZE, &nodesize, PMIX_UINT32);
             /* add local size for this job */
             PMIX_INFO_LIST_ADD(ret, iarray, PMIX_LOCAL_SIZE, &ui32, PMIX_UINT32);
@@ -436,7 +454,7 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
             PMIX_INFO_LIST_ADD(ret, iarray, PMIX_LOCALLDR, &vpid, PMIX_PROC_RANK);
             /* add the local peers */
             if (NULL != tmp) {
-                PMIX_INFO_LIST_ADD(ret, iarray, PMIX_LOCAL_PEERS, tmp, PMIX_STRING);
+                PMIX_INFO_LIST_ADD(ret, iarray, PMIX_LOCAL_PEERS, tmp, PMIX_STRING);                
                 free(tmp);
             }
             /* if oversubscribed, mark it */
@@ -489,6 +507,9 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
             goto errout;
         }
         free(tmp);
+        pmix_output_verbose(2, prte_pmix_server_globals.output,
+                        "%s REGEX = %s",
+                        PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), regex);
         PMIX_INFO_LIST_ADD(ret, info, PMIX_NODE_MAP, regex, PMIX_REGEX);
         free(regex);
 #endif
@@ -760,6 +781,20 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
                 PMIX_DATA_ARRAY_DESTRUCT(&darray);
             }
             PMIX_LIST_DESTRUCT(&members);
+            /* DPP: also record the pset in the DPP pset registry that the
+             * setop server works with */
+            if (newpset && NULL == prte_get_pset_object(pset->name)) {
+                dpset = PMIX_NEW(prte_pset_t);
+                dpset->name = strdup(pset->name);
+                dpset->num_members = pset->num_members;
+                if (0 < pset->num_members) {
+                    dpset->members = (pmix_proc_t *) malloc(pset->num_members * sizeof(pmix_proc_t));
+                    memcpy(dpset->members, pset->members, pset->num_members * sizeof(pmix_proc_t));
+                }
+                if (PMIX_SUCCESS != prte_set_pset_object(dpset)) {
+                    PMIX_RELEASE(dpset);
+                }
+            }
         }
         /* add to the main payload - see the node array above for why the
          * conversion is checked */
@@ -826,6 +861,7 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
         PMIX_INFO_LOAD(&devinfo[0], PMIX_DEVICE_TYPE, &prte_pmix_server_globals.generate_dist, PMIX_DEVTYPE);
         PMIX_INFO_LOAD(&devinfo[1], PMIX_HOSTNAME, NULL, PMIX_STRING);
     }
+
 
     for (n = 0; n < map->nodes->size; n++) {
         if (NULL == (node = (prte_node_t *) pmix_pointer_array_get_item(map->nodes, n))) {

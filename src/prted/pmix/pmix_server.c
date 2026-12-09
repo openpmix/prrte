@@ -52,6 +52,7 @@
 #    include <netdb.h>
 #endif
 #include <ctype.h>
+#include <signal.h>
 
 #include "prte_stdint.h"
 #include "src/class/pmix_hotel.h"
@@ -68,6 +69,7 @@
 #include "src/util/pmix_show_help.h"
 #include "src/util/prte_show_help.h"
 
+#include "src/mca/odls/base/base.h"
 #include "src/mca/errmgr/errmgr.h"
 #include "src/mca/odls/base/base.h"
 #include "src/grpcomm/grpcomm.h"
@@ -86,6 +88,9 @@
 
 #include "src/prted/pmix/pmix_server.h"
 #include "src/prted/pmix/pmix_server_internal.h"
+#include "src/runtime/prte_setop_server.h"
+
+#include "src/mca/state/state.h"
 
 /*
  * Local utility functions
@@ -702,6 +707,197 @@ static void timeout_cbfunc(int sd, short args, void *cbdata)
      */
 }
 
+void info_cb_release(void *cbdata)
+{
+    prte_pmix_server_op_caddy_t *cd = (prte_pmix_server_op_caddy_t *) cbdata;
+    if (NULL != cd->info) {
+        PMIX_INFO_FREE(cd->info, cd->ninfo);
+    }
+    PMIX_RELEASE(cd);
+}
+
+
+static void _handler(int sd, short args, void *cbdata){
+    prte_pmix_server_op_caddy_t *cd = (prte_pmix_server_op_caddy_t *) cbdata;
+    pmix_status_t ret = PMIX_ERR_BAD_PARAM;
+    size_t n, sz;
+    char *rc_pset = NULL;
+    prte_setop_t *setop = NULL;
+    int flag, i;
+
+    PRTE_HIDE_UNUSED_PARAMS(sd, args);
+
+    /* Check if this was sent by ourself */
+    for(n = 0; n < cd->ninfo; n++){
+        if(PMIX_CHECK_KEY(&cd->info[n], "prte.notify.donotloop2")){
+            cd->evcbfunc(PMIX_SUCCESS, NULL, 0, NULL, NULL, cd->cbdata);
+            return;
+        }
+    }
+
+    /* get the name of the delta pset */
+    for(n = 0; n < cd->ninfo; n++){
+        if(PMIX_CHECK_KEY(&cd->info[n], PMIX_PSET_NAME)){
+            PMIX_VALUE_UNLOAD(ret, &cd->info[n].value, (void**)&rc_pset, &sz);
+            if(PMIX_SUCCESS == ret){
+                break;
+            }
+        }
+    }
+
+    /* without a name theres nothing we can do */
+    if(PMIX_SUCCESS != ret){
+        cd->evcbfunc(ret, NULL, 0, NULL, NULL, cd->cbdata);
+        PMIX_ERROR_LOG(ret);
+        return;
+    }
+
+    /* Need to check if processes are removed. In this case we need to wait until procs have terminated */
+    for(i = 0; i < prte_setops->size; i++){
+        if(NULL == (setop = pmix_pointer_array_get_item(prte_setops, i))){
+            continue;
+        }
+        flag = 0;    
+        /* An FT op is finalized through one of its outputs. Its input may be
+         * the result of an earlier FT op, finalized by that same name. */
+        for(n = 0; PMIX_PSETOP_FT != setop->op && n < setop->n_input_names; n++){
+            if(0 == strcmp(rc_pset, setop->input_names[n])){
+                flag = 1;
+                break;
+            }
+        }
+        if(!flag){
+            for(n = 0; n < setop->n_output_names; n++){
+                if(0 == strcmp(rc_pset, setop->output_names[n])){
+                    flag = 1;
+                    break;
+                }
+            }
+        }
+
+        if(!flag){
+            continue;
+        }
+        /* Every member that requested an FT op may finalize it. Only the
+         * first finalization of the pending op counts, repeats do nothing. */
+        if(PMIX_PSETOP_FT == setop->op && PRTE_SETOP_STATE_PENDING != setop->state){
+            pmix_output_verbose(2, prte_pmix_server_globals.output,
+                    "%s finalize psetop: FT setop %s is no longer pending, ignored",
+                    PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), setop->alloc_id);
+            break;
+        }
+        pmix_output_verbose(2, prte_pmix_server_globals.output,
+                "%s finalize psetop update setop  %u?",
+                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), setop->op);
+        
+        if( ((PMIX_PSETOP_SHRINK == setop->op || PMIX_PSETOP_REPLACE == setop->op) && 0 != strcmp("", setop->output_names[0]) ) || (PMIX_PSETOP_SUB == setop->op)){
+            /* This can only mean that processes are in the process of terminating */
+            /* TODO: figure out how we can avoid the setop to be already freed by finalization */
+            //PRTE_ACTIVATE_SETOP_STATE(setop, PRTE_SETOP_STATE_IN_FINALIZATION);
+            if(setop->state == PRTE_SETOP_STATE_PENDING){
+                setop->state = PRTE_SETOP_STATE_IN_FINALIZATION;
+            }
+        }else{
+            /* The next finalization of an FT op can be handled before the
+             * activated state runs, so mark the op right away */
+            if(PMIX_PSETOP_FT == setop->op){
+                setop->state = PRTE_SETOP_STATE_IN_FINALIZATION;
+            }
+            PRTE_SETOP_ACTIVATE_FINALIZED(setop);
+        }
+        break;
+    }
+    
+    cd->evcbfunc(PMIX_SUCCESS, NULL, 0, NULL, NULL, cd->cbdata);
+}
+
+static void finalize_notify_release(pmix_status_t status, void *cbdata)
+{
+    prte_pmix_server_op_caddy_t *cp = (prte_pmix_server_op_caddy_t *) cbdata;
+    PRTE_HIDE_UNUSED_PARAMS(status);
+    if (NULL != cp->info) {
+        PMIX_INFO_FREE(cp->info, cp->ninfo);
+    }
+    PMIX_RELEASE(cp);
+}
+
+/* Need to threadshift this handler as it accesses the global setops array */
+void finalize_psetop_handler(size_t evhdlr_registration_id, pmix_status_t status,
+                       const pmix_proc_t *source, pmix_info_t info[], size_t ninfo,
+                       pmix_info_t results[], size_t nresults,
+                       pmix_event_notification_cbfunc_fn_t cbfunc, void *cbdata){
+    prte_pmix_server_op_caddy_t *cd;
+    size_t n;
+    pmix_status_t rc;
+    bool loop = false;
+
+    PRTE_HIDE_UNUSED_PARAMS(evhdlr_registration_id, results, nresults);
+
+    pmix_output_verbose(2, prte_pmix_server_globals.output,
+                        "%s finalize psetop upcalled on behalf of proc %s:%u with %" PRIsize_t " infos",
+                        PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), source->nspace, source->rank, ninfo);
+
+    for(n = 0; n < ninfo; n++){
+        if(PMIX_CHECK_KEY(&info[n], "prte.notify.donotloop2")){
+            cbfunc(PMIX_SUCCESS, NULL, 0, NULL, NULL, cbdata);
+            return;
+        }else if(PMIX_CHECK_KEY(&info[n], "prte.notify.donotloop")){
+            pmix_output_verbose(2, prte_pmix_server_globals.output,
+                        "%s finalize psetop loop detected",
+                        PRTE_NAME_PRINT(PRTE_PROC_MY_NAME));            
+            loop = true;
+            break;
+        }
+    }
+
+    /* This was received from a local client so xcast it to everyone.
+     * pmix_server_notify_event() threadshifts and reads the info array
+     * later, but PMIx frees our info as soon as cbfunc completes this
+     * event - which a non-master daemon does right below. Hand the xcast
+     * its own copy and free it when the xcast is done. */
+    if(!loop){
+        prte_pmix_server_op_caddy_t *cp = PMIX_NEW(prte_pmix_server_op_caddy_t);
+        cp->ninfo = ninfo;
+        cp->info = NULL;
+        if (0 < ninfo) {
+            PMIX_INFO_CREATE(cp->info, ninfo);
+            for (n = 0; n < ninfo; n++) {
+                PMIX_INFO_XFER(&cp->info[n], &info[n]);
+            }
+        }
+        rc = pmix_server_notify_event(status, source, PMIX_RANGE_RM, cp->info, cp->ninfo,
+                                      finalize_notify_release, cp);
+        if (PMIX_SUCCESS != rc) {
+            /* the callback will not be called */
+            finalize_notify_release(PMIX_SUCCESS, cp);
+        }
+        if(PMIX_OPERATION_SUCCEEDED != rc && PMIX_SUCCESS != rc){
+            PRTE_ERROR_LOG(rc);
+        }
+        pmix_output_verbose(2, prte_pmix_server_globals.output,
+                        "%s finalize psetop xcasted with status %d",
+                        PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), rc);
+    }
+
+    /* Currently only the master will progress the setop state machine */
+    if(!PRTE_PROC_IS_MASTER){
+        cbfunc(PMIX_SUCCESS, NULL, 0, NULL, NULL, cbdata);
+        return;
+    }
+
+    cd = PMIX_NEW(prte_pmix_server_op_caddy_t);
+    PMIX_LOAD_PROCID(&cd->proc, source->nspace, source->rank);
+    cd->status = status;
+    cd->info = info;
+    cd->ninfo = ninfo;
+    cd->evcbfunc = cbfunc;
+    cd->cbdata = cbdata;
+    prte_event_set(prte_event_base, &cd->ev, -1, PRTE_EV_WRITE, _handler, cd);
+    PMIX_POST_OBJECT(cd);
+    prte_event_active(&cd->ev, PRTE_EV_WRITE, 1);
+    return;
+}
+
 /* NOTE: this function must be called from within an event! */
 void prte_pmix_server_clear(pmix_proc_t *pname)
 {
@@ -758,18 +954,66 @@ void prte_pmix_server_clear(pmix_proc_t *pname)
     }
 }
 
+/* A client that lost its connection without finalizing may still run and reach
+ * its peers, but the runtime cannot manage it anymore. A job that recovers from
+ * failures gets it killed: waitpid then reports it like any other failed proc,
+ * so it cannot keep running beside a replacement. In other jobs the client
+ * decides for itself. */
+static void kill_disconnected_client(const pmix_proc_t *proc)
+{
+    prte_job_t *jdata;
+    prte_proc_t *child;
+    int i, rc;
+
+    jdata = prte_get_job_data_object(proc->nspace);
+    if (NULL != jdata
+        && prte_get_attribute(&jdata->attributes, PRTE_JOB_RECOVERABLE, NULL, PMIX_BOOL)) {
+        for (i = 0; i < prte_local_children->size; i++) {
+            child = (prte_proc_t *) pmix_pointer_array_get_item(prte_local_children, i);
+            if (NULL == child || !PMIX_CHECK_PROCID(&child->name, proc)) {
+                continue;
+            }
+            /* a client that really died shows up here too */
+            if (0 != child->pid && PRTE_FLAG_TEST(child, PRTE_PROC_FLAG_ALIVE)) {
+                pmix_output_verbose(2, prte_pmix_server_globals.output,
+                                    "%s killing disconnected client %s",
+                                    PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                                    PRTE_NAME_PRINT(proc));
+                rc = prte_odls.signal_local_procs(proc, SIGKILL);
+                if (PRTE_SUCCESS != rc) {
+                    PRTE_ERROR_LOG(rc);
+                }
+            }
+            break;
+        }
+    }
+}
+
 /* provide a callback function for lost connections to allow us
- * to cleanup after any tools once they depart */
+ * to cleanup after any tools once they depart, and to deal with
+ * clients that are gone without finalizing */
 static void _lost_conn(int sd, short args, void *cbdata)
 {
     prte_pmix_server_op_caddy_t *cd = (prte_pmix_server_op_caddy_t*)cbdata;
     prte_job_t *jdata;
+    size_t n;
     PRTE_HIDE_UNUSED_PARAMS(sd, args);
 
     // check the source to see if it is a client or tool
     jdata = prte_get_job_data_object(cd->proc.nspace);
     if (NULL != jdata && !PRTE_FLAG_TEST(jdata, PRTE_JOB_FLAG_TOOL)) {
-        // client - do nothing, the ODLS will see it go away
+        // client - the ODLS will see it go away. One that is gone without
+        // finalizing is killed if its job recovers from failures (FT).
+        // PMIx merges losses within its event caching window into one
+        // event: the first peer is the source, the others are listed as
+        // PMIX_PROCID info.
+        kill_disconnected_client(&cd->proc);
+        for (n = 0; n < cd->ninfo; n++) {
+            if (PMIX_CHECK_KEY(&cd->info[n], PMIX_PROCID)
+                && PMIX_PROC == cd->info[n].value.type) {
+                kill_disconnected_client(cd->info[n].value.data.proc);
+            }
+        }
         goto complete;
     }
 
@@ -1027,11 +1271,11 @@ int pmix_server_init(void)
     prte_pmix_server_globals.initialized = true;
 
     /* setup the server's state variables */
-    PMIX_CONSTRUCT(&prte_pmix_server_globals.psets, pmix_list_t);
     PMIX_CONSTRUCT(&prte_pmix_server_globals.departed_jobs, pmix_list_t);
     PMIX_CONSTRUCT(&prte_pmix_server_globals.users, pmix_list_t);
     PMIX_CONSTRUCT(&prte_pmix_server_globals.groups, pmix_list_t);
     prte_pmix_server_connection_init();
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.psets, pmix_list_t);
     PMIX_CONSTRUCT(&prte_pmix_server_globals.local_reqs, pmix_pointer_array_t);
     pmix_pointer_array_init(&prte_pmix_server_globals.local_reqs, 128, INT_MAX, 2);
     PMIX_CONSTRUCT(&prte_pmix_server_globals.remote_reqs, pmix_pointer_array_t);
@@ -1510,6 +1754,30 @@ int pmix_server_init(void)
         return prte_pmix_convert_status(prc);
     }
 
+    /* registers the setop finalization handler to progress the setop state machine */
+    PRTE_PMIX_CONSTRUCT_LOCK(&lock);
+    prc = PMIX_PSETOP_FINALIZED;
+    PMIx_Register_event_handler(&prc, 1, NULL, 0, finalize_psetop_handler, regcbfunc, &lock);
+    PRTE_PMIX_WAIT_THREAD(&lock);
+    prc = lock.status;
+    PRTE_PMIX_DESTRUCT_LOCK(&lock);
+    if (PMIX_SUCCESS != prc) {
+        return prte_pmix_convert_status(prc);
+    }
+
+    /* DPP PSet monitoring: forward the metric updates of the local PMIx
+     * server to the master */
+    PRTE_PMIX_CONSTRUCT_LOCK(&lock);
+    prc = PMIX_MONITOR_PSET_ALERT;
+    PMIx_Register_event_handler(&prc, 1, NULL, 0, prte_pmix_server_pset_monitor_update_handler,
+                                regcbfunc, &lock);
+    PRTE_PMIX_WAIT_THREAD(&lock);
+    prc = lock.status;
+    PRTE_PMIX_DESTRUCT_LOCK(&lock);
+    if (PMIX_SUCCESS != prc) {
+        return prte_pmix_convert_status(prc);
+    }
+
 #if defined(PMIX_ALLOC_TIMEOUT_WARNING)
     /* register the allocation-timeout-warning relay handler */
     PRTE_PMIX_CONSTRUCT_LOCK(&lock);
@@ -1522,7 +1790,7 @@ int pmix_server_init(void)
     prc = lock.status;
     PRTE_PMIX_DESTRUCT_LOCK(&lock);
     PMIX_INFO_FREE(info, ninfo);
-    rc = prte_pmix_convert_status(prc);
+
 #endif
 
     return rc;
@@ -1532,6 +1800,9 @@ void pmix_server_start(void)
 {
     /* setup our local data server */
     prte_data_server_init();
+
+    /* setup our local setop server */
+    prte_setop_server_init();
 
     /* setup recv for direct modex requests */
     PRTE_RML_RECV(PRTE_NAME_WILDCARD, PRTE_RML_TAG_DIRECT_MODEX,
@@ -1572,6 +1843,12 @@ void pmix_server_start(void)
     /* setup recv for monitor response */
     PRTE_RML_RECV(PRTE_NAME_WILDCARD, PRTE_RML_TAG_MONITOR_RESP,
                   PRTE_RML_PERSISTENT, pmix_server_monitor_resp, NULL);
+
+    /* DPP PSet monitoring: requests and metric updates */
+    PRTE_RML_RECV(PRTE_NAME_WILDCARD, PRTE_RML_TAG_PSET_MONITOR_REQ,
+                  PRTE_RML_PERSISTENT, prte_pmix_server_process_pset_monitor_request, NULL);
+    PRTE_RML_RECV(PRTE_NAME_WILDCARD, PRTE_RML_TAG_PSET_MONITOR_UPDATE,
+                  PRTE_RML_PERSISTENT, prte_pmix_server_process_pset_monitor_update, NULL);
 
     // setup recv for logging responses
     PRTE_RML_RECV(PRTE_NAME_WILDCARD, PRTE_RML_TAG_LOGGING_RESP,
@@ -1619,13 +1896,14 @@ void pmix_server_finalize(void)
     PRTE_RML_CANCEL(PRTE_NAME_WILDCARD, PRTE_RML_TAG_QUERY_RESP);
     PRTE_RML_CANCEL(PRTE_NAME_WILDCARD, PRTE_RML_TAG_MONITOR_REQUEST);
     PRTE_RML_CANCEL(PRTE_NAME_WILDCARD, PRTE_RML_TAG_MONITOR_RESP);
+    PRTE_RML_CANCEL(PRTE_NAME_WILDCARD, PRTE_RML_TAG_PSET_MONITOR_REQ);
+    PRTE_RML_CANCEL(PRTE_NAME_WILDCARD, PRTE_RML_TAG_PSET_MONITOR_UPDATE);
     PRTE_RML_CANCEL(PRTE_NAME_WILDCARD, PRTE_RML_TAG_LOGGING_RESP);
     if (PRTE_PROC_IS_MASTER) {
         PRTE_RML_CANCEL(PRTE_NAME_WILDCARD, PRTE_RML_TAG_LOGGING);
         PRTE_RML_CANCEL(PRTE_NAME_WILDCARD, PRTE_RML_TAG_SCHED);
         PRTE_RML_CANCEL(PRTE_NAME_WILDCARD, PRTE_RML_TAG_QUERY);
     }
-
     /* finalize our local data server */
     prte_data_server_finalize();
 
@@ -1677,14 +1955,14 @@ void pmix_server_finalize(void)
             PMIX_RELEASE(cd);
         }
     }
-
+    fflush(NULL);
     PMIX_DESTRUCT(&prte_pmix_server_globals.remote_reqs);
     PMIX_DESTRUCT(&prte_pmix_server_globals.local_reqs);
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.notifications);
-    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.psets);
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.departed_jobs);
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.groups);
     prte_pmix_server_connection_finalize();
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.psets);
 
     /* shutdown the local server */
     prte_pmix_server_globals.initialized = false;
@@ -2038,7 +2316,8 @@ static void dmdx_check(int sd, short args, void *cbdata)
     }
 
     /* we know about this job - look for the proc */
-    proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, req->tproc.rank);
+    /* DPP: after a set operation, procs are not indexed by rank */
+    proc = prte_get_proc_object_by_rank(jdata, req->tproc.rank);
     if (NULL == proc) {
         /* this is truly an error, so notify the sender */
         send_error(PRTE_ERR_NOT_FOUND, &req->tproc, &req->proxy, req->remote_index);
@@ -2303,9 +2582,9 @@ static void pmix_server_dmdx_recv(int status, pmix_proc_t *sender,
         return;
     }
 
-    /* we know about this job - look for the proc */
-    proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, pproc.rank);
-    if (NULL == proc) {
+    /* for dynamicity we need to account for arbitrary ranks in jdata procs */
+    if (NULL == (proc = (prte_proc_t *) prte_get_proc_object_by_rank(jdata, pproc.rank))) {
+    //if (NULL == (proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, pproc.rank))) {
         /* this is truly an error, so notify the sender */
         send_error(PRTE_ERR_NOT_FOUND, &pproc, sender, index);
         if (NULL != info) {
@@ -3178,12 +3457,6 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
          * and answer; there is nothing asynchronous about it. */
         req = PMIX_NEW(prte_pmix_server_req_t);
         pmix_asprintf(&req->operation, "GROUPCTXID");
-        req->remote_index = refid;
-        req->copy = true;
-        req->info = info;
-        req->ninfo = ninfo;
-        PMIX_PROC_LOAD(&req->proxy, sender->nspace, sender->rank);
-        PMIX_PROC_LOAD(&req->tproc, source.nspace, source.rank);
         /* as on the session-control branch below, being on the tracker array
          * is not a reference - send_alloc_resp takes the second one that its
          * two releases consume */
@@ -3204,6 +3477,23 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
         /* the reply is packed after a thread shift, so the array is handed
          * over with a release function rather than freed here */
         send_alloc_resp(PMIX_SUCCESS, ctxinfo, 1, req, ctxid_relfn, ctxinfo);
+        return;
+    }
+
+    /* DPP: set operations go to our setop server, which needs no
+     * scheduler */
+    if (PRTE_PMIX_ALLOC_REQ == cmd && PMIX_ALLOC_SETOP == allocdir) {
+        req = PMIX_NEW(prte_pmix_server_req_t);
+        req->remote_index = refid;
+        req->copy = true;
+        req->info = info;
+        req->ninfo = ninfo;
+        PMIX_PROC_LOAD(&req->proxy, sender->nspace, sender->rank);
+        PMIX_PROC_LOAD(&req->tproc, source.nspace, source.rank);
+        rc = prte_setop_alloc_request_nb(allocdir, req->info, req->ninfo, send_alloc_resp, req);
+        if (PMIX_SUCCESS != rc) {
+            goto reply;
+        }
         return;
     }
 
@@ -3236,6 +3526,8 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
     }
 
     if (PRTE_PMIX_ALLOC_REQ == cmd) {
+
+
         req = PMIX_NEW(prte_pmix_server_req_t);
         pmix_asprintf(&req->operation, "ALLOCATE: %s",
                       PMIx_Alloc_directive_string(allocdir));
@@ -3441,6 +3733,7 @@ void prte_pmix_server_req_release(void *cbdata)
 
 static void rqcon(prte_pmix_server_req_t *p)
 {
+    p->setops = false;
     p->event_active = false;
     p->cycle_active = false;
     p->awaiting_job = false;
@@ -3450,6 +3743,8 @@ static void rqcon(prte_pmix_server_req_t *p)
     p->operation = NULL;
     p->cmdline = NULL;
     p->key = NULL;
+    p->id = NULL;
+    p->pset_monitor = NULL;
     p->status = PRTE_SUCCESS;
     p->pstatus = PMIX_SUCCESS;
     p->flag = true;
@@ -3520,6 +3815,9 @@ static void rqcon(prte_pmix_server_req_t *p)
 }
 static void rqdes(prte_pmix_server_req_t *p)
 {
+    if (NULL != p->id) {
+        free(p->id);
+    }
     if (NULL != p->operation) {
         free(p->operation);
     }
@@ -3543,6 +3841,23 @@ static void rqdes(prte_pmix_server_req_t *p)
     }
     if (NULL != p->cmdline) {
         free(p->cmdline);
+    }
+    /* DPP: a setop request released before the setop server finished it
+     * (shutdown, a failed or timed out request) still has its setops listed
+     * in prte_setops. Take them out before freeing the array, or the next
+     * walk of prte_setops - at the latest the release loop in prte_finalize -
+     * reads and writes freed memory. */
+    if (p->setops && NULL != p->data) {
+        prte_setop_t *sops = (prte_setop_t *) p->data;
+        size_t n;
+        for (n = 0; n < p->sz; n++) {
+            if (NULL != prte_setops && NULL != sops[n].alloc_id) {
+                (void) prte_remove_setop_object(sops[n].alloc_id);
+            }
+            PMIX_DESTRUCT(&sops[n]);
+        }
+        free(p->data);
+        p->data = NULL;
     }
     /* the modex payload, if we still hold one: _mdxresp frees it as it
      * packs and clears the pointer, so what survives to here is a reply
