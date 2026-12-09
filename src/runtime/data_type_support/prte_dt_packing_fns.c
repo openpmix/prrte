@@ -91,16 +91,24 @@ static int pack_map(pmix_data_buffer_t *bkt, char **list, char delim)
  * The per-node walk is node->procs in array order, which is exactly the
  * order compute_local_rank() assigns local ranks in, and the apps are walked
  * in the same order there and here.  That is what makes local_rank
- * derivable rather than merely guessable.
+ * derivable rather than merely guessable - when the maps name every rank.
+ *
+ * "placed" (one flag per rank of the job) records each rank written here.
+ * The receiver creates a proc for exactly those ranks, so they are the ranks
+ * that get a per-proc record after the maps.  A rank of the job need not be
+ * on any node: one whose resources were recovered
+ * (prte_state_base_recover_resources) is still a rank of the job but has
+ * been taken off its node, and so is in neither map.
  */
-static int pack_proc_map(pmix_data_buffer_t *bkt, prte_job_t *job, prte_app_idx_t idx)
+static int build_proc_map(prte_job_t *job, prte_app_idx_t idx, bool *placed,
+                          pmix_rank_t *nplaced, char ***out)
 {
     char **fields = NULL, **micro;
     char *tmp;
     char rankstr[16];
     prte_node_t *node;
     prte_proc_t *proc;
-    int n, m, rc;
+    int n, m;
 
     for (n = 0; n < job->map->nodes->size; n++) {
         node = (prte_node_t *) pmix_pointer_array_get_item(job->map->nodes, n);
@@ -130,19 +138,26 @@ static int pack_proc_map(pmix_data_buffer_t *bkt, prte_job_t *job, prte_app_idx_
              * now arrives above num_procs and is rejected there. */
             snprintf(rankstr, sizeof(rankstr), "%u", proc->name.rank);
             PMIx_Argv_append_nosize(&micro, rankstr);
+            if (proc->name.rank < job->num_procs && !placed[proc->name.rank]) {
+                placed[proc->name.rank] = true;
+                ++(*nplaced);
+            }
         }
         if (NULL == micro) {
             PMIx_Argv_append_nosize(&fields, "-");
         } else {
             tmp = PMIx_Argv_join(micro, ',');
             PMIx_Argv_free(micro);
+            if (NULL == tmp) {
+                PMIx_Argv_free(fields);
+                return PRTE_ERR_OUT_OF_RESOURCE;
+            }
             PMIx_Argv_append_nosize(&fields, tmp);
             free(tmp);
         }
     }
-    rc = pack_map(bkt, fields, ';');
-    PMIx_Argv_free(fields);
-    return rc;
+    *out = fields;
+    return PRTE_SUCCESS;
 }
 
 int prte_job_pack(pmix_data_buffer_t *bkt, prte_job_t *job, prte_job_pack_mode_t mode)
@@ -321,15 +336,54 @@ int prte_job_pack(pmix_data_buffer_t *bkt, prte_job_t *job, prte_job_pack_mode_t
             return prte_pmix_convert_status(rc);
         }
     } else {
-        char **nodenames = NULL;
+        char **nodenames = NULL, ***appmaps = NULL;
+        bool *placed = NULL;
+        pmix_rank_t nplaced = 0;
+        int a;
+
         j = job->map->num_nodes;
         rc = PMIx_Data_pack(NULL, bkt, &j, 1, PMIX_INT32);
         if (PMIX_SUCCESS != rc) {
             PMIX_ERROR_LOG(rc);
             return prte_pmix_convert_status(rc);
         }
-        for (j = 0; j < job->map->nodes->size; j++) {
-            nptr = (prte_node_t *) pmix_pointer_array_get_item(job->map->nodes, j);
+
+        /* Build every app's proc map before packing any of it: how many
+         * ranks they place travels ahead of them, because it decides the
+         * shape of the per-proc records the receiver reads after them. */
+        placed = (bool *) calloc(job->num_procs, sizeof(bool));
+        appmaps = (char ***) calloc(job->apps->size, sizeof(char **));
+        if (NULL == placed || NULL == appmaps) {
+            PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
+            rc = PRTE_ERR_OUT_OF_RESOURCE;
+            goto layout_done;
+        }
+        for (a = 0; a < job->apps->size; a++) {
+            if (NULL == (app = (prte_app_context_t *) pmix_pointer_array_get_item(job->apps, a))) {
+                continue;
+            }
+            rc = build_proc_map(job, app->idx, placed, &nplaced, &appmaps[a]);
+            if (PRTE_SUCCESS != rc) {
+                PRTE_ERROR_LOG(rc);
+                goto layout_done;
+            }
+        }
+
+        /* How many ranks the maps place.  Every rank, for any job that has
+         * not lost one - which is every job in a launch message.  Fewer when
+         * some rank's resources were recovered (a recoverable job that lost
+         * a proc, or a proc on a node the DVM has since released): that rank
+         * is still in the job but on no node, so it is in neither map and
+         * the receiver creates no proc for it. */
+        rc = PMIx_Data_pack(NULL, bkt, &nplaced, 1, PMIX_PROC_RANK);
+        if (PMIX_SUCCESS != rc) {
+            PMIX_ERROR_LOG(rc);
+            rc = prte_pmix_convert_status(rc);
+            goto layout_done;
+        }
+
+        for (a = 0; a < job->map->nodes->size; a++) {
+            nptr = (prte_node_t *) pmix_pointer_array_get_item(job->map->nodes, a);
             if (NULL == nptr) {
                 continue;
             }
@@ -339,30 +393,72 @@ int prte_job_pack(pmix_data_buffer_t *bkt, prte_job_t *job, prte_job_pack_mode_t
         PMIx_Argv_free(nodenames);
         if (PRTE_SUCCESS != rc) {
             PRTE_ERROR_LOG(rc);
-            return rc;
+            goto layout_done;
         }
 
-        for (j = 0; j < job->apps->size; j++) {
-            if (NULL == (app = (prte_app_context_t *) pmix_pointer_array_get_item(job->apps, j))) {
+        for (a = 0; a < job->apps->size; a++) {
+            if (NULL == pmix_pointer_array_get_item(job->apps, a)) {
                 continue;
             }
-            rc = pack_proc_map(bkt, job, app->idx);
+            rc = pack_map(bkt, appmaps[a], ';');
             if (PRTE_SUCCESS != rc) {
                 PRTE_ERROR_LOG(rc);
-                return rc;
+                goto layout_done;
             }
         }
 
-        /* ...and then what the maps cannot say, in rank order */
-        for (j = 0; j < job->procs->size; j++) {
-            if (NULL == (proc = (prte_proc_t *) pmix_pointer_array_get_item(job->procs, j))) {
+        /* ...and then what the maps cannot say, in rank order - for the
+         * ranks the maps place, and only those.  The receiver reads one
+         * record for each proc the maps made it create, so a record for a
+         * rank they did not place would be read as the next placed rank's,
+         * and every field after it out of step.
+         *
+         * When the maps do not place every rank, the app rank and the local
+         * rank cannot be derived from them either: both count positions -
+         * among the app's ranks, and among the job's procs on a node - and a
+         * missing rank shifts every position after it.  So in that case,
+         * and only that one, each record carries both. */
+        for (j = 0; j < (int32_t) job->num_procs; j++) {
+            if (!placed[j]) {
                 continue;
+            }
+            proc = (prte_proc_t *) pmix_pointer_array_get_item(job->procs, j);
+            if (NULL == proc) {
+                /* the maps place a rank the job holds no proc for, and the
+                 * receiver would wait for a record nobody can write */
+                PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
+                rc = PRTE_ERR_NOT_FOUND;
+                goto layout_done;
+            }
+            if (nplaced < job->num_procs) {
+                rc = PMIx_Data_pack(NULL, bkt, &proc->app_rank, 1, PMIX_INT32);
+                if (PMIX_SUCCESS == rc) {
+                    rc = PMIx_Data_pack(NULL, bkt, &proc->local_rank, 1, PMIX_UINT16);
+                }
+                if (PMIX_SUCCESS != rc) {
+                    PMIX_ERROR_LOG(rc);
+                    rc = prte_pmix_convert_status(rc);
+                    goto layout_done;
+                }
             }
             rc = prte_proc_pack(bkt, proc, devices, mode);
             if (PRTE_SUCCESS != rc) {
                 PRTE_ERROR_LOG(rc);
-                return rc;
+                goto layout_done;
             }
+        }
+        rc = PRTE_SUCCESS;
+
+layout_done:
+        if (NULL != appmaps) {
+            for (a = 0; a < job->apps->size; a++) {
+                PMIx_Argv_free(appmaps[a]);
+            }
+            free(appmaps);
+        }
+        free(placed);
+        if (PRTE_SUCCESS != rc) {
+            return rc;
         }
     }
 

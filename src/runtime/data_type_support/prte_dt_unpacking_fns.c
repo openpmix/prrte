@@ -114,6 +114,7 @@ static int unpack_layout(pmix_data_buffer_t *bkt, prte_job_t *jptr,
 {
     int32_t nnodes, n, cnt = 1;
     int rc, a, i, j;
+    pmix_rank_t nplaced = 0;
     char **nodenames = NULL, **fields = NULL, **ranks = NULL;
     prte_node_t **nodes = NULL, *nd;
     prte_local_rank_t *lranks = NULL;
@@ -133,11 +134,24 @@ static int unpack_layout(pmix_data_buffer_t *bkt, prte_job_t *jptr,
          * rmaps yet - carries no placement at all */
         return PRTE_SUCCESS;
     }
-    /* A mapped job names every one of its procs in the maps below and
-     * then unpacks each proc's own fields, so the bytes left must cover at
-     * least one per proc. The proc array and each app's rank list are
+    /* How many of the job's ranks the maps below place.  All of them,
+     * unless some rank's resources were recovered: that rank is still in
+     * the job but on no node, so the maps leave it out and no proc is made
+     * for it here (see build_proc_map in the packer). */
+    cnt = 1;
+    prc = PMIx_Data_unpack(NULL, bkt, &nplaced, &cnt, PMIX_PROC_RANK);
+    if (PMIX_SUCCESS != prc) {
+        PMIX_ERROR_LOG(prc);
+        return prte_pmix_convert_status(prc);
+    }
+    if (0 == nplaced || jptr->num_procs < nplaced) {
+        PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
+        return PRTE_ERR_BAD_PARAM;
+    }
+    /* Each placed proc's own fields follow the maps, so the bytes left
+     * must cover at least one per placed proc.  Each app's rank list is
      * sized by this count. */
-    if (!prte_pmix_count_fits(bkt, jptr->num_procs)) {
+    if (!prte_pmix_count_fits(bkt, nplaced)) {
         PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
         return PRTE_ERR_BAD_PARAM;
     }
@@ -186,7 +200,7 @@ static int unpack_layout(pmix_data_buffer_t *bkt, prte_job_t *jptr,
             goto cleanup;
         }
         napp = 0;
-        applist = (pmix_rank_t *) calloc(jptr->num_procs, sizeof(pmix_rank_t));
+        applist = (pmix_rank_t *) calloc(nplaced, sizeof(pmix_rank_t));
         if (NULL == applist) {
             PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
             rc = PRTE_ERR_OUT_OF_RESOURCE;
@@ -227,13 +241,13 @@ static int unpack_layout(pmix_data_buffer_t *bkt, prte_job_t *jptr,
                 /* apps outermost, node->procs order within: the same walk
                  * compute_local_rank() makes */
                 proc->local_rank = lranks[n]++;
-                /* applist holds one entry per proc of the job, which is the
-                 * most an app can have.  Nothing else bounds this: the
-                 * bounds check above vets each rank, but not how many of
-                 * them the map names, so a map that repeats a rank - or
-                 * simply names more of them than the job has - would write
-                 * off the end of the allocation. */
-                if ((size_t) jptr->num_procs <= napp) {
+                /* applist holds one entry per placed proc of the job,
+                 * which is the most an app can have.  Nothing else bounds
+                 * this: the bounds check above vets each rank, but not how
+                 * many of them the map names, so a map that repeats a rank
+                 * - or simply names more of them than were placed - would
+                 * write off the end of the allocation. */
+                if ((size_t) nplaced <= napp) {
                     PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
                     rc = PRTE_ERR_BAD_PARAM;
                     goto cleanup;
@@ -260,13 +274,43 @@ static int unpack_layout(pmix_data_buffer_t *bkt, prte_job_t *jptr,
         applist = NULL;
     }
 
-    /* and now what the maps could not say, in rank order */
+    /* The maps must have placed exactly the ranks they said they would:
+     * one record follows for each proc made above, and a count that
+     * disagrees - a rank repeated across apps, or one left out - would read
+     * the records out of step with the procs they belong to. */
+    for (j = 0, i = 0; j < (int) jptr->num_procs; j++) {
+        if (NULL != pmix_pointer_array_get_item(jptr->procs, j)) {
+            ++i;
+        }
+    }
+    if ((pmix_rank_t) i != nplaced) {
+        PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
+        rc = PRTE_ERR_BAD_PARAM;
+        goto cleanup;
+    }
+
+    /* and now what the maps could not say, in rank order, for each placed
+     * proc.  A rank the maps did not place has no proc here and no record.
+     * When any rank was left out, the app and local ranks derived above
+     * are positions counted with a gap in them, so each record carries the
+     * real ones ahead of the proc's own fields. */
     for (j = 0; j < (int) jptr->num_procs; j++) {
         proc = (prte_proc_t *) pmix_pointer_array_get_item(jptr->procs, j);
         if (NULL == proc) {
-            PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
-            rc = PRTE_ERR_NOT_FOUND;
-            goto cleanup;
+            continue;
+        }
+        if (nplaced < jptr->num_procs) {
+            cnt = 1;
+            prc = PMIx_Data_unpack(NULL, bkt, &proc->app_rank, &cnt, PMIX_INT32);
+            if (PMIX_SUCCESS == prc) {
+                cnt = 1;
+                prc = PMIx_Data_unpack(NULL, bkt, &proc->local_rank, &cnt, PMIX_UINT16);
+            }
+            if (PMIX_SUCCESS != prc) {
+                PMIX_ERROR_LOG(prc);
+                rc = prte_pmix_convert_status(prc);
+                goto cleanup;
+            }
         }
         rc = prte_proc_unpack(bkt, proc, devices, mode);
         if (PRTE_SUCCESS != rc) {
@@ -503,6 +547,11 @@ int prte_job_unpack(pmix_data_buffer_t *bkt, prte_job_t **job,
      *               packer emitted them in.  (The one function that could
      *               have broken that correspondence, update_local_ranks(),
      *               had no callers and is gone.)
+     *
+     * The last two hold only while the maps place every rank of the job.
+     * A rank whose resources were recovered is on no node, so it is in
+     * neither map, and every position counted after it is one short; for
+     * such a job each placed proc's record carries both instead.
      */
     rc = unpack_layout(bkt, jptr, devices, md);
     if (PRTE_SUCCESS != rc) {
