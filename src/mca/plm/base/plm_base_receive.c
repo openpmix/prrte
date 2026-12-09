@@ -860,7 +860,18 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
          * object first exists on this side - rather than at INIT, several
          * events and every one of the checks below later.  Entering it in
          * prte_job_data still waits for INIT; see prte_plm_base_create_jobid
-         * and prte_plm_base_setup_job for why those are separate steps. */
+         * and prte_plm_base_setup_job for why those are separate steps.
+         *
+         * A request to add procs to a running job (PMIX_SPAWN_ADD_TO_NSPACE)
+         * is not a job and gets no name of its own: it carries the name of
+         * the job it will join, which is the name its requester is answered
+         * with.  It is never entered in prte_job_data under it. */
+        tmp = NULL;
+        if (prte_get_attribute(&jdata->attributes, PRTE_JOB_ADD_TO_NSPACE,
+                               (void **) &tmp, PMIX_STRING) && NULL != tmp) {
+            PMIX_LOAD_NSPACE(jdata->nspace, tmp);
+            free(tmp);
+        }
         rc = prte_plm_base_create_jobid(jdata);
         if (PRTE_SUCCESS != rc) {
             PRTE_ERROR_LOG(rc);
@@ -958,6 +969,22 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
                 rc = PRTE_ERR_PERM;
                 goto ANSWER_LAUNCH;
             }
+        }
+
+        /* Procs to be added to a running job belong to that job: its
+         * session, its spawn tree, its owner.  The request is checked here,
+         * where its requester can still be told why it was refused, and goes
+         * on to the host and launch handling below without becoming a job of
+         * its own - see plm_base_job_grow.c. */
+        if (prte_get_attribute(&jdata->attributes, PRTE_JOB_ADD_TO_NSPACE, NULL, PMIX_STRING)) {
+            rc = prte_plm_base_job_grow_check(jdata, nptr);
+            if (PRTE_SUCCESS != rc) {
+                goto ANSWER_LAUNCH;
+            }
+            PMIX_PROC_RELEASE(nptr);
+            nptr = NULL;
+            parent = NULL;
+            goto addhosts;
         }
 
         /* A spawn-target list takes precedence and may name multiple sessions
@@ -1117,6 +1144,7 @@ moveon:
         PMIX_PROC_RELEASE(nptr);
         nptr = NULL;
 
+addhosts:
         PMIX_OUTPUT_VERBOSE((5, prte_plm_base_framework.framework_output,
                              "%s plm:base:receive adding hosts",
                              PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));

@@ -707,6 +707,9 @@ void prte_rmaps_base_map_job(int fd, short args, void *cbdata)
     bool map_succeeded = false;
     prte_mapping_policy_t job_oversub = 0;
     bool job_nolocal = false;
+    int32_t grow_app = -1, *gaptr = &grow_app;
+    uint32_t grow_rank = 0, *grptr = &grow_rank;
+    bool growing;
 
     PRTE_HIDE_UNUSED_PARAMS(fd, args);
 
@@ -734,7 +737,27 @@ void prte_rmaps_base_map_job(int fd, short args, void *cbdata)
         PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_MAP_FAILED);
         goto cleanup;
     }
-    jdata->state = PRTE_JOB_STATE_MAP;
+    /* A running job being grown (PMIx_Spawn with PMIX_SPAWN_ADD_TO_NSPACE)
+     * comes back here with its new apps appended to it.  Its own apps stay
+     * where they are: only the new ones are placed, each by its own policy
+     * - which is the job's unless the request gave it another - and their
+     * ranks follow the job's.  Everything the job settled when it was first
+     * mapped is still settled, so the job-level resolution below finds its
+     * policies already set and leaves them as they are. */
+    growing = prte_get_attribute(&jdata->attributes, PRTE_JOB_GROW_APP, (void **) &gaptr, PMIX_INT32) &&
+              prte_get_attribute(&jdata->attributes, PRTE_JOB_GROW_RANK, (void **) &grptr, PMIX_UINT32);
+    if (growing) {
+        /* a job that has begun to end while it was being grown is not grown
+         * - the failure is the grow's, which the errmgr hands back to it */
+        if (PRTE_FLAG_TEST(jdata, PRTE_JOB_FLAG_TERMINATING) ||
+            PRTE_FLAG_TEST(jdata, PRTE_JOB_FLAG_ABORTED)) {
+            PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_MAP_FAILED);
+            goto cleanup;
+        }
+    } else {
+        /* the job a grow is placing procs for is still running, and stays so */
+        jdata->state = PRTE_JOB_STATE_MAP;
+    }
 
     /* check and set some general options */
     if (PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_DO_NOT_LAUNCH)) {
@@ -1725,6 +1748,22 @@ ranking:
         hwloc_bitmap_copy(node->jobcache, node->available);
     }
 
+    if (growing) {
+        /* the new apps are placed one at a time after the job's own, and
+         * not by colocation - that placed the job, not what is added to it.
+         * The nodes the job already uses are in its map, so mark them as
+         * such or a new proc placed on one would add it a second time */
+        any_per_app = true;
+        colocate = false;
+        colocate_daemons = false;
+        for (n = 0; n < jdata->map->nodes->size; n++) {
+            node = (prte_node_t *) pmix_pointer_array_get_item(jdata->map->nodes, n);
+            if (NULL != node) {
+                PRTE_FLAG_SET(node, PRTE_NODE_FLAG_MAPPED);
+            }
+        }
+    }
+
     if (colocate_daemons || colocate) {
         /* This is a colocation request, so we don't run any mapping modules */
         if (0 == procs_per_target) {
@@ -1777,7 +1816,7 @@ ranking:
     } else {
         /* per-app dispatch: call mappers once per app with per-app options */
         did_map = false;
-        next_vpid = 0;
+        next_vpid = growing ? grow_rank : 0;
         /* snapshot the job-level policies before any per-app mapper runs so the
          * recorded per-app policies carry the job-wide directives without a
          * prior app's mapper adjustments bleeding through */
@@ -1786,7 +1825,7 @@ ranking:
         prte_binding_policy_t job_bind = jdata->map->binding;
         for (n = 0; n < jdata->apps->size; n++) {
             app = (prte_app_context_t *) pmix_pointer_array_get_item(jdata->apps, n);
-            if (NULL == app) {
+            if (NULL == app || (growing && n < grow_app)) {
                 continue;
             }
 
@@ -1889,7 +1928,8 @@ ranking:
     /* if we get here without doing the map, or with zero procs in
      * the map, then that's an error
      */
-    if (!did_map || 0 == jdata->num_procs || 0 == jdata->map->num_nodes) {
+    if (!did_map || 0 == jdata->num_procs || 0 == jdata->map->num_nodes ||
+        (growing && jdata->num_procs <= grow_rank)) {
         prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "failed-map", true,
                            PRTE_ERROR_NAME(rc),
                            "N/A",
@@ -1901,15 +1941,20 @@ ranking:
         goto cleanup;
     }
 
-    /* set the offset so shared memory components can potentially
-     * connect to any spawned jobs
-     */
-    jdata->offset = prte_total_procs;
-    /* track the total number of procs launched by us */
-    prte_total_procs += jdata->num_procs;
+    if (growing) {
+        /* the job keeps its offset, and only what was added is new */
+        prte_total_procs += jdata->num_procs - grow_rank;
+    } else {
+        /* set the offset so shared memory components can potentially
+         * connect to any spawned jobs
+         */
+        jdata->offset = prte_total_procs;
+        /* track the total number of procs launched by us */
+        prte_total_procs += jdata->num_procs;
+    }
 
     /* if it is a dynamic spawn, save the bookmark on the parent's job too */
-    if (!PMIX_NSPACE_INVALID(jdata->originator.nspace)) {
+    if (!growing && !PMIX_NSPACE_INVALID(jdata->originator.nspace)) {
         if (NULL != (parent = prte_get_job_data_object(jdata->originator.nspace))) {
             parent->bookmark = jdata->bookmark;
         }

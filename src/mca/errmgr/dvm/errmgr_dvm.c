@@ -178,6 +178,14 @@ static void job_errors(int fd, short args, void *cbdata)
         PMIX_RETAIN(caddy->jdata);
     }
 
+    /* A job being grown that could not place or start the procs the grow
+     * added has not failed: the grow has.  It is rolled back and its
+     * requester told, and the job carries on as it was. */
+    if (prte_plm_base_job_grow_failed(caddy->jdata, caddy->job_state)) {
+        PMIX_RELEASE(caddy);
+        return;
+    }
+
     /* update the state */
     jdata = caddy->jdata;
     jobstate = caddy->job_state;

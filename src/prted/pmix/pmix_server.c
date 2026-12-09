@@ -281,6 +281,9 @@ static char *prte_attrs_spawn[] = {"PMIX_PERSONALITY",
                                    "PMIX_ALLOC_REQ_ID",
                                    "PMIX_SPAWN_TARGET",
                                    "PMIX_SPAWN_ALLOC",
+#if defined(PMIX_SPAWN_ADD_TO_NSPACE) && PRTE_PMIX_NSPACE_UPDATE
+                                   "PMIX_SPAWN_ADD_TO_NSPACE",
+#endif
                                    /* debugger support */
                                    "PMIX_DEBUG_STOP_ON_EXEC",
                                    "PMIX_DEBUG_STOP_IN_INIT",

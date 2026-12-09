@@ -250,6 +250,33 @@ is `PRTE_SUCCESS`. Set `jdata->exit_code` explicitly on those paths —
 `PRTE_ERR_SILENT` when the help text has already been shown — rather than
 assigning `rc`.
 
+### Mapping procs added to a running job
+
+A job grown in place (`PMIX_SPAWN_ADD_TO_NSPACE`; see "Adding procs to a
+running job" in [`src/mca/plm/AGENTS.md`](../plm/AGENTS.md)) comes back
+through this function with its map, its procs and its state intact, and with
+`PRTE_JOB_GROW_APP` / `PRTE_JOB_GROW_RANK` naming its first new app and
+rank. What changes:
+
+- **Only the new apps are mapped, always through the per-app path**, with
+  the vpid cursor starting at `PRTE_JOB_GROW_RANK` - the procs already
+  placed keep their nodes and ranks. Each new app's policy is resolved by
+  `prte_rmaps_base_resolve_app_options()` against the job's own map, so it
+  defaults to how the job was first mapped, ranked and bound; a directive on
+  the grow request was put on the app as `PRTE_APP_MAPBY`/`RANKBY`/`BINDTO`
+  by the server and wins. Colocation is off: a grow asking for it is refused
+  before it gets here.
+- The nodes already in the map are flagged `PRTE_NODE_FLAG_MAPPED` first, so
+  one a new proc lands on is not added to the map twice.
+- The job's state is not set to `MAP`: it stays `RUNNING`. A job that began
+  terminating before the grow was mapped is not mapped at all; that is a
+  `MAP_FAILED`, which the grow takes back (`prte_plm_base_job_grow_failed()`).
+- A map that placed none of the new procs is a failure, even though
+  `num_procs` is non-zero.
+- `prte_total_procs` grows by the new procs only, and the job's
+  `PRTE_JOB_OFFSET` and its parent's bookmark are left alone - they were
+  settled when the job was first mapped.
+
 ---
 
 ## `prte_rmaps_options_t` — the scratch struct

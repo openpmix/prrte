@@ -345,6 +345,16 @@ typedef uint16_t prte_job_flags_t;
                                                                        // linked into its requester's spawn tree, connected to it,
                                                                        // or told it has a PMIX_PARENT_ID
 #define PRTE_JOB_MAP_NIC                    (PRTE_JOB_START_KEY + 140) // uint16_t - NICs from its GPU's root complex given to each proc
+#define PRTE_JOB_ADD_TO_NSPACE              (PRTE_JOB_START_KEY + 141) // char* - the running job a spawn request is adding its procs to
+                                                                       // (PMIX_SPAWN_ADD_TO_NSPACE). Set on the request, which is
+                                                                       // never itself a job: its apps join the named one
+#define PRTE_JOB_GROW_APP                   (PRTE_JOB_START_KEY + 142) // int32_t - index of the first app a grow in flight added to
+                                                                       // this job: the mapper places only that app and those after it
+#define PRTE_JOB_GROW_RANK                  (PRTE_JOB_START_KEY + 143) // uint32_t - first rank a grow in flight added to this job. A
+                                                                       // daemon reports the launch and registration of those ranks
+                                                                       // only - the ones below were counted when the job started
+#define PRTE_JOB_NSPACE_UPDATE              (PRTE_JOB_START_KEY + 144) // bool - register the job with the PMIx server as an update of
+                                                                       // the namespace it already holds (PMIX_NSPACE_UPDATE)
 
 #define PRTE_JOB_MAX_KEY (PRTE_JOB_START_KEY + 200)
 

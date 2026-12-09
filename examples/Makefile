@@ -67,6 +67,7 @@ EXAMPLES = \
 	abort \
 	elastic \
 	sessionctrl \
+	spawn_grow \
 	slurm/elastic-coordination
 
 all: $(EXAMPLES)

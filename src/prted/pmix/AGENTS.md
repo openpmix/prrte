@@ -717,6 +717,27 @@ involving the namespace hangs). An older PMIx refuses the second
 registration as `PMIX_ERR_DUPLICATE_KEY`; one with `PMIX_UPDATED` updates
 the rank in place and returns that instead. Both are success here.
 
+**The exception is a job grown in place** (`PMIX_SPAWN_ADD_TO_NSPACE`). The
+daemon registers the namespace again, on purpose, once the new procs are
+merged into the job (odls sets `PRTE_JOB_NSPACE_UPDATE` for that call), and
+tells PMIx so with `PMIX_NSPACE_UPDATE`: the job-level data is replaced, and
+the job's clients are sent the new values. Two things are different about
+that registration:
+
+- `nlocalprocs` counts the job's local children **still running**, not
+  `num_local_procs`. PMIx compares it with the ranks it holds, and those are
+  the live ones - a count above that makes room for ranks that will never
+  register, and every collective over the namespace waits for them.
+- A local proc that has already terminated is not registered again (the
+  client loop passes over every proc at or past
+  `PRTE_PROC_STATE_UNTERMINATED`): it would be counted live again in PMIx's
+  local rank list.
+
+The running ones are re-registered, which comes back as one of the two
+statuses the loop already treats as success. This needs a PMIx that has
+`PMIX_NSPACE_UPDATE`; without it (`PRTE_PMIX_NSPACE_UPDATE` is 0) the spawn
+directive is refused in `interim()` and not advertised.
+
 **None of this is the lazy-procdata derivation.** That answers a request for
 a *per-proc* placement key (`prte_pmix_server_derivable_key()` — rank,
 appnum, nodeid, hostname, cpuset, locality) out of the job object, and it is

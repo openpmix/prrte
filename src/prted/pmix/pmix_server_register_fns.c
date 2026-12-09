@@ -169,6 +169,7 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
     pmix_data_array_t darray, lparray;
     bool flag, newpset;
     prte_attr_state_t astate;
+    int nlocal;
 
     pmix_output_verbose(2, prte_pmix_server_globals.output,
                         "%s register nspace for %s",
@@ -337,9 +338,17 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
                         nm = PMIX_NEW(prte_namelist_t);
                         PMIX_LOAD_PROCID(&nm->name, pptr->name.nspace, pptr->name.rank);
                         pmix_list_append(&local_procs, &nm->super);
-                        if (PMIX_CHECK_NSPACE(jdata->nspace, pptr->name.nspace)) {
-                            /* Go ahead and register this client.  Handing it no
-                             * callback asks for the blocking form: PMIx runs the
+                        if (PMIX_CHECK_NSPACE(jdata->nspace, pptr->name.nspace) &&
+                            PRTE_PROC_STATE_UNTERMINATED > pptr->state) {
+                            /* Go ahead and register this client.  Not one
+                             * that has already ended: that happens only when
+                             * a running job is registered again because it
+                             * grew, and PMIx has already been told this rank
+                             * is gone - registering it again would bring it
+                             * back as a participant in the job's
+                             * collectives, which would then wait for it.
+                             *
+                             * Handing it no callback asks for the blocking form: PMIx runs the
                              * registration on its own progress thread and returns
                              * here when it is done, so the status below is the
                              * registration's own and the rank is on record before
@@ -1043,6 +1052,33 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
      * unchecked failure hands PMIx is a registration carrying no info at all
      * - a job whose every job-level key is silently missing, reported to
      * nobody. */
+    /* A job that has grown is registered again with everything it now is,
+     * and PMIx is told that this is an update of the namespace it holds.
+     * Its count of the job's procs here is then the ones still running plus
+     * the ones it is about to be given - a proc that has ended has already
+     * left that count, and would otherwise be waited for. */
+    nlocal = jdata->num_local_procs;
+    if (PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_NSPACE_UPDATE)) {
+#if PRTE_PMIX_NSPACE_UPDATE
+        flag = true;
+        PMIX_INFO_LIST_ADD(ret, info, PMIX_NSPACE_UPDATE, &flag, PMIX_BOOL);
+        if (PMIX_SUCCESS != ret) {
+            PMIX_ERROR_LOG(ret);
+            PMIX_INFO_LIST_RELEASE(info);
+            return prte_pmix_convert_status(ret);
+        }
+        nlocal = 0;
+        for (i = 0; i < prte_local_children->size; i++) {
+            pptr = (prte_proc_t *) pmix_pointer_array_get_item(prte_local_children, i);
+            if (NULL != pptr && PMIX_CHECK_NSPACE(jdata->nspace, pptr->name.nspace) &&
+                PRTE_PROC_STATE_UNTERMINATED > pptr->state) {
+                ++nlocal;
+            }
+        }
+#endif
+        prte_remove_attribute(&jdata->attributes, PRTE_JOB_NSPACE_UPDATE);
+    }
+
     PMIX_INFO_LIST_CONVERT(ret, info, &darray);
     PMIX_INFO_LIST_RELEASE(info);
     if (PMIX_SUCCESS != ret) {
@@ -1075,7 +1111,7 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
      * not wait for us have no reason to keep the job alive for our sake */
     PMIX_RETAIN(jdata);
     cd->jdata = jdata;
-    ret = PMIx_server_register_nspace(pproc.nspace, jdata->num_local_procs,
+    ret = PMIx_server_register_nspace(pproc.nspace, nlocal,
                                       cd->pinfo, cd->ninfo, regcbfunc, cd);
     if (PMIX_SUCCESS != ret) {
         PMIX_ERROR_LOG(ret);

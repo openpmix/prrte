@@ -91,6 +91,33 @@ the node list of an allocation or session; such a request is refused,
 whoever makes it. A host name may contain only letters, digits, ``.``,
 ``-`` and ``_``.
 
+Who may add processes to a job
+------------------------------
+
+``PMIx_Spawn`` with ``PMIX_SPAWN_ADD_TO_NSPACE`` adds processes to a job
+that is running instead of starting a new one. The request need not come
+from the job itself: a tool started by the job's owner - a workflow
+manager, or a controller resizing an elastic application - may add
+processes to the job just as ``prun`` asks for a job to be started. The
+request is accepted from:
+
+* a process of the job itself;
+* any process or tool running as the user the job belongs to; and
+* root and the DVM's own user, as for the DVM's other privileged
+  requests.
+
+Anyone else is refused with ``PMIX_ERR_NO_PERMISSIONS``, and the job is
+left as it was. A tool of another user can make the request
+at all only where the DVM accepts other users' tools (see above).
+
+The job must be an application job whose processes have all been started
+and that has not begun to terminate; otherwise the request is refused with
+``PMIX_ERR_NOT_FOUND``. The added processes join the job's session and are
+placed, ranked and bound as the job's own were, unless the request gives
+directives of its own (``PMIX_MAPBY``, ``PMIX_RANKBY``, ``PMIX_BINDTO``,
+``PMIX_PPR``), which apply to the added processes only. ``PMIx_Spawn``
+returns the job's own namespace once all of them are running.
+
 Whom an allocation is for
 -------------------------
 

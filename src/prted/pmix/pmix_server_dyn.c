@@ -64,16 +64,26 @@ void pmix_server_notify_spawn(pmix_nspace_t jobid, int room, pmix_status_t ret)
 {
     prte_pmix_server_req_t *req;
     prte_job_t *jdata;
+    bool grow;
+
+    /* retrieve the request */
+    req = (prte_pmix_server_req_t*)pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs, room);
+
+    /* A request that added procs to a running job (PMIX_SPAWN_ADD_TO_NSPACE)
+     * is answered with that job's namespace - and that job's own requester
+     * was answered when it started, so the job says it has been notified.
+     * That is not this request's answer: it is told regardless, and leaves
+     * the job as it found it. */
+    grow = (NULL != req && NULL != req->jdata &&
+            prte_get_attribute(&req->jdata->attributes, PRTE_JOB_ADD_TO_NSPACE, NULL, PMIX_STRING));
 
     jdata = prte_get_job_data_object(jobid);
-    if (NULL != jdata &&
+    if (!grow && NULL != jdata &&
         PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_SPAWN_NOTIFIED)) {
         /* already done */
         return;
     }
 
-    /* retrieve the request */
-    req = (prte_pmix_server_req_t*)pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs, room);
     if (NULL == req) {
         /* we are hosed */
         PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
@@ -94,7 +104,7 @@ void pmix_server_notify_spawn(pmix_nspace_t jobid, int room, pmix_status_t ret)
     PMIX_RELEASE(req);
 
     /* mark that we sent it */
-    if (NULL != jdata) {
+    if (NULL != jdata && !grow) {
         prte_set_bool_attribute(&jdata->attributes, PRTE_JOB_SPAWN_NOTIFIED, PRTE_ATTR_GLOBAL, true);
     }
 }
@@ -271,6 +281,9 @@ static const directive_type_t job_directive_types[] = {
     {PMIX_UNSET_ENVAR, PMIX_STRING, PMIX_UNDEF},
     {PMIX_PREPEND_ENVAR, PMIX_ENVAR, PMIX_UNDEF},
     {PMIX_APPEND_ENVAR, PMIX_ENVAR, PMIX_UNDEF},
+#if defined(PMIX_SPAWN_ADD_TO_NSPACE)
+    {PMIX_SPAWN_ADD_TO_NSPACE, PMIX_STRING, PMIX_UNDEF},
+#endif
     {NULL, PMIX_UNDEF, PMIX_UNDEF}
 };
 
@@ -488,6 +501,26 @@ int prte_pmix_xfer_job_info(prte_job_t *jdata,
             prte_set_attribute(&jdata->attributes, PRTE_JOB_SPAWN_ALLOC,
                                PRTE_ATTR_GLOBAL, info->value.data.darray,
                                PMIX_DATA_ARRAY);
+#endif
+
+#if defined(PMIX_SPAWN_ADD_TO_NSPACE)
+            /***   ADD THE PROCS TO A RUNNING JOB   ***/
+        } else if (PMIX_CHECK_KEY(info, PMIX_SPAWN_ADD_TO_NSPACE)) {
+#if PRTE_PMIX_NSPACE_UPDATE
+            /* Carried to the HNP, which decides whether the named job may
+             * be grown and by whom. Only its shape is settled here: the
+             * new procs are registered with every PMIx server holding the
+             * job as an update of it, so a PMIx that cannot take an update
+             * cannot take a grow either. */
+            if (NULL == info->value.data.string || '\0' == info->value.data.string[0] ||
+                PMIX_MAX_NSLEN < strlen(info->value.data.string)) {
+                return PRTE_ERR_BAD_PARAM;
+            }
+            prte_set_attribute(&jdata->attributes, PRTE_JOB_ADD_TO_NSPACE,
+                               PRTE_ATTR_GLOBAL, info->value.data.string, PMIX_STRING);
+#else
+            return PRTE_ERR_NOT_SUPPORTED;
+#endif
 #endif
 
             /***   DISPLAY MAP   ***/
@@ -1352,6 +1385,65 @@ static bool parent_named(const pmix_info_t *info, size_t ninfo)
     return false;
 }
 
+#if defined(PMIX_SPAWN_ADD_TO_NSPACE)
+/* A spawn that adds its procs to a running job (PMIX_SPAWN_ADD_TO_NSPACE)
+ * does not make a job of its own, so a placement directive it gives for the
+ * whole request cannot be a job-level one: the job it joins was placed by
+ * its own policies, and they stay its policies. The request's directives are
+ * therefore given to each of its apps, which is where a job's policy can
+ * differ from one app to the next, and an app that named its own keeps it.
+ * What a request does not say, the new apps take from the job they join. */
+static int grow_app_policies(prte_job_t *jdata, const pmix_info_t *info, size_t ninfo)
+{
+    prte_app_context_t *app;
+    char *spec;
+    size_t k;
+    int n, rc;
+
+    for (k = 0; k < ninfo; k++) {
+        int key;
+
+        if (PMIX_CHECK_KEY(&info[k], PMIX_MAPBY) || PMIX_CHECK_KEY(&info[k], PMIX_PPR)) {
+            key = PRTE_APP_MAPBY;
+        } else if (PMIX_CHECK_KEY(&info[k], PMIX_RANKBY)) {
+            key = PRTE_APP_RANKBY;
+        } else if (PMIX_CHECK_KEY(&info[k], PMIX_BINDTO)) {
+            key = PRTE_APP_BINDTO;
+        } else {
+            continue;
+        }
+        /* the job-level pass has already refused a value of another type */
+        if (PMIX_STRING != info[k].value.type || NULL == info[k].value.data.string) {
+            return PRTE_ERR_BAD_PARAM;
+        }
+        if (PMIX_CHECK_KEY(&info[k], PMIX_PPR)) {
+            pmix_asprintf(&spec, "ppr:%s", info[k].value.data.string);
+        } else {
+            spec = strdup(info[k].value.data.string);
+        }
+        for (n = 0; n < jdata->apps->size; n++) {
+            app = (prte_app_context_t *) pmix_pointer_array_get_item(jdata->apps, n);
+            if (NULL == app || prte_get_attribute(&app->attributes, key, NULL, PMIX_UINT16)) {
+                continue;
+            }
+            if (PRTE_APP_MAPBY == key) {
+                rc = prte_rmaps_base_set_app_mapping_policy(app, spec);
+            } else if (PRTE_APP_RANKBY == key) {
+                rc = prte_rmaps_base_set_app_ranking_policy(app, spec);
+            } else {
+                rc = prte_rmaps_base_set_app_binding_policy(app, spec);
+            }
+            if (PRTE_SUCCESS != rc) {
+                free(spec);
+                return rc;
+            }
+        }
+        free(spec);
+    }
+    return PRTE_SUCCESS;
+}
+#endif
+
 /* The settings that say what a failure does to a job: whether it survives
  * the loss of a process (recoverable), runs on regardless (continuous), and
  * is told of errors (notify-errors).
@@ -1469,6 +1561,14 @@ static void interim(int sd, short args, void *cbdata)
         goto complete;
     }
 
+#if defined(PMIX_SPAWN_ADD_TO_NSPACE)
+    if (prte_get_attribute(&jdata->attributes, PRTE_JOB_ADD_TO_NSPACE, NULL, PMIX_STRING)) {
+        rc = grow_app_policies(jdata, cd->info, cd->ninfo);
+        if (PRTE_SUCCESS != rc) {
+            goto complete;
+        }
+    }
+#endif
     /* a PMIX_PARENT_ID makes the new job the parent's - its session, its
      * allocation, its connection - so the requester has to be one that may
      * act for the parent's job */

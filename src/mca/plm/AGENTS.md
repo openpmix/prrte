@@ -71,6 +71,7 @@ plm/
     plm_base_launch_support.c # the heart: state handlers, daemon callback/wireup, setup_vm, arg building
     plm_base_prted_cmds.c     # xcast-based terminate/kill/signal commands to daemons
     plm_base_jobid.c          # HNP nspace + per-job jobid assignment
+    plm_base_job_grow.c       # adding procs to a running job (PMIX_SPAWN_ADD_TO_NSPACE)
     help-plm-base.txt         # user-facing error text
   ssh/                        # DEFAULT/fallback (pri 10): rsh/ssh tree-spawn — the reference impl
   slurm/                      # SLURM (pri 75): one srun launches all prteds
@@ -418,6 +419,62 @@ thread-safe on the progress thread) and switches on
   "this peer was not a client of mine", and a namespace that turns out to be
   an application job must not be terminated on the strength of that. An
   unknown namespace is not an error; the DVM may have discarded it already.
+
+### Adding procs to a running job (`plm_base_job_grow.c`)
+
+`PMIx_Spawn` with `PMIX_SPAWN_ADD_TO_NSPACE` names a running job, and the
+procs it asks for join that job - new apps, new ranks after the job's
+highest - instead of making a job of their own. The request comes through
+`PRTE_PLM_LAUNCH_JOB_CMD` like any spawn, but it **is not a job**: it is
+given the target's namespace rather than one of its own,
+`prte_plm_base_job_grow_check()` decides there whether it may proceed (the
+target must be a running application job; the requester must be one of its
+procs or run as its owner - a tool the owner started, such as a workflow
+manager resizing the job from outside, qualifies - or be privileged
+(`prte_pmix_server_privileged()`: root or the DVM's own user), as for the
+DVM's other privileged requests. `test_spawn_grow` in the swarm harness
+covers the owner's tool, root growing another user's job, and another
+user's tool being refused; `PMIX_SPAWN_ALLOC`, `PMIX_SPAWN_TARGET` and
+colocation are refused), and it skips the session and spawn-tree linking.
+It still goes through add-host handling and the `prte_cache`/`prte_plm.spawn`
+path, and leaves the launch path at `INIT`: `prte_plm_base_setup_job()`
+hands it to `prte_plm_base_job_grow_start()` instead of entering it in
+`prte_job_data`.
+
+The grow then:
+
+1. appends the request's apps to the target and sets `PRTE_JOB_GROW_APP`
+   (first new app) and `PRTE_JOB_GROW_RANK` (first new rank) on it - both
+   `GLOBAL`, so they travel in the launch message - and
+   `PRTE_JOB_FLAG_LAUNCH_PENDING`;
+2. activates the **target** at `MAP`. The mapper places only the apps from
+   `PRTE_JOB_GROW_APP` on, per app, with each app's policy defaulting to
+   the job's (the server pushed any map/rank/bind directive the request
+   carried onto its apps), ranked from `PRTE_JOB_GROW_RANK`;
+3. continues through `SYSTEM_PREP`, `LAUNCH_APPS` and `SEND_LAUNCH_MSG` as
+   a launch does. The daemons merge the new procs into the job they hold
+   (see the odls guide) and register it with their PMIx server as an
+   update;
+4. is answered at `RUNNING`: the job's `num_launched` reaches its new
+   `num_procs` once every new proc is reported, `prte_plm_base_post_launch()`
+   finds the grow (`prte_plm_base_job_grow_launched()`), and the requester is
+   sent the target's namespace through `prte_plm_base_spawn_response()` on
+   the request object.
+
+**The job's state never moves.** The handlers that would record `MAP`,
+`MAP_COMPLETE`, `SYSTEM_PREP` or `LAUNCH_APPS` leave a growing job's state
+alone, so the job stays `RUNNING` and the errmgr and `check_complete()`
+treat its own procs exactly as before. A failure to place or start the new
+procs reaches the errmgr as a job state; `prte_plm_base_job_grow_failed()`
+claims it while the launch message has not gone, rolls the grow back (procs,
+apps, nodes the grow brought into the map) and answers the requester, and
+the job carries on. Once the launch message has gone the new procs are the
+job's, and so are their failures. A job that ends while a grow is in flight
+cancels it (`prte_plm_base_job_grow_cancel()` from `check_complete()`, and
+the `MAP`/`LAUNCH_APPS` handlers checking `prte_plm_base_job_grow_abandoned()`).
+
+One grow is in flight per job; a request for a job already growing waits
+behind it. `examples/spawn_grow.c` exercises the whole path.
 
 ### orted command-line construction
 

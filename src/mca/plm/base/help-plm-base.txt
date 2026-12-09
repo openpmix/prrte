@@ -163,3 +163,33 @@ daemons write the copies on every node as that user - not as the user
 the job belongs to. Preloading is accepted only from root and from the
 DVM's own user. Start the job without the directive, or have it started
 by the DVM's own user.
+#
+[grow-not-running]
+A request to add processes to a running job was refused because the job
+it named is not running:
+
+  Job:  %s
+
+Processes can be added only to an application job whose processes have
+all been started and that has not begun to terminate.
+#
+[grow-not-permitted]
+A request to add processes to a running job was refused because the
+process that asked is not permitted to grow that job:
+
+  Job:           %s
+  Requested by:  %s
+
+A job may be grown by one of its own processes, by a process or tool
+belonging to the user the job runs as, or by root or the user the DVM
+runs as.
+#
+[grow-not-supported]
+A request to add processes to a running job was refused because it also
+asked for something that cannot be combined with adding processes:
+
+  Job:        %s
+  Asked for:  %s
+
+The processes added to a job are placed within that job's session. Ask
+for them without the directive, or spawn them as a job of their own.

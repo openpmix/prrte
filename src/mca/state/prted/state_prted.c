@@ -151,6 +151,22 @@ static int finalize(void)
     return PRTE_SUCCESS;
 }
 
+/* A job that has grown (PMIx_Spawn with PMIX_SPAWN_ADD_TO_NSPACE) launches
+ * and registers only the procs the grow added, and the master counts each
+ * proc a report names towards the job being launched or registered.  The
+ * procs that were here before were counted when the job started, and naming
+ * them again would count them twice - and report a proc that has since ended
+ * as running again. */
+static bool grow_counted(prte_job_t *jdata, prte_proc_t *pptr)
+{
+    uint32_t first, *fptr = &first;
+
+    if (!prte_get_attribute(&jdata->attributes, PRTE_JOB_GROW_RANK, (void **) &fptr, PMIX_UINT32)) {
+        return false;
+    }
+    return pptr->name.rank < first;
+}
+
 static void track_jobs(int fd, short argc, void *cbdata)
 {
     prte_state_caddy_t *caddy = (prte_state_caddy_t *) cbdata;
@@ -191,8 +207,10 @@ static void track_jobs(int fd, short argc, void *cbdata)
             if (NULL == child) {
                 continue;
             }
-            /* if this child is part of the job... */
-            if (PMIX_CHECK_NSPACE(child->name.nspace, caddy->jdata->nspace)) {
+            /* if this child is part of the job - and, when the job has
+             * grown, one of the procs the grow added... */
+            if (PMIX_CHECK_NSPACE(child->name.nspace, caddy->jdata->nspace) &&
+                !grow_counted(caddy->jdata, child)) {
                 /* pack the child's vpid */
                 rc = PMIx_Data_pack(NULL, alert, &child->name.rank, 1, PMIX_PROC_RANK);
                 if (PMIX_SUCCESS != rc) {
@@ -276,8 +294,10 @@ static void track_jobs(int fd, short argc, void *cbdata)
             if (NULL == child) {
                 continue;
             }
-            /* if this child is part of the job... */
-            if (PMIX_CHECK_NSPACE(child->name.nspace, caddy->jdata->nspace)) {
+            /* if this child is part of the job - and, when the job has
+             * grown, one of the procs the grow added... */
+            if (PMIX_CHECK_NSPACE(child->name.nspace, caddy->jdata->nspace) &&
+                !grow_counted(caddy->jdata, child)) {
                 /* pack the child's vpid */
                 rc = PMIx_Data_pack(NULL, alert, &child->name.rank, 1, PMIX_PROC_RANK);
                 if (PMIX_SUCCESS != rc) {
@@ -467,7 +487,8 @@ static void track_procs(int fd, short argc, void *cbdata)
                 if (NULL == pptr) {
                     continue;
                 }
-                if (PMIX_CHECK_NSPACE(pptr->name.nspace, proc->nspace)) {
+                if (PMIX_CHECK_NSPACE(pptr->name.nspace, proc->nspace) &&
+                    !grow_counted(jdata, pptr)) {
                     rc = PMIx_Data_pack(NULL, alert, &pptr->name.rank, 1, PMIX_PROC_RANK);
                     if (PMIX_SUCCESS != rc) {
                         PMIX_ERROR_LOG(rc);
