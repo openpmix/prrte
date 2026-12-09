@@ -32,4 +32,5 @@ libprtemca_plm_la_SOURCES += \
         base/plm_base_receive.c \
         base/plm_base_launch_support.c \
         base/plm_base_jobid.c \
+        base/plm_base_job_grow.c \
         base/plm_base_prted_cmds.c

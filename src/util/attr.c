@@ -551,6 +551,14 @@ const char *prte_attr_key_to_str(prte_attribute_key_t key)
             return "JOB_MAP_NDEV";
         case PRTE_JOB_MAP_NIC:
             return "JOB_MAP_NIC";
+        case PRTE_JOB_ADD_TO_NSPACE:
+            return "JOB_ADD_TO_NSPACE";
+        case PRTE_JOB_GROW_APP:
+            return "JOB_GROW_APP";
+        case PRTE_JOB_GROW_RANK:
+            return "JOB_GROW_RANK";
+        case PRTE_JOB_NSPACE_UPDATE:
+            return "JOB_NSPACE_UPDATE";
         case PRTE_JOB_HWT_CPUS:
             return "JOB_HWT_CPUS";
         case PRTE_JOB_CORE_CPUS:

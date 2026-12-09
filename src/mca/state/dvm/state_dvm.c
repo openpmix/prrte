@@ -736,6 +736,9 @@ static void check_complete(int fd, short args, void *cbdata)
      * alone cannot say - see check_complete_resume() */
     PRTE_FLAG_SET(jdata, PRTE_JOB_FLAG_TERMINATING);
 
+    /* anyone still waiting to add procs to it will not get them */
+    prte_plm_base_job_grow_cancel(jdata);
+
     /* apply any reservation inheritance dispositions triggered by the
      * termination of this namespace */
     prte_ras_base_check_reservations_on_term(jdata);

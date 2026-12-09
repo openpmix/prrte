@@ -388,6 +388,28 @@ Runs **on every daemon** (including the HNP). This is the mirror image of
   such a copy for every job the elastic launch fence was holding; see
   `PRTE_JOB_FLAG_LAUNCH_PENDING` in [`src/util/AGENTS.md`](../../util/AGENTS.md).
   A refusal is reported like any other failure here.
+- **...except when the message adds procs to a job already running.** A
+  job grown in place (`PMIX_SPAWN_ADD_TO_NSPACE`; see "Adding procs to a
+  running job" in [`src/mca/plm/AGENTS.md`](../plm/AGENTS.md)) arrives under
+  the namespace every daemon already holds, carrying
+  `PRTE_JOB_GROW_RANK` - its first new rank. `merge_grow()` moves the new
+  apps and the procs from that rank on out of the unpacked copy into the job
+  on file, which then stands in for the unpacked one for the rest of the
+  function: the existing procs keep their wiring and their place in
+  `prte_local_children`, and only the new ones are wired. The job's own
+  envar directives were applied when it launched and are not prepended a
+  second time. The registration that follows is an update
+  (`PRTE_JOB_NSPACE_UPDATE` → `PMIX_NSPACE_UPDATE`; see
+  [`src/prted/pmix/AGENTS.md`](../../prted/pmix/AGENTS.md)).
+
+  A daemon that does **not** hold the job - one that joined the DVM while the
+  grow was in flight, and so was not caught up on a job whose launch message
+  was pending - builds it whole from this message, as for any launch. Either
+  way `launch_local` forks only children still in `INIT`, so the running
+  ones are not started again, and the daemon's launch, debugger-ready and
+  registration reports to the master name only the ranks from
+  `PRTE_JOB_GROW_RANK` on (`grow_counted()` in `state/prted`): the master
+  counted the others when the job started.
 - **`jdata` at the `REPORT_ERROR` label must be the job we were told to
   launch, or NULL.** The prior-jobs loop that used to sit at the top of this
   function decoded *other* jobs, and reused `jdata` to do it — so a failure

@@ -126,6 +126,27 @@ PRTE_EXPORT void prte_plm_base_dvm_mod_notify(const pmix_proc_t *requester,
                                               bool success,
                                               pmix_status_t cause);
 
+/* Adding processes to a running job (PMIx_Spawn with
+ * PMIX_SPAWN_ADD_TO_NSPACE) - see plm_base_job_grow.c.
+ *
+ * _check: may this request grow the job it names?  Answered as the request
+ *     arrives, so a refusal reaches the requester as the spawn's status.
+ * _start: the request has reached INIT, which is where it leaves the launch
+ *     path and is served; it hands over its reference.
+ * _growing: a grow is in flight on this job.
+ * _launched: the job has gone RUNNING again; answer the grow, if it was one.
+ * _failed: a launch failure the errmgr was given; true if it was the grow's,
+ *     which has then been rolled back and answered.
+ * _abandoned: the job a grow is in flight on has begun to end.
+ * _cancel: the job is ending; answer the grows that will now not happen. */
+PRTE_EXPORT int prte_plm_base_job_grow_check(prte_job_t *req, const pmix_proc_t *requester);
+PRTE_EXPORT void prte_plm_base_job_grow_start(prte_job_t *req);
+PRTE_EXPORT bool prte_plm_base_job_growing(prte_job_t *jdata);
+PRTE_EXPORT bool prte_plm_base_job_grow_launched(prte_job_t *jdata);
+PRTE_EXPORT bool prte_plm_base_job_grow_failed(prte_job_t *jdata, prte_job_state_t state);
+PRTE_EXPORT bool prte_plm_base_job_grow_abandoned(prte_job_t *jdata);
+PRTE_EXPORT void prte_plm_base_job_grow_cancel(prte_job_t *jdata);
+
 /**
  * Utilities for plm components that use proxy daemons
  */

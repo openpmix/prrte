@@ -7406,6 +7406,193 @@ test_spawn_repeat() {
     cleanup_swarm
 }
 
+SG=/opt/prte/prte/bin/spawn_grow
+
+test_spawn_grow() {
+    local out n hosts rc a b uri ns as1 as2 who what
+
+    banner "spawn: processes added to a running job join it across nodes"
+    # PMIx_Spawn with PMIX_SPAWN_ADD_TO_NSPACE adds processes to the job
+    # named, as new ranks after its last, instead of starting a job of their
+    # own.  What only exists across nodes is the part that matters: the added
+    # processes land on nodes the job did not use before, whose daemons have
+    # never heard of the job, while the daemons that already hold it merge
+    # the new ranks into it and update their PMIx server in place.  Every
+    # process then reads a value posted by its neighbor after one
+    # data-collecting fence across the grown job, so an original process
+    # reads from an added one on another node and the other way round.
+    #
+    # The original two take node1 and node2 (one slot each, by node), so the
+    # four added have to go to node3 and node4.
+    cleanup_swarm
+    if ! RUN "test -x $SG"; then
+        skp "spawn_grow client not installed -- re-run ./build.sh"
+        return
+    fi
+    # built against a PMIx without the attribute, the client is a stub
+    if ! RUN "grep -qa pmix.spwn.addns $SG"; then
+        skp "the PMIx built here does not define PMIX_SPAWN_ADD_TO_NSPACE"
+        return
+    fi
+    out=$(RUN "cd /tmp && timeout 90 prterun --host node1:1,node2:1,node3:2,node4:2 --map-by node -n 2 $SG 4" 2>&1); rc=$?
+    n=$(echo "$out" | grep -c '^spawn_grow: rank .* of 6 .* OK$')
+    if [ "$rc" = 0 ] && [ "$n" = 6 ]; then
+        ok "a 2-process job grew to 6, and all 6 exchanged data across the grown job"
+    else
+        bad "the grow did not complete (rc=$rc, $n of 6 OK): $(echo "$out" | grep -v ' OK$' | tr '\n' ' ' | tail -c 400)"
+    fi
+    hosts=$(echo "$out" | awk '$1=="spawn_grow:" && $6=="added" {print $8}' | sort -u | tr '\n' ' ')
+    case " $hosts" in
+        *" node1 "*|*" node2 "*|" ")
+            bad "the added processes were not placed on the nodes the job had free: '$hosts'" ;;
+        *)
+            ok "...the added processes ran on ${hosts% }, nodes the job had not used" ;;
+    esac
+
+    banner "spawn: added processes are placed and bound as the job was, unless asked otherwise"
+    # With no directive of its own, a grow maps, ranks and binds its
+    # processes by the policies the job was launched with.  Mapped by node
+    # over two nodes with room to spare, the two added ranks go one to each
+    # node, where mapping by slot would put both on the first; bound to
+    # cores, each is bound to a core of its own.  A directive on the request
+    # replaces the job's for the processes it adds, and only for those.
+    out=$(RUN "cd /tmp && timeout 90 prterun --host node2:4,node3:4 --map-by node --bind-to core -n 2 $SG 2" 2>&1); rc=$?
+    a=$(echo "$out" | awk '$1=="spawn_grow:" && $3==2 {print $8}')
+    b=$(echo "$out" | awk '$1=="spawn_grow:" && $3==3 {print $8}')
+    if [ "$rc" = 0 ] && [ "$a" = node2 ] && [ "$b" = node3 ]; then
+        ok "the added ranks were mapped by node, as the job was (rank 2 on $a, rank 3 on $b)"
+    else
+        bad "the added ranks were not mapped as the job was (rc=$rc, rank 2 on '$a', rank 3 on '$b'): $(echo "$out" | grep -v ' OK$' | tr '\n' ' ' | tail -c 300)"
+    fi
+    n=$(echo "$out" | awk '$1=="spawn_grow:" && $6=="added" && $10!="none"' | grep -c .)
+    [ "$n" = 2 ] \
+        && ok "...and bound, as the job was: $(echo "$out" | awk '$1=="spawn_grow:" && $6=="added" {printf "rank %s cpuset %s; ", $3, $10}')" \
+        || bad "the added ranks were not bound as the job was: $(echo "$out" | grep '^spawn_grow:' | tr '\n' ' ' | tail -c 400)"
+
+    out=$(RUN "cd /tmp && timeout 90 prterun --host node2:4,node3:4 --map-by node --bind-to core -n 2 $SG 2 slot none" 2>&1); rc=$?
+    a=$(echo "$out" | awk '$1=="spawn_grow:" && $3==2 {print $8}')
+    b=$(echo "$out" | awk '$1=="spawn_grow:" && $3==3 {print $8}')
+    if [ "$rc" = 0 ] && [ -n "$a" ] && [ "$a" = "$b" ]; then
+        ok "a grow asking to map by slot put both added ranks on $a"
+    else
+        bad "the grow's own mapping was not used (rc=$rc, rank 2 on '$a', rank 3 on '$b'): $(echo "$out" | grep -v ' OK$' | tr '\n' ' ' | tail -c 300)"
+    fi
+    n=$(echo "$out" | awk '$1=="spawn_grow:" && $6=="added" && $10=="none"' | grep -c .)
+    a=$(echo "$out" | awk '$1=="spawn_grow:" && $6=="original" && $10!="none"' | grep -c .)
+    [ "$n" = 2 ] && [ "$a" = 2 ] \
+        && ok "...and asking to bind to none left them unbound, and the original ranks bound" \
+        || bad "the grow's own binding was not used, or changed the originals ($n added unbound, $a original bound): $(echo "$out" | grep '^spawn_grow:' | tr '\n' ' ' | tail -c 400)"
+
+    banner "spawn: a grow asked for from off the master node is answered there"
+    # The requester's daemon forwards the request to the master and is
+    # answered with the job's own namespace, under the request's room number.
+    # That namespace has already been answered once - when the job itself was
+    # launched - so the answer must not be swallowed as a repeat.  On the
+    # master's node the answer takes a local shortcut; put the job on node3
+    # so the relayed path is the one exercised.
+    #
+    # The DVM accepts other users' tools, for the refusal at the end.
+    if ! prted_dvm_start_mca 'node1:2,node2:2,node3:2,node4:2' '--prtemca prte_pmix_no_foreign_tools 0'; then
+        bad "could not start a DVM for the grow tests"
+        cleanup_swarm
+        return
+    fi
+    out=$(PRUN "--host node3:2,node4:2 --map-by node -n 2 $SG 2" 2>&1); rc=$?
+    n=$(echo "$out" | grep -c '^spawn_grow: rank .* of 4 .* OK$')
+    if [ "$rc" = 0 ] && [ "$n" = 4 ]; then
+        ok "a job on node3/node4 grew from 2 to 4 inside a persistent DVM"
+    else
+        bad "the relayed grow did not complete (rc=$rc, $n of 4 OK): $(echo "$out" | grep -v ' OK$' | tr '\n' ' ' | tail -c 400)"
+    fi
+    # twice in a row: the second grow reuses the request slot of the first
+    out=$(PRUN "--host node3:2,node4:2 --map-by node -n 2 $SG 2" 2>&1); rc=$?
+    n=$(echo "$out" | grep -c '^spawn_grow: rank .* of 4 .* OK$')
+    [ "$rc" = 0 ] && [ "$n" = 4 ] \
+        && ok "...and a second job did the same" \
+        || bad "the second relayed grow did not complete (rc=$rc, $n of 4 OK): $(echo "$out" | grep -v ' OK$' | tr '\n' ' ' | tail -c 400)"
+
+    banner "spawn: a grow that cannot be placed is refused and the job runs on"
+    # A grow that fails before anything is launched is undone - the apps,
+    # ranks and nodes it added to the job are taken back off - and its
+    # requester is told why.  The job itself is not touched: its processes
+    # finish as they would have.
+    out=$(PRUN "--host node3:1,node4:1 -n 2 $SG 100000" 2>&1); rc=$?
+    echo "$out" | grep -q 'PMIx_Spawn failed: PMIX_ERR_JOB_FAILED_TO_MAP' \
+        && ok "a grow too large for the DVM was refused with PMIX_ERR_JOB_FAILED_TO_MAP" \
+        || bad "the oversized grow was not refused as unmappable (rc=$rc): $(echo "$out" | tr '\n' ' ' | tail -c 400)"
+    [ "$rc" != 124 ] && [ "$rc" != 137 ] \
+        && ok "...and the job ran to its end rather than hanging" \
+        || bad "the job hung after its grow was refused (rc=$rc)"
+    out=$(PRUN "--host node3:2,node4:2 --map-by node -n 2 $SG 2" 2>&1); rc=$?
+    n=$(echo "$out" | grep -c '^spawn_grow: rank .* of 4 .* OK$')
+    [ "$rc" = 0 ] && [ "$n" = 4 ] \
+        && ok "...and the DVM grows the next job normally" \
+        || bad "a grow after the refused one did not complete (rc=$rc, $n of 4 OK): $(echo "$out" | grep -v ' OK$' | tr '\n' ' ' | tail -c 400)"
+
+    banner "spawn: a tool of the job's owner, or root, may grow the job; another user's may not"
+    # A job need not grow itself.  A tool - a workflow manager, an elastic
+    # controller - started by the user the job belongs to may ask for procs
+    # to be added to it, as prun asks for a job to be started, and so may
+    # root and the DVM's own user, as for the DVM's other privileged
+    # requests.  A tool of anyone else is refused with
+    # PMIX_ERR_NO_PERMISSIONS, and the job is untouched.
+    #
+    # The DVM runs as root, so the owner has to be someone else for the
+    # owner's case to show anything: the jobs here belong to uid 65534,
+    # started through its own prun.  Their procs print their namespace and
+    # wait to be grown.
+    if ! RUN 'test "$(id -u)" = 0 && command -v setpriv >/dev/null'; then
+        skp "jobs of a second user need root and setpriv on the head node"
+    else
+        uri=$(RUN "head -1 $PRTED_URI" 2>/dev/null | tr -d '\r\n')
+        as1="setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp"
+        as2="setpriv --reuid=65533 --regid=65533 --clear-groups env HOME=/tmp"
+        for who in owner root; do
+            RUN 'rm -f /tmp/sg-wait.out' >/dev/null 2>&1
+            EXEC_TOOL_BG 1 "cd /tmp && $as1 prun --dvm-uri '$uri' --host node2:2,node3:2 --map-by node -n 2 $SG --wait 2 > /tmp/sg-wait.out 2>&1"
+            ns=
+            for a in $(seq 1 20); do
+                if [ "$(RUN "grep -c ' waiting in ' /tmp/sg-wait.out" 2>/dev/null | tr -d '\r\n')" = 2 ]; then
+                    ns=$(RUN "awk '/ waiting in / {print \$NF; exit}' /tmp/sg-wait.out" 2>/dev/null | tr -d '\r\n')
+                    break
+                fi
+                sleep 1
+            done
+            if [ -z "$ns" ]; then
+                bad "a job of uid 65534 to be grown did not start: $(RUN 'cat /tmp/sg-wait.out' 2>&1 | tr '\n' ' ' | tail -c 300)"
+                continue
+            fi
+            if [ "$who" = owner ]; then
+                out=$(RUN "cd /tmp && timeout 60 $as2 $SG --tool '$uri' $ns 2 2" 2>&1)
+                echo "$out" | grep -q 'PMIx_Spawn failed: PMIX_ERR_NO_PERMISSIONS' \
+                    && ok "a tool of another user (65533) was refused: PMIX_ERR_NO_PERMISSIONS" \
+                    || bad "a tool of another user was not refused as unpermitted: $(echo "$out" | tr '\n' ' ' | tail -c 300)"
+                out=$(RUN "cd /tmp && timeout 60 $as1 $SG --tool '$uri' $ns 2 2" 2>&1); rc=$?
+                what="a tool run by the job's owner (65534)"
+            else
+                out=$(RUN "cd /tmp && timeout 60 $SG --tool '$uri' $ns 2 2" 2>&1); rc=$?
+                what="a tool run by root"
+            fi
+            echo "$out" | grep -q "^spawn_grow: tool grew $ns from 2 by 2 OK" \
+                && ok "$what grew $ns from 2 to 4" \
+                || bad "$what could not grow the job (rc=$rc): $(echo "$out" | tr '\n' ' ' | tail -c 300)"
+            n=0
+            for a in $(seq 1 30); do
+                n=$(RUN "grep -c '^spawn_grow: rank .* of 4 .* OK\$' /tmp/sg-wait.out" 2>/dev/null | tr -d '\r\n')
+                [ "$n" = 4 ] && break
+                sleep 1
+            done
+            [ "$n" = 4 ] \
+                && ok "...and the job's 2 procs and the 2 added exchanged data across the grown job" \
+                || bad "the grown job did not complete its checks ($n of 4 OK): $(RUN 'cat /tmp/sg-wait.out' 2>&1 | grep -v ' OK$' | tr '\n' ' ' | tail -c 400)"
+        done
+        RUN 'rm -f /tmp/sg-wait.out' >/dev/null 2>&1
+    fi
+
+    RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+    cleanup_swarm
+}
+
 GC=/opt/prte/prte/bin/groupcon
 GINV=/opt/prte/prte/bin/groupinv
 FENCER=/opt/prte/prte/bin/fencer
@@ -13640,6 +13827,8 @@ gcc -o /root/staged_marker /root/staged_marker.c' >/dev/null 2>&1
     phase test_connect
 
     phase test_spawn_repeat
+
+    phase test_spawn_grow
 
     phase test_pmix_cycling
 
