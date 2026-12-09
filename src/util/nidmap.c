@@ -756,7 +756,13 @@ int prte_util_pack_job_catchup(pmix_data_buffer_t *buffer, prte_job_t *exclude)
          * one that did not already know the job (the decoder discards a job
          * it has), and a daemon that was not in the DVM when the job was
          * launched hosts none of its procs.  So the bindings would be
-         * carried to the one place that cannot use them. */
+         * carried to the one place that cannot use them.
+         *
+         * That holds for a daemon started on a node the DVM released and
+         * then took back, only because the release took every proc off the
+         * node (release_node_procs in ras/base): the job's map no longer
+         * places anything there, so nothing here can name the new daemon as
+         * the parent of a proc an earlier one ran. */
         rc = prte_job_pack(buffer, jptr, PRTE_JOB_PACK_NO_CPUSETS);
         if (PRTE_SUCCESS != rc) {
             PRTE_ERROR_LOG(rc);
