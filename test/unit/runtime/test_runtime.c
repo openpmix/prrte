@@ -1387,6 +1387,133 @@ static int test_pack_roundtrip(void)
     return failures;
 }
 
+/* A job one of whose ranks has been recovered - taken off its node by
+ * prte_state_base_recover_resources(), as a recoverable job's failed proc
+ * is and as every proc of a node the DVM releases is - is still a job of
+ * num_procs ranks, but its maps place one fewer.  The packer used to write a
+ * per-proc record for every rank and the decoder to read one for every rank
+ * of the job, failing NOT_FOUND on the rank the maps had not created: every
+ * daemon that joined after such a loss failed its catch-up and exited.
+ *
+ * Layout: app 0 is ranks 0,1,2 and app 1 is ranks 3,4; node a holds 0,1,3
+ * and node b holds 2,4.  Rank 1 is then recovered off node a.  The app and
+ * local ranks that remain are positions counted over a set with a hole in
+ * it, so the decoder cannot derive them: rank 2 is app rank 2 (not 1), and
+ * rank 3 is local rank 2 on node a (not 1). */
+static int test_pack_recovered_rank(void)
+{
+    int failures = 0;
+    pmix_data_buffer_t buf;
+    prte_node_t *na, *nb;
+    prte_proc_t *dmn, *proc;
+    prte_job_t *src, *dst = NULL;
+    prte_app_context_t *app;
+    prte_job_pack_mode_t mode;
+    int rc, n, a;
+    /* rank -> node (0 = a, 1 = b), app, app rank, local rank, node rank */
+    const int where[5] = {0, 0, 1, 0, 1};
+    const int appof[5] = {0, 0, 0, 1, 1};
+    const int arank[5] = {0, 1, 2, 0, 1};
+    const int lrank[5] = {0, 1, 0, 2, 1};
+    const int nrank[5] = {3, 4, 0, 5, 1};
+
+    reset_globals();
+
+    src = make_job("gap.job");
+    src->num_procs = 5;
+    for (a = 0; a < 2; a++) {
+        app = PMIX_NEW(prte_app_context_t);
+        app->idx = a;
+        app->app = strdup("/bin/true");
+        app->num_procs = (0 == a) ? 3 : 2;
+        app->first_rank = (0 == a) ? 0 : 3;
+        PMIx_Argv_append_nosize(&app->argv, "true");
+        pmix_pointer_array_set_item(src->apps, a, app);
+    }
+    src->num_apps = 2;
+
+    na = make_node("gap.nodea");
+    na->index = pmix_pointer_array_add(prte_node_pool, na);
+    dmn = PMIX_NEW(prte_proc_t);
+    PMIX_LOAD_PROCID(&dmn->name, "gap.dvm", 1);
+    na->daemon = dmn;
+    nb = make_node("gap.nodeb");
+    nb->index = pmix_pointer_array_add(prte_node_pool, nb);
+    dmn = PMIX_NEW(prte_proc_t);
+    PMIX_LOAD_PROCID(&dmn->name, "gap.dvm", 2);
+    nb->daemon = dmn;
+
+    for (n = 0; n < 5; n++) {
+        proc = PMIX_NEW(prte_proc_t);
+        PMIX_LOAD_PROCID(&proc->name, "gap.job", n);
+        proc->parent = (0 == where[n]) ? 1 : 2;
+        proc->app_idx = appof[n];
+        proc->app_rank = arank[n];
+        proc->local_rank = lrank[n];
+        proc->node_rank = nrank[n];
+        proc->state = PRTE_PROC_STATE_RUNNING;
+        pmix_pointer_array_set_item(src->procs, n, proc);
+        PMIX_RETAIN(proc);
+        pmix_pointer_array_add((0 == where[n]) ? na->procs : nb->procs, proc);
+    }
+    src->map = PMIX_NEW(prte_job_map_t);
+    PMIX_RETAIN(na);
+    pmix_pointer_array_add(src->map->nodes, na);
+    PMIX_RETAIN(nb);
+    pmix_pointer_array_add(src->map->nodes, nb);
+    src->map->num_nodes = 2;
+
+    /* recover rank 1: off node a, but still a rank of the job */
+    for (n = 0; n < na->procs->size; n++) {
+        proc = (prte_proc_t *) pmix_pointer_array_get_item(na->procs, n);
+        if (NULL != proc && 1 == proc->name.rank) {
+            pmix_pointer_array_set_item(na->procs, n, NULL);
+            PMIX_RELEASE(proc);
+            break;
+        }
+    }
+
+    PMIX_DATA_BUFFER_CONSTRUCT(&buf);
+    rc = prte_job_pack(&buf, src, PRTE_JOB_PACK_NO_CPUSETS);
+    CHECK("gap: a job with a recovered rank packs", PRTE_SUCCESS == rc);
+    if (PRTE_SUCCESS == rc) {
+        rc = prte_job_unpack(&buf, &dst, &mode);
+        CHECK("gap: ...and unpacks", PRTE_SUCCESS == rc && NULL != dst);
+    }
+    PMIX_DATA_BUFFER_DESTRUCT(&buf);
+
+    if (NULL != dst) {
+        CHECK("gap: the job keeps all of its ranks", 5 == dst->num_procs);
+        CHECK("gap: the recovered rank has no proc",
+              NULL == pmix_pointer_array_get_item(dst->procs, 1));
+        for (n = 0; n < 5; n++) {
+            if (1 == n) {
+                continue;
+            }
+            proc = (prte_proc_t *) pmix_pointer_array_get_item(dst->procs, n);
+            CHECK("gap: a placed rank crossed", NULL != proc);
+            if (NULL == proc) {
+                continue;
+            }
+            CHECK("gap: its daemon is the node's",
+                  proc->parent == (pmix_rank_t) ((0 == where[n]) ? 1 : 2));
+            CHECK("gap: its app is the one it was in", proc->app_idx == (prte_app_idx_t) appof[n]);
+            CHECK("gap: its app rank is its own, not a position after the hole",
+                  proc->app_rank == arank[n]);
+            CHECK("gap: its local rank is its own, not a position after the hole",
+                  proc->local_rank == (prte_local_rank_t) lrank[n]);
+            CHECK("gap: its record is its own",
+                  proc->node_rank == (prte_node_rank_t) nrank[n]
+                      && PRTE_PROC_STATE_RUNNING == proc->state);
+        }
+        PMIX_RELEASE(dst);
+    }
+
+    PMIX_RELEASE(src);
+    reset_globals();
+    return failures;
+}
+
 static int test_node_pack_roundtrip(void)
 {
     int failures = 0;
@@ -3589,6 +3716,7 @@ int main(void)
     failures += test_app_copy();
     failures += test_map_copy();
     failures += test_pack_roundtrip();
+    failures += test_pack_recovered_rank();
     failures += test_node_pack_roundtrip();
     failures += test_object_lifetimes();
     failures += test_session_teardown();
