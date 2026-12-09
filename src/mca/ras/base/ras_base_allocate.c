@@ -1589,10 +1589,26 @@ void prte_ras_base_shrink_complete(prte_shrink_campaign_t *campaign)
  * A node lists procs that exited earlier until their whole job terminates, so
  * without the RECORDED test the release of an idle node would abort a healthy
  * job.  Runs before prte_plm_base_reset_dvm_node(), which can drop the map's
- * last reference to the node. */
+ * last reference to the node.
+ *
+ * Then every application proc the node still lists - the ones just killed
+ * and the ones that finished earlier alike - is taken off it, and the node
+ * out of each job's map once the job has nothing left there
+ * (prte_state_base_recover_resources).  Keeping a finished proc on the node
+ * until its job ends is right while the node is in the DVM, because its
+ * daemon reports the job's procs in one message when they are all done.  It
+ * is wrong once the node leaves: the job's map would still place the proc
+ * there, and every daemon that later joins is told of the job through that
+ * map - so a daemon started on the same node again took the proc for its own
+ * and registered it as a local client of a job it had been told has none
+ * there, and with no daemon on the node at all the job could not be read
+ * back.  The slot the proc held would also stay counted against the node.
+ * Recovery is idempotent, so the errmgr's own recovery of a killed proc in a
+ * recoverable job finds nothing left to do. */
 static void release_node_procs(prte_node_t *node)
 {
     prte_proc_t *proc;
+    prte_job_t *jdata;
     int i;
 
     if (NULL == node || NULL == node->procs) {
@@ -1620,6 +1636,26 @@ static void release_node_procs(prte_node_t *node)
                              PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
                              PRTE_NAME_PRINT(&proc->name), node->name));
         PRTE_ACTIVATE_PROC_STATE(&proc->name, PRTE_PROC_STATE_KILLED_BY_RELEASE);
+    }
+
+    for (i = 0; i < node->procs->size; i++) {
+        proc = (prte_proc_t *) pmix_pointer_array_get_item(node->procs, i);
+        if (NULL == proc) {
+            continue;
+        }
+        if (PMIX_CHECK_NSPACE(proc->name.nspace, PRTE_PROC_MY_NAME->nspace)) {
+            continue;
+        }
+        jdata = prte_get_job_data_object(proc->name.nspace);
+        if (NULL == jdata) {
+            continue;
+        }
+        PMIX_OUTPUT_VERBOSE((2, prte_ras_base_framework.framework_output,
+                             "%s ras:base:shrink recovering proc %s from node %s",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                             PRTE_NAME_PRINT(&proc->name), node->name));
+        /* may release proc: it is not touched again */
+        prte_state_base_recover_resources(jdata, proc);
     }
 }
 

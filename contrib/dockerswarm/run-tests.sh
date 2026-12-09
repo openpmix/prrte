@@ -9794,6 +9794,152 @@ test_odls() {
     cleanup_swarm
 }
 
+########################################################################
+# A node released from the DVM is accounted out of every job that used it.
+# A proc that finishes while the rest of its job runs on stays on its node
+# until the whole job ends - its daemon reports the job's procs in one
+# message - so a release used to leave such a proc on a node that no longer
+# had a daemon, still in its job's map.  Every daemon that joins later is
+# told about running jobs through that map (the catch-up that rides with the
+# nidmap), and so:
+#
+#   - a daemon started on the SAME node again took the dead proc for its own
+#     and registered it as a local client of a job it had been told has none
+#     there, so its PMIx server never considered that job fully registered
+#     and a PMIx_Get about it from that node was never answered (#2980);
+#   - a daemon started on a DIFFERENT node could not resolve the job's map at
+#     all, since it names a node with no daemon.
+#
+# A recoverable job that has lost a proc has the mirror-image shape: the
+# rank is taken off its node but is still a rank of the job, and the
+# catch-up used to write a record for every rank while reading one for each
+# rank the maps placed.
+#
+# Each case runs J (`jobinfo putkey`, which commits "rr.key") across three
+# nodes, changes the DVM under it, and then asks for J rank 0's key from a
+# process of a new job on the node that changed.
+########################################################################
+rr_dvm_start() {
+    cleanup_swarm
+    RUN 'rm -f /tmp/dvm.uri; nohup prte --daemonize --report-uri /tmp/dvm.uri --prtemca prte_elastic_mode 1 >/tmp/prte.out 2>&1 & sleep 8' >/dev/null
+    RR_URI=$(RUN 'head -1 /tmp/dvm.uri' 2>/dev/null | tr -d '\r')
+    [ -n "$RR_URI" ] || return 1
+    # every elastic call names the DVM: the job below holds a rendezvous
+    # handle of its own, and bare discovery then finds two servers
+    RR_EL="PRTE_DVM_URI='$RR_URI' timeout 90 elastic"
+    # two slots apiece: J holds one on each node for as long as it runs, and
+    # the probes run on the same nodes beside it
+    RUN "$RR_EL grow node2:2,node3:2" 2>&1 | grep -q PMIX_DVM_IS_READY
+}
+
+# start J on node1..node3; $1 is extra prun options, $2 the host whose rank
+# exits at once (empty: none).  Sets RR_NS.
+rr_job_start() {
+    RUN_BG /tmp/rr-j.out "prun --dvm-uri file:/tmp/dvm.uri $1 --host node1:1,node2:1,node3:1 -n 3 --map-by node jobinfo putkey 300 $2"
+    sleep 8
+    RR_NS=$(RUN 'grep -m1 "^NSPACE " /tmp/rr-j.out' 2>/dev/null | awk '{print $2}' | tr -d '\r')
+    [ -n "$RR_NS" ] && [ "$(RUN 'grep -c "^PUT " /tmp/rr-j.out' 2>/dev/null | tr -d '\r')" = 3 ]
+}
+
+# ask for J rank 0's key from a new one-proc job on node $1; echoes the status
+rr_fetch() {
+    RUN 'rm -rf /tmp/prun.*' >/dev/null 2>&1
+    RUN "timeout 60 prun --dvm-uri file:/tmp/dvm.uri --host $1:1 -n 1 jobinfo fetchkey $RR_NS 0 rr.key 15" 2>&1 \
+        | sed -n 's/^FETCHKEY-DONE //p' | tr -d '\r'
+}
+
+test_release_recovers_procs() {
+    local out st
+
+    if ! RUN 'command -v jobinfo >/dev/null'; then
+        skp "jobinfo client not installed -- re-run ./build.sh"
+        return
+    fi
+
+    banner "ras: a node released and then grown back answers a get about a job it hosted"
+    if ! rr_dvm_start; then
+        bad "could not start an elastic DVM on node1..node3"
+    elif ! rr_job_start "" node2; then
+        bad "J did not start on three nodes: $(RUN 'cat /tmp/rr-j.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
+    else
+        ok "J runs on node1..node3, and its proc on node2 has finished"
+        out=$(RUN "$RR_EL shrink node2" 2>&1)
+        echo "$out" | grep -q PMIX_DVM_IS_READY \
+            && ok "released node2 while J runs on" \
+            || bad "the release of node2 did not complete: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+        out=$(RUN "$RR_EL grow node2:1" 2>&1)
+        echo "$out" | grep -q PMIX_DVM_IS_READY \
+            && ok "grew node2 back" \
+            || bad "node2 could not be grown back: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+        st=$(rr_fetch node3)
+        [ "$st" = PMIX_SUCCESS ] \
+            && ok "a get about J from node3 (control) is answered" \
+            || bad "a get about J from node3 returned '${st:-nothing}'"
+        st=$(rr_fetch node2)
+        [ "$st" = PMIX_SUCCESS ] \
+            && ok "a get about J from the grown-back node2 is answered" \
+            || bad "a get about J from the grown-back node2 returned '${st:-nothing}' (its daemon took J's finished proc for its own)"
+    fi
+    RUN "timeout -k 5 30 pterm --dvm-uri file:/tmp/dvm.uri" >/dev/null 2>&1
+    cleanup_swarm
+
+    banner "ras: a release, then a grow of a different node, while a job that used the released node runs on"
+    if ! have_nodes 4; then
+        skp "release then grow elsewhere: needs 4 nodes, this run has $NNODES"
+    elif ! rr_dvm_start; then
+        bad "could not start an elastic DVM on node1..node3"
+    elif ! rr_job_start "" node2; then
+        bad "J did not start on three nodes: $(RUN 'cat /tmp/rr-j.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
+    else
+        RUN "$RR_EL shrink node2" >/dev/null 2>&1
+        out=$(RUN "$RR_EL grow node4:1" 2>&1)
+        echo "$out" | grep -q PMIX_DVM_IS_READY \
+            && ok "grew node4 after releasing node2 out from under J" \
+            || bad "the grow of node4 did not complete: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+        st=$(rr_fetch node4)
+        [ "$st" = PMIX_SUCCESS ] \
+            && ok "a get about J from node4, which joined after it, is answered" \
+            || bad "a get about J from node4 returned '${st:-nothing}'"
+        RUN 'rm -rf /tmp/prun.*' >/dev/null 2>&1
+        out=$(RUN "timeout 60 prun --dvm-uri file:/tmp/dvm.uri --host node1:1,node3:1,node4:1 -n 3 --map-by node hostname" 2>&1 | grep -c '^node')
+        [ "$out" = 3 ] \
+            && ok "...and every daemon still in the DVM runs a job" \
+            || bad "only $out of node1, node3 and node4 ran a job after the grow"
+    fi
+    RUN "timeout -k 5 30 pterm --dvm-uri file:/tmp/dvm.uri" >/dev/null 2>&1
+    cleanup_swarm
+
+    banner "errmgr: a recoverable job that lost a proc is caught up to a daemon grown in afterwards"
+    if ! have_nodes 4; then
+        skp "recoverable job then grow: needs 4 nodes, this run has $NNODES"
+    elif ! rr_dvm_start; then
+        bad "could not start an elastic DVM on node1..node3"
+    elif ! rr_job_start "--rtos recoverable" ""; then
+        bad "J did not start on three nodes: $(RUN 'cat /tmp/rr-j.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
+    else
+        kill_stray 3 jobinfo
+        sleep 4
+        if ON 3 'pgrep -x jobinfo >/dev/null'; then
+            bad "could not kill J's proc on node3"
+        else
+            ok "J lost its proc on node3 and, being recoverable, runs on"
+            out=$(RUN "$RR_EL grow node4:1" 2>&1)
+            echo "$out" | grep -q PMIX_DVM_IS_READY \
+                && ok "grew node4 into the DVM" \
+                || bad "the grow of node4 did not complete: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+            st=$(rr_fetch node4)
+            [ "$st" = PMIX_SUCCESS ] \
+                && ok "a get about J from node4 is answered" \
+                || bad "a get about J from node4 returned '${st:-nothing}' (the catch-up of J failed)"
+            ON 1 'pgrep -x jobinfo >/dev/null' \
+                && ok "...and J's surviving procs are still running" \
+                || bad "J's procs did not survive the grow"
+        fi
+    fi
+    RUN "timeout -k 5 30 pterm --dvm-uri file:/tmp/dvm.uri" >/dev/null 2>&1
+    cleanup_swarm
+}
+
 test_rml() {
     local out rc n c w t wthr0 wthr4
 
@@ -13486,6 +13632,8 @@ gcc -o /root/staged_marker /root/staged_marker.c' >/dev/null 2>&1
     phase test_errmgr
 
     phase test_odls
+
+    phase test_release_recovers_procs
 
     phase test_grpcomm
 

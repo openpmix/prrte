@@ -258,7 +258,7 @@ running in the DVM** — a daemon that has just joined never saw their launch
 messages and so cannot resolve their namespaces. They live beside the nidmap
 because they answer the same question, *what does the DVM currently consist
 of*, and because that message is sent on exactly the event that changes the
-answer. Three things about them:
+answer. Four things about them:
 
 - **No job whose launch message is still to come is caught up** — not the
   job being launched, and not the jobs the elastic launch fence is holding
@@ -276,6 +276,12 @@ answer. Three things about them:
   for that, and the launch message used to pack the parent vpid a second
   time alongside. It does mean this decode has to run **after** the nidmap
   in the same message, since that is what puts the nodes in the pool.
+- **A job's map places only procs that are on a node in the DVM.** The
+  catch-up tells a daemon which of a job's procs are its own by the node
+  they are on, so a proc left on a node the DVM has released would be
+  claimed by a daemon started there again. `ras/base`'s release takes every
+  proc off such a node first (`release_node_procs()`); a rank so removed, or
+  recovered from a recoverable job, is still in the job but in neither map.
 - **The decode registers each new namespace with the local PMIx server and
   does not wait.** Nothing later in the message depends on it, and no launch
   message can be about one of these jobs: every job caught up has already
