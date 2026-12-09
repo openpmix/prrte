@@ -90,7 +90,24 @@ transmitted, and each is derivable for a specific reason:
 | `app_rank` | `compute_app_rank()` walks `jdata->procs`, which is indexed by rank, so an app's ranks take app ranks in ascending rank order. The decoder sees them in *node* order, so it sorts before numbering |
 | `local_rank` | `compute_local_rank()` walks each node's procs in array order, apps outermost — exactly the order the packer emits them in |
 
-That last one is only safe because nothing else ever assigns a local rank.
+**The last two hold only while the maps place every rank of the job.** A
+rank can be in the job and on no node: `prte_state_base_recover_resources()`
+takes a proc off its node when a recoverable job loses it, and when the DVM
+releases the node it was on (`release_node_procs()` in `ras/base`). Such a
+rank is in neither map, so no proc is created for it at the far end, and every
+app rank and local rank counted after it would come out one short. So the
+packer counts the ranks its maps place and sends that count ahead of the node
+map; when it is less than `num_procs`, every placed proc's record is preceded
+by its real `app_rank` (`PMIX_INT32`) and `local_rank` (`PMIX_UINT16`). The
+per-proc records are written, and read, **for the placed ranks only** - the
+receiver reads one for each proc the maps made it create, so a record for a
+rank they left out would be read as the next placed rank's. Before this, the
+packer wrote one per rank of the job and the receiver failed `NOT_FOUND` on
+the first rank it had no proc for, which took down every daemon catching up
+on such a job. `test_pack_recovered_rank` in `test/unit/runtime` pins it.
+
+The `local_rank` derivation is only safe because nothing else ever assigns a
+local rank.
 `prte_rmaps_base_update_local_ranks()` did assign one by a different rule
 ("lowest unused on the new node"), which would have broken the
 correspondence after a relocation — but it had no callers, and it has been
@@ -161,7 +178,11 @@ discriminator the decoder has already read.
 **`prte_util_pack_job_catchup` also packs `NO_CPUSETS`,** and that is not an
 optimization by analogy: the catchup decoder *discards* a job it already
 knows, so the only daemon that keeps what that message says is one that was
-not in the DVM when the job launched — which hosts none of its procs.
+not in the DVM when the job launched — which hosts none of its procs. That
+includes a daemon started on a node the DVM released and took back, but only
+because the release took every proc off that node: before it did, a proc that
+had finished there was still in the job's map, and the new daemon took it for
+its own.
 
 Two consequences to respect:
 
