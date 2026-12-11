@@ -77,17 +77,30 @@ The following rendezvous files are provided:
   was provided to ``PMIx_server_init``), then a rendezvous file named "pmix.sys.<hostname>" will be
   created in the ``PMIX_SYSTEM_TMPDIR`` location.
 
-* if the server is designated as a "session" server (i.e., the ``PMIX_SERVER_SESSION_SUPPORT`` attribute
-  was provided to ``PMIx_server_init``), then a rendezvous file named "pmix.sys.<hostname>" will be
-  created in the ``PMIX_SERVER_TMPDIR`` location.
-
 * if the server declares that it will support tool connections (i.e., the ``PMIX_SERVER_TOOL_SUPPORT``
   attribute was provided to ``PMIx_server_init``), then the following rendezvous files will be created
-  under the ``PMIX_SERVER_TMPDIR`` location:
+  in ``<PMIX_SYSTEM_TMPDIR>/pmix-user.<uid>``, a directory of the server's user's own:
 
-    * a PID file: "pmix.<hostname>.<pid>"
+    * a PID file: "<hostname>/pid/<pid>"
 
-    * a namespace file using the nspace of the server: "pmix.<hostname>.<nspace>"
+    * a namespace file using the nspace of the server: "<hostname>/ns/<nspace>"
+
+  each path naming one thing once, so that no file's name is longer than a host name or a
+  namespace.
+
+* if the server supports tool connections and is also designated as a "session" server (i.e., the
+  ``PMIX_SERVER_SESSION_SUPPORT`` attribute was provided as well, with a ``PMIX_SESSION_RNDZ_ID``),
+  then a rendezvous file "<hostname>/session/<rendezvous ID>" will be created in the same directory.
+
+* if the server was given ``PMIX_SERVER_RNDZ_DEFER`` - one of two servers of a namespace on a node,
+  the other having been chosen to hold the names they share - then neither the namespace file nor
+  the session file is created; the PID file is, and the server takes tools as before. PRRTE gives
+  it to ``prte`` when ``ras_base_launch_orted_on_hn`` places a daemon on its node: see
+  :doc:`../session-directory`, "Tools".
+
+* if the server takes clients and tools of PMIx releases before v7.0 (``ptl_base_legacy_clients``),
+  then "pmix.<hostname>.tool.<pid>" and "pmix.<hostname>.tool.<nspace>" are created in the same
+  directory as well - the names such a tool searches for - each only where it fits as a name.
 
 * if the server is designated as a "scheduler" (i.e., the ``PMIX_SERVER_SCHEDULER`` attribute
   was provided to ``PMIx_server_init``), then a rendezvous file named "pmix.sched.<hostname>" will be
