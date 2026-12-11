@@ -109,7 +109,8 @@ cleanup_cluster() {
     local n
     for n in $(seq 1 $NNODES); do
         ON "$n" 'for t in prted prte prterun prun pterm prte_tm_spawn; do pkill -9 -x $t; done
-                 rm -rf /tmp/prte.* /tmp/prted.* /tmp/prtrn.* /tmp/prun.* /tmp/pmix.*
+                 rm -rf /tmp/prte.* /tmp/prted.* /tmp/prtrn.* /tmp/prun.* /tmp/pmix.* \
+                        /tmp/pmix-user.$(id -u)
                  true' >/dev/null 2>&1
     done
     # a deleted job frees its nodes on the server's schedule, not at once
