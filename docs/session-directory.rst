@@ -76,11 +76,99 @@ output files.
 Tools
 -----
 
-In the case of tools, the rendezvous files containing connection
-information for a target server are not in the session directory tree:
-each daemon writes them in its temporary directory, in a subdirectory
-named ``pmix-user.<uid>``, and a tool such as ``prun`` looks for them
-under its own. A tool started with a different ``TMPDIR`` than the
-daemon it is to reach therefore finds nothing, and has to be pointed at
-the daemon's rendezvous file (``prun --dvm-uri file:<path>``). See
-:ref:`label-prun-local-daemon`.
+The rendezvous files that tell a tool how to reach a daemon are not in
+the session directory tree. Every daemon - ``prte`` (or ``prterun``)
+and each ``prted`` - is a PMIx server, and PMIx writes its files in the
+daemon's temporary directory, in a subdirectory of its user's own named
+``pmix-user.<uid>``. A tool such as ``prun`` looks for them under its
+own temporary directory. A tool started with a different ``TMPDIR``
+than the daemon it is to reach therefore finds nothing, and has to be
+pointed at the daemon's rendezvous file (``prun --dvm-uri
+file:<path>``). See :ref:`label-prun-local-daemon`.
+
+Within ``pmix-user.<uid>`` the files form a tree, one directory per
+host, then one per way of naming a daemon. For a DVM of namespace
+``prte-n1-4242@0`` and session rendezvous ID ``7`` (computed by
+``prte``, and the same on every node), the daemon on node ``n1`` with
+pid ``5150`` writes::
+
+    <tmpdir>/pmix-user.<uid>/
+        n1/
+            session/7              the DVM's session on this node
+            pid/5150               this daemon, by its pid
+            ns/prte-n1-4242@0      the DVM's namespace on this node
+
+with each file's lock in a ``.lock`` directory beside it. No file's name
+repeats what the directories above it say, so no name is longer than a
+host name or a namespace. A ``prte`` started with ``--system-server``
+also writes ``pmix.sys.<host>``, which is not part of the tree. The
+directories stay when the daemon exits; the files go. The PMIx
+documentation (``ptl``, "Rendezvous files") describes the tree in full,
+including the extra names written for tools of PMIx releases before
+v7.0.
+
+A tool picks a daemon on its node by what it names:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 45 55
+
+   * - ``prun`` given
+     - looks for
+   * - nothing
+     - ``<host>/session/<id>``: its user's only DVM on the node
+       (several are an error, and it must be told which)
+   * - ``--namespace <ns>``
+     - ``<host>/ns/<ns>``
+   * - ``--pid <pid>``
+     - ``<host>/pid/<pid>``
+   * - ``--dvm-uri <uri>`` or ``--dvm-uri file:<path>``
+     - no file in the tree: the daemon the URI names
+   * - ``--system-server-only`` / ``--system-server-first``
+     - ``pmix.sys.<host>``
+
+On a node with one daemon of the DVM, all of these reach that daemon. A
+tool attached to a daemon other than ``prte`` has its requests -
+spawning a job, job control - relayed to ``prte`` like any other
+request from that daemon.
+
+**A daemon beside prte.** With ``ras_base_launch_orted_on_hn``, a
+``prted`` (rank 1) runs on the node running ``prte`` (rank 0) and hosts
+every process of the DVM's jobs there, while ``prte`` hosts none. Both
+are servers of the DVM's namespace and session, but only one server on
+a node can hold the files by namespace and by session. ``prte``
+therefore *defers* them to rank 1: it tells PMIx so
+(``PMIX_SERVER_RNDZ_DEFER``), and writes only its file by pid, plus
+``pmix.sys.<host>`` when it is the system server. Deferring changes
+nothing else. Both daemons listen and take tools; what differs is which
+one each way of naming a daemon finds on that node:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 45 55
+
+   * - ``prun`` on that node given
+     - reaches
+   * - nothing
+     - rank 1
+   * - ``--namespace`` (the DVM's)
+     - rank 1
+   * - ``--pid`` of ``prte``
+     - ``prte``
+   * - ``--pid`` of rank 1
+     - rank 1
+   * - ``--dvm-uri``
+     - whichever daemon the URI names (``prte --report-uri`` reports
+       ``prte``'s)
+   * - ``--system-server-only`` / ``--system-server-first``
+     - ``prte``, when it is the system server
+
+A tool attached to rank 1 works as a tool attached to any other
+``prted``: what only ``prte`` can do is relayed to it. Until rank 1 has
+started, nothing on that node answers to the DVM's namespace or session;
+``prte`` is reached there by its pid or URI throughout. On every other
+node nothing changes.
+
+This needs a PMIx that provides ``PMIX_SERVER_RNDZ_DEFER``. With an
+older one, ``prte`` holds the names as before, and rank 1 fails to start
+on that node, finding them held.
