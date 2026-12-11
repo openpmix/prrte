@@ -1013,11 +1013,12 @@ deviation*.)
 | `scheduler_owned` | Does an external RM own our allocation? Copied from the selected module. |
 | `total_slots_alloc` | Sum of `slots` across the pool. |
 | `multiplier` | `ras_base_multiplier` — fabricate N daemons/node to simulate scale (default 1). |
-| `launch_orted_on_hn` | `ras_base_launch_orted_on_hn` — run a daemon on the head node. |
+| `launch_orted_on_hn` | `ras_base_launch_orted_on_hn` — run a daemon on the head node, which hosts the procs there. Registered in `prte_register_params()`, not here: the HNP reads it at `pmix_server_init()`, before `ras` opens, to leave that daemon the node's PMIx rendezvous names (see `src/prted/pmix/AGENTS.md`). |
 | `allocation_established` | Latched true once the first allocation completes; drives the reuse guard. |
 
 MCA params: `prte_ras_base_multiplier`,
-`prte_ras_base_launch_orted_on_hn` (framework), plus per-component params
+`prte_ras_base_launch_orted_on_hn` (framework, registered with the runtime's
+own parameters - see above), plus per-component params
 documented in each component's guide.
 
 ---

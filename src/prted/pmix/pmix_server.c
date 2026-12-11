@@ -1169,6 +1169,26 @@ int pmix_server_init(void)
 #endif
     }
 
+#if PRTE_PMIX_RNDZ_DEFER
+    /* With ras_base_launch_orted_on_hn, a daemon of ours (rank 1) runs on
+     * this node and hosts every application proc here: the HNP takes none
+     * (NO_USE_LOCAL). That daemon is the one a tool on this node naming
+     * the DVM's namespace or session is to reach, and the two of us cannot
+     * both hold the node's rendezvous files by those names - so the HNP
+     * leaves them to it, and is found here by its pid alone (and as the
+     * system server, if it is one) */
+    if (PRTE_PROC_IS_MASTER && prte_ras_base.launch_orted_on_hn &&
+        prte_pmix_server_globals.tool_support) {
+        flag = true;
+        PMIX_INFO_LIST_ADD(prc, ilist, PMIX_SERVER_RNDZ_DEFER, &flag, PMIX_BOOL);
+        if (PMIX_SUCCESS != prc) {
+            PMIX_INFO_LIST_RELEASE(ilist);
+            rc = prte_pmix_convert_status(prc);
+            return rc;
+        }
+    }
+#endif
+
     if (PRTE_PROC_IS_MASTER) {
         // mark ourselves as a gateway server
         PMIX_INFO_LIST_ADD(prc, ilist, PMIX_SERVER_GATEWAY, NULL, PMIX_BOOL);

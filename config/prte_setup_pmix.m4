@@ -466,6 +466,21 @@ AC_DEFUN([PRTE_CHECK_PMIX],[
                        [$prte_pmix_dereg_departs],
                        [Whether PMIx_server_deregister_client takes the rank out of its job's collectives])
 
+    dnl PMIX_SERVER_RNDZ_DEFER: a server told it shares its node with another
+    dnl server of its namespace leaves the rendezvous files by namespace and
+    dnl session to that one. The HNP needs it when ras_base_launch_orted_on_hn
+    dnl puts a daemon beside it; without it that daemon cannot start there,
+    dnl finding the names held.
+    AC_MSG_CHECKING([for PMIx rendezvous-file deferral])
+    PRTE_CHECK_PMIX_CAP([RNDZ_DEFER],
+                        [AC_MSG_RESULT([yes])
+                         prte_pmix_rndz_defer=1],
+                        [AC_MSG_RESULT([no])
+                         prte_pmix_rndz_defer=0])
+    AC_DEFINE_UNQUOTED([PRTE_PMIX_RNDZ_DEFER],
+                       [$prte_pmix_rndz_defer],
+                       [Whether PMIx_server_init takes PMIX_SERVER_RNDZ_DEFER])
+
     dnl PMIx_server_register_nspace takes PMIX_NSPACE_UPDATE set true as an
     dnl update to a namespace it already holds. Without the capability, an
     dnl update is made by passing a negative nlocalprocs.
