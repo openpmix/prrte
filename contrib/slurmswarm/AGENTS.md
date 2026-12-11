@@ -405,7 +405,8 @@ the sibling harness has one:
 for n in $(seq 1 10); do
   docker exec prteslurm-node$n sh -c '
     for t in prted prte prterun prun pterm; do pkill -9 -x $t; done
-    rm -rf /tmp/prte.* /tmp/prted.* /tmp/prtrn.* /tmp/prun.* /tmp/ompi.* /tmp/pmix.*
+    rm -rf /tmp/prte.* /tmp/prted.* /tmp/prtrn.* /tmp/prun.* /tmp/ompi.* /tmp/pmix.* \
+           /tmp/pmix-user.$(id -u)
     find /tmp -maxdepth 2 -name "pmix.*" -prune -exec rm -rf {} +
     true'
 done

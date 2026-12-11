@@ -124,7 +124,7 @@ shim_argv() { SHIM argv | tr -d '\r'; }
 SWARM_CLEAN='
     for t in prted prte prterun prun pterm; do pkill -9 -x $t 2>/dev/null; done
     rm -rf /tmp/prte.* /tmp/prted.* /tmp/prtrn.* /tmp/prun.* /tmp/ompi.* \
-           /tmp/pmix.* 2>/dev/null
+           /tmp/pmix.* /tmp/pmix-user.$(id -u) 2>/dev/null
     find /tmp -maxdepth 2 -name "pmix.*" -prune -exec rm -rf {} + 2>/dev/null
     true'
 

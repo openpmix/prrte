@@ -157,7 +157,8 @@ cmd_clean() {
     for ((i = 1; i <= n; i++)); do
         docker exec "${NODE}$i" sh -c '
             for t in prted prte prterun prun pterm scaletest; do pkill -9 -x $t; done
-            rm -rf /tmp/prte.* /tmp/prted.* /tmp/prtrn.* /tmp/prun.* /tmp/ompi.* /tmp/pmix.*
+            rm -rf /tmp/prte.* /tmp/prted.* /tmp/prtrn.* /tmp/prun.* /tmp/ompi.* /tmp/pmix.* \
+                   /tmp/pmix-user.$(id -u)
             find /tmp -maxdepth 2 -name "pmix.*" -prune -exec rm -rf {} +
             true' >/dev/null 2>&1 || true
     done
