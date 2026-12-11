@@ -1136,7 +1136,8 @@ DVM runs — the same sweep `cleanup_swarm` does:
 for n in $(seq 1 10); do
   docker exec prte-node$n sh -c '
     for t in prted prte prterun prun pterm; do pkill -9 -x $t; done
-    rm -rf /tmp/prte.* /tmp/prted.* /tmp/prtrn.* /tmp/prun.* /tmp/ompi.* /tmp/pmix.*
+    rm -rf /tmp/prte.* /tmp/prted.* /tmp/prtrn.* /tmp/prun.* /tmp/ompi.* /tmp/pmix.* \
+           /tmp/pmix-user.$(id -u)
     find /tmp -maxdepth 2 -name "pmix.*" -prune -exec rm -rf {} +
     true'
 done
@@ -1151,7 +1152,11 @@ straight into `/tmp`, and any one left behind makes the next tool report
 *"multiple possible servers … connection handles have been read from files
 named pmix.\*"* and fail to find the DVM. That is why the sweep ends with a
 `find`: it catches the rendezvous file of a session dir whose prefix this list
-has not heard of. Leaving `pmix.*` out of `cleanup_swarm` is
+has not heard of. A server's tool files are a tree in its user's `pmix-user`
+directory (`<host>/pid/<pid>`, `<host>/ns/<nspace>`, `<host>/session/<id>`),
+deeper than that `find` looks, so the sweep removes the `pmix-user` directory
+of the user it runs as - whole, since the lock files in it start with a dot
+that no glob matches; a server makes it again. Leaving `pmix.*` out of `cleanup_swarm` is
 [#2526](https://github.com/openpmix/prrte/issues/2526) — a hand-driven
 `prterun` before a suite run made the elastic block fail for reasons that had
 nothing to do with the code.

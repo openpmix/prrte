@@ -328,7 +328,12 @@ kill_stray() { EXEC_SH "$1" "pkill -9 $PSOPT -x $2 2>/dev/null; true" >/dev/null
 # connection handles have been read from files named pmix.*" and fail to find
 # the DVM, so clear them all: the prefixes we know by name, and then whatever
 # pmix.* is still standing in the tmpdir or one level below it, which catches
-# the session dir of a tool this list has not heard of.  The nodes leave TMPDIR
+# the session dir of a tool this list has not heard of.  A server's tool files
+# are in a tree in its user's pmix-user directory (<host>/pid/<pid>,
+# <host>/ns/<nspace>, <host>/session/<id>), below anything that find reaches,
+# so that directory goes too - our own user's only, and whole, since the
+# lock files beside the system files and an earlier release's start with a
+# dot that no glob matches.  A server makes it again.  The nodes leave TMPDIR
 # unset, so that tmpdir is /tmp -- as every other path in this suite assumes.
 # Kill the tools too, not just the daemons: a live prun or pterm is holding a
 # rendezvous file of its own, and killing it is the point of a teardown.
@@ -344,7 +349,7 @@ SWARM_CLEAN='
     # failure against innocent code.
     pkill -9 $PKOPT -x sleep 2>/dev/null
     rm -rf /tmp/prte.* /tmp/prted.* /tmp/prtrn.* /tmp/prun.* /tmp/ompi.* \
-           /tmp/pmix.* 2>/dev/null
+           /tmp/pmix.* /tmp/pmix-user.$(id -u) 2>/dev/null
     find /tmp -maxdepth 2 -name "pmix.*" -prune -exec rm -rf {} + 2>/dev/null
     true'
 cleanup_swarm() {
@@ -5253,7 +5258,7 @@ test_requesters() {
     # script, the one its environment names - so every daemon of a DVM that
     # takes other users' tools must take them, not just the master. Its
     # contact is in its rendezvous file, which only root may read.
-    d2uri=$(ON 2 'f=$(ls -t /tmp/pmix-user.$(id -u)/pmix.*.tool.* 2>/dev/null | head -1); [ -n "$f" ] && head -1 "$f"' 2>/dev/null | tr -d '\r\n')
+    d2uri=$(ON 2 'f=$(ls -t /tmp/pmix-user.$(id -u)/*/pid/* 2>/dev/null | head -1); [ -n "$f" ] && head -1 "$f"' 2>/dev/null | tr -d '\r\n')
     if [ -z "$d2uri" ]; then
         bad "could not find node2's daemon contact"
     else
@@ -14076,7 +14081,8 @@ test_macos() {
         local t
         for t in prterun prte prted prun pterm; do mypkill "$t"; done
         rm -rf "${TMPDIR:?}"/prte.* "${TMPDIR:?}"/prted.* "${TMPDIR:?}"/prtrn.* \
-               "${TMPDIR:?}"/prun.* "${TMPDIR:?}"/ompi.* "${TMPDIR:?}"/pmix.* 2>/dev/null
+               "${TMPDIR:?}"/prun.* "${TMPDIR:?}"/ompi.* "${TMPDIR:?}"/pmix.* \
+               "${TMPDIR:?}"/pmix-user.* 2>/dev/null
         true
     }
 
