@@ -66,7 +66,6 @@
 #include "src/util/prte_show_help.h"
 
 #include "src/mca/errmgr/errmgr.h"
-#include "src/mca/ras/base/base.h"
 #include "src/runtime/prte_globals.h"
 #include "src/runtime/runtime.h"
 #include "src/prted/pmix/pmix_server_internal.h"
@@ -515,14 +514,9 @@ void prte_job_session_dir_finalize(prte_job_t *jdata)
         return;
     }
 
-    /* special case - if a daemon is colocated with mpirun,
-     * then we let mpirun do the rest to avoid a race
-     * condition. this scenario always results in the rank=1
-     * daemon colocated with mpirun */
-    if (prte_ras_base.launch_orted_on_hn && PRTE_PROC_IS_DAEMON &&
-        1 == PRTE_PROC_MY_NAME->rank) {
-        return;
-    }
+    /* A daemon placed beside the HNP (ras_base_launch_orted_on_hn) cleans
+     * up its own tree like any other: every process's top-level directory
+     * is its own (_claim_dir), so the HNP never removes it for us */
 
     /* if this is the DVM job, then we destroy the top-level
      * session directory, but only if we are finalizing */
