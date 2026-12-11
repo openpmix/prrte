@@ -72,11 +72,8 @@ static int ras_register(pmix_mca_base_register_flag_t flags)
                                PMIX_MCA_BASE_VAR_TYPE_INT,
                                &prte_ras_base.multiplier);
 
-    prte_ras_base.launch_orted_on_hn = false;
-    pmix_mca_base_var_register("prte", "ras", "base", "launch_orted_on_hn",
-                               "Launch an prte daemon on the head node",
-                               PMIX_MCA_BASE_VAR_TYPE_BOOL,
-                               &prte_ras_base.launch_orted_on_hn);
+    /* launch_orted_on_hn is registered in prte_register_params(): the HNP
+     * reads it before this framework is opened - see there */
 
     /* A daemon a shrink takes out leaves on its own within a couple of
      * seconds of receiving the shrink (prted_comm.c), and we hear of it when

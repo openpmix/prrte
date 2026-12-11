@@ -48,6 +48,7 @@
 #include "src/util/pmix_show_help.h"
 #include "src/util/prte_show_help.h"
 #include "src/mca/errmgr/errmgr.h"
+#include "src/mca/ras/base/base.h"
 
 #include "src/runtime/prte_globals.h"
 #include "src/runtime/prte_worker_pool.h"
@@ -190,6 +191,19 @@ int prte_register_params(void)
                                       "(-1 = off)",
                                       PMIX_MCA_BASE_VAR_TYPE_INT,
                                       &prte_debug_verbosity);
+
+    /* Whether the DVM runs a daemon on the HNP's own node to host the
+     * application procs there. It is the ras framework's, but registered
+     * here because the HNP must know it when it starts its PMIx server,
+     * which is before ras is opened: the daemon beside it, not the HNP,
+     * then holds the node's rendezvous files by namespace and session
+     * (pmix_server_init) */
+    prte_ras_base.launch_orted_on_hn = false;
+    (void) pmix_mca_base_var_register("prte", "ras", "base", "launch_orted_on_hn",
+                                      "Launch a daemon on the HNP's node to host the application "
+                                      "procs there, leaving the HNP itself none",
+                                      PMIX_MCA_BASE_VAR_TYPE_BOOL,
+                                      &prte_ras_base.launch_orted_on_hn);
 
     /*
      * This string is going to be used in prte/util/stacktrace.c
