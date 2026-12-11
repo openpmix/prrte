@@ -148,7 +148,8 @@ with a comment saying so at each site.
 `prte` (and `prterun`) always runs as a session-level PMIx server
 (`prte.c` sets `PRTE_MCA_pmix_session_server`), and so does each of its
 daemons. PMIx names a session server's rendezvous file by an ID -
-`pmix.<host>.session.<id>` - given as `PMIX_SESSION_RNDZ_ID`, else
+`<host>/session/<id>` in its user's `pmix-user` directory - given as
+`PMIX_SESSION_RNDZ_ID`, else
 `PMIX_SESSION_ID`, and refuses `PMIX_SERVER_SESSION_SUPPORT` without
 either. `pmix_server_init()` always passes `PMIX_SESSION_RNDZ_ID` (when
 the PMIx defines it), never its own value as `PMIX_SESSION_ID`: that is
@@ -180,6 +181,31 @@ the scheduler's ID of the session, which clients and tools read.
 A tool told no target takes its user's only session server on the node,
 and fails listing them when there are several (PMIx's `too-many-sessions`);
 `--dvm-uri`, `--pid` or `--namespace` pick one.
+
+**Two daemons of one DVM on one node share these names, so one of them
+must not claim them.** PMIx's files by session ID and by namespace
+(`<host>/session/<id>`, `<host>/ns/<nspace>`) name the DVM on
+a node, not a daemon, and every daemon has the same ID and namespace. The
+one configuration that puts two on a node is `ras_base_launch_orted_on_hn`:
+a daemon (rank 1) runs beside the HNP and hosts every application proc
+there, since the HNP is then `NO_USE_LOCAL`. That daemon is the one a tool
+on that node must find, so `pmix_server_init()` gives the HNP
+`PMIX_SERVER_RNDZ_DEFER`, and the HNP writes only its file by pid - plus
+`pmix.sys.<host>` when it is the system server, a role only the HNP holds.
+The HNP is still reachable there by `--pid`, and a tool reaching rank 1
+is relayed to it like any tool attached to a non-master daemon.
+
+- The decision has to be made at `PMIx_server_init`, which in the HNP runs
+  well before the `ras` framework is opened, which is why
+  `ras_base_launch_orted_on_hn` is registered in `prte_register_params()`
+  rather than by `ras`.
+- Until rank 1 has started, nothing on the HNP's node answers to the
+  namespace or the session.
+- Without a PMIx that has `PMIX_CAP_RNDZ_DEFER` (`PRTE_PMIX_RNDZ_DEFER` 0),
+  the HNP claims the names as before and rank 1 fails its
+  `PMIx_server_init` on them (`rndz-name-held`). Declining tool or session
+  support on the daemons instead is no fix: tools connect to non-master
+  daemons as a matter of course.
 
 ## `prte_pmix_server_req_t` — the universal tracker
 
