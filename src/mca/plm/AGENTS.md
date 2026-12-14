@@ -375,7 +375,14 @@ tools/daemons on `PRTE_RML_TAG_PLM`. It runs inside an event (so it is
 thread-safe on the progress thread) and switches on
 `prte_plm_cmd_flag_t`:
 
-- **`PRTE_PLM_LAUNCH_JOB_CMD`** — the big one. Unpacks a `prte_job_t`,
+- **`PRTE_PLM_LAUNCH_JOB_CMD`** — the big one. The requester's room number
+  comes first, ahead of the `prte_job_t`, so that a job object that fails
+  to unpack - a payload over PMIx's `bfrops_base_max_unpack_size`, say -
+  is still answered: the answer carries the room number, which is all
+  `pmix_server_launch_resp()` matches on, and an answer without one is
+  dropped and leaves the requester waiting forever. (The job object also
+  carries it, as `PRTE_JOB_ROOM_NUM`, for the success path's answer in
+  `plm_base_launch_support.c`.) Then it unpacks the `prte_job_t`,
   records the originator, assigns a `schizo` personality
   (`prte_schizo_base_detect_proxy`), resolves the target **session(s)**
   (spawn-target list via `resolve_spawn_targets`, else session-id /

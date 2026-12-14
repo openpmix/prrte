@@ -607,7 +607,7 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
     uid_t tooluid = PRTE_INVALID_UID;
     gid_t toolgid = PRTE_INVALID_GID;
     bool debugging, found;
-    int i, room, *rmptr = &room;
+    int i, room;
     char *tmp;
     pmix_value_t pidval = PMIX_VALUE_STATIC_INIT;
     PRTE_HIDE_UNUSED_PARAMS(status, tag, cbdata);
@@ -829,6 +829,19 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
         PMIX_OUTPUT_VERBOSE((5, prte_plm_base_framework.framework_output,
                              "%s plm:base:receive job launch command from %s",
                              PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(sender)));
+
+        /* unpack the requester's room number - it comes ahead of the job
+         * object so that the request can be answered even if the job object
+         * cannot be unpacked */
+        found = false;
+        count = 1;
+        rc = PMIx_Data_unpack(NULL, buffer, &room, &count, PMIX_INT);
+        if (PMIX_SUCCESS != rc) {
+            PMIX_ERROR_LOG(rc);
+            rc = prte_pmix_convert_status(rc);
+            goto ANSWER_LAUNCH;
+        }
+        found = true;
 
         /* unpack the job object */
         count = 1;
@@ -1229,19 +1242,12 @@ addhosts:
                              "%s plm:base:receive - error on launch: %d",
                              PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), rc));
 
-        /* Capture the requester's room number *before* we dispose of the job
-         * object below - it lives on that object, and it is the only handle
-         * the requester has on this request. Without it,
+        /* The requester's room number, unpacked ahead of the job object
+         * (`found`), is its only handle on this request. Without it,
          * pmix_server_launch_resp() cannot match the response to anything and
-         * simply drops it, leaving the requester (e.g., prun) waiting for a
-         * completion that will never come. We may have no job object at all
-         * here - e.g., if the request failed to unpack. */
-        found = false;
-        if (NULL != jdata &&
-            prte_get_attribute(&jdata->attributes, PRTE_JOB_ROOM_NUM,
-                               (void **) &rmptr, PMIX_INT)) {
-            found = true;
-        }
+         * drops it, leaving the requester (e.g., prun) waiting for a
+         * completion that will never come - so it travels outside the job
+         * object, and a job object that fails to unpack is still answered. */
 
         /* release the launch proxy procID if we retrieved one */
         if (NULL != nptr) {
