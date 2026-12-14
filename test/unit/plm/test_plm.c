@@ -62,6 +62,7 @@
 #include "src/util/pmix_environ.h"
 #include "src/util/proc_info.h"
 
+#include "src/rml/rml.h"
 #include "src/mca/rmaps/rmaps_types.h"
 #include "src/mca/state/state.h"
 
@@ -1178,6 +1179,87 @@ static int test_late_report_keeps_termination(void)
  * invisible because both types happen to be four bytes wide.  That is
  * precisely why it needs a test rather than a run.
  */
+/*
+ * A launch request whose job object cannot be unpacked is still answered,
+ * and the answer carries the requester's room number.  The room number is
+ * all pmix_server_launch_resp() matches an answer on: one without it is
+ * dropped, and the requester - prterun, or a tool's PMIx_Spawn - waits
+ * forever.  It used to travel only inside the job object, so a job object
+ * that failed to unpack took it down too; it now comes first.  The request
+ * here is sent by this process to itself, as prterun's own is, and carries
+ * nothing after the room number, so the job object cannot be unpacked.
+ */
+static int test_launch_answered_without_job(void)
+{
+    int failures = 0, room = 42, rroom = -1;
+    int32_t count, rstat = 0;
+    prte_plm_cmd_flag_t command = PRTE_PLM_LAUNCH_JOB_CMD;
+    pmix_data_buffer_t *buf;
+    pmix_nspace_t job;
+    pmix_proc_t me;
+    prte_rml_recv_t *got;
+    prte_event_base_t *save_base = prte_event_base;
+    pmix_proc_t save_name = *PRTE_PROC_MY_NAME;
+    pmix_rank_t save_ndmns = prte_rml_base.n_dmns;
+    bool lists_made;
+    pmix_status_t rc;
+
+    prte_event_base = prte_event_base_create();
+    PMIX_LOAD_NSPACE(PRTE_PROC_MY_NAME->nspace, "prte-test-dvm");
+    PRTE_PROC_MY_NAME->rank = 0;
+    /* the answer goes back to the sender, which is this daemon */
+    prte_rml_base.n_dmns = 1;
+    lists_made = (NULL == prte_rml_base.unmatched_msgs.super.obj_class);
+    if (lists_made) {
+        PMIX_CONSTRUCT(&prte_rml_base.posted_recvs, pmix_list_t);
+        PMIX_CONSTRUCT(&prte_rml_base.unmatched_msgs, pmix_list_t);
+    }
+
+    PMIX_DATA_BUFFER_CREATE(buf);
+    rc = PMIx_Data_pack(NULL, buf, &command, 1, PMIX_UINT8);
+    CHECK("launch answer: command packs", PMIX_SUCCESS == rc);
+    rc = PMIx_Data_pack(NULL, buf, &room, 1, PMIX_INT);
+    CHECK("launch answer: room number packs", PMIX_SUCCESS == rc);
+    PMIX_LOAD_PROCID(&me, PRTE_PROC_MY_NAME->nspace, 0);
+    prte_plm_base_recv(PRTE_SUCCESS, &me, buf, PRTE_RML_TAG_PLM, NULL);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+    prte_event_loop(prte_event_base, PRTE_EVLOOP_NONBLOCK);
+
+    got = (prte_rml_recv_t *) pmix_list_remove_first(&prte_rml_base.unmatched_msgs);
+    CHECK("launch answer: the request is answered", NULL != got);
+    if (NULL != got) {
+        CHECK("launch answer: on the launch-response tag", PRTE_RML_TAG_LAUNCH_RESP == got->tag);
+        count = 1;
+        rc = PMIx_Data_unpack(NULL, got->dbuf, &rstat, &count, PMIX_INT32);
+        CHECK("launch answer: carries a status", PMIX_SUCCESS == rc);
+        CHECK("launch answer: and it is a failure", PMIX_SUCCESS != rstat);
+        count = 1;
+        rc = PMIx_Data_unpack(NULL, got->dbuf, &job, &count, PMIX_PROC_NSPACE);
+        CHECK("launch answer: carries a namespace", PMIX_SUCCESS == rc);
+        count = 1;
+        rc = PMIx_Data_unpack(NULL, got->dbuf, &rroom, &count, PMIX_INT);
+        CHECK("launch answer: carries the requester's room number", PMIX_SUCCESS == rc);
+        CHECK("launch answer: and it is the one sent", room == rroom);
+        PMIX_RELEASE(got);
+    }
+    CHECK("launch answer: answered once", pmix_list_is_empty(&prte_rml_base.unmatched_msgs));
+
+    if (lists_made) {
+        PMIX_LIST_DESTRUCT(&prte_rml_base.unmatched_msgs);
+        PMIX_DESTRUCT(&prte_rml_base.posted_recvs);
+        memset(&prte_rml_base.unmatched_msgs, 0, sizeof(prte_rml_base.unmatched_msgs));
+        memset(&prte_rml_base.posted_recvs, 0, sizeof(prte_rml_base.posted_recvs));
+    }
+    prte_rml_base.n_dmns = save_ndmns;
+    prte_event_base_free(prte_event_base);
+    prte_event_base = save_base;
+    *PRTE_PROC_MY_NAME = save_name;
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_launch_answered_without_job\n");
+    }
+    return failures;
+}
+
 static int test_remote_launch_wire(void)
 {
     int failures = 0;
@@ -1264,6 +1346,7 @@ int main(void)
     failures += test_job_owner();
     failures += test_state_update_wire();
     failures += test_remote_launch_wire();
+    failures += test_launch_answered_without_job();
     failures += test_late_report_keeps_termination();
     /* leaves the global job/node pools populated, so run it last */
     failures += test_setup_vm();
