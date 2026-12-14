@@ -216,6 +216,16 @@ Walking `prte_job_states`, it:
    that; else the activation is ignored (verbose message only).
 4. A matched entry with a `NULL` cbfunc is also ignored (verbose only).
 
+Before any of that, **a `PRTE_JOB_STATE_FORCED_EXIT` records a failure
+exit status** (`PRTE_UPDATE_EXIT_STATUS(PRTE_ERROR_DEFAULT_EXIT_CODE)`),
+keeping one already recorded. A forced exit is how every error that ends
+the DVM ends it, and almost none of the places that order one set a
+status, so `prterun` exited 0 for a DVM that had failed. Doing it here
+covers every caller and both handlers (`force_quit` in `dvm`,
+`prte_quit` in `prted` - which also serves the normal
+`DAEMONS_TERMINATED`, so it cannot do it itself). `test_caddy_contract`
+in `test/unit/state` checks both halves.
+
 `prte_state_base_activate_proc_state()` is the exact mirror, keyed on
 `PRTE_PROC_STATE_ANY` / `PRTE_PROC_STATE_ERROR`, copying the proc name
 into the caddy by value.
