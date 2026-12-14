@@ -1447,7 +1447,13 @@ static void send_chunk(int xxx, short argc, void *cbdata)
     if (PMIX_SUCCESS == rc) {
         rc = PMIx_Data_pack(NULL, &chunk, &rev->nchunk, 1, PMIX_INT32);
     }
+    /* the receiver has to ask for exactly the bytes that were packed, so
+     * it is told how many come first - the last chunk is usually short,
+     * and the EOF chunk carries none, so packs nothing after its count */
     if (PMIX_SUCCESS == rc) {
+        rc = PMIx_Data_pack(NULL, &chunk, &numbytes, 1, PMIX_INT32);
+    }
+    if (PMIX_SUCCESS == rc && 0 < numbytes) {
         rc = PMIx_Data_pack(NULL, &chunk, data, numbytes, PMIX_BYTE);
     }
     /* if it is the first chunk, then add the file type, the permissions
@@ -1715,8 +1721,17 @@ static void recv_files(int status, pmix_proc_t *sender, pmix_data_buffer_t *buff
         /* just set nbytes to zero so we close the fd */
         nbytes = 0;
     } else {
-        nbytes = PRTE_FILEM_RAW_CHUNK_MAX;
-        rc = PMIx_Data_unpack(NULL, buffer, data, &nbytes, PMIX_BYTE);
+        /* send_chunk() states the count ahead of the bytes - an unpack
+         * must ask for exactly what was packed */
+        n = 1;
+        rc = PMIx_Data_unpack(NULL, buffer, &nbytes, &n, PMIX_INT32);
+        if (PMIX_SUCCESS == rc &&
+            (0 > nbytes || PRTE_FILEM_RAW_CHUNK_MAX < nbytes)) {
+            rc = PMIX_ERR_BAD_PARAM;
+        }
+        if (PMIX_SUCCESS == rc && 0 < nbytes) {
+            rc = PMIx_Data_unpack(NULL, buffer, data, &nbytes, PMIX_BYTE);
+        }
         if (PMIX_SUCCESS != rc) {
             PMIX_ERROR_LOG(rc);
             send_complete(file, prte_pmix_convert_status(rc));

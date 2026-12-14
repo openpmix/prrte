@@ -180,7 +180,12 @@ Runs on the progress thread, re-arming itself until EOF:
    from a complete one and will ack it as staged, so this is the only
    place that knows the bytes never left.
 2. If `prte_dvm_abort_ordered`, retire the xfer and stop.
-3. Pack a buffer `{file(string), nchunk(int32), data(numbytes bytes)}`;
+3. Pack a buffer `{file(string), nchunk(int32), numbytes(int32),
+   data(numbytes bytes)}`, leaving `data` out when `numbytes` is 0.
+   The count travels ahead of the bytes because an unpack must ask for
+   exactly the count that was packed (PMIx v7): a receiver that asked
+   for `PRTE_FILEM_RAW_CHUNK_MAX` and took what came refused every short
+   last chunk, and every preload failed. Then,
    on the **first chunk** (`nchunk == 0`) also append the `type`, the
    source file's `mode` and the `nspace` of the job whose transfer it is,
    which is everything the receiver is told about the file. The mode
@@ -331,7 +336,8 @@ walking freed memory.
 Fires on `PRTE_RML_TAG_FILEM_BASE` for each broadcast chunk:
 
 1. Unpack `{file, nchunk}`; if `nchunk < 0` treat as EOF (`nbytes = 0`),
-   else unpack the byte payload; on chunk 0 also unpack `type`, `mode` and
+   else unpack the count, refuse one outside `0..PRTE_FILEM_RAW_CHUNK_MAX`,
+   and unpack exactly that many bytes; on chunk 0 also unpack `type`, `mode` and
    `nspace`, in that order - the packer and unpacker change together.
    A name carrying a `..` component is refused here too, even though the
    sender is supposed to have refused it already — this is the side that
