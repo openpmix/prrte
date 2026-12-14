@@ -9526,28 +9526,42 @@ test_rml() {
     cleanup_swarm
 
     banner "rml: the max-message-size guard rejects an oversized message"
-    # prte_max_msg_size bounds what a receiving daemon will malloc for an
-    # incoming message -- the length comes off the wire, so without the check
-    # a peer dictates the allocation.  IOF output is chunked well below any
-    # cap, so the launch message is the one that can be made arbitrarily
-    # large: it carries the job's environment, and a 1.5 MB envar against a
-    # 1 MB cap is certain to trip it on the receiving daemon.
-    # The cap is driven to 0 rather than 1 MB, and that is deliberate.  Two
-    # things defeat the obvious probe of "send something bigger than the cap":
-    # a single argv/envp string is capped at MAX_ARG_STRLEN (128 KB) so a lone
-    # multi-megabyte variable cannot even be exec'd, and PMIx compresses the
-    # launch buffer, so a payload of repeated bytes shrinks to nothing on the
-    # wire and sails under any cap.  A cap of 0 makes the check unambiguous:
-    # every message is over it, so the guard must fire, name both sizes, and
-    # tear the connection down instead of trusting the length off the wire.
-    out=$(RUN 'timeout -k 5 60 prterun --prtemca prte_max_msg_size 0 \
+    # A message over the limit is refused, with both sizes named, rather
+    # than carried.  The launch message is the one that can be made large on
+    # demand: it carries the environment passed with -x.  A single
+    # argv/envp string is capped at MAX_ARG_STRLEN (128 KB), and the launch
+    # buffer is compressed, so the job gets 14 variables of 120 KB of
+    # base64-encoded random bytes each - about 1.6 MB that compresses to no
+    # less than the 1.2 MB of random bytes in it, over the deprecated
+    # prte_max_msg_size of 1 (MByte).  That is the smallest limit there is:
+    # a setting of 0 is no limit at all.
+    out=$(RUN 'for i in $(seq 1 14); do
+                   export PRTE_SWARM_BIG$i=$(head -c 90000 /dev/urandom | base64 -w0)
+               done
+               timeout -k 5 60 prterun --prtemca prte_max_msg_size 1 \
+                  $(for i in $(seq 1 14); do printf -- "-x PRTE_SWARM_BIG%d " $i; done) \
                   --host node2:1 -np 1 hostname' 2>&1)
     echo "$out" | grep -q 'too large' \
         && ok "the size guard refused a message over the cap" \
         || bad "a message past prte_max_msg_size was accepted: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-    echo "$out" | grep -qE 'Limit: *0' \
+    echo "$out" | grep -qE 'Limit: *1048576' \
         && ok "...and reported the limit it enforced" \
         || bad "the size guard did not report its limit"
+    echo "$out" | grep -q 'bfrops_base_max_unpack_size=1M' \
+        && ok "...and the deprecation notice gives the setting to move to, with its suffix" \
+        || bad "the prte_max_msg_size deprecation notice did not give the M-suffixed setting"
+    # A size limit given as a bare number of MBytes - the unit of the
+    # parameter it replaces - is refused at startup, not run with
+    out=$(RUN 'timeout -k 5 60 prterun --pmixmca bfrops_base_max_unpack_size 100 \
+                  --host node2:1 -np 1 hostname' 2>&1); rc=$?
+    { [ $rc -ne 0 ] && [ $rc -ne 124 ] && echo "$out" | grep -q 'smallest setting accepted is 1M'; } \
+        && ok "a bfrops_base_max_unpack_size below 1M is refused, and says why" \
+        || bad "bfrops_base_max_unpack_size=100 was not refused (rc=$rc): $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    out=$(RUN 'timeout -k 5 60 prterun --pmixmca bfrops_base_max_unpack_size 512M \
+                  --host node2:1 -np 1 hostname' 2>&1)
+    echo "$out" | grep -qE '^node2$' \
+        && ok "the same job runs with bfrops_base_max_unpack_size=512M" \
+        || bad "bfrops_base_max_unpack_size=512M broke the launch: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     # ...and the same job under the default cap must still run, so the guard
     # cannot have been "refuse everything"
     out=$(RUN 'timeout -k 5 60 prterun --host node2:1 -np 1 hostname' 2>&1)

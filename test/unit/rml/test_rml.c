@@ -2942,6 +2942,52 @@ static int test_fragments_and_closed_connections(void)
     return failures;
 }
 
+/* A fragmented message is allocated as its fragments arrive, not to the
+ * length its FRAG_START gives: a FRAG_START naming a gigabyte, then two
+ * fragments, costs what came; and the buffer grows past its first
+ * allocation without losing what it already held (the round trips above
+ * deliver every byte of messages of up to 200 fragments). */
+static int test_fragments_allocated_as_they_arrive(void)
+{
+    int failures = 0, sv[2], i;
+    uint8_t piece[FRAG_TEST], wire[4 * FRAG_TEST];
+    prte_oob_tcp_peer_t *peer;
+    size_t len;
+
+    frag_setup();
+    memset(piece, 0x3c, sizeof(piece));
+
+    CHECK("socketpair", make_pair(sv));
+    peer = connected_peer(sv[0], false);
+    peer->established = true;
+    len = raw_start(wire, (uint64_t) 1 << 30);
+    CHECK("wrote a start naming a gigabyte", (ssize_t) len == write(sv[1], wire, len));
+    prte_oob_tcp_recv_handler(sv[0], 0, peer);
+    CHECK("the start allocates nothing for the message",
+          NULL != peer->reasm && 0 == peer->reasm->alloc && NULL == peer->reasm->data);
+    len = raw_message(wire, MCA_OOB_TCP_FRAG, 7, piece, FRAG_TEST);
+    len += raw_message(wire + len, MCA_OOB_TCP_FRAG, 7, piece, FRAG_TEST);
+    CHECK("wrote two fragments", (ssize_t) len == write(sv[1], wire, len));
+    for (i = 0; i < 4 && NULL != peer->reasm && 2 * FRAG_TEST > peer->reasm->got; i++) {
+        prte_oob_tcp_recv_handler(sv[0], 0, peer);
+    }
+    CHECK("two fragments cost two fragments' room",
+          MCA_OOB_TCP_CONNECTED == peer->state && NULL != peer->reasm &&
+              2 * FRAG_TEST == peer->reasm->got && 2 * FRAG_TEST == peer->reasm->alloc &&
+              0x3c == (uint8_t) peer->reasm->data[0] &&
+              0x3c == (uint8_t) peer->reasm->data[2 * FRAG_TEST - 1]);
+    peer->state = MCA_OOB_TCP_FAILED;
+    prte_oob_tcp_peer_close(peer);
+    PMIX_RELEASE(peer);
+    close(sv[1]);
+
+    frag_teardown();
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_fragments_allocated_as_they_arrive\n");
+    }
+    return failures;
+}
+
 /* A message over prte_max_msg_size is refused by its sender, through the
  * send's callback, before anything is queued; and 0 is no limit. */
 static int test_sender_refuses_over_limit(void)
@@ -2985,6 +3031,66 @@ static int test_sender_refuses_over_limit(void)
     return failures;
 }
 
+/* The message limit agrees with PMIx's unpack ceiling: with no ceiling it
+ * is prte_max_msg_size alone; with one and prte_max_msg_size unset, the
+ * ceiling is the limit; set no larger than the ceiling, it stands; set
+ * larger, the daemon refuses to start. */
+static int set_ceiling(size_t bytes)
+{
+    int idx = pmix_mca_base_var_find("pmix", "bfrops", "base", "max_unpack_size");
+    size_t *storage = NULL;
+
+    /* PMIx offers no setter: write the parameter's own storage, as a
+     * value read from the environment at registration would have been */
+    if (0 > idx || PMIX_SUCCESS != pmix_mca_base_var_get_value(idx, &storage, NULL, NULL) ||
+        NULL == storage) {
+        return PRTE_ERR_NOT_FOUND;
+    }
+    *storage = bytes;
+    return PMIX_SUCCESS;
+}
+
+static int test_limits_coordinate(void)
+{
+    int failures = 0;
+    const size_t mib = 1024 * 1024;
+
+    CHECK("PMIx's ceiling can be found and set", PMIX_SUCCESS == set_ceiling(0));
+    prte_oob_base.max_msg_size = 0;
+    CHECK("with no ceiling, there is nothing to agree with",
+          PRTE_SUCCESS == prte_oob_tcp_coordinate_limits() && 0 == prte_oob_tcp_msg_limit());
+    prte_oob_base.max_msg_size = 3;
+    CHECK("and prte_max_msg_size stands alone",
+          PRTE_SUCCESS == prte_oob_tcp_coordinate_limits() && 3 * mib == prte_oob_tcp_msg_limit());
+
+    set_ceiling(2 * mib);
+    prte_oob_base.max_msg_size = 0;
+    CHECK("with a ceiling and prte_max_msg_size unset, the ceiling is the limit",
+          PRTE_SUCCESS == prte_oob_tcp_coordinate_limits() && 2 * mib == prte_oob_tcp_msg_limit());
+    prte_oob_base.max_msg_size = 1;
+    CHECK("set below the ceiling, prte_max_msg_size stands",
+          PRTE_SUCCESS == prte_oob_tcp_coordinate_limits() && mib == prte_oob_tcp_msg_limit());
+    prte_oob_base.max_msg_size = 2;
+    CHECK("and set equal to it",
+          PRTE_SUCCESS == prte_oob_tcp_coordinate_limits() && 2 * mib == prte_oob_tcp_msg_limit());
+    prte_oob_base.max_msg_size = 3;
+    CHECK("set above it, the daemon refuses to start",
+          PRTE_ERR_SILENT == prte_oob_tcp_coordinate_limits());
+    prte_oob_base.max_msg_size = SIZE_MAX;
+    CHECK("and set too large to state in bytes, too",
+          PRTE_ERR_SILENT == prte_oob_tcp_coordinate_limits());
+
+    set_ceiling(0);
+    prte_oob_base.max_msg_size = 0;
+    CHECK("and with the ceiling gone again, no limit",
+          PRTE_SUCCESS == prte_oob_tcp_coordinate_limits() && 0 == prte_oob_tcp_msg_limit());
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_limits_coordinate\n");
+    }
+    return failures;
+}
+
 /* Delivering a message moves its bytes into a PMIx buffer, which PMIx
  * refuses until it is up - so the tests that deliver one bring it up around
  * themselves, the way test_payload_outlives_sends does. */
@@ -3003,7 +3109,9 @@ static int test_large_messages(void)
     failures += test_fragments_round_trip();
     failures += test_fragment_framing_refused();
     failures += test_fragments_and_closed_connections();
+    failures += test_fragments_allocated_as_they_arrive();
     failures += test_sender_refuses_over_limit();
+    failures += test_limits_coordinate();
     PMIx_server_finalize();
     return failures;
 }

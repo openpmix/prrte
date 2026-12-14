@@ -73,6 +73,7 @@
 #include "src/event/event-internal.h"
 #include "src/mca/rmaps/rmaps_types.h"
 #include "src/rml/rml.h"
+#include "src/rml/oob/oob.h"
 #include "src/runtime/prte_globals.h"
 
 #include "src/grpcomm/grpcomm.h"
@@ -2701,7 +2702,7 @@ static int test_fence_tracker_unmapped_daemon(void)
  * none of whose pieces shrinks is not listed at all; and a list whose pieces
  * do not make up the length it records is refused. */
 static uint32_t lcg = 12345;
-static uint8_t noise(void)
+static uint8_t noise_byte(void)
 {
     lcg = lcg * 1103515245u + 12345u;
     return (uint8_t) (lcg >> 16);
@@ -2756,7 +2757,7 @@ static int test_xcast_pieces(void)
 
     for (n = 0; n < len; n++) {
         text[n] = (uint8_t) ('a' + (n % 23));
-        rand[n] = noise();
+        rand[n] = noise_byte();
         /* alternate 10000-byte stretches of each */
         mixed[n] = ((n / 10000) % 2) ? rand[n] : text[n];
     }
@@ -2814,6 +2815,40 @@ static int test_xcast_pieces(void)
     return failures;
 }
 
+/* A broadcast larger than the message limit is refused at its origin, before
+ * anything is sent - the originator's own copy never crosses the transport,
+ * so nothing else would refuse it until PMIx's unpack - and the caller is
+ * told. Only the refusal is driven: a broadcast that is accepted goes on to
+ * the event base, which this test does not run. */
+static int test_xcast_refused_over_limit(void)
+{
+    int failures = 0, rc;
+    size_t len = 2 * 1024 * 1024, n, saved = prte_oob_base.max_msg_size;
+    pmix_data_buffer_t buf;
+    uint8_t *noise = malloc(len);
+
+    for (n = 0; n < len; n++) {
+        noise[n] = noise_byte();
+    }
+    PMIX_DATA_BUFFER_CONSTRUCT(&buf);
+    PMIx_Data_pack(NULL, &buf, noise, (int32_t) len, PMIX_BYTE);
+
+    prte_oob_base.max_msg_size = 1;  /* MBytes */
+    rc = prte_grpcomm_xcast_topo(PRTE_RML_TAG_FENCE_RELEASE, &buf, PRTE_GRPCOMM_TOPO_ROUTING,
+                                 NULL, NULL);
+    CHECK("a broadcast over the limit is refused at its origin",
+          PRTE_ERR_VALUE_OUT_OF_BOUNDS == rc);
+    CHECK("and the caller's buffer is left as it was", len <= buf.bytes_used);
+
+    prte_oob_base.max_msg_size = saved;
+    PMIX_DATA_BUFFER_DESTRUCT(&buf);
+    free(noise);
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_xcast_refused_over_limit\n");
+    }
+    return failures;
+}
+
 int main(void)
 {
     int rc, failures = 0;
@@ -2859,6 +2894,7 @@ int main(void)
     failures += test_fence_departed();
     failures += test_fence_tracker_unmapped_daemon();
     failures += test_xcast_pieces();
+    failures += test_xcast_refused_over_limit();
 
     PMIx_server_finalize();
     prte_finalize();

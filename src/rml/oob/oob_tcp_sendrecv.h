@@ -34,6 +34,7 @@
 #include "src/include/types.h"
 #include "src/util/pmix_string_copy.h"
 
+#include "src/rml/oob/oob.h"
 #include "src/rml/oob/oob_tcp.h"
 #include "src/rml/oob/oob_tcp_hdr.h"
 #include "src/rml/rml.h"
@@ -77,10 +78,6 @@ PMIX_CLASS_DECLARATION(prte_oob_tcp_send_t);
  * it, and every daemon of a DVM uses the same value. */
 PRTE_EXPORT extern size_t prte_oob_tcp_frag_size;
 
-/* The largest message, in bytes, a daemon sends or takes - 0 for no limit -
- * derived from prte_max_msg_size (see oob_tcp.c). */
-PRTE_EXPORT size_t prte_oob_tcp_msg_limit(void);
-
 /* Size a send for a payload of `len` bytes, with its header still in host
  * order: as one USER message, or - past the fragment size - as a FRAG_START
  * and its FRAGs. */
@@ -121,11 +118,14 @@ typedef struct {
     size_t rdbytes;
     /* The whole message's length.  For a fragmented message the recv object
      * of its FRAG_START is kept as peer->reasm and becomes the message:
-     * `data` is the whole payload, `got` how much of it its FRAGs have
-     * brought.  A FRAG's own recv object reads straight into that buffer,
-     * and `borrowed` says its `data` is not its own to free. */
+     * `data` is its payload so far, `got` how much of it its FRAGs have
+     * brought, and `alloc` how much of the length `data` has room for - it
+     * grows as FRAGs arrive (reasm_room).  A FRAG's own recv object reads
+     * straight into that buffer, and `borrowed` says its `data` is not its
+     * own to free. */
     size_t total;
     size_t got;
+    size_t alloc;
     bool borrowed;
 } prte_oob_tcp_recv_t;
 PMIX_CLASS_DECLARATION(prte_oob_tcp_recv_t);
