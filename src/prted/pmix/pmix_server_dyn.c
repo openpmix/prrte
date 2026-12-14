@@ -181,6 +181,19 @@ static void spawn(int sd, short args, void *cbdata)
         goto callback;
     }
 
+    /* pack the room number ahead of the job object, so that a request whose
+     * job object cannot be unpacked can still be answered: the room number is
+     * the requester's only handle on it, and the copy in the job's attributes
+     * goes down with the job object */
+    prc = PMIx_Data_pack(NULL, buf, &req->local_index, 1, PMIX_INT);
+    if (PMIX_SUCCESS != prc) {
+        PMIX_ERROR_LOG(prc);
+        rc = prte_pmix_convert_status(prc);
+        PMIX_DATA_BUFFER_RELEASE(buf);
+        pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, req->local_index, NULL);
+        goto callback;
+    }
+
     /* pack the jdata object - answers in PRRTE codes */
     rc = prte_job_pack(buf, req->jdata, PRTE_JOB_PACK_ALL);
     if (PRTE_SUCCESS != rc) {
