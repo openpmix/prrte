@@ -569,16 +569,54 @@ static void too_big(prte_oob_tcp_peer_t *peer, size_t size, size_t limit)
     prte_oob_tcp_peer_close(peer);
 }
 
+/* Make room in the reassembly for the next `n` bytes of its message.  The
+ * length a FRAG_START gives is what the sender says it will send, so the
+ * buffer is not allocated to it up front: it starts at a fragment - or the
+ * whole message, if smaller - and doubles whenever a FRAG would not fit, up
+ * to the length.  Memory then follows what has arrived, and growing copies
+ * at most once more than the message holds.  Only one FRAG is read at a
+ * time, and this runs before its read points into the buffer, so nothing
+ * is left pointing at a block realloc has moved.  False if the room cannot
+ * be had; the buffer already held is still the reassembly's. */
+static bool reasm_room(prte_oob_tcp_recv_t *r, size_t n)
+{
+    size_t need = r->got + n, want;
+    char *p;
+
+    if (need <= r->alloc) {
+        return true;
+    }
+    if (0 == r->alloc) {
+        want = prte_oob_tcp_frag_size;
+    } else if (r->alloc > r->total / 2) {
+        want = r->total;
+    } else {
+        want = 2 * r->alloc;
+    }
+    if (want < need) {
+        want = need;
+    }
+    if (want > r->total) {
+        want = r->total;
+    }
+    p = (char *) realloc(r->data, want);
+    if (NULL == p) {
+        return false;
+    }
+    r->data = p;
+    r->alloc = want;
+    return true;
+}
+
 /* A FRAG_START is in and its tag has checked out: take the length it gives,
- * allocate the whole message once, and keep its recv object as the
- * reassembly.  False if the message cannot be taken, the connection then
- * being closed. */
+ * and keep its recv object as the reassembly - nothing is allocated for the
+ * message until its first FRAG arrives.  False if the message cannot be
+ * taken, the connection then being closed. */
 static bool start_reassembly(prte_oob_tcp_peer_t *peer)
 {
     prte_oob_tcp_recv_t *m = peer->recv_msg;
     size_t limit = prte_oob_tcp_msg_limit();
     uint64_t net, total;
-    char *buf;
 
     memcpy(&net, m->data, sizeof(net));
     total = prte_ntoh64(net);
@@ -595,17 +633,11 @@ static bool start_reassembly(prte_oob_tcp_peer_t *peer)
         too_big(peer, (total > (uint64_t) SIZE_MAX) ? SIZE_MAX : (size_t) total, limit);
         return false;
     }
-    buf = (char *) malloc((size_t) total);
-    if (NULL == buf) {
-        PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
-        peer->state = MCA_OOB_TCP_FAILED;
-        prte_oob_tcp_peer_close(peer);
-        return false;
-    }
     free(m->data);
-    m->data = buf;
+    m->data = NULL;
     m->total = (size_t) total;
     m->got = 0;
+    m->alloc = 0;   // the first FRAG makes room for itself
     peer->reasm = m;
     peer->recv_msg = NULL;
     return true;
@@ -748,7 +780,14 @@ void prte_oob_tcp_recv_handler(int sd, short flags, void *cbdata)
                 if (MCA_OOB_TCP_FRAG == peer->recv_msg->hdr.type) {
                     /* the next piece of the message being reassembled,
                      * read straight into place - its whole length was
-                     * checked, and allocated, at its FRAG_START */
+                     * checked at its FRAG_START, and frame_ok() has held
+                     * this piece to what is still to come */
+                    if (!reasm_room(peer->reasm, peer->recv_msg->hdr.nbytes)) {
+                        PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
+                        peer->state = MCA_OOB_TCP_FAILED;
+                        prte_oob_tcp_peer_close(peer);
+                        return;
+                    }
                     peer->recv_msg->data = peer->reasm->data + peer->reasm->got;
                     peer->recv_msg->borrowed = true;
                 } else {
@@ -967,6 +1006,7 @@ static void rcv_cons(prte_oob_tcp_recv_t *ptr)
     ptr->rdbytes = 0;
     ptr->total = 0;
     ptr->got = 0;
+    ptr->alloc = 0;
     ptr->borrowed = false;
 }
 /* the payload buffer belongs to the recv object until somebody takes it: the

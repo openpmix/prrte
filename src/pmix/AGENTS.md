@@ -247,7 +247,8 @@ query's other-node answers. Do not add them back to either message.
   sizes an array from a count off the wire calls it between unpacking the
   count and allocating, so no such array is larger than the message that
   described it - and the message is as large as the transport took
-  (`prte_max_msg_size`, in MB; no limit by default).
+  (PMIx's `bfrops_base_max_unpack_size`, or the deprecated
+  `prte_max_msg_size`; no limit by default).
   Pass a signed count only after refusing a negative one, or cast it: a
   negative `int32_t` converts to a `size_t` that never fits. See
   [`src/prted/pmix/AGENTS.md`](../prted/pmix/AGENTS.md) for why the range

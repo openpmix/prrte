@@ -75,6 +75,7 @@
 #include "src/mca/state/state.h"
 #include "src/rml/rml_contact.h"
 #include "src/rml/rml.h"
+#include "src/rml/oob/oob.h"
 #include "src/runtime/data_server/prte_data_server.h"
 #include "src/runtime/prte_globals.h"
 #include "src/threads/pmix_threads.h"
@@ -1413,6 +1414,13 @@ int pmix_server_init(void)
         return prte_pmix_convert_status(prc);
     }
     PMIX_INFO_FREE(info, ninfo);
+
+    /* PMIx's parameters are registered now: the message limit has to agree
+     * with its unpack ceiling */
+    rc = prte_oob_tcp_coordinate_limits();
+    if (PRTE_SUCCESS != rc) {
+        return rc;
+    }
     rc = PRTE_SUCCESS;
 
     /* A persistent system controller asked PMIx to attach to a scheduler if

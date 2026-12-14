@@ -364,12 +364,21 @@ message longer than `prte_oob_tcp_frag_size` (`PRTE_OOB_TCP_FRAG_SIZE`,
   on deck until the last has gone, so nothing else for that peer goes out in
   between. A small message for the same peer waits behind a large one, as it
   waited behind a large single write before.
-- **The receiver allocates once.** At the FRAG_START, after checking the
-  length against the limit, it allocates the whole message and keeps that
-  recv object as `peer->reasm`. Each FRAG's recv object reads straight into
+- **The receiver allocates as fragments arrive.** At the FRAG_START, after
+  checking the length against the limit, it keeps that recv object as
+  `peer->reasm` and allocates nothing: the length is what the sender says
+  it will send, not bytes in hand. Each FRAG makes room for itself first
+  (`reasm_room()`): the buffer starts at a fragment, or the whole message
+  if smaller, and doubles whenever a FRAG would not fit, up to the length,
+  so memory follows what has arrived and growing copies at most once more
+  than the message holds. The FRAG's recv object then reads straight into
   the reassembly's buffer - `borrowed` says the buffer is not its own to
-  free - and when the bytes come to the length the reassembly becomes the
-  message, delivered or relayed exactly as a whole one is.
+  free; only one FRAG is read at a time and the room is made before its
+  read points into the buffer, so a realloc never strands it - and when the
+  bytes come to the length the reassembly becomes the message, delivered or
+  relayed exactly as a whole one is. The whole message used to be
+  allocated at the FRAG_START, so a FRAG_START naming 16 GiB cost 16 GiB
+  before a byte of it arrived.
 - **Out of place is a framing error.** `frame_ok()` runs as soon as a header
   is in. With no message being reassembled, a connection carries a USER
   message of no more than a fragment, or a FRAG_START whose payload is eight
@@ -390,9 +399,35 @@ message longer than `prte_oob_tcp_frag_size` (`PRTE_OOB_TCP_FRAG_SIZE`,
 
 ## Message-size bound
 
-`prte_max_msg_size` (MBytes, size_t, **0 - no limit - by default**) bounds
-the messages a daemon sends and takes. `prte_oob_tcp_msg_limit()` turns it
-into bytes, a value too large to state in bytes being no limit.
+The messages a daemon sends and takes are bounded by **PMIx's
+`bfrops_base_max_unpack_size`** - the one size limit, which PMIx also holds
+its own messages, compressed blobs and unpacks to - and by nothing when that
+is 0, its default. `prte_oob_tcp_msg_limit()` gives the bound in bytes.
+`prte_max_msg_size` (MBytes) is **deprecated**: it is still applied when
+set, a value too large to state in bytes being no limit, and a daemon that
+reads it says once that it is deprecated (`max-msg-size-deprecated`).
+
+**It agrees with PMIx's unpack ceiling.** A daemon unpacks a whole
+broadcast - a fence release carries the gathered modex - in one
+`PMIx_Data_unpack`, so a message the transport took but PMIx's
+`bfrops_base_max_unpack_size` refused would fail only after it had
+arrived, and end the DVM. So `prte_oob_tcp_coordinate_limits()`, called by
+`pmix_server_init()` once `PMIx_server_init` has registered PMIx's
+parameters, reads the ceiling:
+
+- **No ceiling** (0, PMIx's default): the deprecated `prte_max_msg_size`
+  stands alone, or there is no limit.
+- **A ceiling, and `prte_max_msg_size` unset** - the normal case: the
+  ceiling is the limit (`prte_oob_base.unpack_ceiling`), so an oversize
+  message is refused by the transport, with its help text, rather than by
+  PMIx's unpack.
+- **Both set, and `prte_max_msg_size` larger**: the daemon refuses to start
+  (`limits-conflict`). Set no larger, it stands.
+
+The limit is a message's bytes and the ceiling an unpack's allocations,
+which for a message that is one byte object come to the message and a few
+bytes more - so a message right at the ceiling may still be refused by the
+unpack. That is the edge of a limit nobody should be near.
 
 - **The receiver checks it before allocating**: a whole message's length,
   or a fragmented one's at its FRAG_START. Over it, the message is refused
@@ -401,6 +436,12 @@ into bytes, a value too large to state in bytes being no limit.
   message over it is completed through the send callback with
   `PRTE_ERR_VALUE_OUT_OF_BOUNDS`, and the same help text, rather than sent
   to be refused.
+- **A broadcast is checked at its origin**, in `prte_grpcomm_xcast_topo()`,
+  before anything is sent. The originator delivers its own copy without
+  the transport, so only PMIx's unpack would refuse that copy - after the
+  fact, as a forced exit. Refused at the origin, the broadcast returns
+  `PRTE_ERR_VALUE_OUT_OF_BOUNDS` to its caller, and a fence's controller
+  turns that into an aborted fence its participants see fail.
 - **No limit is not an unbounded allocation from the wire.** One read is
   bounded by a fragment, and the one allocation a header can ask for is a
   fragmented message's length - checked against the limit when there is one,
