@@ -260,12 +260,14 @@ records both the attempt and why it was withdrawn.
 
 ### Compression, and why the threshold is not a size
 
-`xcast_nb()` compresses the payload **once, at the originator**, via
-`PMIx_Data_compress`; the compressed bytes are what every hop forwards, and
-only the local delivery in `process_msg()` inflates. So the DVM pays one
-deflate and one inflate per daemon, the latter off the forwarding path. The
-`msg_compressed` bool travels beside the byte object so the receiver knows
-which it got.
+`xcast_nb()` compresses the payload **once, at the originator**, in pieces
+(`prte_grpcomm_xcast_compress()`, see "Compressed in pieces" below); the
+compressed bytes are what every hop forwards, and only the local delivery in
+`process_msg()` inflates. So the DVM pays one deflate and one inflate per
+daemon, the latter off the forwarding path. A recovery re-send forwards the
+same compressed bytes - the op holds them until the broadcast completes - so
+nothing is compressed again after a fault. The `msg_compressed` bool travels
+beside the byte object so the receiver knows which it got.
 
 Whether that is worth doing is not a property of the payload's size alone.
 Five quantities decide it, and it is worth naming them before the arithmetic:
@@ -333,6 +335,35 @@ So compression is not marginal here — it is the difference between a
   level, during which the HNP services no RML message, no PMIx connection and no
   tool request. The wire time it buys back is larger, so the trade is right, but
   the cost lands as one stall rather than as evenly spread bandwidth.
+
+### Compressed in pieces
+
+PMIx's compressed blob records its uncompressed length in four bytes, so
+`PMIx_Data_compress` declines an input of 4 GiB or more, and a receiver's
+`PMIx_Data_decompress` refuses a blob claiming more than its
+`pcompress_base_max_size`. A fence release carrying the gathered modex of a
+large job can pass both. So the payload is compressed a piece at a time, each
+no larger than the smaller of 64 MiB and `pcompress_base_max_size` - read from
+PMIx's own parameter, so the two always agree - and what travels is a piece
+list: the payload's length, the number of pieces, and for each a flag and its
+bytes, compressed or as they were. With `msg_compressed` false the byte object
+is the payload itself, as before.
+
+- **A piece that does not shrink travels as it was**, and if no piece shrinks
+  no list is made: the payload goes whole and uncompressed.
+- **The window makes the pieces free.** deflate's window is 32 KB (see the
+  next section), so cutting at 64 MiB loses nothing a single pass would find.
+- **The receiver allocates the length once** and decompresses each piece into
+  place, refusing a list whose pieces do not make up the length it records,
+  and one whose length more pieces than it holds could not make up. A refusal
+  is the `failed-to-uncompress` path, as a failed decompress was.
+- **Over 2 GiB the byte object needs PMIx v7.** The piece list - or a payload
+  that went uncompressed - is packed as one `PMIX_BYTE_OBJECT`, and PMIx packs
+  one of 2 GiB or more only from v7 on, which PRRTE requires.
+
+`test_xcast_pieces` in `test/unit/grpcomm` lowers
+`prte_grpcomm_xcast_piece_size` - the test's hook, not a parameter - to hold
+the list to these rules.
 
 ### The fence path compresses twice, and that is correct — do not "fix" it
 
