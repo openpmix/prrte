@@ -210,6 +210,185 @@ static int unpack_msg   (pmix_data_buffer_t* buffer, op_t* op);
 static int pack_bool    (pmix_data_buffer_t* buffer, bool* boolean);
 static int unpack_bool  (pmix_data_buffer_t* buffer, bool* boolean);
 
+/* Compressed in pieces.
+ *
+ * PMIx compresses into a blob whose length prefix is four bytes, and refuses
+ * an input of 4 GiB or more; and a receiver refuses a blob claiming more than
+ * its pcompress_base_max_size.  So the payload is compressed a piece at a
+ * time, each piece no larger than the smaller of PIECE_MAX and that limit -
+ * read from PMIx here, so the two agree - and what travels is a piece list:
+ *
+ *     uint64  the payload's length
+ *     uint32  the number of pieces
+ *     per piece: bool  whether it is compressed
+ *                byte object  its bytes, compressed or as they were
+ *
+ * A piece that does not shrink travels as it was.  If none shrinks the list
+ * is not made at all, and the payload travels whole, as before.  The deflate
+ * window is 32 KB, so a 64 MiB piece costs nothing in ratio against one
+ * pass. */
+#define PIECE_MAX ((size_t) 64 * 1024 * 1024)
+size_t prte_grpcomm_xcast_piece_size = 0;
+
+static size_t piece_size(void)
+{
+    size_t *limit = NULL;
+    int idx;
+
+    if (0 < prte_grpcomm_xcast_piece_size) {
+        return prte_grpcomm_xcast_piece_size;
+    }
+    idx = pmix_mca_base_var_find("pmix", "pcompress", "base", "max_size");
+    if (0 <= idx && PMIX_SUCCESS == pmix_mca_base_var_get_value(idx, &limit, NULL, NULL) &&
+        NULL != limit && 0 < *limit && *limit < PIECE_MAX) {
+        return *limit;
+    }
+    return PIECE_MAX;
+}
+
+bool prte_grpcomm_xcast_compress(const uint8_t *raw, size_t len, pmix_byte_object_t *out)
+{
+    pmix_data_buffer_t list;
+    pmix_byte_object_t bo;
+    size_t piece = piece_size(), off, n;
+    uint64_t total = (uint64_t) len;
+    uint32_t npieces;
+    bool any = false, zipped;
+    pmix_status_t rc;
+
+    if (0 == len || UINT32_MAX < (len + piece - 1) / piece) {
+        return false;
+    }
+    npieces = (uint32_t) ((len + piece - 1) / piece);
+    PMIX_DATA_BUFFER_CONSTRUCT(&list);
+    rc = PMIx_Data_pack(NULL, &list, &total, 1, PMIX_UINT64);
+    if (PMIX_SUCCESS == rc) {
+        rc = PMIx_Data_pack(NULL, &list, &npieces, 1, PMIX_UINT32);
+    }
+    for (off = 0; PMIX_SUCCESS == rc && off < len; off += n) {
+        n = (len - off < piece) ? len - off : piece;
+        PMIX_BYTE_OBJECT_CONSTRUCT(&bo);
+        zipped = PMIx_Data_compress(raw + off, n, (uint8_t **) &bo.bytes, &bo.size);
+        if (zipped) {
+            any = true;
+        } else {
+            /* as it was - pointed at, not copied, and not freed below */
+            bo.bytes = (char *) (raw + off);
+            bo.size = n;
+        }
+        rc = PMIx_Data_pack(NULL, &list, &zipped, 1, PMIX_BOOL);
+        if (PMIX_SUCCESS == rc) {
+            rc = PMIx_Data_pack(NULL, &list, &bo, 1, PMIX_BYTE_OBJECT);
+        }
+        if (zipped) {
+            PMIX_BYTE_OBJECT_DESTRUCT(&bo);
+        }
+    }
+    if (PMIX_SUCCESS != rc || !any) {
+        if (PMIX_SUCCESS != rc) {
+            PMIX_ERROR_LOG(rc);
+        }
+        PMIX_DATA_BUFFER_DESTRUCT(&list);
+        return false;
+    }
+    rc = PMIx_Data_unload(&list, out);
+    PMIX_DATA_BUFFER_DESTRUCT(&list);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+        return false;
+    }
+    return true;
+}
+
+int prte_grpcomm_xcast_decompress(const pmix_byte_object_t *in, pmix_byte_object_t *out)
+{
+    pmix_data_buffer_t list;
+    pmix_byte_object_t bo, piece;
+    uint64_t total;
+    uint32_t npieces, i;
+    size_t off = 0;
+    int32_t cnt;
+    bool zipped;
+    char *dest = NULL;
+    pmix_status_t rc;
+    int ret = PRTE_ERR_UNPACK_FAILURE;
+
+    /* read the list in place: it is not ours to free */
+    PMIX_DATA_BUFFER_CONSTRUCT(&list);
+    list.base_ptr = in->bytes;
+    list.unpack_ptr = in->bytes;
+    list.pack_ptr = in->bytes + in->size;
+    list.bytes_allocated = list.bytes_used = in->size;
+
+    cnt = 1;
+    rc = PMIx_Data_unpack(NULL, &list, &total, &cnt, PMIX_UINT64);
+    if (PMIX_SUCCESS == rc) {
+        cnt = 1;
+        rc = PMIx_Data_unpack(NULL, &list, &npieces, &cnt, PMIX_UINT32);
+    }
+    /* the length is allocated before a piece is read, so it must be one the
+     * pieces can make up: each holds at most a piece of the sender's size,
+     * which is at most PIECE_MAX, and the list cannot hold more pieces than
+     * it has bytes */
+    if (PMIX_SUCCESS != rc || 0 == total || 0 == npieces || npieces > in->size ||
+        total > (uint64_t) npieces * PIECE_MAX || total > (uint64_t) SIZE_MAX) {
+        goto done;
+    }
+    dest = (char *) malloc((size_t) total);
+    if (NULL == dest) {
+        ret = PRTE_ERR_OUT_OF_RESOURCE;
+        goto done;
+    }
+    for (i = 0; i < npieces; i++) {
+        cnt = 1;
+        rc = PMIx_Data_unpack(NULL, &list, &zipped, &cnt, PMIX_BOOL);
+        if (PMIX_SUCCESS != rc) {
+            goto done;
+        }
+        PMIX_BYTE_OBJECT_CONSTRUCT(&bo);
+        cnt = 1;
+        rc = PMIx_Data_unpack(NULL, &list, &bo, &cnt, PMIX_BYTE_OBJECT);
+        if (PMIX_SUCCESS != rc) {
+            PMIX_BYTE_OBJECT_DESTRUCT(&bo);
+            goto done;
+        }
+        if (zipped) {
+            PMIX_BYTE_OBJECT_CONSTRUCT(&piece);
+            if (!PMIx_Data_decompress((uint8_t *) bo.bytes, bo.size, (uint8_t **) &piece.bytes,
+                                      &piece.size)) {
+                PMIX_BYTE_OBJECT_DESTRUCT(&bo);
+                goto done;
+            }
+            PMIX_BYTE_OBJECT_DESTRUCT(&bo);
+            bo = piece;
+        }
+        if (bo.size > (size_t) total - off) {
+            PMIX_BYTE_OBJECT_DESTRUCT(&bo);
+            goto done;
+        }
+        if (0 < bo.size) {
+            memcpy(dest + off, bo.bytes, bo.size);
+        }
+        off += bo.size;
+        PMIX_BYTE_OBJECT_DESTRUCT(&bo);
+    }
+    if (off == (size_t) total) {
+        out->bytes = dest;
+        out->size = off;
+        dest = NULL;
+        ret = PRTE_SUCCESS;
+    }
+
+done:
+    free(dest);
+    list.base_ptr = NULL;
+    list.unpack_ptr = NULL;
+    list.pack_ptr = NULL;
+    list.bytes_allocated = list.bytes_used = 0;
+    PMIX_DATA_BUFFER_DESTRUCT(&list);
+    return ret;
+}
+
 int prte_grpcomm_xcast(prte_rml_tag_t tag, pmix_data_buffer_t *msg){
     return prte_grpcomm_xcast_nb(tag, msg, NULL, NULL);
 }
@@ -322,9 +501,8 @@ int prte_grpcomm_xcast_topo(prte_rml_tag_t tag, pmix_data_buffer_t *msg,
             gettimeofday(&t0, NULL);
         }
 
-        op->msg_compressed = (bool) PMIx_Data_compress(
-            (uint8_t*) msg->base_ptr, msg->bytes_used,
-            (uint8_t**) &op->msg.bytes, &op->msg.size
+        op->msg_compressed = prte_grpcomm_xcast_compress(
+            (const uint8_t*) msg->base_ptr, msg->bytes_used, &op->msg
         );
 
         if (prte_grpcomm_globals.enable_timing) {
@@ -1899,10 +2077,7 @@ static void process_msg(op_t* op){
     pmix_data_buffer_t *msg = PMIx_Data_buffer_create();
     if(op->msg_compressed){
         pmix_byte_object_t decomp_msg = PMIX_BYTE_OBJECT_STATIC_INIT;
-        bool success = PMIx_Data_decompress(
-            (uint8_t* ) op->msg.bytes, op->msg.size,
-            (uint8_t**) &decomp_msg.bytes, &decomp_msg.size
-        );
+        bool success = (PRTE_SUCCESS == prte_grpcomm_xcast_decompress(&op->msg, &decomp_msg));
         if(!success){
             prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prte-runtime.txt", "failed-to-uncompress",
                            true, prte_process_info.nodename);

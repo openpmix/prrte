@@ -2695,6 +2695,125 @@ static int test_fence_tracker_unmapped_daemon(void)
     return failures;
 }
 
+/* A broadcast's payload is compressed in pieces, and the piece list comes
+ * back as the payload: with the piece size lowered, a payload of several
+ * pieces, of one, of pieces that compress and pieces that do not; a payload
+ * none of whose pieces shrinks is not listed at all; and a list whose pieces
+ * do not make up the length it records is refused. */
+static uint32_t lcg = 12345;
+static uint8_t noise(void)
+{
+    lcg = lcg * 1103515245u + 12345u;
+    return (uint8_t) (lcg >> 16);
+}
+
+static bool pieces_round_trip(const uint8_t *raw, size_t len)
+{
+    pmix_byte_object_t list = PMIX_BYTE_OBJECT_STATIC_INIT, back = PMIX_BYTE_OBJECT_STATIC_INIT;
+    bool ok;
+
+    if (!prte_grpcomm_xcast_compress(raw, len, &list)) {
+        return false;
+    }
+    ok = (PRTE_SUCCESS == prte_grpcomm_xcast_decompress(&list, &back) && len == back.size &&
+          0 == memcmp(raw, back.bytes, len));
+    PMIX_BYTE_OBJECT_DESTRUCT(&list);
+    PMIX_BYTE_OBJECT_DESTRUCT(&back);
+    return ok;
+}
+
+/* a piece list made by hand: `n` uncompressed pieces of `each` bytes, under
+ * a recorded length of `total` */
+static void hand_list(pmix_byte_object_t *out, uint64_t total, uint32_t npieces, uint32_t n,
+                      size_t each)
+{
+    pmix_data_buffer_t buf;
+    pmix_byte_object_t bo;
+    uint8_t bytes[64];
+    bool zipped = false;
+    uint32_t i;
+
+    memset(bytes, 0x41, sizeof(bytes));
+    PMIX_DATA_BUFFER_CONSTRUCT(&buf);
+    PMIx_Data_pack(NULL, &buf, &total, 1, PMIX_UINT64);
+    PMIx_Data_pack(NULL, &buf, &npieces, 1, PMIX_UINT32);
+    for (i = 0; i < n; i++) {
+        bo.bytes = (char *) bytes;
+        bo.size = each;
+        PMIx_Data_pack(NULL, &buf, &zipped, 1, PMIX_BOOL);
+        PMIx_Data_pack(NULL, &buf, &bo, 1, PMIX_BYTE_OBJECT);
+    }
+    PMIx_Data_unload(&buf, out);
+    PMIX_DATA_BUFFER_DESTRUCT(&buf);
+}
+
+static int test_xcast_pieces(void)
+{
+    int failures = 0;
+    size_t len = 100 * 1000, n;
+    uint8_t *text = malloc(len), *mixed = malloc(len), *rand = malloc(len);
+    pmix_byte_object_t list = PMIX_BYTE_OBJECT_STATIC_INIT, back = PMIX_BYTE_OBJECT_STATIC_INIT;
+
+    for (n = 0; n < len; n++) {
+        text[n] = (uint8_t) ('a' + (n % 23));
+        rand[n] = noise();
+        /* alternate 10000-byte stretches of each */
+        mixed[n] = ((n / 10000) % 2) ? rand[n] : text[n];
+    }
+    prte_grpcomm_xcast_piece_size = 10000;
+
+    CHECK("a payload of many pieces comes back", pieces_round_trip(text, len));
+    CHECK("one that does not end on a piece", pieces_round_trip(text, len - 7));
+    CHECK("one of a single piece", pieces_round_trip(text, 9000));
+    CHECK("pieces that compress mixed with pieces that do not",
+          pieces_round_trip(mixed, len));
+    CHECK("a payload none of whose pieces shrinks is not listed",
+          !prte_grpcomm_xcast_compress(rand, len, &list) && NULL == list.bytes);
+    CHECK("and an empty one is not either", !prte_grpcomm_xcast_compress(text, 0, &list));
+
+    /* the pieces are no larger than the piece size: a list of the mixed
+     * payload holds its incompressible stretches as they were, so it is
+     * no smaller than they are, and no larger than the payload and the
+     * framing of its ten pieces */
+    if (prte_grpcomm_xcast_compress(mixed, len, &list)) {
+        CHECK("the incompressible pieces travel as they were",
+              list.size > len / 2 && list.size < len + 10 * 32);
+        PMIX_BYTE_OBJECT_DESTRUCT(&list);
+    }
+
+    /* lists whose pieces do not make up their length */
+    hand_list(&list, 100, 2, 2, 40);
+    CHECK("pieces short of the length are refused",
+          PRTE_SUCCESS != prte_grpcomm_xcast_decompress(&list, &back) && NULL == back.bytes);
+    PMIX_BYTE_OBJECT_DESTRUCT(&list);
+    hand_list(&list, 60, 2, 2, 40);
+    CHECK("pieces past the length are refused",
+          PRTE_SUCCESS != prte_grpcomm_xcast_decompress(&list, &back) && NULL == back.bytes);
+    PMIX_BYTE_OBJECT_DESTRUCT(&list);
+    hand_list(&list, 80, 3, 2, 40);
+    CHECK("a list missing a piece it counts is refused",
+          PRTE_SUCCESS != prte_grpcomm_xcast_decompress(&list, &back) && NULL == back.bytes);
+    PMIX_BYTE_OBJECT_DESTRUCT(&list);
+    hand_list(&list, (uint64_t) 1 << 62, 2, 2, 40);
+    CHECK("a length no list of that many pieces can make up is refused",
+          PRTE_SUCCESS != prte_grpcomm_xcast_decompress(&list, &back) && NULL == back.bytes);
+    PMIX_BYTE_OBJECT_DESTRUCT(&list);
+    hand_list(&list, 80, 2, 2, 40);
+    CHECK("and one that adds up comes back",
+          PRTE_SUCCESS == prte_grpcomm_xcast_decompress(&list, &back) && 80 == back.size);
+    PMIX_BYTE_OBJECT_DESTRUCT(&list);
+    PMIX_BYTE_OBJECT_DESTRUCT(&back);
+
+    prte_grpcomm_xcast_piece_size = 0;
+    free(text);
+    free(mixed);
+    free(rand);
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_xcast_pieces\n");
+    }
+    return failures;
+}
+
 int main(void)
 {
     int rc, failures = 0;
@@ -2739,6 +2858,7 @@ int main(void)
     failures += test_xcast_grow_new_parent();
     failures += test_fence_departed();
     failures += test_fence_tracker_unmapped_daemon();
+    failures += test_xcast_pieces();
 
     PMIx_server_finalize();
     prte_finalize();
