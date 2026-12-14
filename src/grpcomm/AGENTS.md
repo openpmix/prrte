@@ -365,6 +365,18 @@ is the payload itself, as before.
 `prte_grpcomm_xcast_piece_size` - the test's hook, not a parameter - to hold
 the list to these rules.
 
+**An oversize broadcast is refused at its origin.** After compressing,
+`prte_grpcomm_xcast_topo()` holds the payload to the message limit
+(`prte_oob_tcp_msg_limit()`, see "Message-size bound" in
+[`../rml/oob/AGENTS.md`](../rml/oob/AGENTS.md)) and returns
+`PRTE_ERR_VALUE_OUT_OF_BOUNDS` before anything is sent. The transport
+would refuse it on every hop, but the originator's own copy is delivered
+without the transport, so without this check PMIx's unpack refused it
+there and the DVM force-exited. Refused here, a fence release reaches
+the controller's `abort_fence_op()` path and the fence fails to its
+participants. The few bytes of framing around the payload are not
+counted. `test_xcast_refused_over_limit` drives the refusal.
+
 ### The fence path compresses twice, and that is correct — do not "fix" it
 
 The collect blob is compressed **before** xcast ever sees it:

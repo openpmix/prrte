@@ -61,6 +61,7 @@
 #include "src/util/pmix_output.h"
 #include "src/util/pmix_show_help.h"
 #include "src/util/prte_show_help.h"
+#include "src/util/proc_info.h"
 
 #include "src/mca/errmgr/errmgr.h"
 #include "src/mca/ess/ess.h"
@@ -458,15 +459,59 @@ static char *dyn_port_string;
 static char *dyn_port_string6;
 #endif
 
-size_t prte_oob_tcp_msg_limit(void)
+/* prte_max_msg_size in bytes: 0 when it is not set, SIZE_MAX when it is too
+ * large to state in bytes */
+static size_t set_limit(void)
 {
     size_t mib = prte_oob_base.max_msg_size;
 
-    /* a limit too large to express in bytes is no limit */
-    if (0 == mib || SIZE_MAX / ((size_t) 1024 * 1024) < mib) {
-        return 0;
+    if (SIZE_MAX / ((size_t) 1024 * 1024) < mib) {
+        return SIZE_MAX;
     }
     return mib * 1024 * 1024;
+}
+
+size_t prte_oob_tcp_msg_limit(void)
+{
+    size_t lim = set_limit();
+
+    /* a limit too large to state in bytes is no limit */
+    if (SIZE_MAX == lim) {
+        return 0;
+    }
+    /* unset, the limit is PMIx's unpack ceiling, if that is set */
+    return (0 == lim) ? prte_oob_base.unpack_ceiling : lim;
+}
+
+int prte_oob_tcp_coordinate_limits(void)
+{
+    size_t *ceiling = NULL, lim;
+    int idx;
+
+    /* still applied, whether or not there is a ceiling to agree with */
+    if (0 < prte_oob_base.max_msg_size) {
+        prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-oob-tcp.txt", "max-msg-size-deprecated",
+                       true, prte_process_info.nodename,
+                       (unsigned long) prte_oob_base.max_msg_size,
+                       (unsigned long) prte_oob_base.max_msg_size,
+                       (unsigned long) prte_oob_base.max_msg_size);
+    }
+    prte_oob_base.unpack_ceiling = 0;
+    idx = pmix_mca_base_var_find("pmix", "bfrops", "base", "max_unpack_size");
+    if (0 > idx || PMIX_SUCCESS != pmix_mca_base_var_get_value(idx, &ceiling, NULL, NULL) ||
+        NULL == ceiling || 0 == *ceiling) {
+        /* no ceiling: nothing to agree with */
+        return PRTE_SUCCESS;
+    }
+    lim = set_limit();
+    if (0 < lim && lim > *ceiling) {
+        prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-oob-tcp.txt", "limits-conflict", true,
+                       prte_process_info.nodename, (unsigned long) prte_oob_base.max_msg_size,
+                       (unsigned long) *ceiling);
+        return PRTE_ERR_SILENT;
+    }
+    prte_oob_base.unpack_ceiling = *ceiling;
+    return PRTE_SUCCESS;
 }
 
 int prte_oob_register(void)
@@ -727,10 +772,13 @@ int prte_oob_register(void)
 
     prte_oob_base.max_msg_size = 0;
     (void) pmix_mca_base_var_register("prte", "prte", NULL, "max_msg_size",
+                                        "Deprecated: PMIx's bfrops_base_max_unpack_size is the "
+                                        "one size limit, and PRRTE holds its messages to it "
+                                        "(give it as, e.g., 100M for a setting of 100 here). "
                                         "Largest message, in MBytes, a daemon sends to or takes "
-                                        "from another (default: 0, no limit). A larger message "
-                                        "is refused - by its sender, or by the receiver, which "
-                                        "closes the connection it came on",
+                                        "from another (default: 0, no limit of its own). A larger "
+                                        "message is refused - by its sender, or by the receiver, "
+                                        "which closes the connection it came on",
                                         PMIX_MCA_BASE_VAR_TYPE_SIZE_T,
                                         &prte_oob_base.max_msg_size);
 

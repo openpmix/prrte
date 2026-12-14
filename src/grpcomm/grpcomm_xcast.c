@@ -31,6 +31,7 @@
 #include "src/prted/pmix/pmix_server_internal.h"
 #include "src/mca/errmgr/errmgr.h"
 #include "src/rml/rml.h"
+#include "src/rml/oob/oob.h"
 #include "src/mca/state/state.h"
 #include "src/util/name_fns.h"
 #include "src/util/nidmap.h"
@@ -551,6 +552,26 @@ int prte_grpcomm_xcast_topo(prte_rml_tag_t tag, pmix_data_buffer_t *msg,
 
         PMIx_Data_unload(&msg_copy, &op->msg);
         PMIx_Data_buffer_destruct(&msg_copy);
+    }
+
+    /* A broadcast larger than the message limit is refused here, once,
+     * before anything is sent. The transport would refuse it on every hop -
+     * but not at the originator, whose own copy is delivered without
+     * crossing the transport and would be refused only by PMIx's unpack,
+     * after the fact. Refused here, the caller hears of it: a fence's
+     * controller fails the fence to its participants. The limit is checked
+     * against the payload as it will travel; the few bytes of framing
+     * around it are not counted. */
+    {
+        size_t limit = prte_oob_tcp_msg_limit();
+
+        if (0 < limit && op->msg.size > limit) {
+            prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-oob-tcp.txt", "msg-too-big", true,
+                           PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), "every daemon (a broadcast)",
+                           (unsigned long) op->msg.size, (unsigned long) limit);
+            PMIX_RELEASE(op);
+            return PRTE_ERR_VALUE_OUT_OF_BOUNDS;
+        }
     }
 
     /* must push this into the event library to ensure we can
