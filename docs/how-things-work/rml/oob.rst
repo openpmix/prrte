@@ -87,9 +87,15 @@ sender completes the message as a failure, whole, for the layers above to
 replay - reliable messaging, the broadcast's acknowledgement rounds, or a
 collective's restart - as for any other message.
 
-``prte_max_msg_size`` (MBytes) bounds a message, fragmented or not, and is
-checked by the sender before it sends and by the receiver before it
-allocates.  It is 0 by default: no limit.
+A message, fragmented or not, is bounded by PMIx's
+``bfrops_base_max_unpack_size``, the one size limit PMIx holds its own
+messages and unpacks to, and is checked by the sender before it sends and
+by the receiver before it allocates.  It is 0 by default: no limit.  A
+broadcast is checked once more at its origin, whose own copy never crosses
+the transport, so that an oversize one fails the operation that sent it
+instead of being refused after it arrived.  ``prte_max_msg_size`` (MBytes)
+is deprecated, and still applied when set; a daemon whose
+``prte_max_msg_size`` is set larger than PMIx's limit refuses to start.
 
 Interfaces and listeners
 ------------------------

@@ -122,10 +122,45 @@ A message being sent between two PRRTE daemons is too large:
   Size:       %lu  (Bytes)
   Limit:      %lu  (Bytes)
 
-Please increase the size limit via the "prte_max_msg_size" MCA
-parameter (in MBytes; 0, the default, is no limit), or if you believe
-the message to be inappropriately large, report the problem to a PRRTE
-developer.
+The limit is PMIx's "bfrops_base_max_unpack_size" MCA parameter (0,
+the default, is no limit), which bounds every size PMIx and PRRTE read
+from another process. Raise it - with an M or G suffix, such as 512M
+or 32G, not a bare number - or remove it, or if you believe the
+message to be inappropriately large, report the problem to a PRRTE
+developer. The deprecated "prte_max_msg_size" parameter, if set,
+applies too.
+#
+[max-msg-size-deprecated]
+The prte_max_msg_size parameter is deprecated:
+
+  Node:               %s
+  prte_max_msg_size:  %lu  (MBytes)
+
+PMIx's bfrops_base_max_unpack_size now bounds every size PMIx and
+PRRTE read from another process, and PRRTE holds the messages between
+its daemons to it. prte_max_msg_size is still applied, but it may be
+removed in a future release.
+
+Most systems need no limit at all - a message is allocated as its
+bytes arrive - so consider removing the setting. To keep a ceiling,
+set bfrops_base_max_unpack_size instead, with an M or G suffix rather
+than a bare number: a prte_max_msg_size of %lu (MBytes) is
+bfrops_base_max_unpack_size=%luM.
+#
+[limits-conflict]
+PRRTE's largest message is set larger than PMIx will unpack:
+
+  Node:                         %s
+  prte_max_msg_size:            %lu  (MBytes)
+  bfrops_base_max_unpack_size:  %lu  (Bytes)
+
+A daemon unpacks a whole broadcast in one call, so a message between
+the two sizes would be carried by PRRTE and then refused by PMIx after
+it had arrived, ending the DVM. Set prte_max_msg_size no larger than
+bfrops_base_max_unpack_size, or better, leave it unset (0): PRRTE then
+uses bfrops_base_max_unpack_size as its limit. Give
+bfrops_base_max_unpack_size with an M or G suffix (a prte_max_msg_size
+of 100 is 100M).
 #
 [no-interfaces]
 No usable network interfaces were found on this host, so no TCP
