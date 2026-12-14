@@ -44,6 +44,19 @@ typedef uint8_t prte_oob_tcp_msg_type_t;
 #define MCA_OOB_TCP_IDENT 1
 #define MCA_OOB_TCP_PROBE 2
 #define MCA_OOB_TCP_USER  4
+/* A message longer than prte_oob_tcp_frag_size (PRTE_OOB_TCP_FRAG_SIZE: the
+ * header's nbytes is 32 bits, and one read is bounded by what one fragment
+ * holds) goes out as fragments, back to back on its connection: a FRAG_START
+ * whose payload is the whole message's length, eight bytes in network order,
+ * then FRAG messages of at most prte_oob_tcp_frag_size bytes each until that
+ * many have come.  Each is a wire message of its own - its own header and, on
+ * a tagged connection, its own tag and sequence number - and every one
+ * carries the message's origin, destination, tag, seq_num and epoch.  The
+ * receiver takes nothing else from the connection in between, and acts on
+ * the message only once the last fragment is in. */
+#define MCA_OOB_TCP_FRAG_START 64
+#define MCA_OOB_TCP_FRAG       128
+#define PRTE_OOB_TCP_FRAG_SIZE ((size_t) 64 * 1024 * 1024)
 /* Before anything else crosses a new connection, each end proves it holds the
  * DVM key (src/util/prte_dvm_key.h).  The dialer sends HELLO with a fresh
  * nonce; the listener answers CHALLENGE with its own nonce and its proof; the

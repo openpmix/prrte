@@ -65,7 +65,7 @@ typedef struct {
     pmix_list_t events;              /**< events for monitoring connections */
     int peer_limit;                  /**< max size of tcp peer cache */
     pmix_list_t peers;               // connection addresses for peers
-    int max_msg_size;                // max size of an OOB msg (in MBytes)
+    size_t max_msg_size;             // max size of an OOB msg (in MBytes), 0 for no limit
     
     /* Port specifications */
     int tcp_sndbuf;   /**< socket send buffer size */
