@@ -151,7 +151,47 @@ void prte_oob_tcp_queue_msg(int sd, short args, void *cbdata)
  * Runs only on the thread servicing the peer's socket, and that thread alone
  * sends, one message at a time in queue order: so the sequence number taken
  * when a message is tagged here is its place on the wire. */
-static int send_msg(prte_oob_tcp_peer_t *peer, prte_oob_tcp_send_t *msg)
+size_t prte_oob_tcp_frag_size = PRTE_OOB_TCP_FRAG_SIZE;
+
+void prte_oob_tcp_send_restart(prte_oob_tcp_send_t *s)
+{
+    s->sent = 0;
+    s->tagged = false;
+    if (MCA_OOB_TCP_FRAG == s->hdr.type ||
+        (MCA_OOB_TCP_FRAG_START == s->hdr.type && 0 < s->done)) {
+        s->hdr.type = MCA_OOB_TCP_FRAG_START;
+        s->hdr.nbytes = htonl((uint32_t) sizeof(s->total_net));
+    }
+    s->done = 0;
+}
+
+/* Move a fragmented send on to its next wire message, once the one in `hdr`
+ * is on the wire.  Says whether there is one: false for an unfragmented
+ * message, and for a fragmented one whose last FRAG has gone. */
+static bool next_fragment(prte_oob_tcp_send_t *msg)
+{
+    size_t left;
+
+    if (MCA_OOB_TCP_FRAG == msg->hdr.type) {
+        msg->done += ntohl(msg->hdr.nbytes);
+    } else if (MCA_OOB_TCP_FRAG_START != msg->hdr.type) {
+        return false;
+    }
+    left = msg->total - msg->done;
+    if (0 == left) {
+        return false;
+    }
+    msg->hdr.type = MCA_OOB_TCP_FRAG;
+    msg->hdr.nbytes = htonl((uint32_t) (left < prte_oob_tcp_frag_size ? left
+                                                                      : prte_oob_tcp_frag_size));
+    msg->sent = 0;
+    msg->tagged = false;
+    return true;
+}
+
+/* Write the wire message in `hdr` - the whole message, or one of its
+ * fragments - from wherever the last write stopped. */
+static int send_one(prte_oob_tcp_peer_t *peer, prte_oob_tcp_send_t *msg)
 {
     prte_oob_tcp_msgauth_t *ma = &peer->msgauth;
     struct iovec iov[3];
@@ -164,12 +204,15 @@ static int send_msg(prte_oob_tcp_peer_t *peer, prte_oob_tcp_send_t *msg)
     plen = ntohl(msg->hdr.nbytes);
     base[0] = (char *) &msg->hdr;
     len[0] = hdrlen;
-    if (NULL != msg->data) {
+    if (MCA_OOB_TCP_FRAG_START == msg->hdr.type) {
+        /* the length of the message whose fragments follow */
+        base[1] = (char *) &msg->total_net;
+    } else if (NULL != msg->data) {
         /* relay message - just send that data */
-        base[1] = msg->data;
+        base[1] = msg->data + msg->done;
     } else if (NULL != msg->msg) {
         /* buffer send */
-        base[1] = msg->msg->dbuf->base_ptr;
+        base[1] = msg->msg->dbuf->base_ptr + msg->done;
     } else {
         /* a relay with no payload */
         base[1] = NULL;
@@ -253,6 +296,21 @@ retry:
     return PRTE_ERR_RESOURCE_BUSY;
 }
 
+/* Write the message: PRTE_SUCCESS once all of it - every fragment of a
+ * fragmented one - is on the wire.  The fragments go out back to back, so
+ * the message stays on deck until its last one has gone. */
+static int send_msg(prte_oob_tcp_peer_t *peer, prte_oob_tcp_send_t *msg)
+{
+    int rc;
+
+    while (PRTE_SUCCESS == (rc = send_one(peer, msg))) {
+        if (!next_fragment(msg)) {
+            break;
+        }
+    }
+    return rc;
+}
+
 /*
  * A file descriptor is available/ready for send. Check the state
  * of the socket and take the appropriate action.
@@ -305,10 +363,12 @@ void prte_oob_tcp_send_handler(int sd, short flags, void *cbdata)
                 if (NULL != msg->data || NULL == msg->msg) {
                     /* the relay is complete - release the data */
                     pmix_output_verbose(2, prte_oob_base.output,
-                                        "%s MESSAGE RELAY COMPLETE TO %s OF %d BYTES ON SOCKET %d",
+                                        "%s MESSAGE RELAY COMPLETE TO %s OF %lu BYTES ON SOCKET %d",
                                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
                                         PRTE_NAME_PRINT(&(peer->name)),
-                                        (int) ntohl(msg->hdr.nbytes), peer->sd);
+                                        (unsigned long) (0 < msg->total ? msg->total
+                                                                        : ntohl(msg->hdr.nbytes)),
+                                        peer->sd);
                     pmix_mutex_lock(&peer->lock);
                     peer->send_msg = NULL;
                     pmix_mutex_unlock(&peer->lock);
@@ -317,10 +377,12 @@ void prte_oob_tcp_send_handler(int sd, short flags, void *cbdata)
                     /* we are done - notify the RML */
                     prte_rml_send_t *snd = msg->msg;
                     pmix_output_verbose(2, prte_oob_base.output,
-                                        "%s MESSAGE SEND COMPLETE TO %s OF %d BYTES ON SOCKET %d",
+                                        "%s MESSAGE SEND COMPLETE TO %s OF %lu BYTES ON SOCKET %d",
                                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
                                         PRTE_NAME_PRINT(&(peer->name)),
-                                        (int) ntohl(msg->hdr.nbytes), peer->sd);
+                                        (unsigned long) (0 < msg->total ? msg->total
+                                                                        : ntohl(msg->hdr.nbytes)),
+                                        peer->sd);
                     snd->status = PRTE_SUCCESS;
                     msg->msg = NULL; // the completion owns it now
                     pmix_mutex_lock(&peer->lock);
@@ -460,6 +522,95 @@ static bool recv_tag_ok(prte_oob_tcp_peer_t *peer)
     return ok;
 }
 
+void prte_oob_tcp_recv_reset(prte_oob_tcp_peer_t *peer)
+{
+    /* the message being read first: a FRAG's payload is the reassembly's
+     * buffer, borrowed, and its recv object does not free it */
+    if (NULL != peer->recv_msg) {
+        PMIX_RELEASE(peer->recv_msg);
+        peer->recv_msg = NULL;
+    }
+    if (NULL != peer->reasm) {
+        PMIX_RELEASE(peer->reasm);
+        peer->reasm = NULL;
+    }
+}
+
+/* Is the header just read one this connection may carry now?  A whole
+ * message of no more than a fragment, or the FRAG_START of a longer one -
+ * unless a message is being reassembled, when nothing may come but its next
+ * FRAG: no larger than a fragment, no more than the message still lacks, and
+ * of the same message. */
+static bool frame_ok(prte_oob_tcp_peer_t *peer)
+{
+    prte_oob_tcp_hdr_t *h = &peer->recv_msg->hdr;
+    prte_oob_tcp_recv_t *r = peer->reasm;
+
+    if (NULL != r) {
+        return MCA_OOB_TCP_FRAG == h->type && 0 < h->nbytes &&
+               h->nbytes <= prte_oob_tcp_frag_size && h->nbytes <= r->total - r->got &&
+               h->origin == r->hdr.origin && h->dst == r->hdr.dst && h->tag == r->hdr.tag &&
+               h->seq_num == r->hdr.seq_num && h->epoch == r->hdr.epoch;
+    }
+    if (MCA_OOB_TCP_USER == h->type) {
+        return h->nbytes <= prte_oob_tcp_frag_size;
+    }
+    return MCA_OOB_TCP_FRAG_START == h->type && sizeof(uint64_t) == h->nbytes;
+}
+
+/* refuse a message of `size` bytes from the peer as over the limit, and
+ * close the connection */
+static void too_big(prte_oob_tcp_peer_t *peer, size_t size, size_t limit)
+{
+    prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-oob-tcp.txt", "msg-too-big", true,
+                   PRTE_NAME_PRINT(&peer->name), PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                   (unsigned long) size, (unsigned long) limit);
+    peer->state = MCA_OOB_TCP_FAILED;
+    prte_oob_tcp_peer_close(peer);
+}
+
+/* A FRAG_START is in and its tag has checked out: take the length it gives,
+ * allocate the whole message once, and keep its recv object as the
+ * reassembly.  False if the message cannot be taken, the connection then
+ * being closed. */
+static bool start_reassembly(prte_oob_tcp_peer_t *peer)
+{
+    prte_oob_tcp_recv_t *m = peer->recv_msg;
+    size_t limit = prte_oob_tcp_msg_limit();
+    uint64_t net, total;
+    char *buf;
+
+    memcpy(&net, m->data, sizeof(net));
+    total = prte_ntoh64(net);
+    /* a sender fragments only a message longer than a fragment */
+    if (total <= (uint64_t) prte_oob_tcp_frag_size) {
+        pmix_output(0, "%s a fragmented message from %s is only %llu bytes - closing the connection",
+                    PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(&peer->name),
+                    (unsigned long long) total);
+        peer->state = MCA_OOB_TCP_FAILED;
+        prte_oob_tcp_peer_close(peer);
+        return false;
+    }
+    if (total > (uint64_t) SIZE_MAX || (0 < limit && total > (uint64_t) limit)) {
+        too_big(peer, (total > (uint64_t) SIZE_MAX) ? SIZE_MAX : (size_t) total, limit);
+        return false;
+    }
+    buf = (char *) malloc((size_t) total);
+    if (NULL == buf) {
+        PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
+        peer->state = MCA_OOB_TCP_FAILED;
+        prte_oob_tcp_peer_close(peer);
+        return false;
+    }
+    free(m->data);
+    m->data = buf;
+    m->total = (size_t) total;
+    m->got = 0;
+    peer->reasm = m;
+    peer->recv_msg = NULL;
+    return true;
+}
+
 /*
  * Dispatch to the appropriate action routine based on the state
  * of the connection with the peer.
@@ -549,6 +700,17 @@ void prte_oob_tcp_recv_handler(int sd, short flags, void *cbdata)
                     prte_oob_tcp_peer_close(peer);
                     return;
                 }
+                if (!frame_ok(peer)) {
+                    pmix_output(0, "%s a message from %s is out of place (type %u, %lu bytes%s) - "
+                                "closing the connection",
+                                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(&peer->name),
+                                (unsigned) peer->recv_msg->hdr.type,
+                                (unsigned long) peer->recv_msg->hdr.nbytes,
+                                (NULL == peer->reasm) ? "" : ", mid-message");
+                    peer->state = MCA_OOB_TCP_FAILED;
+                    prte_oob_tcp_peer_close(peer);
+                    return;
+                }
                 /* fall thru - there is no nspace to read */
             } else if (PRTE_ERR_RESOURCE_BUSY == rc || PRTE_ERR_WOULD_BLOCK == rc) {
                 /* exit this event and let the event lib progress */
@@ -583,28 +745,33 @@ void prte_oob_tcp_recv_handler(int sd, short flags, void *cbdata)
                                     "%s:tcp:recv:handler allocate data region of size %lu",
                                     PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
                                     (unsigned long) peer->recv_msg->hdr.nbytes);
-                /* scaled in 64 bits - as an int the product overflows from
-                 * 2048 MBytes up */
-                if (peer->recv_msg->hdr.nbytes > (uint64_t) prte_oob_base.max_msg_size * 1024 * 1024) {
-                    prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-oob-tcp.txt", "msg-too-big", true,
-                                    PRTE_NAME_PRINT(&peer->name), PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
-                                    peer->recv_msg->hdr.nbytes, prte_oob_base.max_msg_size);
-                    peer->state = MCA_OOB_TCP_FAILED;
-                    prte_oob_tcp_peer_close(peer);
-                    return;
-                }
-                /* allocate the data region */
-                peer->recv_msg->data = (char *) malloc(peer->recv_msg->hdr.nbytes);
-                if (NULL == peer->recv_msg->data) {
-                    PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
-                    peer->state = MCA_OOB_TCP_FAILED;
-                    prte_oob_tcp_peer_close(peer);
-                    return;
+                if (MCA_OOB_TCP_FRAG == peer->recv_msg->hdr.type) {
+                    /* the next piece of the message being reassembled,
+                     * read straight into place - its whole length was
+                     * checked, and allocated, at its FRAG_START */
+                    peer->recv_msg->data = peer->reasm->data + peer->reasm->got;
+                    peer->recv_msg->borrowed = true;
+                } else {
+                    size_t limit = prte_oob_tcp_msg_limit();
+
+                    if (0 < limit && peer->recv_msg->hdr.nbytes > limit) {
+                        too_big(peer, peer->recv_msg->hdr.nbytes, limit);
+                        return;
+                    }
+                    /* allocate the data region */
+                    peer->recv_msg->data = (char *) malloc(peer->recv_msg->hdr.nbytes);
+                    if (NULL == peer->recv_msg->data) {
+                        PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
+                        peer->state = MCA_OOB_TCP_FAILED;
+                        prte_oob_tcp_peer_close(peer);
+                        return;
+                    }
                 }
                 /* point to it */
                 peer->recv_msg->rdptr = peer->recv_msg->data;
                 peer->recv_msg->rdbytes = peer->recv_msg->hdr.nbytes;
             }
+            peer->recv_msg->total = peer->recv_msg->hdr.nbytes;
             /* fall thru and attempt to read the data */
         }
 
@@ -642,12 +809,31 @@ void prte_oob_tcp_recv_handler(int sd, short flags, void *cbdata)
                     prte_oob_tcp_peer_close(peer);
                     return;
                 }
+                if (MCA_OOB_TCP_FRAG_START == peer->recv_msg->hdr.type) {
+                    /* the message's fragments follow */
+                    (void) start_reassembly(peer);
+                    return;
+                }
+                if (MCA_OOB_TCP_FRAG == peer->recv_msg->hdr.type) {
+                    prte_oob_tcp_recv_t *r = peer->reasm;
+
+                    r->got += peer->recv_msg->hdr.nbytes;
+                    PMIX_RELEASE(peer->recv_msg);
+                    peer->recv_msg = NULL;
+                    if (r->got < r->total) {
+                        return;
+                    }
+                    /* the last one: the reassembly is the message, and
+                     * carries its origin, destination, tag and epoch */
+                    peer->recv_msg = r;
+                    peer->reasm = NULL;
+                }
                 /* we recvd all of the message */
                 pmix_output_verbose(
                     OOB_TCP_DEBUG_CONNECT, prte_oob_base.output,
                     "%s RECVD COMPLETE MESSAGE FROM %s (ORIGIN %s) OF %d BYTES FOR DEST %s TAG %d",
                     PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(&peer->name),
-                    PRTE_NAME_PRINT(&origin), (int) peer->recv_msg->hdr.nbytes,
+                    PRTE_NAME_PRINT(&origin), (int) peer->recv_msg->total,
                     PRTE_NAME_PRINT(&dest), peer->recv_msg->hdr.tag);
 
                 /* Incarnation guard (bootstrap only): a departed daemon can
@@ -681,7 +867,7 @@ void prte_oob_tcp_recv_handler(int sd, short flags, void *cbdata)
                                         peer->recv_msg->hdr.seq_num);
                     PRTE_RML_POST_MESSAGE(&origin, peer->recv_msg->hdr.tag,
                                           peer->recv_msg->hdr.seq_num, peer->recv_msg->data,
-                                          peer->recv_msg->hdr.nbytes);
+                                          peer->recv_msg->total);
                     /* PMIx_Data_load took ownership of the payload */
                     peer->recv_msg->data = NULL;
                     PMIX_RELEASE(peer->recv_msg);
@@ -703,7 +889,7 @@ void prte_oob_tcp_recv_handler(int sd, short flags, void *cbdata)
                     snd->epoch = peer->recv_msg->hdr.epoch;
                     snd->tag = peer->recv_msg->hdr.tag;
                     bo.bytes = peer->recv_msg->data;
-                    bo.size = peer->recv_msg->hdr.nbytes;
+                    bo.size = peer->recv_msg->total;
                     PMIX_DATA_BUFFER_CREATE(snd->dbuf);
                     rc = PMIx_Data_load(snd->dbuf, &bo);
                     if (PMIX_SUCCESS != rc) {
@@ -744,6 +930,9 @@ static void snd_cons(prte_oob_tcp_send_t *ptr)
     memset(&ptr->hdr, 0, sizeof(prte_oob_tcp_hdr_t));
     ptr->msg = NULL;
     ptr->data = NULL;
+    ptr->total = 0;
+    ptr->done = 0;
+    ptr->total_net = 0;
     ptr->sent = 0;
     ptr->tagged = false;
     memset(ptr->tag, 0, sizeof(ptr->tag));
@@ -776,6 +965,9 @@ static void rcv_cons(prte_oob_tcp_recv_t *ptr)
     ptr->data = NULL;
     ptr->rdptr = NULL;
     ptr->rdbytes = 0;
+    ptr->total = 0;
+    ptr->got = 0;
+    ptr->borrowed = false;
 }
 /* the payload buffer belongs to the recv object until somebody takes it: the
  * two paths that hand it on (deliver locally, relay onward) clear the pointer
@@ -784,7 +976,7 @@ static void rcv_cons(prte_oob_tcp_recv_t *ptr)
  */
 static void rcv_des(prte_oob_tcp_recv_t *ptr)
 {
-    if (NULL != ptr->data) {
+    if (NULL != ptr->data && !ptr->borrowed) {
         free(ptr->data);
     }
 }

@@ -117,14 +117,15 @@ No sockets were able to be opened on the available protocols
 [msg-too-big]
 A message being sent between two PRRTE daemons is too large:
 
-  Sender:  %s
+  Sender:     %s
   Recipient:  %s
-  Size:       %u  (Bytes)
-  Limit:      %d  (MBytes)
+  Size:       %lu  (Bytes)
+  Limit:      %lu  (Bytes)
 
 Please increase the size limit via the "prte_max_msg_size" MCA
-parameter, or if you believe the message to be inappropriately
-large, report the problem to a PRRTE developer.
+parameter (in MBytes; 0, the default, is no limit), or if you believe
+the message to be inappropriately large, report the problem to a PRRTE
+developer.
 #
 [no-interfaces]
 No usable network interfaces were found on this host, so no TCP

@@ -112,6 +112,9 @@ typedef struct {
     pmix_list_t send_queue;        /**< list of messages to send */
     prte_oob_tcp_send_t *send_msg; /**< current send in progress */
     prte_oob_tcp_recv_t *recv_msg; /**< current recv in progress */
+    prte_oob_tcp_recv_t *reasm;    /**< a fragmented message whose FRAG_START has come and
+                                        whose last FRAG has not; the next message on the
+                                        connection must be its next FRAG */
     prte_oob_tcp_handshake_t hshake; /**< the peer's reply to a connection WE opened, as far as it
                                           has arrived.  Main progress thread only - the handshake
                                           always runs there - and emptied whenever a new socket is
@@ -139,6 +142,12 @@ typedef struct {
     char *port;
 } prte_oob_tcp_peer_op_t;
 PMIX_CLASS_DECLARATION(prte_oob_tcp_peer_op_t);
+
+/* Throw away whatever the peer's connection was part way through reading:
+ * the message being read, and a fragmented message being reassembled.  For
+ * a connection that is closed or replaced - nothing part way through the old
+ * stream means anything on a new one. */
+PRTE_EXPORT void prte_oob_tcp_recv_reset(prte_oob_tcp_peer_t *peer);
 
 #define PRTE_ACTIVATE_TCP_CMP_OP(p, cbfunc)                     \
     do {                                                        \

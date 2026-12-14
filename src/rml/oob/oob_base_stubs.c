@@ -21,6 +21,7 @@
 #include "src/util/pmix_argv.h"
 #include "src/util/pmix_output.h"
 #include "src/util/pmix_printf.h"
+#include "src/util/prte_show_help.h"
 #include "src/mca/errmgr/errmgr.h"
 #include "src/mca/ess/base/base.h"
 #include "src/rml/rml.h"
@@ -83,6 +84,7 @@ void prte_oob_base_send_nb(int fd, short args, void *cbdata)
     pmix_proc_t hop;
     int rc;
     char *uri = NULL;
+    size_t limit;
     PRTE_HIDE_UNUSED_PARAMS(fd, args);
 
     PMIX_ACQUIRE_OBJECT(cd);
@@ -95,6 +97,19 @@ void prte_oob_base_send_nb(int fd, short args, void *cbdata)
                         "%s oob:base:send to target %s - attempt %u",
                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(&msg->dst),
                         msg->retries);
+
+    /* a message over the limit would only be refused by the daemon that
+     * received it, which closes the connection to do so - refuse it here
+     * instead.  Every daemon of a DVM has the same limit. */
+    limit = prte_oob_tcp_msg_limit();
+    if (0 < limit && NULL != msg->dbuf && msg->dbuf->bytes_used > limit) {
+        prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-oob-tcp.txt", "msg-too-big", true,
+                       PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(&msg->dst),
+                       (unsigned long) msg->dbuf->bytes_used, (unsigned long) limit);
+        msg->status = PRTE_ERR_VALUE_OUT_OF_BOUNDS;
+        PRTE_RML_SEND_COMPLETE(msg);
+        return;
+    }
 
     /* the same test the send made: a direct message is not held to the
      * routing tree's bound (see prte_rml_send_refused) */

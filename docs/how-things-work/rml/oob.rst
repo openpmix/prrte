@@ -47,7 +47,8 @@ number, the payload length, and a message ``type``:
 
 * ``AUTH_HELLO`` / ``AUTH_CHALLENGE`` / ``AUTH_RESPONSE`` and ``IDENT`` /
   ``PROBE`` — the connection handshake, and
-* ``USER`` — a normal message.
+* ``USER`` — a normal message, and
+* ``FRAG_START`` / ``FRAG`` — a message longer than a fragment (see below).
 
 ``origin`` and ``dst`` are **ranks**, not full process identifiers, and a data
 message carries no namespace at all — 30 bytes in total.  There is only ever
@@ -61,6 +62,34 @@ ours is refused rather than adopted.
 The header is exchanged **only** among daemons of the same DVM, all running the
 same build, so it is **not** a stable ABI.  Its layout may change freely, but
 every daemon in a build must agree; there is no versioning.
+
+Messages longer than a fragment
+-------------------------------
+
+The header's payload length is 32 bits, and one read is bounded by what one
+fragment holds, so a message longer than a fragment - 64 MiB - goes out as
+several wire messages, back to back on its connection:
+
+* a ``FRAG_START``, whose payload is the whole message's length, and then
+* ``FRAG`` messages of at most a fragment each, until that many bytes have
+  come.
+
+Each is a wire message of its own, tagged on its own on a connection that tags
+its messages, and each names the same message.  The receiver allocates the
+whole message once, at the ``FRAG_START``, reads each ``FRAG`` into place, and
+acts on the message only when the last one is in; while it is reassembling
+one, anything else on the connection closes it.  Nothing else for the same
+peer goes out between the fragments.
+
+A fragmented message is still one send.  The transport replays nothing: if its
+connection is lost part way through, the receiver drops what it had and the
+sender completes the message as a failure, whole, for the layers above to
+replay - reliable messaging, the broadcast's acknowledgement rounds, or a
+collective's restart - as for any other message.
+
+``prte_max_msg_size`` (MBytes) bounds a message, fragmented or not, and is
+checked by the sender before it sends and by the receiver before it
+allocates.  It is 0 by default: no limit.
 
 Interfaces and listeners
 ------------------------

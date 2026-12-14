@@ -31,6 +31,7 @@
 #include <assert.h>
 
 #include "src/class/pmix_list.h"
+#include "src/include/types.h"
 #include "src/util/pmix_string_copy.h"
 
 #include "src/rml/oob/oob_tcp.h"
@@ -51,7 +52,14 @@ typedef struct {
     prte_oob_tcp_hdr_t hdr;
     prte_rml_send_t *msg;
     char *data;
-    /* How much of the message has gone on the wire: one offset into the
+    /* The whole payload's length, and how much of it the FRAG messages
+     * already on the wire carried.  `hdr` is the header of the wire message
+     * being written now - for a fragmented message, the FRAG_START or one of
+     * its FRAGs - and `total_net` is the FRAG_START's payload. */
+    size_t total;
+    size_t done;
+    uint64_t total_net;
+    /* How much of the wire message being written has gone on the wire: one offset into the
      * header, the payload and - when the connection tags its messages - the
      * tag behind it, taken as one run of bytes.  0 until the first write. */
     size_t sent;
@@ -63,6 +71,35 @@ typedef struct {
     uint8_t tag[PRTE_POLY1305_TAG_LEN];
 } prte_oob_tcp_send_t;
 PMIX_CLASS_DECLARATION(prte_oob_tcp_send_t);
+
+/* The fragment size: PRTE_OOB_TCP_FRAG_SIZE.  A test lowers it, so that
+ * fragmenting is exercised without a message of 64 MiB; nothing else sets
+ * it, and every daemon of a DVM uses the same value. */
+PRTE_EXPORT extern size_t prte_oob_tcp_frag_size;
+
+/* The largest message, in bytes, a daemon sends or takes - 0 for no limit -
+ * derived from prte_max_msg_size (see oob_tcp.c). */
+PRTE_EXPORT size_t prte_oob_tcp_msg_limit(void);
+
+/* Size a send for a payload of `len` bytes, with its header still in host
+ * order: as one USER message, or - past the fragment size - as a FRAG_START
+ * and its FRAGs. */
+static inline void prte_oob_tcp_send_size(prte_oob_tcp_send_t *s, size_t len)
+{
+    s->total = len;
+    s->done = 0;
+    s->total_net = prte_hton64((uint64_t) len);
+    if (len > prte_oob_tcp_frag_size) {
+        s->hdr.type = MCA_OOB_TCP_FRAG_START;
+        s->hdr.nbytes = (uint32_t) sizeof(s->total_net);
+    } else {
+        s->hdr.nbytes = (uint32_t) len;
+    }
+}
+
+/* Start a send again from its beginning - from its FRAG_START, if it is
+ * fragmented - as a new connection needs it. */
+PRTE_EXPORT void prte_oob_tcp_send_restart(prte_oob_tcp_send_t *s);
 
 /* tcp structure for recving a message */
 typedef struct {
@@ -82,6 +119,14 @@ typedef struct {
     char *data;
     char *rdptr;
     size_t rdbytes;
+    /* The whole message's length.  For a fragmented message the recv object
+     * of its FRAG_START is kept as peer->reasm and becomes the message:
+     * `data` is the whole payload, `got` how much of it its FRAGs have
+     * brought.  A FRAG's own recv object reads straight into that buffer,
+     * and `borrowed` says its `data` is not its own to free. */
+    size_t total;
+    size_t got;
+    bool borrowed;
 } prte_oob_tcp_recv_t;
 PMIX_CLASS_DECLARATION(prte_oob_tcp_recv_t);
 
@@ -140,8 +185,8 @@ PMIX_CLASS_DECLARATION(prte_oob_tcp_recv_t);
         _s->hdr.epoch = (m)->epoch;                                                            \
         /* point to the actual message */                                                      \
         _s->msg = (m);                                                                         \
-        /* set the total number of bytes to be sent */                                         \
-        _s->hdr.nbytes = (m)->dbuf->bytes_used;                                                \
+        /* size it: one message, or fragments */                                               \
+        prte_oob_tcp_send_size(_s, (m)->dbuf->bytes_used);                                     \
         /* prep header for xmission */                                                         \
         MCA_OOB_TCP_HDR_HTON(&_s->hdr);                                                        \
         /* add to the msg queue for this peer */                                               \
@@ -173,8 +218,8 @@ PMIX_CLASS_DECLARATION(prte_oob_tcp_recv_t);
         _s->hdr.epoch = (m)->epoch;                                                               \
         /* point to the actual message */                                                         \
         _s->msg = (m);                                                                            \
-        /* set the total number of bytes to be sent */                                            \
-        _s->hdr.nbytes = (m)->dbuf->bytes_used;                                                   \
+        /* size it: one message, or fragments */                                                  \
+        prte_oob_tcp_send_size(_s, (m)->dbuf->bytes_used);                                        \
         /* prep header for xmission */                                                            \
         MCA_OOB_TCP_HDR_HTON(&_s->hdr);                                                           \
         /* add to the msg queue for this peer */                                                  \
