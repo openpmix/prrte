@@ -329,11 +329,17 @@ static int test_caddy_contract(void)
 
     /* activation WITHOUT a job still carries the state that fired */
     reset_observations();
+    prte_exit_status = 0;
     prte_state_base_activate_job_state(NULL, PRTE_JOB_STATE_FORCED_EXIT);
     drain();
     CHECK("NULL-job activation fired", 1 == seen_calls);
     CHECK("NULL-job carries its state", PRTE_JOB_STATE_FORCED_EXIT == seen_job_state);
     CHECK("NULL-job carries no job", NULL == seen_jdata);
+    /* a forced exit is an error exit: with no status recorded it records
+     * one, and a status already recorded - the cause - is kept */
+    CHECK("a forced exit records a failure status",
+          PRTE_ERROR_DEFAULT_EXIT_CODE == prte_exit_status);
+    prte_exit_status = 7;
 
     /* activation WITH a job carries both, and holds a reference across the
      * asynchronous hop so the job cannot be freed under the handler */
@@ -348,6 +354,8 @@ static int test_caddy_contract(void)
     CHECK("job activation fired", 1 == seen_calls);
     CHECK("job activation carries state", PRTE_JOB_STATE_FORCED_EXIT == seen_job_state);
     CHECK("job activation carries job", jdata == seen_jdata);
+    CHECK("a forced exit keeps the status already recorded", 7 == prte_exit_status);
+    prte_exit_status = 0;
 
     drop_machines();
 

@@ -62,6 +62,17 @@ void prte_state_base_activate_job_state(prte_job_t *jdata, prte_job_state_t stat
         prte_state_base_log_job(jdata, state);
     }
 
+    /* A forced exit is how every error that ends the DVM ends it - an unpack
+     * that fails, a proc that cannot be found, a daemon that cannot be
+     * relaunched - and only one of the places that order it recorded a
+     * status first, so prterun reported success for a DVM that had failed.
+     * Record one here, the single point every forced exit passes through,
+     * whichever state machine handles it. A status already recorded is the
+     * cause, and is kept. */
+    if (PRTE_JOB_STATE_FORCED_EXIT == state) {
+        PRTE_UPDATE_EXIT_STATUS(PRTE_ERROR_DEFAULT_EXIT_CODE);
+    }
+
     for (itm = pmix_list_get_first(&prte_job_states); itm != pmix_list_get_end(&prte_job_states);
          itm = pmix_list_get_next(itm)) {
         s = (prte_state_t *) itm;
