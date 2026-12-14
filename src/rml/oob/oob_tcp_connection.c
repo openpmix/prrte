@@ -1595,16 +1595,14 @@ static bool retry(prte_oob_tcp_peer_t *peer, int sd)
          * bytes appended to it, and a half-sent one would carry on from
          * the middle; drop the first, and start the second again from its
          * header. */
-        if (NULL != peer->recv_msg) {
-            PMIX_RELEASE(peer->recv_msg);
-            peer->recv_msg = NULL;
-        }
+        prte_oob_tcp_recv_reset(peer);
         pmix_mutex_lock(&peer->lock);
         if (NULL != peer->send_msg) {
             /* and the new connection has keys and a sequence of its own,
-             * so the message is tagged again when it goes out on it */
-            peer->send_msg->sent = 0;
-            peer->send_msg->tagged = false;
+             * so the message is tagged again when it goes out on it - and
+             * a fragmented one starts again from its FRAG_START, since the
+             * far end has thrown away what it had reassembled */
+            prte_oob_tcp_send_restart(peer->send_msg);
         }
         peer->state = MCA_OOB_TCP_UNCONNECTED;
         pmix_mutex_unlock(&peer->lock);
@@ -2048,12 +2046,10 @@ void prte_oob_tcp_peer_close(prte_oob_tcp_peer_t *peer)
     close(peer->sd);
     peer->sd = -1;
 
-    /* clean up any partial recv - the recv object's destructor disposes of
-     * whatever payload had already been read into it */
-    if (NULL != peer->recv_msg) {
-        PMIX_RELEASE(peer->recv_msg);
-        peer->recv_msg = NULL;
-    }
+    /* clean up any partial recv, and any message being reassembled - the
+     * recv objects' destructors dispose of whatever payload had already been
+     * read into them */
+    prte_oob_tcp_recv_reset(peer);
     peer->state = MCA_OOB_TCP_CLOSED;
     pmix_mutex_unlock(&peer->lock);
 

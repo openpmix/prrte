@@ -458,6 +458,17 @@ static char *dyn_port_string;
 static char *dyn_port_string6;
 #endif
 
+size_t prte_oob_tcp_msg_limit(void)
+{
+    size_t mib = prte_oob_base.max_msg_size;
+
+    /* a limit too large to express in bytes is no limit */
+    if (0 == mib || SIZE_MAX / ((size_t) 1024 * 1024) < mib) {
+        return 0;
+    }
+    return mib * 1024 * 1024;
+}
+
 int prte_oob_register(void)
 {
     prte_oob_base.peer_limit = -1;
@@ -714,10 +725,13 @@ int prte_oob_register(void)
                                         PMIX_MCA_BASE_VAR_TYPE_INT,
                                         &prte_oob_base.pending_ipv6_prefix);
 
-    prte_oob_base.max_msg_size = 100;
+    prte_oob_base.max_msg_size = 0;
     (void) pmix_mca_base_var_register("prte", "prte", NULL, "max_msg_size",
-                                        "Max size of an OOB message in Megabytes(default = 100)",
-                                        PMIX_MCA_BASE_VAR_TYPE_INT,
+                                        "Largest message, in MBytes, a daemon sends to or takes "
+                                        "from another (default: 0, no limit). A larger message "
+                                        "is refused - by its sender, or by the receiver, which "
+                                        "closes the connection it came on",
+                                        PMIX_MCA_BASE_VAR_TYPE_SIZE_T,
                                         &prte_oob_base.max_msg_size);
 
     return PRTE_SUCCESS;

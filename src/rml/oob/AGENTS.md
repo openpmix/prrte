@@ -176,8 +176,10 @@ Rules that are easy to break:
   tagged in our own direction fails, as well as one that was changed. A
   failure is not skipped: the stream can no longer be relied on, so the
   connection is closed (`msg-auth-failed`, `FAILED`, `peer_close`). The
-  header's own bounds - `nslen` zero, `nbytes` under `prte_max_msg_size` -
-  are still checked before the payload is read, because they decide what is
+  header's own bounds - `nslen` zero, a type and length the connection may
+  carry now (`frame_ok()`, see "Messages longer than a fragment"), the
+  message under `prte_max_msg_size` - are still checked before the payload
+  is read, because they decide what is
   allocated and read; the tag can only be checked once all of it is in.
 - **The dialer gives its proof only after checking the listener's.** Whatever
   answers at a dead daemon's address learns nothing.
@@ -341,20 +343,77 @@ peer may have connected by dialing *us* - `retry()` lets that win - or have
 nacked us so that it does the dialing. Without the test the stale retry closed
 the live connection's socket to open its own.
 
+## Messages longer than a fragment
+
+The header's `nbytes` is 32 bits, and a message - a fence release carrying
+the gathered modex of a large job is the one that gets there - can be
+larger. It used to be cut short: the sender stored the length in 32 bits
+without a check and wrote only that many bytes, and reported success. So a
+message longer than `prte_oob_tcp_frag_size` (`PRTE_OOB_TCP_FRAG_SIZE`,
+64 MiB; fixed - a test lowers it, nothing else) goes out as fragments:
+
+- **A FRAG_START, then FRAGs.** The FRAG_START's payload is the whole
+  message's length, eight bytes in network order. Then come FRAG messages of
+  at most a fragment each until that many bytes have come. Each is a wire
+  message of its own, with its own header and, on a tagged connection, its
+  own tag and sequence number, and every one carries the message's origin,
+  destination, tag, seq_num and epoch. A message that fits a fragment goes
+  out as one USER message, exactly as before.
+- **Back to back.** `send_msg()` writes the fragments in turn
+  (`next_fragment()` moves `hdr` on to the next one) and keeps the message
+  on deck until the last has gone, so nothing else for that peer goes out in
+  between. A small message for the same peer waits behind a large one, as it
+  waited behind a large single write before.
+- **The receiver allocates once.** At the FRAG_START, after checking the
+  length against the limit, it allocates the whole message and keeps that
+  recv object as `peer->reasm`. Each FRAG's recv object reads straight into
+  the reassembly's buffer - `borrowed` says the buffer is not its own to
+  free - and when the bytes come to the length the reassembly becomes the
+  message, delivered or relayed exactly as a whole one is.
+- **Out of place is a framing error.** `frame_ok()` runs as soon as a header
+  is in. With no message being reassembled, a connection carries a USER
+  message of no more than a fragment, or a FRAG_START whose payload is eight
+  bytes. While one is being reassembled it carries nothing but that
+  message's next FRAG: not empty, no larger than a fragment, no more than
+  the message still lacks, and naming the same message. Anything else, and
+  a FRAG_START for a message that would have fitted a fragment, closes the
+  connection. Every daemon of a DVM runs the same build, so no sender makes
+  any of these.
+- **A connection that goes takes its partial message with it.**
+  `prte_oob_tcp_recv_reset()` drops the message being read and the one
+  being reassembled, for a closed connection and for one replaced by a
+  crossing connection. On the sending side a fragmented message is still
+  one send: if its connection closes it is completed as a failure, whole,
+  like any other queued send - nothing here replays, see `peer_close`. If a
+  crossing connection takes over, `prte_oob_tcp_send_restart()` starts it
+  again from its FRAG_START, since the far end has dropped what it had.
+
 ## Message-size bound
 
-`prte_max_msg_size` (MBytes, default 100) bounds what a *receiving* daemon will
-`malloc` for an incoming message. This matters more than a tuning knob usually
-does: the length comes straight off the wire, so without the check a peer
-dictates the allocation. It is enforced on the recv path in
-`oob_tcp_sendrecv.c`, which refuses the message and closes the connection with
-the `msg-too-big` help text; the limit is scaled to bytes in 64 bits, since as
-an `int` it overflows from 2048 MBytes up. The handshake has its own, much
-smaller, fixed bound (see above).
+`prte_max_msg_size` (MBytes, size_t, **0 - no limit - by default**) bounds
+the messages a daemon sends and takes. `prte_oob_tcp_msg_limit()` turns it
+into bytes, a value too large to state in bytes being no limit.
+
+- **The receiver checks it before allocating**: a whole message's length,
+  or a fragmented one's at its FRAG_START. Over it, the message is refused
+  with the `msg-too-big` help text and the connection is closed.
+- **The sender checks it first of all** in `prte_oob_base_send_nb`: a
+  message over it is completed through the send callback with
+  `PRTE_ERR_VALUE_OUT_OF_BOUNDS`, and the same help text, rather than sent
+  to be refused.
+- **No limit is not an unbounded allocation from the wire.** One read is
+  bounded by a fragment, and the one allocation a header can ask for is a
+  fragmented message's length - checked against the limit when there is one,
+  and asked only of a peer that has proved it holds the DVM key. The length
+  is taken on trust rather than grown into because such a message is rare,
+  and allocating it once costs no copies and no more memory than it holds.
+
+The handshake has its own, much smaller, fixed bound (see above).
 
 Note when trying to *test* this: PMIx compresses the launch buffer, so a large
 payload of repeated bytes shrinks to nothing on the wire and sails under any
-cap. Driving the cap to `0` is the unambiguous probe.
+cap. Driving the cap to its smallest value, 1 MByte, is the unambiguous probe -
+0 is now no limit.
 
 ## Connection retry and backoff
 
