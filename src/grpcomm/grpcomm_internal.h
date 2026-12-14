@@ -951,6 +951,20 @@ PRTE_EXPORT void prte_grpcomm_fence_expire(int status, pmix_proc_t *sender,
                                            pmix_data_buffer_t *buffer, prte_rml_tag_t tag,
                                            void *cbdata);
 
+/* A broadcast's payload is compressed in pieces - see "Compressed in
+ * pieces" in AGENTS.md.  prte_grpcomm_xcast_compress() makes the piece list
+ * and says whether it did; false leaves `out` untouched, and the payload goes
+ * as it is.  prte_grpcomm_xcast_decompress() turns a piece list back into the
+ * payload, into `out`, refusing one whose pieces do not make up the length
+ * it records.  The piece size is the smaller of 64 MiB and PMIx's
+ * pcompress_base_max_size, unless a test has set
+ * prte_grpcomm_xcast_piece_size. */
+PRTE_EXPORT extern size_t prte_grpcomm_xcast_piece_size;
+PRTE_EXPORT bool prte_grpcomm_xcast_compress(const uint8_t *raw, size_t len,
+                                             pmix_byte_object_t *out);
+PRTE_EXPORT int prte_grpcomm_xcast_decompress(const pmix_byte_object_t *in,
+                                              pmix_byte_object_t *out);
+
 /* a group operation that ran out of time - see "One deadline" in AGENTS.md */
 PRTE_EXPORT void prte_grpcomm_grp_expire(int status, pmix_proc_t *sender,
                                          pmix_data_buffer_t *buffer, prte_rml_tag_t tag,
