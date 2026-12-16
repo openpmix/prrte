@@ -237,6 +237,20 @@ int main(int argc, char **argv)
             usleep(100000);
         }
     } else if (!added) {
+        /* Every original has to have read the size before the grow
+         * starts. One that reads it after rank 0 has begun the grow can
+         * see the grown size, take the added ranks for originals, and
+         * then fence over a set the others do not - and the fence below
+         * never completes. Nothing in the job size says which number a
+         * process saw, so the originals settle it here: no grow can begin
+         * until all of them have passed this fence. */
+        rc = PMIx_Fence(NULL, 0, NULL, 0);
+        if (PMIX_SUCCESS != rc) {
+            fprintf(stderr, "spawn_grow: rank %u: fence before the grow failed: %s\n",
+                    myproc.rank, PMIx_Error_string(rc));
+            exitcode = 1;
+            goto done;
+        }
         /* the originals agree on when the grow is done: rank 0 joins this
          * fence once PMIx_Spawn has returned, so it completes after that */
         PMIX_PROC_CREATE(orig, norig);
