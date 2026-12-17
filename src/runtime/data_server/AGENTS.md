@@ -123,22 +123,24 @@ Three things follow, and each is load-bearing:
   the call the relay makes and passes the `PMIX_ORIGIN_*` pair to its host
   untouched beside them, so without the pair the far end would store the
   item under the relaying daemon's user and test every later removal against
-  it. `prte_ds_check_requestor()` reads all three in one pass and
-  honors them **only from a tool**, and only when the tool's own uid - the
-  `PMIX_USERID` its PMIx server stamped - may speak for the user named
-  (`prte_pmix_server_relay_permitted()`: the same user, root, or the DVM's
-  own user). A request naming no user is held to nothing, so its claim is
-  dropped; naming no `PMIX_ORIGIN_USERID` names the tool's own user; and a
-  process named of a job this DVM holds is held to the same rule against
-  that job's owner. An application process making the claim is dropped as
-  well. Call it *after* your own directive scan, or the relay's
-  `PMIX_USERID` lands on top of the claim.
+  it. On the receiving side, a v5.0 DVM is single-user and does not take
+  the pair: `prte_ds_check_requestor()` leaves the uid and gid the
+  caller's, as its PMIx server stamped them, so an item a relay stores is
+  the relay's user's - which, as only our own user's tools connect, is the
+  requester's user too - under the relay's group. What it still honors,
+  and **only from a tool**, is the process the tool names in
+  `PMIX_REQUESTOR`: a process of a job this DVM holds only if that job's
+  owner is the tool's user (`prte_pmix_server_relay_permitted()`, which is
+  `relay == origin`). A request naming no user is held to nothing, so its
+  claim is dropped, and an application process making the claim is
+  dropped as well. Call it *after* your own directive scan.
 - **A relay can be relaying for a relay**, and the claim it received is the
   one it passes on. A DVM that is the external server for one DVM and points
   at another in turn receives requests from the first DVM's master *as a
   tool*, carrying `PMIX_REQUESTOR`. `prte_ds_relay_directives()` resolves the
   requester through `prte_ds_check_requestor()` — the same rule a local store
-  applies — strips every incoming claim key, and appends exactly one. It
+  applies, so the process it claims goes on under its own uid and gid —
+  strips every incoming claim key, and appends exactly one. It
   used to relay the tool itself, so every item that first DVM published
   belonged to one tool: a `NAMESPACE`-range item was visible to all of its
   jobs, and the first job-end purge took everything any of them had
@@ -197,8 +199,11 @@ then by the range. **Removal** is decided by ownership alone.
 
 ### Retrieval: permissions first, then range
 
-`prte_data_server_check_access()` is the first gate. Absent an accessor
-list, published data belongs to its publisher: the requestor must present
+`prte_data_server_check_access()` is the first gate. A v5.0 DVM keeps no
+accessor lists - `prte_ds_publish()` refuses a publish naming one with
+`PMIX_ERR_NOT_SUPPORTED` - so what follows about them describes code that
+no item now reaches. Absent an accessor list, published data belongs to
+its publisher: the requestor must present
 the publisher's own uid **and** gid. A publisher that names a list —
 `PMIX_ACCESS_USERIDS`, `PMIX_ACCESS_GRPIDS`, either inside a
 `PMIX_ACCESS_PERMISSIONS` array or at the top level — replaces that

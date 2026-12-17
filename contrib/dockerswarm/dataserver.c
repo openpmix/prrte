@@ -22,6 +22,8 @@
  *                                inside a PMIX_ACCESS_PERMISSIONS array
  *         self-gid / other-gid   PMIX_ACCESS_GRPIDS at the top level,
  *                                holding our own effective gid or another
+ *       A v5.0 DVM keeps no access lists and refuses a publish naming one
+ *       with PMIX_ERR_NOT_SUPPORTED, which this prints as an ERROR line.
  *       Absent a list, published data is readable only by its publisher's
  *       own uid and gid, which is the default the data server applies.
  *

@@ -2883,21 +2883,18 @@ static int test_alloc_owner(void)
         PMIX_INFO_DESTRUCT(&x[1]);
     }
 
-    /* root, on behalf of another user */
+    /* root, on behalf of another user: a v5.0 DVM is single-user, so not
+     * even root may ask for an allocation for anyone else */
     PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_UID, &other, PMIX_UINT32);
     PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_GID, &nogrp, PMIX_UINT32);
     req = mkalloc_req(PMIX_ALLOC_NEW, root, root, x, 2);
     rc = prte_ras_base_alloc_owner(req);
-    CHECK("alloc_owner: root may name any user and group", PMIX_SUCCESS == rc);
-    CHECK("alloc_owner: and is left as named",
-          req_owner(req, &uid, &gid) && other == uid && nogrp == gid);
+    CHECK("alloc_owner: not even root may name another user", PMIX_ERR_NO_PERMISSIONS == rc);
     PMIX_RELEASE(req);
     PMIX_INFO_DESTRUCT(&x[1]);
-    /* another user without a group would get root's */
     req = mkalloc_req(PMIX_ALLOC_NEW, root, root, x, 1);
     rc = prte_ras_base_alloc_owner(req);
-    CHECK("alloc_owner: another user named without a group is refused",
-          PMIX_ERR_BAD_PARAM == rc);
+    CHECK("alloc_owner: ...with or without a group", PMIX_ERR_NO_PERMISSIONS == rc);
     PMIX_RELEASE(req);
     PMIX_INFO_DESTRUCT(&x[0]);
 
@@ -3686,6 +3683,14 @@ int main(void)
         fprintf(stderr, "prte_init_util failed: %d\n", rc);
         return 1;
     }
+
+    /* the ids prte_proc_info() records in a real process - prte_init_util()
+     * leaves them unset, and a file read as "whoever asked" would then be
+     * read as root's */
+    prte_process_info.uid = getuid();
+    prte_process_info.euid = geteuid();
+    prte_process_info.gid = getgid();
+    prte_process_info.egid = getegid();
 
     rc = setup_globals();
     if (PRTE_SUCCESS != rc) {

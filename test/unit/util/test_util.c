@@ -2375,6 +2375,14 @@ int main(void)
         return 1;
     }
 
+    /* the ids prte_proc_info() records in a real process - prte_init_util()
+     * leaves them unset, and a file read as "whoever asked" would then be
+     * read as root's */
+    prte_process_info.uid = getuid();
+    prte_process_info.euid = geteuid();
+    prte_process_info.gid = getgid();
+    prte_process_info.egid = getegid();
+
     /* the hostfile and dash-host parsers ask whether each name they read is
      * one of ours, and the relative-syntax paths index the node pool */
     prte_node_pool = PMIX_NEW(pmix_pointer_array_t);

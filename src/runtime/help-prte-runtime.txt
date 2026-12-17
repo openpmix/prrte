@@ -417,6 +417,14 @@ A request to start a job gave a directive a value of the wrong type:
 
 The job was not started. Correct the type of the value and try again.
 #
+[spawn-access-not-supported]
+A request to start a job gave an access list:
+
+   Directive:  %s
+
+This DVM serves only the user it runs as, so it keeps no access lists.
+The job was not started. Remove the directive and try again.
+#
 [prte_init:syslimit]
 %s
 #
@@ -440,8 +448,7 @@ that may hold that role:
    User id:  %u%s
 
 The scheduler decides every session and receives every allocation
-request, so it has to run as root, as the user the DVM runs as, or as a
-user the "prte_pmix_scheduler_uids" MCA parameter names. The connection
+request, so it has to run as the user the DVM runs as. The connection
 was refused.
 #
 [scheduler-uid-unknown]

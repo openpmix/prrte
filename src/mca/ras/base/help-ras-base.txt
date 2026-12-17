@@ -245,9 +245,8 @@ who made it may not ask for what it named:
   Request:  %s
   Named:    %s
 
-Bringing hosts into a DVM changes what it consists of, and is for root,
-the user the DVM runs as, and the users and groups the DVM was started
-with ("--rtos users=..." and "groups=..."). A file of hosts is read as
+Bringing hosts into a DVM changes what it consists of, and is for the
+user the DVM runs as. A file of hosts is read as
 the user who named it, and its hosts are judged the same way. A session
 control directive to instantiate
 or extend a session is held to the same rules, including when it comes
@@ -260,8 +259,7 @@ A request to change an allocation's time limit was refused:
   Allocation:  %s
 
 The limit was set by the scheduler, or by a user who may change the DVM
-(root, the user the DVM runs as, and the users and groups the DVM was
-started with), and only they may change it. A limit the allocation's
+(the user the DVM runs as), and only they may change it. A limit the allocation's
 owner set on its own request may be changed by the owner.
 #
 [ras-base:release-not-permitted]
@@ -270,12 +268,10 @@ made it may not release what it named:
 
   Named:  %s
 
-An allocation, and a node of a reservation, may be released by the
-reservation's owner, root and the user the DVM runs as - and by members of
-its group, when that group was named for it. A node of the DVM's general pool, or a number of nodes the
-DVM is to choose, may be released only by those who may change what the
-DVM consists of: root, the user the DVM runs as, and the users and groups
-the DVM was started with ("--rtos users=..." and "groups=...").
+An allocation, and a node of a reservation, may be released by the user
+the DVM runs as, who owns every reservation. A node of the DVM's general
+pool, or a number of nodes the DVM is to choose, may be released only by
+that user too.
 #
 [ras-base:alloc-owner-missing]
 An allocation request was answered without saying whom the allocation

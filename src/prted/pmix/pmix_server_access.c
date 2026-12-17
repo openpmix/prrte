@@ -56,73 +56,52 @@
 
 bool prte_pmix_server_requester_uid(const pmix_info_t *info, size_t ninfo, uid_t *uid)
 {
-    uint32_t id = 0, origin = 0;
-    bool have_id = false, have_origin = false;
+    uint32_t id = 0;
+    bool have_id = false;
     size_t n;
 
+    /* PMIx says who we are talking to, from the kernel's view of the
+     * socket. A v5.0 DVM is single-user, so whom that process says it
+     * speaks for (PMIX_ORIGIN_USERID) changes nothing: the request is the
+     * connected process's own */
     for (n = 0; NULL != info && n < ninfo; n++) {
         if (PMIX_CHECK_KEY(&info[n], PMIX_USERID)) {
             if (PMIX_SUCCESS != PMIx_Value_get_number(&info[n].value, &id, PMIX_UINT32)) {
                 return false;
             }
             have_id = true;
-        } else if (PMIX_CHECK_KEY(&info[n], PMIX_ORIGIN_USERID)) {
-            /* a claim we cannot read is no claim - the request stays the
-             * relay's own */
-            have_origin = (PMIX_SUCCESS ==
-                           PMIx_Value_get_number(&info[n].value, &origin, PMIX_UINT32));
         }
     }
     if (!have_id) {
         return false;
     }
-    /* PMIx says who we are talking to. Whom that process says it speaks
-     * for is believed only from a relay trusted to say it - anything else
-     * is the relay's own request */
-    if (have_origin && prte_pmix_server_relay_permitted((uid_t) id, (uid_t) origin)) {
-        *uid = (uid_t) origin;
-    } else {
-        if (have_origin) {
-            pmix_output_verbose(2, prte_pmix_server_globals.output,
-                                "%s relay uid %u may not speak for uid %u - "
-                                "taking the request as its own",
-                                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), id, origin);
-        }
-        *uid = (uid_t) id;
-    }
+    *uid = (uid_t) id;
     return true;
 }
 
 gid_t prte_pmix_server_requester_gid(const pmix_info_t *info, size_t ninfo)
 {
-    uint32_t id = 0, origin = 0, gid = 0, ogid = 0;
-    bool have_id = false, have_origin = false, have_gid = false, have_ogid = false;
+    uint32_t gid = 0;
+    bool have_gid = false;
     size_t n;
 
+    /* the group of the process prte_pmix_server_requester_uid names - the
+     * connected one, as PMIx established it. A group it claims for whoever
+     * first asked (PMIX_ORIGIN_GRPID) is not taken */
     for (n = 0; NULL != info && n < ninfo; n++) {
-        if (PMIX_CHECK_KEY(&info[n], PMIX_USERID)) {
-            have_id = (PMIX_SUCCESS == PMIx_Value_get_number(&info[n].value, &id, PMIX_UINT32));
-        } else if (PMIX_CHECK_KEY(&info[n], PMIX_GRPID)) {
+        if (PMIX_CHECK_KEY(&info[n], PMIX_GRPID)) {
             have_gid = (PMIX_SUCCESS == PMIx_Value_get_number(&info[n].value, &gid, PMIX_UINT32));
-        } else if (PMIX_CHECK_KEY(&info[n], PMIX_ORIGIN_USERID)) {
-            have_origin = (PMIX_SUCCESS ==
-                           PMIx_Value_get_number(&info[n].value, &origin, PMIX_UINT32));
-        } else if (PMIX_CHECK_KEY(&info[n], PMIX_ORIGIN_GRPID)) {
-            have_ogid = (PMIX_SUCCESS ==
-                         PMIx_Value_get_number(&info[n].value, &ogid, PMIX_UINT32));
         }
-    }
-    /* the group of whichever process prte_pmix_server_requester_uid
-     * attributes the request to - so the two always describe one process */
-    if (have_id && have_origin && prte_pmix_server_relay_permitted((uid_t) id, (uid_t) origin)) {
-        return have_ogid ? (gid_t) ogid : PRTE_INVALID_GID;
     }
     return have_gid ? (gid_t) gid : PRTE_INVALID_GID;
 }
 
 bool prte_pmix_server_relay_permitted(uid_t relay, uid_t origin)
 {
-    return (relay == origin || prte_pmix_server_privileged(relay));
+    /* A v5.0 DVM is single-user: no request acts for another user, so a
+     * relay - root and our own user included - speaks for its own user
+     * alone */
+    return (relay == origin);
 }
 
 bool prte_pmix_server_is_identity_key(const char *key)
@@ -158,22 +137,15 @@ uid_t prte_pmix_server_job_owner(prte_job_t *jdata)
 
 int prte_pmix_server_run_as(uid_t me, uid_t owner, bool *change)
 {
+    /* A v5.0 DVM is single-user: every process runs as the user the DVM
+     * runs as, and a job that belongs to anyone else is refused - by a
+     * root DVM too, which therefore never becomes another user, and opens
+     * no file as one */
     *change = false;
     if (owner == me) {
         return PRTE_SUCCESS;
     }
-    if (0 == me) {
-        /* root can start the job as the user it belongs to - and so it
-         * must: started as root, it would act with root's privileges */
-        *change = true;
-        return PRTE_SUCCESS;
-    }
-    if (0 == owner) {
-        /* root may always act as our user, so a job root asked for may
-         * run as us */
-        return PRTE_SUCCESS;
-    }
-    /* we cannot become the owner, and must not run its job as ourselves */
+    /* root is another user like any other */
     return PRTE_ERR_PERM;
 }
 
@@ -1002,34 +974,29 @@ void prte_pmix_server_access_job_done(const pmix_nspace_t nspace)
 size_t prte_pmix_server_relay_copy(pmix_info_t *dst, const pmix_info_t *src, size_t nsrc)
 {
     size_t n, m = 0;
-    /* the process we heard from, as PMIx established it, and what it
-     * claims about whoever first asked */
-    const pmix_info_t *uid = NULL, *gid = NULL, *pid = NULL, *tool = NULL, *client = NULL;
+    /* the process we heard from, as PMIx established it - which is the one
+     * we act for: a v5.0 DVM is single-user, so whatever the process says
+     * about whoever first asked is not passed on */
     const pmix_info_t *ouid = NULL, *ogid = NULL, *opid = NULL, *otool = NULL, *oclient = NULL;
-    uint32_t relay, origin;
-    bool claimed = false;
 
     for (n = 0; NULL != src && n < nsrc; n++) {
         if (PMIX_CHECK_KEY(&src[n], PMIX_USERID)) {
-            uid = &src[n];
-        } else if (PMIX_CHECK_KEY(&src[n], PMIX_GRPID)) {
-            gid = &src[n];
-        } else if (PMIX_CHECK_KEY(&src[n], PMIX_REQUESTOR_PID)) {
-            pid = &src[n];
-        } else if (PMIX_CHECK_KEY(&src[n], PMIX_REQUESTOR_IS_TOOL)) {
-            tool = &src[n];
-        } else if (PMIX_CHECK_KEY(&src[n], PMIX_REQUESTOR_IS_CLIENT)) {
-            client = &src[n];
-        } else if (PMIX_CHECK_KEY(&src[n], PMIX_ORIGIN_USERID)) {
             ouid = &src[n];
-        } else if (PMIX_CHECK_KEY(&src[n], PMIX_ORIGIN_GRPID)) {
+        } else if (PMIX_CHECK_KEY(&src[n], PMIX_GRPID)) {
             ogid = &src[n];
-        } else if (PMIX_CHECK_KEY(&src[n], PMIX_ORIGIN_PID)) {
+        } else if (PMIX_CHECK_KEY(&src[n], PMIX_REQUESTOR_PID)) {
             opid = &src[n];
-        } else if (PMIX_CHECK_KEY(&src[n], PMIX_ORIGIN_IS_TOOL)) {
+        } else if (PMIX_CHECK_KEY(&src[n], PMIX_REQUESTOR_IS_TOOL)) {
             otool = &src[n];
-        } else if (PMIX_CHECK_KEY(&src[n], PMIX_ORIGIN_IS_CLIENT)) {
+        } else if (PMIX_CHECK_KEY(&src[n], PMIX_REQUESTOR_IS_CLIENT)) {
             oclient = &src[n];
+        } else if (PMIX_CHECK_KEY(&src[n], PMIX_ORIGIN_USERID) ||
+                   PMIX_CHECK_KEY(&src[n], PMIX_ORIGIN_GRPID) ||
+                   PMIX_CHECK_KEY(&src[n], PMIX_ORIGIN_PID) ||
+                   PMIX_CHECK_KEY(&src[n], PMIX_ORIGIN_IS_TOOL) ||
+                   PMIX_CHECK_KEY(&src[n], PMIX_ORIGIN_IS_CLIENT)) {
+            /* a claim its sender made - ours replaces it below */
+            continue;
         } else if (PMIX_CHECK_KEY(&src[n], PMIX_REQUESTOR)) {
             /* whom we act for is ours to say, and every caller says it
              * after the copy - a PMIX_REQUESTOR the up-call carried is a
@@ -1041,22 +1008,6 @@ size_t prte_pmix_server_relay_copy(pmix_info_t *dst, const pmix_info_t *src, siz
             PMIX_INFO_XFER(&dst[m], (pmix_info_t *) &src[n]);
             ++m;
         }
-    }
-    /* we pass on the claim we were given only if the one who gave it may
-     * make it - the rule we apply to it ourselves */
-    if (NULL != uid && NULL != ouid &&
-        PMIX_SUCCESS == PMIx_Value_get_number(&uid->value, &relay, PMIX_UINT32) &&
-        PMIX_SUCCESS == PMIx_Value_get_number(&ouid->value, &origin, PMIX_UINT32) &&
-        prte_pmix_server_relay_permitted((uid_t) relay, (uid_t) origin)) {
-        claimed = true;
-    }
-    if (!claimed) {
-        /* otherwise the process we heard from is the one we act for */
-        ouid = uid;
-        ogid = gid;
-        opid = pid;
-        otool = tool;
-        oclient = client;
     }
     if (NULL != ouid) {
         PMIX_INFO_XFER(&dst[m], (pmix_info_t *) ouid);

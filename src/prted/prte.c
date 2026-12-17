@@ -1119,8 +1119,9 @@ PRTE_EXPORT int prte(int argc, char *argv[])
         PRTE_UPDATE_EXIT_STATUS(PRTE_ERR_FATAL);
         goto DONE;
     }
-    /* the users= and groups= among them say who else may change the DVM -
-     * create a session in it, say */
+    /* the DVM job's access list says who else may change the DVM - create
+     * a session in it, say. A v5.0 DVM is single-user, so nothing names
+     * anyone */
     rc = prte_pmix_server_access_record_dvm(jdata);
     if (PRTE_SUCCESS != rc) {
         PRTE_ERROR_LOG(rc);

@@ -321,24 +321,23 @@ PRTE_EXPORT pmix_status_t prte_ds_relay(pmix_proc_t *sender, int room_number,
  * own - PMIX_REQUESTOR, PMIX_ORIGIN_USERID and PMIX_ORIGIN_GRPID -
  * naming the process the far end must attribute the operation to.  A
  * requester that is itself a relay (a tool, under the rule
- * prte_ds_check_requestor() applies) has its claim passed on; anybody else
- * is named as itself.  "requestor" is updated to the identity relayed, and
+ * prte_ds_check_requestor() applies) has the process it claims passed on,
+ * under its own uid and gid; anybody else is named as itself.  "requestor" is updated to the identity relayed, and
  * *out is the caller's to PMIX_INFO_FREE. */
 PRTE_EXPORT pmix_status_t prte_ds_relay_directives(const pmix_info_t *info, size_t ninfo,
                                                    pmix_proc_t *requestor,
                                                    pmix_info_t **out, size_t *nout);
 
-/* Honor the identity a RELAYED request claims: PMIX_REQUESTOR names the
- * process it is being made on behalf of, and PMIX_ORIGIN_USERID /
- * PMIX_ORIGIN_GRPID that process's effective uid and gid.  Only a TOOL
- * may claim any of them: a daemon of another DVM attaches to us as a tool
- * and reissues what its own client asked for, whereas an application
- * process has no such standing and allowing it would let any process
- * publish - and unpublish - under another's identity.
+/* Honor the process a RELAYED request claims: PMIX_REQUESTOR names the
+ * process it is being made on behalf of.  Only a TOOL may claim one: a
+ * daemon of another DVM attaches to us as a tool and reissues what its own
+ * client asked for, whereas an application process has no such standing.
+ * A process of a job we hold must belong to the tool's own user.  A v5.0
+ * DVM is single-user, so the uid and gid stay the caller's own:
+ * PMIX_ORIGIN_USERID and PMIX_ORIGIN_GRPID are not taken.
  *
- * Call this AFTER scanning the array for your own directives, or PMIx's
- * own PMIX_USERID for the relay will overwrite the claimed one.  *uid and
- * *gid may be NULL where the caller has no use for them. */
+ * *uid is the caller's uid, as PMIx established it, and may be NULL where
+ * the caller has none; *gid is left as it is. */
 PRTE_EXPORT void prte_ds_check_requestor(pmix_proc_t *owner,
                                          uint32_t *uid, uint32_t *gid,
                                          const pmix_info_t info[], size_t ninfo);

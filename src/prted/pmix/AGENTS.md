@@ -1711,6 +1711,44 @@ here that can fail once and be skipped forever needs the same treatment.
 
 ## Who may act on a job, or a session
 
+**A v5.0 DVM is single-user.** It serves the user it runs as and no other;
+sharing a DVM between users is not available in v5.0. Four places hold
+that, and each is the whole of it for what it covers:
+
+- `prte_pmix_no_foreign_tools` and `prte_pmix_scheduler_uids` are **not
+  MCA parameters** - their registrations are gone, the variables stay, at
+  `true` and `NULL`. So no daemon tells PMIx
+  `PMIX_SERVER_ALLOW_FOREIGN_TOOLS`, `open_to_foreign_tools()` is never
+  reached, PMIx refuses another user's tool at every daemon, and
+  `_toolconn()` refuses it again (root's included, on a DVM not run as
+  root).
+- `prte_pmix_server_run_as()` refuses any owner but our own user - root
+  is another user like any other, and a root DVM does not take on another
+  user. Every run-as decision (launch, registration, session dirs, the
+  files a job names) goes through it.
+- A request is the connected process's own: `prte_pmix_server_requester_uid`
+  and `_gid` read only the `PMIX_USERID` and `PMIX_GRPID` PMIx stamped for
+  the connection, and `prte_pmix_server_relay_copy` passes on that process,
+  never an incoming `PMIX_ORIGIN_*`. The data server
+  (`prte_ds_check_requestor`) still lets a tool name the *process* it acts
+  for (`PMIX_REQUESTOR`) - one of a job we hold only if
+  `prte_pmix_server_relay_permitted()`, which is `relay == origin`, says the
+  job's owner is the tool's user - but the uid and gid stay the tool's.
+- A spawn (`prte_pmix_xfer_job_info`) or a publish (`prte_ds_publish`)
+  carrying `PMIX_ACCESS_PERMISSIONS`, `PMIX_ACCESS_USERIDS` or
+  `PMIX_ACCESS_GRPIDS` is refused with `PMIX_ERR_NOT_SUPPORTED`, and the
+  publish attributes the DVM reports supporting no longer list them.
+- A session (`pmix_server_session.c`, after the owner pair is checked) or
+  an allocation (`prte_ras_base_alloc_owner`) naming another user with
+  `PMIX_ALLOC_UID` is refused, from root and the scheduler too.
+
+`--rtos users=`/`groups=` are gone from the directive table. The code that
+served other users - the access-list records and checks, the DVM rule, the
+group checks, the scheduler-uid list - is left in place, unreachable for
+another user; what
+follows describes it as it stands, and where it names "another user", read
+it as what the code would do if one got this far, which none can.
+
 **The rule in one place.** A request's identity is the `PMIX_USERID` and
 `PMIX_GRPID` - and `PMIX_REQUESTOR_PID`, where the kernel reported one -
 that the PMIx server's psec layer established for the requester's
@@ -1723,8 +1761,8 @@ says which daemon sent it. A request naming no user is one the DVM made of
 itself. `PMIX_ORIGIN_*` exists only for the hops where PRRTE is itself a
 tool of another PMIx server (the scheduler, an external data server): there
 the far server stamps the DVM's identity, so the requester's travels as the
-origin, and it is believed only from a relay that is the same user, root,
-or the receiving DVM's own user (`prte_pmix_server_relay_permitted()`).
+origin. PRRTE receiving one does not take it: a v5.0 DVM is single-user,
+and a request is the connected process's own.
 
 Every up-call, and what it is judged by:
 
@@ -1786,14 +1824,16 @@ no thread-shift, and no pointer from one side into the other.
   every up-call a client or tool makes (`PMIX_CAP_REQUESTER_ID`), replacing
   any it supplied. A request naming none is one we made of our own PMIx
   server - prterun forwarding its stdin or a signal - and is allowed when its
-  requesting process is our own name. Never use the up-call's `PMIX_GRPID`
-  (the group the requester chose to charge the work to, unverified), nor a
+  requesting process is our own name. Never use the up-call's
+  `PMIX_REQUESTED_GRPID` (the group the requester asked to charge the work
+  to, unverified) as its group - PMIx stamps the connection's own as
+  `PMIX_GRPID`, replacing any the requester sent - nor a
   `PMIX_REQUESTOR` the request carries (PMIx passes a client's own through)
   as an identity.
-- **The access list** comes from `--rtos users=a:b,groups=c:d` (names
-  resolved on the HNP, into a `PMIX_ACCESS_PERMISSIONS` in the job's info
-  cache) and from a spawn's `PMIX_ACCESS_PERMISSIONS`, which is cached as it
-  is. Both reach every daemon with the job. A spawn's own `PMIX_USERID` /
+- **The access list** came from a spawn's `PMIX_ACCESS_PERMISSIONS`,
+  which a v5.0 DVM now refuses (`--rtos users=`/`groups=` once fed it too;
+  `prte_pmix_server_access_parse()` is what they called), so every job's
+  list is empty. Both reach every daemon with the job. A spawn's own `PMIX_USERID` /
   `PMIX_GRPID` are the requester's identity and are dropped, not cached -
   cached, they reached the registration after the owner's. A job prterun
   launches itself is our user's (`plm_base_receive.c`).
@@ -1824,9 +1864,10 @@ no thread-shift, and no pointer from one side into the other.
   request: there is no session yet to be the owner of, and the new one takes
   nodes - out of the pool, or new ones the DVM grows onto - so it changes
   what the DVM consists of. That is for the scheduler, ourselves, root, our
-  own user, and the users and groups the DVM was started with
-  (`prte --rtos users=a:b,groups=c:d`) - `prte_pmix_server_dvm_permitted`.
-  Those come from the DVM job's info cache, where `--rtos` leaves them, via
+  own user, and the users and groups on the DVM's own access list -
+  `prte_pmix_server_dvm_permitted`. With `--rtos users=` gone nothing
+  names any, so the list is empty. They would come from the DVM job's info
+  cache via
   `prte_pmix_server_access_record_dvm()` into a rule of their own
   (`prte_pmix_server_globals.dvm_access`). That rule is deliberately **not**
   the DVM job's `jdata->access`: job control judges its targets by their
@@ -1871,15 +1912,12 @@ no thread-shift, and no pointer from one side into the other.
   not know - a tool's job lives only on the HNP - is accepted only from root,
   our own user and ourselves.
 - **The scheduler role** is claimed at tool connection
-  (`PMIX_SERVER_SCHEDULER`), and is accepted only from root, our own user, or
-  a user the `prte_pmix_scheduler_uids` MCA parameter names
+  (`PMIX_SERVER_SCHEDULER`), and is accepted only from root or our own user
   (`prte_pmix_server_scheduler_permitted`) - judged by the uid PMIx
-  authenticated for the connection. Schedulers commonly run as a dedicated
-  service user rather than root, which is what the list is for. It is a
-  comma-separated list of names or numbers, looked up once when the master's
-  server starts (a lookup can block, which accepting a connection on the
-  progress thread must not), and a name nobody has stops the DVM starting
-  (`scheduler-uid-unknown`). A tool connection whose info names no user is
+  authenticated for the connection, and only our own reaches it, since no
+  other user's tool connects. The `prte_pmix_scheduler_uids` list it also
+  consults is not an MCA parameter in v5.0, so it is empty and
+  `prte_pmix_server_scheduler_uids_resolve()` resolves nothing. A tool connection whose info names no user is
   refused before this, and the caddy's `uid` starts as `PRTE_INVALID_UID`,
   never root. A scheduler that departs is forgotten
   (`prte_pmix_server_tool_departed`), so the DVM stops deferring session
@@ -2101,7 +2139,8 @@ codes that has to survive grow, shrink and daemon loss.
   it a loopback interface, so an include list naming only real interfaces
   (the ordinary way to pick the DVM's network) would fail the server's
   init.
-- **Accepting other users' tools has to open a path to the socket.** A
+- **Accepting other users' tools has to open a path to the socket.** (In
+  v5.0 nothing turns `no_foreign_tools` off, so none of this runs.) A
   PMIx that takes local connections on a unix socket makes the socket,
   and its directory beneath the session directory, for this user alone,
   and `mkdtemp()` made the session directory the same way - so
