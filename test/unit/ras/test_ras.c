@@ -3168,6 +3168,13 @@ static int test_alloc_time(void)
           PMIX_SUCCESS == time_extend(user, ugrp, user, ugrp, aid, "60"));
     CHECK("alloc_time: ...and keeps no limit", NULL == s->timer);
 
+    /* a limit as long as a long holds - what an extend that saturates gives -
+     * is one nobody will reach, not one already past */
+    prte_pmix_server_session_set_limit(s, LONG_MAX, false);
+    CHECK("alloc_time: the longest limit is in the future",
+          NULL != s->timer && s->expires > time(NULL) + 3600);
+    prte_pmix_server_session_set_limit(s, 0, false);
+
     /* the limit the owner asked for with the allocation */
     prte_pmix_server_session_set_limit(s, 60, false);
     CHECK("alloc_time: the owner's limit is in force", near(s, 60));

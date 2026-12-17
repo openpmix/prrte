@@ -131,8 +131,13 @@ Three things follow, and each is load-bearing:
   dropped; naming no `PMIX_ORIGIN_USERID` names the tool's own user; and a
   process named of a job this DVM holds is held to the same rule against
   that job's owner. An application process making the claim is dropped as
-  well. Call it *after* your own directive scan, or the relay's
-  `PMIX_USERID` lands on top of the claim.
+  well. A `PMIX_ORIGIN_GRPID` is believed only from a relay that may name
+  any user - root or the DVM's own: a tool naming its own uid claims
+  nothing, but it could name any group, and an item published for a group
+  (`PMIX_ACCESS_GRPIDS`) is read on the group alone. Otherwise the gid stays
+  the one PMIx stamped. `prte_pmix_server_requester_gid()` applies the same
+  rule for the server's own checks. Call it *after* your own directive
+  scan, or the relay's `PMIX_USERID` lands on top of the claim.
 - **A relay can be relaying for a relay**, and the claim it received is the
   one it passes on. A DVM that is the external server for one DVM and points
   at another in turn receives requests from the first DVM's master *as a
@@ -454,8 +459,17 @@ process, and a process using `PMIx_Lookup_nb` could otherwise park any
 number - each holding its keys here and a request on its daemon, and each
 walked by every publish. So nothing goes on or comes off `pending` except
 through `prte_ds_park()` and `prte_ds_unpark()`, which keep a count per
-requesting process (`prte_data_store.waiting`, keyed `"nspace:rank"`, an
-entry only while the count is above zero). A lookup beyond the cap is not
+sending process (`prte_data_store.waiting`, keyed `"nspace:rank"`, an
+entry only while the count is above zero). The count is kept against
+`prte_data_req_t.counted`. That is the *caller* - the process that sent the
+request (`prte_data_req_t.caller`) - not the requestor a relay names for
+it, which may be any name at all and need not be one that ever ends. The
+exception is a relay that may act for any user (root or the DVM's own,
+`prte_pmix_server_privileged()`), the same rule `PMIX_ORIGIN_GRPID` is held
+to: another DVM's master reissues every one of its processes' lookups as
+one tool, so each is counted as the process it is for, and the cap stays
+per process. A parked lookup is dropped when either its requestor or its
+caller ends (`drop_parked()`), so a relay's lookups go with the relay. A lookup beyond the cap is not
 parked: `prte_ds_lookup()` returns `PMIX_ERR_OUT_OF_RESOURCE`, which the
 report path sends at once, and the daemon reads as a status with no
 payload. The cap is per process, not per user like `server_max_size`,

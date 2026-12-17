@@ -217,7 +217,7 @@ static size_t waiting_key(const pmix_proc_t *proc, char *key, size_t size)
 bool prte_ds_park(prte_data_req_t *req)
 {
     char key[PMIX_MAX_NSLEN + 16];
-    size_t klen = waiting_key(&req->requestor, key, sizeof(key));
+    size_t klen = waiting_key(&req->counted, key, sizeof(key));
     prte_ds_waiting_t *w = NULL;
 
     if (PMIX_SUCCESS != pmix_hash_table_get_value_ptr(&prte_data_store.waiting, key, klen,
@@ -230,7 +230,7 @@ bool prte_ds_park(prte_data_req_t *req)
             w->warned = true;
             prte_show_help_proc(&req->requestor, "help-prte-data-server.txt",
                                 "datastore:max-waiting", true,
-                                prte_process_info.nodename, PMIX_NAME_PRINT(&req->requestor),
+                                prte_process_info.nodename, PMIX_NAME_PRINT(&req->counted),
                                 prte_data_store.max_waiting);
         }
         return false;
@@ -251,7 +251,7 @@ bool prte_ds_park(prte_data_req_t *req)
 void prte_ds_unpark(prte_data_req_t *req)
 {
     char key[PMIX_MAX_NSLEN + 16];
-    size_t klen = waiting_key(&req->requestor, key, sizeof(key));
+    size_t klen = waiting_key(&req->counted, key, sizeof(key));
     prte_ds_waiting_t *w = NULL;
 
     pmix_list_remove_item(&prte_data_store.pending, &req->super);
@@ -503,7 +503,12 @@ void prte_ds_check_requestor(pmix_proc_t *owner, uint32_t *uid, uint32_t *gid,
     if (NULL != uid) {
         *uid = claimed;
     }
-    if (NULL != gid && NULL != rgid && PMIX_UINT32 == rgid->value.type) {
+    /* the group it names is believed only from a relay that may name any:
+     * a user naming itself names its own uid, which is no claim, but could
+     * name any group - and an item published for a group is read on the
+     * group alone (prte_data_server_check_access) */
+    if (NULL != gid && NULL != rgid && PMIX_UINT32 == rgid->value.type &&
+        prte_pmix_server_privileged((uid_t) relay)) {
         *gid = rgid->value.data.uint32;
     }
 }
@@ -985,6 +990,8 @@ static void rqcon(prte_data_req_t *p)
 {
     PMIX_PROC_CONSTRUCT(&p->proxy);
     PMIX_PROC_CONSTRUCT(&p->requestor);
+    PMIX_PROC_CONSTRUCT(&p->caller);
+    PMIX_PROC_CONSTRUCT(&p->counted);
     p->room_number = -1;
     p->keys = NULL;
     p->uid = UINT32_MAX;

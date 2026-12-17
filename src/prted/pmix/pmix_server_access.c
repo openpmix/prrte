@@ -113,8 +113,12 @@ gid_t prte_pmix_server_requester_gid(const pmix_info_t *info, size_t ninfo)
         }
     }
     /* the group of whichever process prte_pmix_server_requester_uid
-     * attributes the request to - so the two always describe one process */
-    if (have_id && have_origin && prte_pmix_server_relay_permitted((uid_t) id, (uid_t) origin)) {
+     * attributes the request to - so the two always describe one process.
+     * A relay that may speak only for itself is its own uid, and its group
+     * the one PMIx established for it: naming its own uid as the origin
+     * claims nothing, but it could name any group */
+    if (have_id && have_origin && prte_pmix_server_privileged((uid_t) id) &&
+        prte_pmix_server_relay_permitted((uid_t) id, (uid_t) origin)) {
         return have_ogid ? (gid_t) ogid : PRTE_INVALID_GID;
     }
     return have_gid ? (gid_t) gid : PRTE_INVALID_GID;

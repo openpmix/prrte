@@ -5591,6 +5591,14 @@ static int test_access(void)
               PRTE_INVALID_GID == prte_pmix_server_requester_gid(rel, 3));
         CHECK("relay/no-group-given",
               PRTE_INVALID_GID == prte_pmix_server_requester_gid(rel, 1));
+        /* a relay speaking for its own user speaks in its own group: its
+         * uid claims nothing, but the group it names would */
+        PMIX_INFO_DESTRUCT(&rel[0]);
+        PMIX_INFO_DESTRUCT(&rel[2]);
+        PMIX_INFO_LOAD(&rel[0], PMIX_USERID, &ruid, PMIX_UINT32);
+        PMIX_INFO_LOAD(&rel[2], PMIX_ORIGIN_USERID, &ruid, PMIX_UINT32);
+        CHECK("relay/self-claim-group-is-its-own",
+              (gid_t) rgid == prte_pmix_server_requester_gid(rel, 4));
         PMIX_INFO_DESTRUCT(&rel[0]);
         PMIX_INFO_DESTRUCT(&rel[1]);
         PMIX_INFO_DESTRUCT(&rel[2]);

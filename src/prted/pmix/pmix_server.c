@@ -832,7 +832,10 @@ static void regcbfunc(pmix_status_t status, size_t ref, void *cbdata)
 /* Relay the scheduler's allocation-timeout warning to the process that
  * requested the allocation. PRRTE is a pure relay here: it neither sets the
  * timeout nor generates the warning, only re-emits it as a directed event to
- * the recorded requestor. */
+ * the recorded requestor - attributed to us, so the requestor cannot tell
+ * who raised it. PMIx runs this handler for the event whoever raised it, a
+ * client or tool of any user among them, so it is relayed only when the
+ * scheduler raised it. */
 static void _alloc_timeout_warning(int sd, short args, void *cbdata)
 {
     prte_pmix_server_op_caddy_t *cd = (prte_pmix_server_op_caddy_t *) cbdata;
@@ -848,6 +851,14 @@ static void _alloc_timeout_warning(int sd, short args, void *cbdata)
     PRTE_HIDE_UNUSED_PARAMS(sd, args);
 
     PMIX_ACQUIRE_OBJECT(cd);
+
+    if (!prte_pmix_server_is_scheduler(&cd->proc)) {
+        pmix_output_verbose(2, prte_pmix_server_globals.output,
+                            "%s dropping an allocation-timeout warning from %s, "
+                            "which is not the scheduler",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(&cd->proc));
+        goto done;
+    }
 
     for (n = 0; n < cd->ninfo; n++) {
         if (PMIx_Check_key(cd->info[n].key, PMIX_ALLOC_ID)) {
@@ -920,13 +931,19 @@ static void alloc_timeout_warning_hdlr(size_t evhdlr_registration_id, pmix_statu
                                        pmix_event_notification_cbfunc_fn_t cbfunc, void *cbdata)
 {
     prte_pmix_server_op_caddy_t *cd;
-    PRTE_HIDE_UNUSED_PARAMS(evhdlr_registration_id, status, source, results, nresults);
+    PRTE_HIDE_UNUSED_PARAMS(evhdlr_registration_id, status, results, nresults);
 
     /* this executes on the PMIx progress thread, and we must access
      * the session tracker - shift to our event base. The info array
      * remains valid until we invoke the notification callback, so
-     * carry the pointers across */
+     * carry the pointers across; who raised it is copied, and judged
+     * there */
     cd = PMIX_NEW(prte_pmix_server_op_caddy_t);
+    if (NULL != source) {
+        PMIX_XFER_PROCID(&cd->proc, source);
+    } else {
+        PMIX_LOAD_PROCID(&cd->proc, NULL, PMIX_RANK_INVALID);
+    }
     cd->info = info;
     cd->ninfo = ninfo;
     cd->evcbfunc = cbfunc;
