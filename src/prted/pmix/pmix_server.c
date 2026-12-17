@@ -274,7 +274,6 @@ static char *prte_attrs_spawn[] = {"PMIX_PERSONALITY",
                                    "PMIX_JOB_CONTINUOUS",
                                    "PMIX_NOTIFY_COMPLETION",
                                    /* who asked, and against what allocation */
-                                   "PMIX_PARENT_ID",
                                    "PMIX_REQUESTOR_IS_TOOL",
                                    "PMIX_SPAWN_TOOL",
                                    "PMIX_SESSION_ID",

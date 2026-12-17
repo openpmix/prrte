@@ -1796,7 +1796,7 @@ Every up-call, and what it is judged by:
 
 | Up-call | What is judged | Where |
 |---|---|---|
-| `spawn` | a parent outside the requester's job; placing the job on a reservation, for its owner; directives naming hosts, and preloading; files it names are read and written as its owner, in a bounded child (`prte_pmix_server_work_as`) | `interim()` (`prte_pmix_server_parent_permitted`); `plm_base_receive.c` (`session_usable`, `grow_directive`, `foreign_directive`) |
+| `spawn` | a parent named at all (refused but from ourselves), and one outside the requester's job; placing the job on a reservation, for its owner; directives naming hosts, and preloading; files it names are read and written as its owner, in a bounded child (`prte_pmix_server_work_as`) | `prte_pmix_xfer_job_info()`, `interim()` (`prte_pmix_server_parent_permitted`); `plm_base_receive.c` (`session_usable`, `grow_directive`, `foreign_directive`) |
 | `allocate` | naming hosts to grow onto or activate; a release, by allocation, node or count; extending a reservation; cancelling a pending request | `prte_ras_base_modify()`, `ras_base_prepare_grow()`, `prte_ras_slurm_pending_req_permitted()` |
 | `session_control` | instantiation and extension (`prte_pmix_server_dvm_permitted`); a `user@host` in a node list, refused from anyone; naming a session's owner, which only the scheduler may do; every other directive (`prte_pmix_server_session_permitted`) | `pmix_server_session.c` (`grant_permitted`) |
 | `job_control` | each target, by its job's rule; untargeted signal and kill reach only permitted jobs; a DVM halt is root's and our user's | `pmix_server_job_ctrl.c` |
@@ -1928,14 +1928,22 @@ no thread-shift, and no pointer from one side into the other.
   (`ras-base:user-host`, `PMIX_ERR_BAD_PARAM`), as every host parser does.
   It is seen in the list as it will be read, after
   `prte_ras_base_parse_node_list()`, so one inside a regex counts.
-- **A spawn's `PMIX_PARENT_ID`** makes the new job the parent's: it decides
-  the session the job lands in, whose allocation it draws on, and the job it
-  is connected to. Naming a parent is therefore acting for the parent's job,
-  and `interim()` accepts a parent outside the requester's own job only
-  from a requester permitted on the parent's job
-  (`prte_pmix_server_parent_permitted`). A parent whose job this daemon does
-  not know - a tool's job lives only on the HNP - is accepted only from root,
-  our own user and ourselves.
+- **A job's parent is the process that asked for it**, and the DVM records
+  it: `interim()` makes the requester the job's originator. The parent
+  decides the session the job lands in, whose allocation it draws on, the job
+  it is connected to, and - through the launch proxy - the user it runs as.
+  So a spawn that names one (`PMIX_PARENT_ID`) is refused with
+  `PMIX_ERR_BAD_PARAM` (`spawn-parent-given`, in `prte_pmix_xfer_job_info()`)
+  from every requester but the DVM's own process, which names the parent
+  that spawned prterun in another DVM (`prte.c`). PRRTE does not list it
+  among the spawn attributes it supports, and PMIx's `PMIx_Spawn(3)` does not
+  document it as one. `prte_pmix_server_parent_permitted()` still holds a
+  parent outside the requester's own job to the owner rule: ourselves, or a
+  user that may act as the parent job's owner
+  (`prte_pmix_server_job_owner_permitted()` - the owner, root and our own
+  user, never a user the job's access list admits). A parent whose job this
+  daemon does not know - a tool's job lives only on the HNP - is accepted
+  only from root, our own user and ourselves.
 - **The scheduler role** is claimed at tool connection
   (`PMIX_SERVER_SCHEDULER`), and is accepted only from root, our own user, or
   a user the `prte_pmix_scheduler_uids` MCA parameter names
@@ -2041,13 +2049,15 @@ with the sentinel-rank screen, and both the master's own registration
 (`prte_pmix_server_register_tool()`) and its relay for a tool attached
 elsewhere call it, so both refuse the same attaches.
 
-**A tool joins a namespace we hold only as a user permitted on its job.**
-Whatever later asks who a request came from by namespace - the owner a
-spawn inherits from its requester's job, the process a data-server request
-names - takes a tool that joined a job for that job. So
-`prte_pmix_server_tool_may_join()` also takes the uid the tool's PMIx
-server established for its connection, and refuses one that
-`prte_pmix_server_job_permitted()` does not admit to the job, with
+**A tool joins a namespace we hold only as a user that may act as its
+owner.** Whatever later asks who a request came from by namespace - the
+owner a spawn inherits from its requester's job, the process a data-server
+request names - takes a tool that joined a job for that job, and what it
+does is done as the job's owner. So `prte_pmix_server_tool_may_join()` also
+takes the uid the tool's PMIx server established for its connection, and
+refuses one that `prte_pmix_server_job_owner_permitted()` does not admit -
+the owner, root and our own user; being on the job's access list is not
+enough - with
 `PMIX_ERR_EXISTS` as for a rank it may not add: a tool that took the name
 from its environment is then connected again under a namespace of its own.
 The relay on the master reads the tool's uid from the reporting daemon's

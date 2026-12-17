@@ -405,6 +405,17 @@ int prte_pmix_xfer_job_info(prte_job_t *jdata,
 
     for (n = 0; n < ninfo; n++) {
         info = &iptr[n];
+        /* A job's parent is the process that asked for it, which the DVM
+         * records as the job's originator before this is called. Nobody
+         * names one for themselves: only the DVM's own process does, as
+         * prterun does when it starts a job for the parent that spawned it
+         * in another DVM (prte.c). */
+        if (PMIX_CHECK_KEY(info, PMIX_PARENT_ID) &&
+            !PMIX_CHECK_PROCID_STRICT(&jdata->originator, PRTE_PROC_MY_NAME)) {
+            prte_show_help_job(jdata, "help-prte-runtime.txt", "spawn-parent-given", true,
+                               PRTE_NAME_PRINT(&jdata->originator));
+            return PRTE_ERR_BAD_PARAM;
+        }
         if (PMIX_UNDEF != (want = directive_check(info, job_directive_types))) {
             return directive_refuse(jdata, info, want);
         }
@@ -1582,9 +1593,11 @@ static void interim(int sd, short args, void *cbdata)
         }
     }
 #endif
-    /* a PMIX_PARENT_ID makes the new job the parent's - its session, its
-     * allocation, its connection - so the requester has to be one that may
-     * act for the parent's job */
+    /* a parent makes the new job the parent's - its session, its
+     * allocation, its connection, its owner - so a parent other than the
+     * requester's own job has to be one the requester may act as: only the
+     * DVM names one (see prte_pmix_xfer_job_info), and this holds it to the
+     * rule even so */
     if (!prte_pmix_server_parent_permitted(requestor, cd->info, cd->ninfo, &jdata->originator)) {
         prte_show_help_job(jdata, "help-prte-runtime.txt", "spawn-parent-refused",
                            true, PRTE_NAME_PRINT(requestor), PRTE_NAME_PRINT(&jdata->originator));

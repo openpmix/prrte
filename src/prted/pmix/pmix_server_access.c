@@ -552,16 +552,41 @@ bool prte_pmix_server_request_permitted(const pmix_proc_t *requestor, const pmix
 bool prte_pmix_server_parent_permitted(const pmix_proc_t *requestor, const pmix_info_t *info,
                                        size_t ninfo, const pmix_proc_t *parent)
 {
+    uid_t uid;
+
     /* naming a process of one's own job as the parent is naming oneself */
     if (NULL != requestor && !PMIX_NSPACE_INVALID(parent->nspace) &&
         PMIX_CHECK_NSPACE(parent->nspace, requestor->nspace)) {
         return true;
     }
-    /* anything else is acting for the parent's job - and a job not known
-     * here is one we cannot judge, which the request_permitted rule refuses
-     * to all but root, our own user and ourselves */
-    return prte_pmix_server_request_permitted(requestor, info, ninfo,
-                                              prte_get_job_data_object(parent->nspace));
+    /* the DVM itself - the only one that names a parent other than the
+     * requester (prte_pmix_xfer_job_info) */
+    if (NULL != requestor && PMIX_CHECK_PROCID_STRICT(requestor, PRTE_PROC_MY_NAME)) {
+        return true;
+    }
+    /* anything else makes the job the parent's, and run as the parent
+     * job's owner - so it is for that owner, root and our own user. A job
+     * not known here is one we cannot judge, which admits only the last
+     * two */
+    if (!prte_pmix_server_requester_uid(info, ninfo, &uid)) {
+        return false;
+    }
+    return prte_pmix_server_job_owner_permitted(uid, prte_get_job_data_object(parent->nspace));
+}
+
+/* May a user act as a job's owner - take one of its ranks, or be the parent
+ * of a job of its? The owner, root and our own user. A job's access list
+ * grants access to the job, which is a different thing: what is done as the
+ * job is done with its owner's identity, and on a root DVM as its owner. */
+bool prte_pmix_server_job_owner_permitted(uid_t uid, prte_job_t *jdata)
+{
+    if (prte_pmix_server_privileged(uid)) {
+        return true;
+    }
+    if (NULL == jdata || PRTE_INVALID_UID == uid) {
+        return false;
+    }
+    return (uid == prte_pmix_server_job_owner(jdata));
 }
 
 /* The scheduler's name, and only its own: the scheduler connects to the

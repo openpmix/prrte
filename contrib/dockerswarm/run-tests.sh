@@ -5305,7 +5305,10 @@ test_requesters() {
         sleep 2
     fi
 
-    banner "requesters: another user may not name root's job as a parent"
+    banner "requesters: no requester may name a job's parent"
+    # A job's parent is the process that asked for it, and the DVM records
+    # it. A spawn that names one (PMIX_PARENT_ID) is refused, from anyone:
+    # another user, or root naming root's own job.
     ON 1 'printf "#!/bin/sh\necho NS=\$PMIX_NAMESPACE\nexec sleep 180\n" > /tmp/rqparent.sh && chmod +x /tmp/rqparent.sh'
     PRUN_BG /tmp/rqparent.out '--host node1:1 -n 1 /tmp/rqparent.sh'
     pns=""
@@ -5320,10 +5323,18 @@ test_requesters() {
         out=$(RUN "timeout 60 $rq parent '$pns' 0" 2>&1)
         if echo "$out" | grep -q "ROLE SPAWN PMIX_SUCCESS"; then
             bad "another user's spawn was made a child of root's job $pns"
-        elif echo "$out" | grep -q "ROLE SPAWN PMIX_ERR_NO_PERMISSIONS"; then
+        elif echo "$out" | grep -q "ROLE SPAWN PMIX_ERR_BAD_PARAM"; then
             ok "another user's spawn naming root's job as parent was refused"
         else
             bad "naming root's job as parent failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        fi
+        out=$(RUN "timeout 60 $ROLETOOL '$uri' parent '$pns' 0" 2>&1)
+        if echo "$out" | grep -q "ROLE SPAWN PMIX_SUCCESS"; then
+            bad "root's spawn naming its own job $pns as parent was accepted"
+        elif echo "$out" | grep -q "ROLE SPAWN PMIX_ERR_BAD_PARAM"; then
+            ok "root's spawn naming its own job as parent was refused too"
+        else
+            bad "root naming a parent failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
         fi
         ON 1 'pgrep -f rqparent.sh >/dev/null' \
             && ok "root's job is still running" \

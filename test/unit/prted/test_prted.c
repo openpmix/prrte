@@ -537,10 +537,54 @@ static int test_xfer_job_info(void)
     PMIX_RELEASE(jdata);
 
     jdata = fresh_job();
+    /* from the DVM itself, so that it is the value that is judged */
+    PMIX_XFER_PROCID(&jdata->originator, PRTE_PROC_MY_NAME);
     PMIX_INFO_LOAD(&info[0], PMIX_PARENT_ID, NULL, PMIX_PROC);
     CHECK("xfer/null-parent-id", PRTE_SUCCESS != prte_pmix_xfer_job_info(jdata, info, 1));
     PMIX_INFO_DESTRUCT(&info[0]);
     PMIX_RELEASE(jdata);
+
+    /* A job's parent is the process that asked for it, which the DVM records
+     * as its originator: a requester may not name one, whoever it names. Only
+     * the DVM's own process does, for prterun's proxy. */
+    {
+        pmix_proc_t parent, save_me;
+
+        memcpy(&save_me, PRTE_PROC_MY_NAME, sizeof(pmix_proc_t));
+        PMIX_LOAD_PROCID(PRTE_PROC_MY_NAME, "unit-test-dvm@0", 0);
+        PMIX_LOAD_PROCID(&parent, "unit-test-parent@1", 3);
+
+        jdata = fresh_job();
+        PMIX_LOAD_PROCID(&jdata->originator, "unit-test-requester@2", 0);
+        PMIX_INFO_LOAD(&info[0], PMIX_PARENT_ID, &parent, PMIX_PROC);
+        CHECK("xfer/parent-from-requester-refused",
+              PRTE_ERR_BAD_PARAM == prte_pmix_xfer_job_info(jdata, info, 1));
+        CHECK("...and the requester stays the originator",
+              PMIX_CHECK_NSPACE(jdata->originator.nspace, "unit-test-requester@2"));
+        PMIX_RELEASE(jdata);
+
+        jdata = fresh_job();
+        PMIX_LOAD_PROCID(&jdata->originator, "unit-test-requester@2", 0);
+        PMIX_LOAD_PROCID(&parent, "unit-test-requester@2", 0);
+        PMIX_INFO_DESTRUCT(&info[0]);
+        PMIX_INFO_LOAD(&info[0], PMIX_PARENT_ID, &parent, PMIX_PROC);
+        CHECK("xfer/parent-naming-itself-refused",
+              PRTE_ERR_BAD_PARAM == prte_pmix_xfer_job_info(jdata, info, 1));
+        PMIX_RELEASE(jdata);
+
+        jdata = fresh_job();
+        PMIX_LOAD_PROCID(&jdata->originator, PRTE_PROC_MY_NAME->nspace, PRTE_PROC_MY_NAME->rank);
+        PMIX_LOAD_PROCID(&parent, "unit-test-parent@1", 3);
+        PMIX_INFO_DESTRUCT(&info[0]);
+        PMIX_INFO_LOAD(&info[0], PMIX_PARENT_ID, &parent, PMIX_PROC);
+        CHECK("xfer/parent-from-dvm-accepted",
+              PRTE_SUCCESS == prte_pmix_xfer_job_info(jdata, info, 1));
+        CHECK("...and becomes the originator",
+              PMIX_CHECK_PROCID_STRICT(&jdata->originator, &parent));
+        PMIX_INFO_DESTRUCT(&info[0]);
+        PMIX_RELEASE(jdata);
+        memcpy(PRTE_PROC_MY_NAME, &save_me, sizeof(pmix_proc_t));
+    }
 
     /* ...and a key whose value we only ever hand onward stays a no-op: the
      * guard above must not have turned every empty value into a refusal */
@@ -567,6 +611,8 @@ static int test_xfer_job_info(void)
         PMIX_RELEASE(jdata);
 
         jdata = fresh_job();
+        /* from the DVM itself, so that it is the value that is judged */
+        PMIX_XFER_PROCID(&jdata->originator, PRTE_PROC_MY_NAME);
         PMIX_INFO_LOAD(&info[0], PMIX_PARENT_ID, "not-a-proc", PMIX_STRING);
         CHECK("xfer/parent-not-proc", PRTE_SUCCESS != prte_pmix_xfer_job_info(jdata, info, 1));
         PMIX_INFO_DESTRUCT(&info[0]);
@@ -5023,6 +5069,55 @@ static int test_access(void)
     CHECK("access/listed-second", prte_pmix_server_job_permitted(9998, jdata));
     CHECK("access/still-stranger", !prte_pmix_server_job_permitted(ACC_STRANGER, jdata));
     CHECK("access/still-owner", prte_pmix_server_job_permitted(ACC_OWNER, jdata));
+    /* ...but access is not acting as the job: what is done as the job is
+     * done as its owner, so only the owner, root and our own user may take
+     * one of its ranks or be the parent of a job of its */
+    CHECK("owner/owner", prte_pmix_server_job_owner_permitted(ACC_OWNER, jdata));
+    CHECK("owner/root", prte_pmix_server_job_owner_permitted(0, jdata));
+    CHECK("owner/our-user", prte_pmix_server_job_owner_permitted(prte_process_info.euid, jdata));
+    CHECK("owner/listed", !prte_pmix_server_job_owner_permitted(ACC_LISTED, jdata));
+    CHECK("owner/stranger", !prte_pmix_server_job_owner_permitted(ACC_STRANGER, jdata));
+    CHECK("owner/no-uid", !prte_pmix_server_job_owner_permitted(PRTE_INVALID_UID, jdata));
+    {
+        pmix_proc_t parent;
+        bool made = false;
+        unsigned int savelimit = prte_pmix_server_globals.tool_rank_limit;
+
+        if (NULL == prte_job_data) {
+            prte_job_data = PMIX_NEW(pmix_pointer_array_t);
+            pmix_pointer_array_init(prte_job_data, 8, INT32_MAX, 8);
+            made = true;
+        }
+        PMIX_LOAD_NSPACE(jdata->nspace, "unit-test-access-parent@1");
+        CHECK("owner/job-filed", PRTE_SUCCESS == prte_set_job_data_object(jdata));
+        PMIX_LOAD_PROCID(&parent, "unit-test-access-parent@1", 0);
+        id = ACC_LISTED;
+        PMIX_INFO_LOAD(&info[0], PMIX_USERID, &id, PMIX_UINT32);
+        CHECK("parent/listed-refused",
+              !prte_pmix_server_parent_permitted(&other, info, 1, &parent));
+        PMIX_INFO_DESTRUCT(&info[0]);
+        PMIX_INFO_LOAD(&info[0], PMIX_USERID, &owner, PMIX_UINT32);
+        CHECK("parent/owner", prte_pmix_server_parent_permitted(&other, info, 1, &parent));
+        PMIX_INFO_DESTRUCT(&info[0]);
+        CHECK("parent/ourselves",
+              prte_pmix_server_parent_permitted(PRTE_PROC_MY_NAME, NULL, 0, &parent));
+        CHECK("parent/own-job", prte_pmix_server_parent_permitted(&parent, NULL, 0, &parent));
+        /* a tool's namespace takes any rank below the limit, so only the
+         * owner rule can refuse here */
+        prte_pmix_server_globals.tool_rank_limit = 1048576;
+        PRTE_FLAG_SET(jdata, PRTE_JOB_FLAG_TOOL);
+        CHECK("join/listed-refused",
+              PRTE_EXISTS == prte_pmix_server_tool_may_join(jdata->nspace, jdata, 0, ACC_LISTED));
+        CHECK("join/owner",
+              PRTE_SUCCESS == prte_pmix_server_tool_may_join(jdata->nspace, jdata, 0, ACC_OWNER));
+        PRTE_FLAG_UNSET(jdata, PRTE_JOB_FLAG_TOOL);
+        prte_pmix_server_globals.tool_rank_limit = savelimit;
+        pmix_pointer_array_set_item(prte_job_data, jdata->index, NULL);
+        if (made) {
+            PMIX_RELEASE(prte_job_data);
+            prte_job_data = NULL;
+        }
+    }
     CHECK("access/rtos-unknown-name",
           PRTE_SUCCESS != prte_state_base_set_runtime_options(jdata,
                                                               "users=prte-unit-no-such-user"));
