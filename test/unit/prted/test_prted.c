@@ -46,8 +46,9 @@
  *
  *  - access to a job by user and group (pmix_server_access.c): the rule
  *    PRRTE applies to what it does for clients and tools, a request we
- *    make of our own PMIx server, the job's access list from "--rtos
- *    users=,groups=" and from a spawn's PMIX_ACCESS_PERMISSIONS, what the
+ *    make of our own PMIx server, the job's access list (from the parser
+ *    the retired "--rtos users=,groups=" called, and from a spawn's
+ *    PMIX_ACCESS_PERMISSIONS), what the
  *    registration names to PMIx, and a tool reaching a session through
  *    the access list of the job that owns it.
  *
@@ -4902,12 +4903,14 @@ static int test_run_as(void)
     /* the rule itself */
     rc = prte_pmix_server_run_as(ACC_OWNER, ACC_OWNER, &change);
     CHECK("run-as/own job as ourselves", PRTE_SUCCESS == rc && !change);
+    /* a v5.0 DVM is single-user: root does not take on another user */
     rc = prte_pmix_server_run_as(0, ACC_OWNER, &change);
-    CHECK("run-as/root takes on the owner", PRTE_SUCCESS == rc && change);
+    CHECK("run-as/root does not take on the owner", PRTE_ERR_PERM == rc && !change);
     rc = prte_pmix_server_run_as(0, 0, &change);
     CHECK("run-as/root's own job as root", PRTE_SUCCESS == rc && !change);
+    /* ...and root is another user like any other */
     rc = prte_pmix_server_run_as(ACC_OWNER, 0, &change);
-    CHECK("run-as/root's job on a user's DVM as that user", PRTE_SUCCESS == rc && !change);
+    CHECK("run-as/root's job refused on a user's DVM", PRTE_ERR_PERM == rc && !change);
     rc = prte_pmix_server_run_as(ACC_OWNER, ACC_STRANGER, &change);
     CHECK("run-as/a stranger's job refused", PRTE_ERR_PERM == rc && !change);
 
@@ -4925,23 +4928,22 @@ static int test_run_as(void)
               PRTE_ERR_PERM == rc && !change && prte_process_info.euid == uid);
     }
 
-    /* and as root would - the group the job is run under */
+    /* and as root would: another user's job is refused, whatever group is
+     * known for it, and runs as nobody but root's own user */
     prte_process_info.euid = 0;
     PMIX_RELEASE(jdata);
     jdata = fresh_job();
     prte_set_attribute(&jdata->attributes, PRTE_JOB_OWNER_UID, PRTE_ATTR_GLOBAL, &owner,
                        PMIX_UINT32);
     rc = prte_pmix_server_job_run_as(jdata, &uid, &gid, &change);
-    CHECK("run-as/no group known: not started", PRTE_ERR_NOT_FOUND == rc && !change);
+    CHECK("run-as/root refuses another's job, no group known",
+          PRTE_ERR_PERM == rc && !change && 0 == uid);
     jdata->gid = (gid_t) 4444;
-    rc = prte_pmix_server_job_run_as(jdata, &uid, &gid, &change);
-    CHECK("run-as/the HNP's record of the group",
-          PRTE_SUCCESS == rc && change && ACC_OWNER == uid && 4444 == gid);
     prte_set_attribute(&jdata->attributes, PRTE_JOB_OWNER_GID, PRTE_ATTR_GLOBAL, &grp,
                        PMIX_UINT32);
     rc = prte_pmix_server_job_run_as(jdata, &uid, &gid, &change);
-    CHECK("run-as/the group every daemon is told of comes first",
-          PRTE_SUCCESS == rc && change && ACC_OWNER == uid && ACC_OWNGRP == gid);
+    CHECK("run-as/root refuses another's job, its group known",
+          PRTE_ERR_PERM == rc && !change && 0 == uid);
     prte_process_info.euid = save_euid;
     PMIX_RELEASE(jdata);
 
@@ -5012,10 +5014,17 @@ static int test_access(void)
           prte_pmix_server_request_permitted(PRTE_PROC_MY_NAME, NULL, 0, jdata));
     CHECK("access/request-unnamed", !prte_pmix_server_request_permitted(&other, NULL, 0, jdata));
 
-    /* --rtos users= travels with the job's info, and a daemon keeps what it
-     * registers */
-    CHECK("access/rtos-users",
-          PRTE_SUCCESS == prte_state_base_set_runtime_options(jdata, "users=5151:9998"));
+    /* a v5.0 DVM is single-user, so --rtos has no users= or groups= */
+    CHECK("access/rtos-users-refused",
+          PRTE_SUCCESS != prte_state_base_set_runtime_options(jdata, "users=5151"));
+    CHECK("access/rtos-groups-refused",
+          PRTE_SUCCESS != prte_state_base_set_runtime_options(jdata, "groups=20"));
+    CHECK("access/rtos-refused-sets-nothing", !cached(jdata, PMIX_ACCESS_PERMISSIONS));
+
+    /* the list itself, which the job's info carries and a daemon keeps
+     * once it registers it */
+    CHECK("access/list-users", PRTE_SUCCESS == prte_pmix_server_access_parse(jdata, false,
+                                                                            "5151:9998"));
     CHECK("access/rtos-cached", cached(jdata, PMIX_ACCESS_PERMISSIONS));
     CHECK("access/not-yet-registered", !prte_pmix_server_job_permitted(ACC_LISTED, jdata));
     CHECK("access/record", PMIX_SUCCESS == record_cached(jdata));
@@ -5023,17 +5032,17 @@ static int test_access(void)
     CHECK("access/listed-second", prte_pmix_server_job_permitted(9998, jdata));
     CHECK("access/still-stranger", !prte_pmix_server_job_permitted(ACC_STRANGER, jdata));
     CHECK("access/still-owner", prte_pmix_server_job_permitted(ACC_OWNER, jdata));
-    CHECK("access/rtos-unknown-name",
-          PRTE_SUCCESS != prte_state_base_set_runtime_options(jdata,
-                                                              "users=prte-unit-no-such-user"));
-    CHECK("access/rtos-empty-list",
-          PRTE_SUCCESS != prte_state_base_set_runtime_options(jdata, "groups=:"));
+    CHECK("access/list-unknown-name",
+          PRTE_SUCCESS != prte_pmix_server_access_parse(jdata, false,
+                                                        "prte-unit-no-such-user"));
+    CHECK("access/list-empty", PRTE_SUCCESS != prte_pmix_server_access_parse(jdata, true, ":"));
     pw = getpwnam("nobody");
     if (NULL != pw && 0 != pw->pw_uid && prte_process_info.euid != pw->pw_uid) {
         /* a user is in its own primary group */
         CHECK("access/unlisted-member", !prte_pmix_server_job_permitted(pw->pw_uid, jdata));
-        snprintf(spec, sizeof(spec), "groups=%u", (unsigned) pw->pw_gid);
-        CHECK("access/rtos-groups", PRTE_SUCCESS == prte_state_base_set_runtime_options(jdata, spec));
+        snprintf(spec, sizeof(spec), "%u", (unsigned) pw->pw_gid);
+        CHECK("access/list-groups", PRTE_SUCCESS == prte_pmix_server_access_parse(jdata, true,
+                                                                                 spec));
         CHECK("access/record-groups", PMIX_SUCCESS == record_cached(jdata));
         CHECK("access/group-member", prte_pmix_server_job_permitted(pw->pw_uid, jdata));
         CHECK("access/users-kept", prte_pmix_server_job_permitted(ACC_LISTED, jdata));
@@ -5053,8 +5062,8 @@ static int test_access(void)
     CHECK("access/no-user-in-no-group", !prte_pmix_server_in_group(PRTE_INVALID_UID, 0));
     PMIX_RELEASE(jdata);
 
-    /* a spawn's PMIX_ACCESS_PERMISSIONS travels with the job's info; the
-     * requester's own PMIX_USERID does not */
+    /* a v5.0 DVM is single-user: a spawn naming an access list is
+     * refused, and nothing of it is kept */
     jdata = fresh_job();
     PMIX_DATA_ARRAY_CREATE(ids, 1, PMIX_UINT32);
     ((uint32_t *) ids->array)[0] = ACC_LISTED;
@@ -5067,13 +5076,21 @@ static int test_access(void)
     PMIX_INFO_LOAD(&info[0], PMIX_ACCESS_PERMISSIONS, &da, PMIX_DATA_ARRAY);
     id = ACC_STRANGER;
     PMIX_INFO_LOAD(&info[1], PMIX_USERID, &id, PMIX_UINT32);
-    CHECK("access/spawn", PRTE_SUCCESS == prte_pmix_xfer_job_info(jdata, info, 2));
-    CHECK("access/spawn-cached", cached(jdata, PMIX_ACCESS_PERMISSIONS));
-    CHECK("access/spawn-uid-not-cached", !cached(jdata, PMIX_USERID));
-    CHECK("access/spawn-record", PMIX_SUCCESS == record_cached(jdata));
-    CHECK("access/spawn-listed", prte_pmix_server_job_permitted(ACC_LISTED, jdata));
+    CHECK("access/spawn-refused",
+          PRTE_ERR_NOT_SUPPORTED == prte_pmix_xfer_job_info(jdata, info, 2));
+    CHECK("access/spawn-not-cached", !cached(jdata, PMIX_ACCESS_PERMISSIONS));
     PMIX_INFO_DESTRUCT(&info[0]);
     PMIX_INFO_DESTRUCT(&info[1]);
+    PMIX_RELEASE(jdata);
+    /* the lists themselves, given outside PMIX_ACCESS_PERMISSIONS */
+    jdata = fresh_job();
+    CHECK("access/spawn-userids-refused",
+          PRTE_ERR_NOT_SUPPORTED == prte_pmix_xfer_job_info(jdata, &ents[0], 1));
+    CHECK("access/spawn-userids-not-cached", !cached(jdata, PMIX_ACCESS_USERIDS));
+    PMIX_RELEASE(jdata);
+    jdata = fresh_job();
+    CHECK("access/spawn-grpids-refused",
+          PRTE_ERR_NOT_SUPPORTED == prte_pmix_xfer_job_info(jdata, &ents[1], 1));
     PMIX_INFO_DESTRUCT(&ents[0]);
     PMIX_INFO_DESTRUCT(&ents[1]);
     PMIX_RELEASE(jdata);
@@ -5183,13 +5200,13 @@ static int test_access(void)
         PMIX_INFO_DESTRUCT(&info[0]);
         prte_pmix_server_globals.scheduler = savesched;
 
-        /* the DVM started with --rtos users=: those users too, and only
+        /* the users a DVM's access list names: those users too, and only
          * through the DVM's rule - not as members of its job */
         PMIX_LOAD_PROCID(&other, "unit-test-access-tool", 0);
         dvm = fresh_job();
         PMIX_LOAD_NSPACE(dvm->nspace, "unit-test-access-dvm");
-        CHECK("dvm/rtos-users",
-              PRTE_SUCCESS == prte_state_base_set_runtime_options(dvm, "users=5151"));
+        CHECK("dvm/list-users", PRTE_SUCCESS == prte_pmix_server_access_parse(dvm, false,
+                                                                             "5151"));
         CHECK("dvm/record", PRTE_SUCCESS == prte_pmix_server_access_record_dvm(dvm));
         id = ACC_LISTED;
         PMIX_INFO_LOAD(&info[0], PMIX_USERID, &id, PMIX_UINT32);
@@ -5216,8 +5233,9 @@ static int test_access(void)
         PMIX_INFO_DESTRUCT(&info[0]);
         if (NULL != pw) {
             /* and groups= - a user is in its own primary group */
-            snprintf(spec, sizeof(spec), "groups=%u", (unsigned) pw->pw_gid);
-            CHECK("dvm/rtos-groups", PRTE_SUCCESS == prte_state_base_set_runtime_options(dvm, spec));
+            snprintf(spec, sizeof(spec), "%u", (unsigned) pw->pw_gid);
+            CHECK("dvm/list-groups", PRTE_SUCCESS == prte_pmix_server_access_parse(dvm, true,
+                                                                                  spec));
             CHECK("dvm/record-groups", PRTE_SUCCESS == prte_pmix_server_access_record_dvm(dvm));
             id = (uint32_t) pw->pw_uid;
             PMIX_INFO_LOAD(&info[0], PMIX_USERID, &id, PMIX_UINT32);
@@ -5346,8 +5364,11 @@ static int test_access(void)
 
         CHECK("relay/same-user-permitted",
               prte_pmix_server_relay_permitted(ACC_LISTED, ACC_LISTED));
-        CHECK("relay/own-user-permitted",
-              prte_pmix_server_relay_permitted(prte_process_info.euid, 4242));
+        /* a v5.0 DVM is single-user: a relay speaks for its own user
+         * alone, our own user and root included */
+        CHECK("relay/own-user-speaks-only-for-itself",
+              !prte_pmix_server_relay_permitted(prte_process_info.euid, 4242));
+        CHECK("relay/root-speaks-only-for-itself", !prte_pmix_server_relay_permitted(0, 4242));
         CHECK("relay/other-user-refused", !prte_pmix_server_relay_permitted(ACC_LISTED, 4242));
 
         /* a claim from a relay that may not make it is not believed */
@@ -5357,8 +5378,12 @@ static int test_access(void)
               prte_pmix_server_requester_uid(rel, 2, &got) && ACC_LISTED == got);
         PMIX_INFO_DESTRUCT(&rel[0]);
         PMIX_INFO_LOAD(&rel[0], PMIX_USERID, &myuid, PMIX_UINT32);
-        CHECK("relay/trusted-claim-believed",
-              prte_pmix_server_requester_uid(rel, 2, &got) && 4242 == got);
+        CHECK("relay/own-user-claim-is-the-relays",
+              prte_pmix_server_requester_uid(rel, 2, &got) && myuid == got);
+        PMIX_INFO_DESTRUCT(&rel[1]);
+        PMIX_INFO_LOAD(&rel[1], PMIX_ORIGIN_USERID, &myuid, PMIX_UINT32);
+        CHECK("relay/claim-of-its-own-user-is-its-own",
+              prte_pmix_server_requester_uid(rel, 2, &got) && myuid == got);
         PMIX_INFO_DESTRUCT(&rel[0]);
         PMIX_INFO_DESTRUCT(&rel[1]);
 
@@ -5372,10 +5397,16 @@ static int test_access(void)
               (gid_t) ACC_OWNGRP == prte_pmix_server_requester_gid(rel, 4));
         PMIX_INFO_DESTRUCT(&rel[0]);
         PMIX_INFO_LOAD(&rel[0], PMIX_USERID, &myuid, PMIX_UINT32);
-        CHECK("relay/trusted-claim-group-believed",
-              (gid_t) 77 == prte_pmix_server_requester_gid(rel, 4));
-        CHECK("relay/trusted-claim-without-group-has-none",
-              PRTE_INVALID_GID == prte_pmix_server_requester_gid(rel, 3));
+        CHECK("relay/own-user-claim-group-is-the-relays",
+              (gid_t) ACC_OWNGRP == prte_pmix_server_requester_gid(rel, 4));
+        /* nor is a group claimed for the relay's own user: the group is
+         * the relay's, whether or not one is claimed */
+        PMIX_INFO_DESTRUCT(&rel[2]);
+        PMIX_INFO_LOAD(&rel[2], PMIX_ORIGIN_USERID, &myuid, PMIX_UINT32);
+        CHECK("relay/claimed-group-not-taken",
+              (gid_t) ACC_OWNGRP == prte_pmix_server_requester_gid(rel, 4));
+        CHECK("relay/group-is-the-relays-with-none-claimed",
+              (gid_t) ACC_OWNGRP == prte_pmix_server_requester_gid(rel, 3));
         CHECK("relay/no-group-given",
               PRTE_INVALID_GID == prte_pmix_server_requester_gid(rel, 1));
         PMIX_INFO_DESTRUCT(&rel[0]);
@@ -5411,7 +5442,8 @@ static int test_access(void)
         }
         PMIX_INFO_DESTRUCT(&rel[0]);
 
-        /* a trusted relay's claim is what we pass on */
+        /* a claim of another user is not passed on, even from our own
+         * user: the process we heard from goes as the origin */
         PMIX_INFO_LOAD(&rel[0], PMIX_ORIGIN_USERID, &claim, PMIX_UINT32);
         PMIX_INFO_DESTRUCT(&rel[2]);
         PMIX_INFO_LOAD(&rel[2], PMIX_USERID, &myuid, PMIX_UINT32);
@@ -5423,9 +5455,35 @@ static int test_access(void)
                 v = out[k].value.data.uint32;
             }
         }
-        CHECK("relay/trusted-claim-passed-on", 1 == norig && 4242 == v);
+        CHECK("relay/own-user-claim-of-another-not-passed-on", 1 == norig && myuid == v);
         for (k = 0; k < nout; k++) {
             PMIX_INFO_DESTRUCT(&out[k]);
+        }
+
+        /* nor a claim of its own user with another group: the group that
+         * goes on is the one PMIx gave us for the process we heard from */
+        {
+            pmix_info_t own[4];
+            size_t ngrp = 0;
+
+            PMIX_INFO_LOAD(&own[0], PMIX_USERID, &myuid, PMIX_UINT32);
+            PMIX_INFO_LOAD(&own[1], PMIX_GRPID, &rgid, PMIX_UINT32);
+            PMIX_INFO_LOAD(&own[2], PMIX_ORIGIN_USERID, &myuid, PMIX_UINT32);
+            PMIX_INFO_LOAD(&own[3], PMIX_ORIGIN_GRPID, &reqg, PMIX_UINT32);
+            nout = prte_pmix_server_relay_copy(out, own, 4);
+            for (k = 0; k < nout; k++) {
+                if (PMIX_CHECK_KEY(&out[k], PMIX_ORIGIN_GRPID)) {
+                    ++ngrp;
+                    v = out[k].value.data.uint32;
+                }
+            }
+            CHECK("relay/claimed-group-not-passed-on", 1 == ngrp && rgid == v);
+            for (k = 0; k < nout; k++) {
+                PMIX_INFO_DESTRUCT(&out[k]);
+            }
+            for (k = 0; k < 4; k++) {
+                PMIX_INFO_DESTRUCT(&own[k]);
+            }
         }
 
         /* a requestor the up-call names is not passed on: the caller adds

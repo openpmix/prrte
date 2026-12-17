@@ -789,8 +789,8 @@ typedef struct {
     char *scheduler_uids;
     uint32_t *sched_uids;
     size_t nsched_uids;
-    /* who may act on the DVM itself - a pmix_access_t, made from the
-     * --rtos users=/groups= the DVM was started with */
+    /* who may act on the DVM itself - a pmix_access_t, made from the DVM
+     * job's access list (none in v5.0: a v5.0 DVM is single-user) */
     void *dvm_access;
     bool system_controller;
     bool scheduler_connected;
@@ -855,21 +855,22 @@ PRTE_EXPORT extern prte_pmix_server_globals_t prte_pmix_server_globals;
  *
  * prte_pmix_server_requester_uid: the uid to attribute an up-call to. PMIx
  * names the process connected to it (PMIX_USERID, from the identity it
- * connected with) - a relay, if the request was relayed. A relay's claim
- * about who first asked (PMIX_ORIGIN_USERID) is taken in its place only
- * when prte_pmix_server_relay_permitted says the relay may make it.
- * false when the info names no requester at all. */
+ * connected with) - a relay, if the request was relayed. A v5.0 DVM is
+ * single-user, so a relay's claim about who first asked
+ * (PMIX_ORIGIN_USERID) is not taken. false when the info names no
+ * requester at all. */
 PRTE_EXPORT bool prte_pmix_server_requester_uid(const pmix_info_t *info, size_t ninfo, uid_t *uid);
 
 /* prte_pmix_server_requester_gid: the group of the process
- * prte_pmix_server_requester_uid attributes the up-call to - PMIX_GRPID,
- * or PMIX_ORIGIN_GRPID where the relay's claim is taken. PRTE_INVALID_GID
- * when that process's group is not given. */
+ * prte_pmix_server_requester_uid attributes the up-call to - PMIX_GRPID;
+ * a PMIX_ORIGIN_GRPID is not taken. PRTE_INVALID_GID when that process's
+ * group is not given. */
 PRTE_EXPORT gid_t prte_pmix_server_requester_gid(const pmix_info_t *info, size_t ninfo);
 
-/* May a process running as relay speak for one running as origin? When
- * they are the same user - that claims nothing more than the relay has -
- * and when the relay is root or the user this DVM runs as. */
+/* May a process running as relay speak for one running as origin? A v5.0
+ * DVM is single-user, so only when they are the same user - root and the
+ * user this DVM runs as included. It is the data server's rule for a
+ * process a tool relays for (prte_ds_check_requestor). */
 PRTE_EXPORT bool prte_pmix_server_relay_permitted(uid_t relay, uid_t origin);
 
 /* The session a process belongs to, if it is one of ours other than the
@@ -896,7 +897,7 @@ PRTE_EXPORT bool prte_pmix_server_in_group(uid_t uid, gid_t gid);
 PRTE_EXPORT uid_t prte_pmix_server_job_owner(prte_job_t *jdata);
 
 /* May uid change what the DVM consists of: root, our own user, or the users
- * and groups the DVM was started with (--rtos users=/groups=). The rule
+ * and groups on the DVM's access list (none in v5.0). The rule
  * prte_pmix_server_dvm_permitted applies once it knows who is asking. */
 PRTE_EXPORT bool prte_pmix_server_dvm_permitted_uid(uid_t uid);
 
@@ -993,25 +994,25 @@ PRTE_EXPORT bool prte_pmix_server_parent_permitted(const pmix_proc_t *requestor,
 
 /* May the requester an up-call's info names change what the DVM consists
  * of - create a session, say? The scheduler, ourselves, root, our own user,
- * and the users and groups the DVM was started with (--rtos users=,
- * groups=). */
+ * and the users and groups on the DVM's access list (none in v5.0). */
 PRTE_EXPORT bool prte_pmix_server_dvm_permitted(const pmix_proc_t *requestor,
                                                 const pmix_info_t *info, size_t ninfo);
 
 /* Make the rule prte_pmix_server_dvm_permitted applies - our own user as
- * the owner, plus the access list --rtos users=/groups= cached on the DVM's
- * job - and release it. The master calls this once the DVM's runtime
+ * the owner, plus any access list cached on the DVM's job (none in v5.0) -
+ * and release it. The master calls this once the DVM's runtime
  * options are applied. It is kept apart from the DVM job's own rule: it
  * says who may change the DVM, not who may act on its daemons. */
 PRTE_EXPORT int prte_pmix_server_access_record_dvm(prte_job_t *daemons);
 PRTE_EXPORT void prte_pmix_server_access_release_dvm(void);
 
-/* Look up the users prte_pmix_scheduler_uids names, once; a name nobody
- * has is reported and refused. */
+/* Look up the users prte_pmix_server_globals.scheduler_uids names, once; a
+ * name nobody has is reported and refused. In v5.0 that list is not an MCA
+ * parameter and is always empty. */
 PRTE_EXPORT int prte_pmix_server_scheduler_uids_resolve(void);
 
 /* May a tool running as uid be the scheduler? Root, our own user, and the
- * users prte_pmix_scheduler_uids names. */
+ * users prte_pmix_server_globals.scheduler_uids names (none in v5.0). */
 PRTE_EXPORT bool prte_pmix_server_scheduler_permitted(uid_t uid);
 
 /* May the requester an up-call's info names manage session - grow, shrink,
@@ -1041,8 +1042,8 @@ PRTE_EXPORT bool prte_pmix_server_session_usable_uid(prte_session_t *session, ui
  * not. */
 PRTE_EXPORT bool prte_pmix_server_user_permitted(uid_t uid, uid_t owner, gid_t group);
 
-/* Add to a job's info the further users (or, with group, groups) the
- * --rtos users= / groups= directives name - a ':'-separated list of names
+/* Add to a job's info the further users (or, with group, groups) a list
+ * names - a ':'-separated list of names
  * and numbers, resolved here - as a PMIX_ACCESS_PERMISSIONS, which travels
  * with the job to every daemon. PRTE_ERR_NOT_FOUND for a name nobody
  * has. */
@@ -1058,9 +1059,8 @@ PRTE_EXPORT void prte_pmix_server_access_release_job(prte_job_t *jdata);
  * API (to the scheduler, to another DVM), saying whom we pass it on for.
  * The identity PMIx stamped on the up-call, and any PMIX_ORIGIN_* claim,
  * are not copied: the server it goes to stamps ours, and is told whom we
- * act for in PMIX_ORIGIN_* instead - the claim we were given, if the relay
- * that gave it may make it (prte_pmix_server_relay_permitted), and
- * otherwise the identity PMIx gave us for the process we heard from.
+ * act for in PMIX_ORIGIN_* instead - the identity PMIx gave us for the
+ * process we heard from, as a v5.0 DVM is single-user.
  * Nor is a PMIX_REQUESTOR: the caller adds the requestor it acts for after
  * the copy, and the up-call's own is only its sender's claim.
  * Everything else, a PMIX_REQUESTED_GRPID among it, is copied as is. dst

@@ -8,6 +8,8 @@
  */
 
 #include "prte_config.h"
+
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -77,6 +79,14 @@ int main(void)
         fprintf(stderr, "prte_init_util failed: %d\n", rc);
         return 1;
     }
+
+    /* the ids prte_proc_info() records in a real process - prte_init_util()
+     * leaves them unset, and a file read as "whoever asked" would then be
+     * read as root's */
+    prte_process_info.uid = getuid();
+    prte_process_info.euid = geteuid();
+    prte_process_info.gid = getgid();
+    prte_process_info.egid = getegid();
 
     /* One test publishes a device assignment as a PMIX_DATA_ARRAY
      * attribute, and prte_attr_load() copies it with PMIx_Data_copy, which

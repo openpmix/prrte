@@ -60,11 +60,9 @@ processes as:
   Job's user: %lu
   DVM's user: %lu
 
-A job's processes run as the user the job belongs to. Only a DVM
-running as root can start processes as another user, and a DVM
-running as any other user does not run a job owned by someone else
-under its own identity.
-To run other users' jobs, run the DVM as root.
+A DVM serves one user, the user it runs as, and runs every process as
+that user. It does not start a job owned by someone else, whether it
+runs as root or not, and never runs one under its own identity instead.
 #
 [run-as-no-group]
 A job was refused, because the group of the user it belongs to is not

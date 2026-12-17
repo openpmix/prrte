@@ -1003,6 +1003,16 @@ int prte_pmix_xfer_job_info(prte_job_t *jdata,
             flag = PMIX_INFO_TRUE(info);
             prte_set_bool_attribute(&jdata->attributes, PRTE_JOB_FWD_ENVIRONMENT, PRTE_ATTR_GLOBAL, flag);
 
+            /***   ACCESS LISTS - not supported   ***/
+        } else if (PMIX_CHECK_KEY(info, PMIX_ACCESS_PERMISSIONS) ||
+                   PMIX_CHECK_KEY(info, PMIX_ACCESS_USERIDS) ||
+                   PMIX_CHECK_KEY(info, PMIX_ACCESS_GRPIDS)) {
+            /* a v5.0 DVM is single-user: nobody else can reach the job, so
+             * a list of who may is one it cannot honor */
+            prte_show_help_job(jdata, "help-prte-runtime.txt", "spawn-access-not-supported",
+                               true, info->key);
+            return PRTE_ERR_NOT_SUPPORTED;
+
             /***   THE REQUESTER'S IDENTITY   ***/
         } else if (PMIX_CHECK_KEY(info, PMIX_USERID) ||
                    PMIX_CHECK_KEY(info, PMIX_GRPID)) {

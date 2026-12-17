@@ -664,6 +664,13 @@ static pmix_status_t parse_directives(prte_pmix_server_req_t *req,
         (ctl->have_alloc_uid && PRTE_SESSCTRL_INSTANTIATE != ctl->op)) {
         return PMIX_ERR_BAD_PARAM;
     }
+    /* A v5.0 DVM is single-user: a session is for the user the DVM runs as,
+     * and its apps run as that user (prte_pmix_server_run_as), so one named
+     * for anyone else is refused when it is asked for rather than when its
+     * apps are launched */
+    if (ctl->have_alloc_uid && prte_process_info.euid != ctl->alloc_uid) {
+        return PMIX_ERR_NO_PERMISSIONS;
+    }
     /* and the scheduler must name one. It makes sessions for users, and
      * its own identity is the only other one in the request - a session
      * recorded as the scheduler's would be usable by nobody it was for */

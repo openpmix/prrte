@@ -1162,10 +1162,11 @@ pmix_status_t prte_ras_base_alloc_owner(prte_pmix_server_req_t *req)
         rgid = prte_process_info.egid;
     }
 
-    /* Root may ask on behalf of any user; anyone else only for themselves,
-     * as they could not act as another user in any case. A group may be
-     * any the requester belongs to */
-    if (have_uid && 0 != ruid && (uid_t) uid != ruid) {
+    /* A v5.0 DVM is single-user: an allocation is for the user the DVM
+     * runs as, root's included, as nothing it holds may run as anyone else
+     * (prte_pmix_server_run_as). A group may be any the requester belongs
+     * to */
+    if (have_uid && ((uid_t) uid != ruid || (uid_t) uid != prte_process_info.euid)) {
         return PMIX_ERR_NO_PERMISSIONS;
     }
     if (have_gid && !prte_pmix_server_in_group(ruid, (gid_t) gid)) {

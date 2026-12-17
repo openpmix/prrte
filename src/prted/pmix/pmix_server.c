@@ -201,9 +201,6 @@ static char *prte_attrs_connect[] = {"PMIX_TIMEOUT",
 /* the publish/lookup family - served by the DVM's data server */
 static char *prte_attrs_publish[] = {"PMIX_RANGE",
                                      "PMIX_PERSISTENCE",
-                                     "PMIX_ACCESS_PERMISSIONS",
-                                     "PMIX_ACCESS_USERIDS",
-                                     "PMIX_ACCESS_GRPIDS",
                                      /* PRRTE's own - the Standard has no
                                       * attribute for republishing a key */
                                      PRTE_PUBLISH_REPLACE,
@@ -554,13 +551,12 @@ void pmix_server_register_params(void)
                                       PMIX_MCA_BASE_VAR_TYPE_BOOL,
                                       &prte_pmix_server_globals.system_server);
 
-    /* whether or not to accept connection from foreign tools*/
+    /* A v5.0 DVM is single-user: it accepts the tools of its own user
+     * alone, and runs every process as that user. Accepting other users'
+     * tools is not a choice a v5.0 DVM offers, so this is not an MCA
+     * parameter; the code that would act on it is left in place but is
+     * never reached. */
     prte_pmix_server_globals.no_foreign_tools = true;
-    (void) pmix_mca_base_var_register("prte", "pmix", NULL, "no_foreign_tools",
-                                      "Whether or not to reject tool connection requests "
-                                      "from other users",
-                                      PMIX_MCA_BASE_VAR_TYPE_BOOL,
-                                      &prte_pmix_server_globals.no_foreign_tools);
 
     /* the highest rank a tool may give itself in a namespace of its own */
     prte_pmix_server_globals.tool_rank_limit = 1048576;
@@ -588,15 +584,10 @@ void pmix_server_register_params(void)
                                       PMIX_MCA_BASE_VAR_TYPE_UNSIGNED_INT,
                                       &prte_pmix_server_globals.dmdx_job_wait_max);
 
-    /* the users a scheduler may run as, besides root and our own */
+    /* The users a scheduler may run as besides root and our own. A v5.0
+     * DVM is single-user (see no_foreign_tools above), so there are none
+     * and this is not an MCA parameter. */
     prte_pmix_server_globals.scheduler_uids = NULL;
-    (void) pmix_mca_base_var_register("prte", "pmix", NULL, "scheduler_uids",
-                                      "Comma-separated list of the users (names or numeric "
-                                      "uids) a tool may run as to be accepted as the DVM's "
-                                      "scheduler, in addition to root and the user the DVM "
-                                      "runs as",
-                                      PMIX_MCA_BASE_VAR_TYPE_STRING,
-                                      &prte_pmix_server_globals.scheduler_uids);
 
     /* whether or not to generate device distances */
     (void) pmix_mca_base_var_register("prte", "pmix", NULL, "generate_distances",

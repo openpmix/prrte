@@ -2418,53 +2418,25 @@ test_runtime() {
         # the case below needs every node2 slot, so let job one finish
         sleep 6
 
-        banner "runtime/data_server: access permissions decide who may read"
-        # Absent an accessor list, published data belongs to its publisher:
-        # only the publisher's own uid and gid may read it.  A list -- given
-        # here as PMIX_ACCESS_USERIDS inside a PMIX_ACCESS_PERMISSIONS array,
-        # or PMIX_ACCESS_GRPIDS at the top level -- replaces that default with
-        # a requirement, and a requestor that fails it is told
-        # PMIX_ERR_NO_PERMISSIONS rather than "not found".
-        #
-        # Every container here runs as the same user, so the discriminating
-        # case is a list naming somebody else: what it proves is that the
-        # publisher's list is read and enforced, not merely stored.
+        banner "runtime/data_server: a publish naming an access list is refused"
+        # A v5.0 DVM serves one user, so it keeps no access lists: a publish
+        # giving one - PMIX_ACCESS_USERIDS inside a PMIX_ACCESS_PERMISSIONS
+        # array, or PMIX_ACCESS_GRPIDS at the top level - is refused whole
+        # with PMIX_ERR_NOT_SUPPORTED, whoever the list names, rather than
+        # stored without the restriction.
+        out=$(PRUN "--host node2:1 -n 1 $DS publish prte.test.acc.none val session 0" 2>&1)
+        echo "$out" | grep -q '^PUBLISHED prte.test.acc.none' \
+            && ok "a publish naming no access list is stored" \
+            || bad "a plain publish failed: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
         for spec in self-uid other-uid self-gid other-gid; do
-            PRUN_BG /tmp/ds-acc-$spec.out \
-                "--host node2:1 -n 1 $DS publish prte.test.acc.$spec val session 60 $spec"
-        done
-        sleep 8
-        # Confirm all four are actually published before reading anything.
-        # They must be resident TOGETHER -- the data server purges a
-        # publisher's items when it terminates -- so node2 has to have a slot
-        # for each, and it did not: two of the four died with
-        # JOB_FAILED_TO_MAP, their keys were never published, and the lookups
-        # below then read the resulting NOT_FOUND as a permission verdict.
-        # That reported the gid half of this test as a data-server bug for as
-        # long as it has existed, so check the premise rather than assume it.
-        nacc=0
-        for spec in self-uid other-uid self-gid other-gid; do
-            RUN "grep -q '^PUBLISHED prte.test.acc.$spec' /tmp/ds-acc-$spec.out" \
-                && nacc=$((nacc+1)) \
-                || bad "the $spec publish never happened: $(RUN "cat /tmp/ds-acc-$spec.out" 2>&1 | tr '\n' ' ' | tail -c 200)"
-        done
-        [ "$nacc" = 4 ] \
-            && ok "all four access-permission keys were published" \
-            || bad "only $nacc of 4 access-permission keys were published"
-        for spec in self-uid self-gid; do
-            out=$(PRUN "--host node3:1 -n 1 $DS lookup prte.test.acc.$spec 15" 2>&1)
-            echo "$out" | grep -q "^FOUND prte.test.acc.$spec" \
-                && ok "a list naming our own identity ($spec) admits the reader" \
-                || bad "a permitted reader was refused ($spec): $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-        done
-        for spec in other-uid other-gid; do
-            out=$(PRUN "--host node3:1 -n 1 $DS lookup prte.test.acc.$spec 15" 2>&1)
-            echo "$out" | grep -q "^FOUND prte.test.acc.$spec" \
-                && bad "a list naming somebody else ($spec) did not keep us out" \
-                || ok "a list naming somebody else ($spec) refused the reader"
-            echo "$out" | grep -q 'STATUS PMIX_ERR_NO_PERMISSIONS' \
-                && ok "...and said so with NO_PERMISSIONS, not NOT_FOUND" \
-                || bad "a refusal was not reported as NO_PERMISSIONS ($spec): $(echo "$out" | grep '^STATUS' | tr -d '\r')"
+            out=$(PRUN "--host node2:1 -n 1 $DS publish prte.test.acc.$spec val session 0 $spec" 2>&1)
+            if echo "$out" | grep -q "^PUBLISHED prte.test.acc.$spec"; then
+                bad "a publish naming an access list ($spec) was stored"
+            elif echo "$out" | grep -q "ERROR PMIx_Publish(prte.test.acc.$spec): PMIX_ERR_NOT_SUPPORTED"; then
+                ok "a publish naming an access list ($spec) is refused as not supported"
+            else
+                bad "a publish naming an access list ($spec) failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            fi
         done
 
         banner "runtime/data_server: a parked lookup honors PMIX_TIMEOUT"
@@ -2570,28 +2542,6 @@ test_runtime() {
             echo "$out" | grep -q '^FOUND prte.test.dup taken' \
                 && ok "...and node2's value is still what a lookup returns" \
                 || bad "another process's key was disturbed: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-
-            banner "runtime/data_server: an owner's key collides even where it may not read it"
-            # A publisher may leave itself off its own accessor list.  The
-            # collision test used to ask whether the publisher could READ
-            # the stored item, found it could not, and stored the second
-            # publish beside the first -- so the readers it named got
-            # whichever sat in the lower slot, and replace could not reach
-            # the first one.  An owned item is on its range regardless.
-            PRUN_BG /tmp/ds-dup-self.out "--host node2:1 -n 1 $DS publish prte.test.dup.self hidden session 40 other-uid"
-            sleep 8
-            if ! RUN 'grep -q "^PUBLISHED prte.test.dup.self" /tmp/ds-dup-self.out'; then
-                bad "the self-excluded publish never happened: $(RUN 'cat /tmp/ds-dup-self.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
-            else
-                out=$(PRUN "--host node3:1 -n 1 $DS dup prte.test.dup.self again 0" 2>&1)
-                echo "$out" | grep -q 'STATUS PMIX_ERR_DUPLICATE_KEY' \
-                    && ok "a second publish of a key its owner may not read was refused" \
-                    || bad "a key its owner may not read was published twice: $(echo "$out" | grep '^STATUS' | tr -d '\r')"
-                out=$(PRUN "--host node3:1 -n 1 $DS dup prte.test.dup.self replaced 0 session replace" 2>&1)
-                echo "$out" | grep -q 'STATUS PMIX_SUCCESS' \
-                    && ok "...and its owner could replace it" \
-                    || bad "an owner could not replace a key it may not read: $(echo "$out" | grep '^STATUS' | tr -d '\r')"
-            fi
 
             banner "runtime/data_server: PMIX_TIMEOUT on a publish is a directive, not data"
             # PMIx hands the host every directive a publish carried, and
@@ -4401,24 +4351,17 @@ test_session() {
 }
 
 ########################################################################
-# src/prted/pmix -- what a tool of ANOTHER user may ask of the DVM.
+# src/prted/pmix -- a v5.0 DVM is single-user.
 #
-# The DVM judges a request by the user PMIx authenticated for the
-# requester's connection.  Only a second user can show that, so the DVM
-# runs as root with prte_pmix_no_foreign_tools off, and roletool runs as
-# uid 65534 through setpriv, reaching the DVM by its URI (its rendezvous
-# files are root's alone).  That user must be refused:
-#
-#   * a spawn naming a job of root's as its parent - the parent decides
-#     the session, the allocation and the job the new one is connected to
-#   * a process set over procs of root's job
-#   * the scheduler role, which decides every session
-#   * a directive to instantiate or extend a session - the scheduler's
-#     to give - even from the user the session is for
-#
-# and root's own scheduler, once it has gone, must not keep the DVM
-# deferring to it.  A DVM started naming that user - --rtos users= and
-# prte_pmix_scheduler_uids - lets it create a session and be the scheduler.
+# It accepts the tools of its own user alone and runs every process as that
+# user, so the DVM here runs as root and roletool runs both as root and, to
+# be refused, as uid 65534 through setpriv, reaching the DVM by its URI (its
+# rendezvous files are root's alone).  That user must be refused by every
+# daemon, even with the retired prte_pmix_no_foreign_tools and
+# prte_pmix_scheduler_uids parameters given; a session or an allocation may
+# be for no other user, not even when root or the scheduler asks; and
+# --rtos has no users= or groups=.  The rest is what root's own tools may
+# ask: who names a session's owner, allocation ids, and time limits.
 ########################################################################
 ROLETOOL=/opt/prte/prte/bin/roletool
 ########################################################################
@@ -4919,9 +4862,9 @@ rq_alloc_id() {
 }
 
 test_requesters() {
-    local out uri pns rq rq2 rc dns ons n aid
+    local out uri d2uri rq n aid pns dns ons
 
-    banner "requesters: a tool of another user is judged as that user"
+    banner "requesters: a tool of another user is refused"
     cleanup_swarm
     if ! RUN "test -x $ROLETOOL"; then
         skp "roletool not installed -- re-run ./build.sh"
@@ -4931,43 +4874,63 @@ test_requesters() {
         skp "running a tool as a second user needs root and setpriv on the head node"
         return
     fi
-    if ! prted_dvm_start_mca 'node1:2,node2:2' '--prtemca prte_pmix_no_foreign_tools 0'; then
-        bad "could not start a DVM that accepts other users' tools"
+    # the parameters that once let a DVM take other users' tools are not
+    # parameters any more: naming them changes nothing
+    if ! prted_dvm_start_mca 'node1:2,node2:2' \
+            '--prtemca prte_pmix_no_foreign_tools 0 --prtemca prte_pmix_scheduler_uids 65534'; then
+        bad "could not start a DVM naming the retired multi-user parameters"
         return
     fi
     # the URI is the file's first line; the rest describe the server
     uri=$(RUN "head -1 $PRTED_URI" 2>/dev/null | tr -d '\r\n')
     # HOME too: root's is not readable by the second user
     rq="setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp $ROLETOOL '$uri'"
-    rq2="setpriv --reuid=65533 --regid=65533 --clear-groups env HOME=/tmp $ROLETOOL '$uri'"
 
     # the control: without it, every refusal below could just as well be a
-    # tool that cannot reach the DVM at all
-    out=$(RUN "timeout 60 $rq spawn" 2>&1)
+    # DVM no tool can reach at all
+    out=$(RUN "timeout 60 $ROLETOOL '$uri' spawn" 2>&1)
     if ! echo "$out" | grep -q "ROLE SPAWN PMIX_SUCCESS"; then
-        bad "a tool of another user could not start a job of its own: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        bad "root's own tool could not start a job: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
         RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
         cleanup_swarm
         return
     fi
-    ok "a tool of another user can start a job of its own"
+    ok "root's own tool can start a job"
+    # a refusal shows as a failed init - which also shows roletool ran as
+    # that user at all, so its absence of success is no accident
+    out=$(RUN "timeout 60 $rq spawn" 2>&1)
+    if echo "$out" | grep -q "ROLE INIT PMIX_SUCCESS"; then
+        bad "a tool of another user connected to the master: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    elif echo "$out" | grep -q "ROLE INIT PMIX_ERR"; then
+        ok "a tool of another user is refused by the master"
+    else
+        bad "a tool of another user failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
 
-    banner "requesters: another user's tool may attach to any daemon"
+    banner "requesters: another user's tool is refused by every daemon"
     # A tool attaches to the daemon on its own node - a prun in a job
-    # script, the one its environment names - so every daemon of a DVM that
-    # takes other users' tools must take them, not just the master. Its
-    # contact is in its rendezvous file, which only root may read.
+    # script, the one its environment names - so it is not enough for the
+    # master alone to refuse it. Its contact is in its rendezvous file,
+    # which only root may read.
     d2uri=$(ON 2 'f=$(ls -t /tmp/pmix-user.$(id -u)/*/pid/* 2>/dev/null | head -1); [ -n "$f" ] && head -1 "$f"' 2>/dev/null | tr -d '\r\n')
     if [ -z "$d2uri" ]; then
         bad "could not find node2's daemon contact"
     else
-        out=$(ONT 2 "timeout 60 setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp $ROLETOOL '$d2uri' spawn" 2>&1)
+        out=$(ONT 2 "timeout 60 $ROLETOOL '$d2uri' spawn" 2>&1)
         echo "$out" | grep -q "ROLE SPAWN PMIX_SUCCESS" \
-            && ok "a tool of another user attached to a daemon that is not the master" \
-            || bad "a tool of another user could not attach to node2's daemon: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            && ok "root's own tool attached to a daemon that is not the master" \
+            || bad "root's own tool could not attach to node2's daemon: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        out=$(ONT 2 "timeout 60 setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp $ROLETOOL '$d2uri' spawn" 2>&1)
+        if echo "$out" | grep -q "ROLE INIT PMIX_SUCCESS"; then
+            bad "a tool of another user connected to node2's daemon: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        elif echo "$out" | grep -q "ROLE INIT PMIX_ERR"; then
+            ok "a tool of another user is refused by a daemon that is not the master"
+        else
+            bad "a tool of another user failed oddly at node2: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        fi
     fi
 
-    banner "requesters: another user may not name root's job as a parent"
+    banner "requesters: root defines a process set over its own job"
     ON 1 'printf "#!/bin/sh\necho NS=\$PMIX_NAMESPACE\nexec sleep 180\n" > /tmp/rqparent.sh && chmod +x /tmp/rqparent.sh'
     PRUN_BG /tmp/rqparent.out '--host node1:1 -n 1 /tmp/rqparent.sh'
     pns=""
@@ -4977,69 +4940,15 @@ test_requesters() {
         sleep 1
     done
     if [ -z "$pns" ]; then
-        bad "the parent job did not report its namespace"
+        bad "root's job did not report its namespace"
     else
-        out=$(RUN "timeout 60 $rq parent '$pns' 0" 2>&1)
-        if echo "$out" | grep -q "ROLE SPAWN PMIX_SUCCESS"; then
-            bad "another user's spawn was made a child of root's job $pns"
-        elif echo "$out" | grep -q "ROLE SPAWN PMIX_ERR_NO_PERMISSIONS"; then
-            ok "another user's spawn naming root's job as parent was refused"
-        else
-            bad "naming root's job as parent failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-        fi
-        ON 1 'pgrep -f rqparent.sh >/dev/null' \
-            && ok "root's job is still running" \
-            || bad "root's job did not survive the refused spawn"
-    fi
-
-    banner "requesters: a job asked for by a tool that leaves at once is still its user's"
-    # A job belongs to the user whose tool asked for it. A tool that sends
-    # its request and goes without waiting races its own departure to the
-    # master; whichever wins, the job must never run as anyone but that
-    # user - it is run as the tool's user, or refused.
-    # the jobs may land on either node, so each keeps its own record
-    for n in 1 2; do
-        ON $n 'rm -f /tmp/rqleave.uids; touch /tmp/rqleave.uids; chmod 666 /tmp/rqleave.uids'
-    done
-    for n in $(seq 0 9); do
-        RUN "timeout 30 $rq spawn-leave $((n * 1000)) /bin/sh -c 'id -u >> /tmp/rqleave.uids'" >/dev/null 2>&1
-    done
-    sleep 5
-    out=$( (ON 1 'cat /tmp/rqleave.uids'; ON 2 'cat /tmp/rqleave.uids') 2>&1 | tr -d '\r' | sort | uniq -c)
-    if echo "$out" | grep -qv ' 65534$'; then
-        bad "a job asked for by a departing tool ran as another user: $(echo "$out" | tr '\n' ' ')"
-    elif echo "$out" | grep -q ' 65534$'; then
-        ok "every job a departing tool asked for ran as its user"
-    else
-        bad "no job a departing tool asked for ran at all"
-    fi
-    for n in 1 2; do ON $n 'rm -f /tmp/rqleave.uids'; done
-
-    banner "requesters: another user may not define a process set over root's job"
-    if [ -z "$pns" ]; then
-        skp "no job of root's to name in a process set"
-    else
-        out=$(RUN "timeout 60 $rq pset rqset-other '$pns' 0" 2>&1)
-        if echo "$out" | grep -q "ROLE PSET PMIX_SUCCESS"; then
-            bad "another user defined a process set over root's job $pns"
-        elif echo "$out" | grep -q "ROLE PSET PMIX_ERR_NO_PERMISSIONS"; then
-            ok "another user's process set over root's job was refused"
-        else
-            bad "defining a process set failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-        fi
-        # the control: root may define one over its own job
         out=$(RUN "timeout 60 $ROLETOOL '$uri' pset rqset-root '$pns' 0" 2>&1)
         echo "$out" | grep -q "ROLE PSET PMIX_SUCCESS" \
             && ok "root defined a process set over its own job" \
             || bad "root could not define a process set over its own job: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     fi
 
-    banner "requesters: another user may not join root's tool namespace"
-    # a tool that took a rank of root's namespace would be taken for root's
-    # by everything that asks who a request came from by namespace. A
-    # tool's namespace is the one PRRTE lets a tool add ranks to; an
-    # application's ranks are its processes', which PMIx holds to the
-    # identity each was registered with.
+    banner "requesters: root's tool may join root's tool namespace"
     EXEC_TOOL_BG 1 "$ROLETOOL '$uri' claim rq-roottool 0 30 > /tmp/rqhold.out 2>&1"
     for _ in $(seq 1 20); do
         RUN 'grep -q "ROLE NAME rq-roottool 0" /tmp/rqhold.out 2>/dev/null' && break
@@ -5048,13 +4957,6 @@ test_requesters() {
     if ! RUN 'grep -q "ROLE NAME rq-roottool 0" /tmp/rqhold.out 2>/dev/null'; then
         bad "root's tool did not hold its namespace: $(RUN 'cat /tmp/rqhold.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
     else
-        out=$(RUN "timeout 60 $rq claim rq-roottool 1" 2>&1 | tr -d '\r')
-        if echo "$out" | grep -q "ROLE NAME rq-roottool 1"; then
-            bad "a tool of another user joined root's tool namespace"
-        else
-            ok "a tool of another user may not take a rank of root's tool namespace"
-        fi
-        # the control: root's own second tool may
         out=$(RUN "timeout 60 $ROLETOOL '$uri' claim rq-roottool 1" 2>&1 | tr -d '\r')
         echo "$out" | grep -q "ROLE NAME rq-roottool 1" \
             && ok "root's own tool may take a rank of root's tool namespace" \
@@ -5062,7 +4964,7 @@ test_requesters() {
     fi
     RUN 'pkill -f "roletool.*claim rq-roottool"; rm -f /tmp/rqhold.out; true'
 
-    banner "requesters: another user's purge leaves root's published data"
+    banner "requesters: root's purge naming its job takes its published data"
     # PMIx_Unpublish naming no keys is a purge, and it names the process
     # whose data it is - here, root's publisher - in PMIX_REQUESTOR
     ON 2 "printf '#!/bin/sh\necho NS=\$PMIX_NAMESPACE\nexec $DS publish prte.test.rq.purge kept session 120\n' > /tmp/rqpub.sh && chmod +x /tmp/rqpub.sh"
@@ -5078,14 +4980,6 @@ test_requesters() {
     if [ -z "$dns" ]; then
         bad "root's publisher did not publish: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     else
-        out=$(RUN "timeout 60 $rq purge '$dns' 0" 2>&1)
-        echo "$out" | grep -q "ROLE PURGE" \
-            || bad "another user's purge did not complete: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-        out=$(PRUN "-n 1 $DS lookup prte.test.rq.purge" 2>&1 | tr -d '\r')
-        echo "$out" | grep -q "FOUND prte.test.rq.purge kept" \
-            && ok "another user's purge naming root's job took none of its data" \
-            || bad "root's published data is gone after another user's purge: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-        # the control: root's own tool, naming the same process, takes it
         out=$(RUN "timeout 60 $ROLETOOL '$uri' purge '$dns' 0" 2>&1)
         echo "$out" | grep -q "ROLE PURGE PMIX_SUCCESS" \
             || bad "root's purge did not complete: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
@@ -5097,7 +4991,7 @@ test_requesters() {
     ON 2 'pkill -f rqpub.sh; pkill -f "dataserver publish prte.test.rq.purge"; rm -f /tmp/rqpub.sh; true'
     RUN 'rm -f /tmp/rqpub.out'
 
-    banner "requesters: another user's event does not reach root's job"
+    banner "requesters: root's DVM-wide event reaches its job"
     # root's job on node2, and the tool raising the event attached to the
     # master on node1, so the event can reach root's job only by being
     # carried there
@@ -5108,15 +5002,9 @@ test_requesters() {
     done
     if ! RUN 'grep -q "FLT 0 HOST" /tmp/rqflt.out 2>/dev/null'; then
         bad "root's event-watching job did not start: $(RUN 'cat /tmp/rqflt.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
+    elif [ -z "$pns" ]; then
+        skp "no job of root's to name in the event"
     else
-        out=$(RUN "timeout 60 $rq notify '$pns'" 2>&1)
-        echo "$out" | grep -q "ROLE NOTIFY" \
-            || bad "another user's event was not raised: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-        sleep 3
-        RUN 'grep -q "EVENT PMIX_ERR_PROC_ABORTED" /tmp/rqflt.out' \
-            && bad "another user's event reached root's job" \
-            || ok "another user's DVM-wide event did not reach root's job"
-        # the control: root's own event does
         out=$(RUN "timeout 60 $ROLETOOL '$uri' notify '$pns'" 2>&1)
         sleep 3
         RUN 'grep -q "EVENT PMIX_ERR_PROC_ABORTED" /tmp/rqflt.out' \
@@ -5125,35 +5013,25 @@ test_requesters() {
     fi
     ON 2 'pkill -f "faulty clean"; true'
     RUN 'rm -f /tmp/rqflt.out'
+    ON 1 'pkill -f rqparent.sh; rm -f /tmp/rqparent.sh; true'
+    RUN 'rm -f /tmp/rqparent.out'
 
     banner "requesters: another user may not be the scheduler"
+    # not even one prte_pmix_scheduler_uids named, which is no parameter now
     out=$(RUN "timeout 60 $rq scheduler" 2>&1)
     if echo "$out" | grep -q "ROLE INIT PMIX_SUCCESS"; then
         bad "a tool of another user was accepted as the scheduler"
-    else
+    elif echo "$out" | grep -q "ROLE INIT PMIX_ERR"; then
         ok "a tool of another user was refused the scheduler role"
-    fi
-
-    banner "requesters: another user may not create a session"
-    out=$(RUN "timeout 60 $rq instantiate 4270 node2:2" 2>&1)
-    if echo "$out" | grep -q "ROLE SESSION PMIX_SUCCESS"; then
-        bad "another user created a session"
-    elif echo "$out" | grep -q "ROLE SESSION PMIX_ERR_NO_PERMISSIONS"; then
-        ok "another user was refused a new session"
     else
-        bad "creating a session failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        bad "another user's scheduler failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     fi
-    # two procs by node: one must land on node2 (root's parent job still
-    # holds a slot on node1, so ask for no more than will fit)
-    out=$(PRUN '-n 2 --map-by node hostname' 2>&1)
-    echo "$out" | grep -q '^node2$' \
-        && ok "node2 is still in the general pool" \
-        || bad "node2 is no longer usable: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
 
-    banner "requesters: a session belongs to the user its scheduler names"
+    banner "requesters: a session belongs to the DVM's own user"
     # PMIX_ALLOC_UID/GID say whom a session is for. Only the scheduler may
-    # say it - from a plain tool, even root's, it is refused
-    out=$(RUN "timeout 60 $ROLETOOL '$uri' instantiate-owned 4274 node2:2 65534 65534" 2>&1)
+    # say it - from a plain tool, even root's naming root, it is refused -
+    # and it may name no user but the one the DVM runs as
+    out=$(RUN "timeout 60 $ROLETOOL '$uri' instantiate-owned 4274 node2:2 0 0" 2>&1)
     if echo "$out" | grep -q "ROLE SESSION PMIX_SUCCESS"; then
         bad "a tool that is not the scheduler named a session's owner"
         RUN "timeout 60 $SESSCTL terminate 4274" >/dev/null 2>&1
@@ -5163,53 +5041,18 @@ test_requesters() {
         bad "naming a session's owner failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     fi
     out=$(RUN "timeout 60 $ROLETOOL '$uri' sched-instantiate 4275 node2:2 65534 65534" 2>&1)
-    if ! echo "$out" | grep -q "ROLE SESSION PMIX_SUCCESS"; then
-        bad "the scheduler could not create a session for another user: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    if echo "$out" | grep -q "ROLE SESSION PMIX_SUCCESS"; then
+        bad "the scheduler created a session for another user"
+        RUN "timeout 60 $SESSCTL terminate 4275" >/dev/null 2>&1
+    elif echo "$out" | grep -q "ROLE SESSION PMIX_ERR_NO_PERMISSIONS"; then
+        ok "the scheduler may not create a session for another user"
     else
-        ok "the scheduler created a session for another user"
-        sleep 2
-        # an extend is the scheduler's directive to the DVM, as instantiate
-        # is - a user asks for more with an allocation request - so with no
-        # scheduler it is for whoever may change the DVM, the owner included
-        out=$(RUN "timeout 60 $rq extend 4275 node1:1" 2>&1)
-        if echo "$out" | grep -q "ROLE EXTEND PMIX_SUCCESS"; then
-            bad "the user a session is for directed an extend adding nodes"
-        elif echo "$out" | grep -q "ROLE EXTEND PMIX_ERR_NO_PERMISSIONS"; then
-            ok "the user a session is for may not direct an extend adding nodes"
-        else
-            bad "adding nodes to a session failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-        fi
-        out=$(RUN "timeout 60 $rq extend 4275 - 3600" 2>&1)
-        if echo "$out" | grep -q "ROLE EXTEND PMIX_SUCCESS"; then
-            bad "the user a session is for directed an extend adding time"
-        elif echo "$out" | grep -q "ROLE EXTEND PMIX_ERR_NO_PERMISSIONS"; then
-            ok "the user a session is for may not direct an extend adding time"
-        else
-            bad "lengthening a session failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-        fi
-        # the control: root may
-        out=$(RUN "timeout 60 $ROLETOOL '$uri' extend 4275 - 3600" 2>&1)
-        echo "$out" | grep -q "ROLE EXTEND PMIX_SUCCESS" \
-            && ok "root lengthened a session it made for another user" \
-            || bad "root could not lengthen a session: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-        # the scheduler has gone by now, and the DVM must know it: these
-        # are decided here, not passed to a scheduler nobody would answer as
-        out=$(RUN "timeout 60 $rq2 terminate 4275" 2>&1)
-        if echo "$out" | grep -q "ROLE TERMINATE PMIX_SUCCESS"; then
-            bad "a user the session is not for terminated it"
-        elif echo "$out" | grep -q "ROLE TERMINATE PMIX_ERR_NO_PERMISSIONS"; then
-            ok "a user the session is not for may not terminate it"
-        else
-            bad "terminating another user's session failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-        fi
-        out=$(RUN "timeout 60 $rq terminate 4275" 2>&1)
-        if echo "$out" | grep -q "ROLE TERMINATE PMIX_SUCCESS"; then
-            ok "the user the scheduler named may terminate the session"
-        else
-            bad "the user the scheduler named could not terminate the session: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-            RUN "timeout 60 $SESSCTL terminate 4275" >/dev/null 2>&1
-        fi
+        bad "a session for another user failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     fi
+    out=$(PRUN '-n 2 --map-by node hostname' 2>&1)
+    echo "$out" | grep -q '^node2$' \
+        && ok "node2 is still in the general pool" \
+        || bad "node2 is no longer usable: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
 
     banner "requesters: the scheduler must say whom a session is for"
     out=$(RUN "timeout 60 $ROLETOOL '$uri' sched-instantiate 4276 node2:2" 2>&1)
@@ -5222,11 +5065,11 @@ test_requesters() {
         bad "a session naming no owner failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     fi
 
-    banner "requesters: a session's apps run as the user it is for"
+    banner "requesters: a session's apps run as the DVM's own user"
     ON 2 'rm -f /tmp/sessapp.uid; printf "#!/bin/sh\nid -u > /tmp/sessapp.uid\n" > /tmp/sessapp.sh && chmod 755 /tmp/sessapp.sh'
-    out=$(RUN "timeout 60 $ROLETOOL '$uri' sched-instantiate 4277 node2:2 65534 65534 /tmp/sessapp.sh" 2>&1)
+    out=$(RUN "timeout 60 $ROLETOOL '$uri' sched-instantiate 4277 node2:2 0 0 /tmp/sessapp.sh" 2>&1)
     if ! echo "$out" | grep -q "ROLE SESSION PMIX_SUCCESS"; then
-        bad "the scheduler could not start a session's app for another user: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        bad "the scheduler could not start a session's app: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     else
         n=""
         for _ in $(seq 1 20); do
@@ -5234,9 +5077,9 @@ test_requesters() {
             [ -n "$n" ] && break
             sleep 1
         done
-        [ "$n" = 65534 ] \
-            && ok "the session's app ran as the user the scheduler named" \
-            || bad "the session's app ran as uid '${n:-nothing}', not 65534"
+        [ "$n" = 0 ] \
+            && ok "the session's app ran as the user the DVM runs as" \
+            || bad "the session's app ran as uid '${n:-nothing}', not 0"
     fi
     # it ends with its app; make sure, and give node2 back to the pool
     sleep 2
@@ -5256,60 +5099,32 @@ test_requesters() {
         && ok "tools start jobs again once the scheduler has gone" \
         || bad "a tool could not start a job after the scheduler left: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
 
-    banner "requesters: an allocation is for the user who asked for it"
+    banner "requesters: an allocation is for the DVM's own user"
     # PMIX_ALLOC_UID/GID say whom an allocation is for. A requester naming
-    # none is asking for itself; it may name its own user and a group it is
-    # in, and root may name anyone. The owner is who may release it. The
-    # requester is held while that is tried, since a reservation is released
-    # when its requester ends.
-    EXEC_TOOL_BG 1 "$rq alloc - - 30 > /tmp/rqalloc.out 2>&1"
+    # none is asking for itself, and it may name itself and a group it is
+    # in - but no other user, not even as root
+    EXEC_TOOL_BG 1 "$ROLETOOL '$uri' alloc - - 30 > /tmp/rqalloc.out 2>&1"
     aid=$(rq_alloc_id)
     if [ -z "$aid" ]; then
-        bad "a user could not ask for an allocation for itself: $(RUN 'cat /tmp/rqalloc.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
+        bad "root could not ask for an allocation for itself: $(RUN 'cat /tmp/rqalloc.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
     else
-        ok "a user naming no owner was given an allocation"
-        out=$(RUN "timeout 60 $rq2 alloc-release '$aid'" 2>&1)
-        if echo "$out" | grep -q "ROLE RELEASE PMIX_SUCCESS"; then
-            bad "a user released an allocation made for another"
-        elif echo "$out" | grep -q "ROLE RELEASE PMIX_ERR_NO_PERMISSIONS"; then
-            ok "an allocation naming no owner belongs to its requester"
-        else
-            bad "releasing another user's allocation failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-        fi
-        # the owner is a user, so another tool of that user may release it
-        out=$(RUN "timeout 60 $rq alloc-release '$aid'" 2>&1)
+        ok "a requester naming no owner was given an allocation"
+        out=$(RUN "timeout 60 $ROLETOOL '$uri' alloc-release '$aid'" 2>&1)
         echo "$out" | grep -q "ROLE RELEASE PMIX_SUCCESS" \
             && ok "the requester's user released the allocation" \
             || bad "the requester's user could not release the allocation: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     fi
     RUN 'pkill -f "roletool.*alloc"; rm -f /tmp/rqalloc.out; true'
-    out=$(RUN "timeout 60 $rq alloc 65533 65534" 2>&1)
+    out=$(RUN "timeout 60 $ROLETOOL '$uri' alloc 65533 65533" 2>&1)
     if echo "$out" | grep -q "ROLE ALLOC PMIX_ERR_NO_PERMISSIONS"; then
-        ok "a user may not ask for an allocation for another user"
+        ok "not even root may ask for an allocation for another user"
     else
-        bad "a user's allocation for another user was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        bad "root's allocation for another user was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     fi
-    out=$(RUN "timeout 60 $rq alloc 65534 0" 2>&1)
-    if echo "$out" | grep -q "ROLE ALLOC PMIX_ERR_NO_PERMISSIONS"; then
-        ok "a user may not name a group it is not in"
-    else
-        bad "an allocation for a group the user is not in was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-    fi
-    out=$(RUN "timeout 60 $rq alloc 65534 65534" 2>&1)
+    out=$(RUN "timeout 60 $ROLETOOL '$uri' alloc 0 0" 2>&1)
     echo "$out" | grep -q "ROLE ALLOC PMIX_SUCCESS" \
-        && ok "a user may name itself and its own group" \
-        || bad "a user naming itself was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-    EXEC_TOOL_BG 1 "$ROLETOOL '$uri' alloc 65533 65533 30 > /tmp/rqalloc.out 2>&1"
-    aid=$(rq_alloc_id)
-    if [ -z "$aid" ]; then
-        bad "root could not ask for an allocation for another user: $(RUN 'cat /tmp/rqalloc.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
-    else
-        out=$(RUN "timeout 60 $rq2 alloc-release '$aid'" 2>&1)
-        echo "$out" | grep -q "ROLE RELEASE PMIX_SUCCESS" \
-            && ok "an allocation root asks for another user belongs to that user" \
-            || bad "the user root asked for could not release the allocation: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-    fi
-    RUN 'pkill -f "roletool.*alloc"; rm -f /tmp/rqalloc.out; true'
+        && ok "a requester may name itself and its own group" \
+        || bad "a requester naming itself was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
 
     banner "requesters: a request id names an allocation only to the job that made it"
     # wait for a held "roletool alloc-reqid" to have shown its properties
@@ -5320,10 +5135,10 @@ test_requesters() {
         done
         RUN 'cat /tmp/rqalloc.out 2>/dev/null' | tr -d '\r'
     }
-    EXEC_TOOL_BG 1 "$rq alloc-reqid swarm-req 1 30 > /tmp/rqalloc.out 2>&1"
+    EXEC_TOOL_BG 1 "$ROLETOOL '$uri' alloc-reqid swarm-req 1 30 > /tmp/rqalloc.out 2>&1"
     aid=$(rq_alloc_id)
     if [ -z "$aid" ]; then
-        bad "a user could not ask for an allocation under a request id: $(RUN 'cat /tmp/rqalloc.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
+        bad "a requester could not ask for an allocation under a request id: $(RUN 'cat /tmp/rqalloc.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
     else
         out=$(rq_reqid_done)
         echo "$out" | grep -q "ROLE REQID-EXTEND PMIX_SUCCESS" \
@@ -5335,23 +5150,19 @@ test_requesters() {
         echo "$out" | grep -q "ROLE ALLOCPROP pmix.cmd.line .*roletool.*alloc-reqid" \
             && ok "...and the command line that requested it" \
             || bad "the requesting command line is not among the properties: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-        echo "$out" | grep -q "ROLE ALLOCPROP pmix.euid 65534$" \
+        echo "$out" | grep -q "ROLE ALLOCPROP pmix.euid 0$" \
             && ok "...and its owner" \
             || bad "the owner is not among the properties: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-        out=$(RUN "timeout 60 $rq alloc-extend-reqid swarm-req 600" 2>&1)
+        out=$(RUN "timeout 60 $ROLETOOL '$uri' alloc-extend-reqid swarm-req 600" 2>&1)
         echo "$out" | grep -q "ROLE REQID-EXTEND PMIX_ERR_NOT_FOUND" \
             && ok "a later command of the same user cannot name it by request id" \
             || bad "another command named the allocation by request id: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-        out=$(RUN "timeout 60 $rq2 allocprops '$aid'" 2>&1)
-        echo "$out" | grep -q "ROLE ALLOCPROPS PMIX_ERR_NO_PERMISSIONS" \
-            && ok "another user is not told its properties" \
-            || bad "another user's query of the allocation was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     fi
     RUN 'pkill -f "roletool.*alloc"; rm -f /tmp/rqalloc.out; true'
-    EXEC_TOOL_BG 1 "$rq alloc-reqid swarm-dup 2 30 > /tmp/rqalloc.out 2>&1"
+    EXEC_TOOL_BG 1 "$ROLETOOL '$uri' alloc-reqid swarm-dup 2 30 > /tmp/rqalloc.out 2>&1"
     out=$(rq_reqid_done)
     if [ 2 -ne "$(echo "$out" | grep -c '^ROLE ALLOCATED ')" ]; then
-        bad "a user could not make two requests under one request id: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        bad "a requester could not make two requests under one request id: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     else
         echo "$out" | grep -q "ROLE REQID-EXTEND PMIX_ERR_BAD_PARAM" \
             && ok "a request id a job used twice names neither allocation" \
@@ -5362,18 +5173,16 @@ test_requesters() {
     banner "requesters: the time an allocation is asked for is applied"
     # With no scheduler the DVM serves PMIX_ALLOC_TIME itself, on a DVM that
     # is not elastic too - an extend naming no nodes does not resize it. An
-    # extension's time is added to what the limit has left. The owner may
-    # extend a limit it set; one root has extended is not the owner's to
-    # change. Each limit is checked by whether the allocation is still
-    # listed: 5 seconds, extended by 10 at once, is still there after 8; a
-    # further 2 from root ends it some 17 seconds in, well before the 40 its
-    # holder stays for.
-    EXEC_TOOL_BG 1 "$rq alloc - - 40 5 > /tmp/rqalloc.out 2>&1"
+    # extension's time is added to what the limit has left. Each limit is
+    # checked by whether the allocation is still listed: 5 seconds, extended
+    # by 10 at once, is still there after 8, and gone some 15 seconds in,
+    # well before the 40 its holder stays for.
+    EXEC_TOOL_BG 1 "$ROLETOOL '$uri' alloc - - 40 5 > /tmp/rqalloc.out 2>&1"
     aid=$(rq_alloc_id)
     if [ -z "$aid" ]; then
-        bad "a user could not ask for an allocation with a time limit: $(RUN 'cat /tmp/rqalloc.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
+        bad "a requester could not ask for an allocation with a time limit: $(RUN 'cat /tmp/rqalloc.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
     else
-        out=$(RUN "timeout 60 $rq alloc-extend '$aid' 10" 2>&1)
+        out=$(RUN "timeout 60 $ROLETOOL '$uri' alloc-extend '$aid' 10" 2>&1)
         echo "$out" | grep -q "ROLE ALLOC-EXTEND PMIX_SUCCESS" \
             && ok "the owner lengthened the limit it set" \
             || bad "the owner could not lengthen its own limit: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
@@ -5381,267 +5190,146 @@ test_requesters() {
         RUN "timeout 60 $ROLETOOL '$uri' allocids" 2>&1 | grep -q "ROLE ALLOCID $aid" \
             && ok "the allocation outlived the limit it first asked for" \
             || bad "the allocation ended at its first limit despite the extend"
-        out=$(RUN "timeout 60 $ROLETOOL '$uri' alloc-extend '$aid' 2" 2>&1)
-        echo "$out" | grep -q "ROLE ALLOC-EXTEND PMIX_SUCCESS" \
-            || bad "root could not extend the allocation's limit: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-        out=$(RUN "timeout 60 $rq alloc-extend '$aid' 600" 2>&1)
-        if echo "$out" | grep -q "ROLE ALLOC-EXTEND PMIX_ERR_NO_PERMISSIONS"; then
-            ok "the owner may not change a limit root extended"
-        else
-            bad "the owner's change to root's limit was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-        fi
         sleep 12
         RUN "timeout 60 $ROLETOOL '$uri' allocids" 2>&1 | grep -q "ROLE ALLOCID $aid" \
-            && bad "the allocation outlived its limit as root extended it" \
-            || ok "the allocation ended at its limit as root extended it"
+            && bad "the allocation outlived its extended limit" \
+            || ok "the allocation ended at its extended limit"
     fi
     RUN 'pkill -f "roletool.*alloc"; rm -f /tmp/rqalloc.out; true'
 
+    banner "requesters: no one may name an account to reach a session's host as"
+    # user@host names an account to reach the host as. The DVM reaches
+    # every node as its own user and runs no daemon as another, so the
+    # request is refused from anyone - root included
+    out=$(RUN "timeout 60 $ROLETOOL '$uri' instantiate 4278 nobody@node2:2" 2>&1)
+    if echo "$out" | grep -q "ROLE SESSION PMIX_SUCCESS"; then
+        bad "root named an account for a session"
+        RUN "timeout 60 $SESSCTL terminate 4278" >/dev/null 2>&1
+    elif echo "$out" | grep -q "ROLE SESSION PMIX_ERR_BAD_PARAM"; then
+        ok "not even root may name an account for a session"
+    else
+        bad "root naming an account for a session failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+
+    banner "requesters: a reservation is listed to its owner"
+    out=$(RUN "timeout 60 $ROLETOOL '$uri' instantiate 4272 node2:2" 2>&1)
+    if ! echo "$out" | grep -q "ROLE SESSION PMIX_SUCCESS"; then
+        bad "root could not create session 4272: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    else
+        out=$(RUN "timeout 60 $ROLETOOL '$uri' allocids" 2>&1 | tr -d '\r')
+        echo "$out" | grep -q 'ROLE ALLOCID .*\.4272$' \
+            && ok "root is shown its own reservation" \
+            || bad "root's reservation is not listed to root: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        out=$(RUN "timeout 60 $ROLETOOL '$uri' allocnodes roletool.4272" 2>&1 | tr -d '\r')
+        echo "$out" | grep -q "^ROLE ALLOCNODE node2$" \
+            && ok "root is told its reservation's nodes" \
+            || bad "root was not told its own reservation's nodes: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        RUN "timeout 60 $SESSCTL terminate 4272" >/dev/null 2>&1
+    fi
+
+    banner "requesters: an allocation's id is the scheduler's to give"
+    out=$(RUN "timeout 60 $ROLETOOL '$uri' instantiate-id 4279 node2:2 -" 2>&1)
+    if echo "$out" | grep -q "ROLE SESSION PMIX_ERR_BAD_PARAM"; then
+        ok "an instantiation with no allocation id is refused"
+    else
+        bad "an instantiation with no allocation id was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        RUN "timeout 60 $SESSCTL terminate 4279" >/dev/null 2>&1
+    fi
+    out=$(RUN "timeout 60 $ROLETOOL '$uri' instantiate-id 4279 node2:2 swarm-dup-id" 2>&1)
+    if ! echo "$out" | grep -q "ROLE SESSION PMIX_SUCCESS"; then
+        bad "could not instantiate session 4279: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    else
+        out=$(RUN "timeout 60 $ROLETOOL '$uri' instantiate-id 4280 node3:2 swarm-dup-id" 2>&1)
+        if echo "$out" | grep -q "ROLE SESSION PMIX_ERR_EXISTS"; then
+            ok "an instantiation whose allocation id is in use is refused"
+        else
+            bad "a second session was given an allocation id in use: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            RUN "timeout 60 $SESSCTL terminate 4280" >/dev/null 2>&1
+        fi
+        RUN "timeout 60 $SESSCTL terminate 4279" >/dev/null 2>&1
+    fi
+    out=$(RUN "timeout 60 $ROLETOOL '$uri' alloc-naming swarm-own-id" 2>&1)
+    echo "$out" | grep -q "ROLE ALLOC PMIX_ERR_BAD_PARAM" \
+        && ok "a new allocation request naming its own allocation id is refused" \
+        || bad "a new allocation request named its own allocation id: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+
+    banner "requesters: a session is its requester's, whatever job it names"
+    ON 1 'printf "#!/bin/sh\necho NS=\$PMIX_NAMESPACE\nexec sleep 60\n" > /tmp/rqowner.sh && chmod +x /tmp/rqowner.sh'
+    PRUN_BG /tmp/rqowner.out '--host node1:1 -n 1 /tmp/rqowner.sh'
+    ons=""
+    for _ in $(seq 1 20); do
+        ons=$(RUN 'cat /tmp/rqowner.out 2>/dev/null' | sed -n 's/^NS=//p' | tr -d '\r' | head -1)
+        [ -n "$ons" ] && break
+        sleep 1
+    done
+    if [ -z "$ons" ]; then
+        bad "root's job did not report its namespace"
+    else
+        out=$(RUN "timeout 60 $ROLETOOL '$uri' instantiate-for 4273 node2:2 '$ons' 0" 2>&1)
+        if ! echo "$out" | grep -q "ROLE SESSION PMIX_SUCCESS"; then
+            bad "root could not create session 4273: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        else
+            out=$(RUN "timeout 60 $ROLETOOL '$uri' allocprops roletool.4273" 2>&1 | tr -d '\r')
+            if ! echo "$out" | grep -q "ROLE ALLOCPROP pmix.requestor "; then
+                bad "session 4273's requester is not given: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            elif echo "$out" | grep -q "ROLE ALLOCPROP pmix.requestor $ons:"; then
+                bad "a session the tool created was recorded as requested by the job it named"
+            else
+                ok "a session naming another job as requester was requested by its creator"
+            fi
+            RUN "timeout 60 $SESSCTL terminate 4273" >/dev/null 2>&1
+        fi
+    fi
+    ON 1 'pkill -f rqowner.sh; rm -f /tmp/rqowner.sh; true'
+    RUN 'rm -f /tmp/rqowner.out'
+
     RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
-    ON 1 'rm -f /tmp/rqparent.sh /tmp/rqparent.out'
     for n in 1 2; do kill_stray "$n" sleep; done
     cleanup_swarm
 
-    banner "requesters: the users a DVM is started with may change it"
-    # the same second user, now named twice when the DVM starts: by
-    # --rtos users= (who else may change the DVM) and by
-    # prte_pmix_scheduler_uids (who else may be its scheduler)
-    if ! prted_dvm_start_mca 'node1:2,node2:2' \
-            '--prtemca prte_pmix_no_foreign_tools 0 --prtemca prte_pmix_scheduler_uids 65534 --rtos users=65534'; then
-        bad "could not start a DVM naming a second user"
+    banner "requesters: a DVM names no other users"
+    # --rtos users= and groups= once named who else could use the DVM
+    out=$(RUN "timeout -k 5 60 prterun --rtos users=65534 --host node1:1 -n 1 hostname" 2>&1)
+    if echo "$out" | grep -q '^node1$'; then
+        bad "a job ran naming other users with --rtos users="
+    elif echo "$out" | grep -q "not recognized"; then
+        ok "--rtos users= is not a directive"
     else
-        uri=$(RUN "head -1 $PRTED_URI" 2>/dev/null | tr -d '\r\n')
-        rq="setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp $ROLETOOL '$uri'"
-        out=$(RUN "timeout 60 $rq instantiate 4271 node2:2" 2>&1)
-        echo "$out" | grep -q "ROLE SESSION PMIX_SUCCESS" \
-            && ok "a user named by --rtos users= created a session" \
-            || bad "a user named by --rtos users= could not create a session: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-        out=$(RUN "timeout 60 $SESSCTL terminate 4271" 2>&1)
-        echo "$out" | grep -q PMIX_SUCCESS \
-            || bad "could not terminate session 4271: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-
-        banner "requesters: no one may name an account to reach a session's host as"
-        # user@host names an account to reach the host as. The DVM reaches
-        # every node as its own user and runs no daemon as another, so the
-        # request is refused from anyone - root included
-        out=$(RUN "timeout 60 $rq instantiate 4278 nobody@node2:2" 2>&1)
-        if echo "$out" | grep -q "ROLE SESSION PMIX_SUCCESS"; then
-            bad "a user named by --rtos users= named an account for a session"
-            RUN "timeout 60 $SESSCTL terminate 4278" >/dev/null 2>&1
-        elif echo "$out" | grep -q "ROLE SESSION PMIX_ERR_BAD_PARAM"; then
-            ok "a user named by --rtos users= may not name an account for a session"
-        else
-            bad "naming an account for a session failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-        fi
-        out=$(RUN "timeout 60 $ROLETOOL '$uri' instantiate 4278 nobody@node2:2" 2>&1)
-        if echo "$out" | grep -q "ROLE SESSION PMIX_SUCCESS"; then
-            bad "root named an account for a session"
-            RUN "timeout 60 $SESSCTL terminate 4278" >/dev/null 2>&1
-        elif echo "$out" | grep -q "ROLE SESSION PMIX_ERR_BAD_PARAM"; then
-            ok "...nor may root"
-        else
-            bad "root naming an account for a session failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-        fi
-
-        banner "requesters: allocations are listed to those who may use them"
-        out=$(RUN "timeout 60 $ROLETOOL '$uri' instantiate 4272 node2:2" 2>&1)
-        if ! echo "$out" | grep -q "ROLE SESSION PMIX_SUCCESS"; then
-            bad "root could not create session 4272: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-        else
-            out=$(RUN "timeout 60 $ROLETOOL '$uri' allocids" 2>&1 | tr -d '\r')
-            echo "$out" | grep -q 'ROLE ALLOCID .*\.4272$' \
-                && ok "root is shown its own reservation" \
-                || bad "root's reservation is not listed to root: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-            out=$(RUN "timeout 60 $rq allocids" 2>&1 | tr -d '\r')
-            if ! echo "$out" | grep -q "ROLE ALLOCIDS PMIX_SUCCESS"; then
-                bad "another user's allocation query failed: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-            elif echo "$out" | grep -q 'ROLE ALLOCID .*\.4272$'; then
-                bad "another user was shown root's reservation"
-            else
-                ok "another user is not shown root's reservation"
-            fi
-            out=$(RUN "timeout 60 $rq allocprops roletool.4272" 2>&1 | tr -d '\r')
-            echo "$out" | grep -q "ROLE ALLOCPROPS PMIX_ERR_NO_PERMISSIONS" \
-                && ok "...nor told its properties" \
-                || bad "another user's query of root's reservation was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-            out=$(RUN "timeout 60 $rq allocnodes roletool.4272" 2>&1 | tr -d '\r')
-            echo "$out" | grep -q "ROLE ALLOCNODES PMIX_ERR_NO_PERMISSIONS" \
-                && ok "...nor told its nodes" \
-                || bad "another user was told the nodes of root's reservation: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-            out=$(RUN "timeout 60 $rq allocnodes" 2>&1 | tr -d '\r')
-            if ! echo "$out" | grep -q "ROLE ALLOCNODES PMIX_SUCCESS"; then
-                bad "another user's query of the DVM's nodes failed: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-            elif echo "$out" | grep -q "^ROLE ALLOCNODE node2$"; then
-                bad "another user was told of the node root's reservation holds"
-            elif echo "$out" | grep -q "^ROLE ALLOCNODE "; then
-                ok "...and the DVM's nodes it is told leave that one out"
-            else
-                bad "another user was told of no nodes at all: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-            fi
-            out=$(RUN "timeout 60 $ROLETOOL '$uri' allocnodes roletool.4272" 2>&1 | tr -d '\r')
-            echo "$out" | grep -q "^ROLE ALLOCNODE node2$" \
-                && ok "root is told its reservation's nodes" \
-                || bad "root was not told its own reservation's nodes: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-            RUN "timeout 60 $SESSCTL terminate 4272" >/dev/null 2>&1
-        fi
-
-        banner "requesters: an allocation's id is the scheduler's to give"
-        out=$(RUN "timeout 60 $ROLETOOL '$uri' instantiate-id 4279 node2:2 -" 2>&1)
-        if echo "$out" | grep -q "ROLE SESSION PMIX_ERR_BAD_PARAM"; then
-            ok "an instantiation with no allocation id is refused"
-        else
-            bad "an instantiation with no allocation id was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-            RUN "timeout 60 $SESSCTL terminate 4279" >/dev/null 2>&1
-        fi
-        out=$(RUN "timeout 60 $ROLETOOL '$uri' instantiate-id 4279 node2:2 swarm-dup-id" 2>&1)
-        if ! echo "$out" | grep -q "ROLE SESSION PMIX_SUCCESS"; then
-            bad "could not instantiate session 4279: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-        else
-            out=$(RUN "timeout 60 $ROLETOOL '$uri' instantiate-id 4280 node3:2 swarm-dup-id" 2>&1)
-            if echo "$out" | grep -q "ROLE SESSION PMIX_ERR_EXISTS"; then
-                ok "an instantiation whose allocation id is in use is refused"
-            else
-                bad "a second session was given an allocation id in use: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-                RUN "timeout 60 $SESSCTL terminate 4280" >/dev/null 2>&1
-            fi
-            RUN "timeout 60 $SESSCTL terminate 4279" >/dev/null 2>&1
-        fi
-        out=$(RUN "timeout 60 $ROLETOOL '$uri' alloc-naming swarm-own-id" 2>&1)
-        echo "$out" | grep -q "ROLE ALLOC PMIX_ERR_BAD_PARAM" \
-            && ok "a new allocation request naming its own allocation id is refused" \
-            || bad "a new allocation request named its own allocation id: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-
-        banner "requesters: a session is its requester's, whatever job it names"
-        ON 1 'printf "#!/bin/sh\necho NS=\$PMIX_NAMESPACE\nexec sleep 60\n" > /tmp/rqowner.sh && chmod +x /tmp/rqowner.sh'
-        PRUN_BG /tmp/rqowner.out '--host node1:1 -n 1 /tmp/rqowner.sh'
-        ons=""
-        for _ in $(seq 1 20); do
-            ons=$(RUN 'cat /tmp/rqowner.out 2>/dev/null' | sed -n 's/^NS=//p' | tr -d '\r' | head -1)
-            [ -n "$ons" ] && break
-            sleep 1
-        done
-        if [ -z "$ons" ]; then
-            bad "root's job did not report its namespace"
-        else
-            out=$(RUN "timeout 60 $rq instantiate-for 4273 node2:2 '$ons' 0" 2>&1)
-            if ! echo "$out" | grep -q "ROLE SESSION PMIX_SUCCESS"; then
-                bad "a listed user could not create session 4273: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-            else
-                # the allocation id is the one roletool gave as the
-                # scheduler would, so it says nothing of the requester: the
-                # session is its creator's if its creator is shown it
-                out=$(RUN "timeout 60 $rq allocids" 2>&1 | tr -d '\r')
-                if echo "$out" | grep -q 'ROLE ALLOCID roletool\.4273$'; then
-                    ok "a session naming root's job as requester is its creator's"
-                else
-                    bad "session 4273 is not listed to its creator: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-                fi
-                out=$(RUN "timeout 60 $ROLETOOL '$uri' allocprops roletool.4273" 2>&1 | tr -d '\r')
-                if ! echo "$out" | grep -q "ROLE ALLOCPROP pmix.requestor "; then
-                    bad "session 4273's requester is not given: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-                elif echo "$out" | grep -q "ROLE ALLOCPROP pmix.requestor $ons:"; then
-                    bad "a session another user created was recorded as requested by root's job"
-                else
-                    ok "...and was requested by its creator"
-                fi
-                RUN "timeout 60 $SESSCTL terminate 4273" >/dev/null 2>&1
-            fi
-        fi
-        ON 1 'pkill -f rqowner.sh; rm -f /tmp/rqowner.sh; true'
-        RUN 'rm -f /tmp/rqowner.out'
-
-        banner "requesters: a scheduler may run as a user the DVM names"
-        out=$(RUN "timeout 60 $rq scheduler" 2>&1)
-        echo "$out" | grep -q "ROLE INIT PMIX_SUCCESS" \
-            && ok "a scheduler running as a user prte_pmix_scheduler_uids names was accepted" \
-            || bad "a scheduler running as a listed user was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-        sleep 2
-        out=$(PRUN '-n 2 --map-by node hostname' 2>&1)
-        echo "$out" | grep -qE '^node[12]$' \
-            && ok "tools start jobs again once that scheduler has gone" \
-            || bad "a tool could not start a job after the scheduler left: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-        RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+        bad "--rtos users= failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     fi
-    cleanup_swarm
-
-    banner "requesters: a scheduler user nobody has stops the DVM starting"
-    out=$(RUN "timeout -k 5 60 prte --prtemca prte_pmix_scheduler_uids prte-no-such-user --host node1:1" 2>&1); rc=$?
-    if [ "$rc" = 124 ]; then
-        bad "the DVM started with a scheduler user nobody has"
-    elif [ "$rc" = 0 ]; then
-        bad "prte exited 0 with a scheduler user nobody has"
+    out=$(RUN "timeout -k 5 60 prterun --rtos groups=65534 --host node1:1 -n 1 hostname" 2>&1)
+    if echo "$out" | grep -q '^node1$'; then
+        bad "a job ran naming other groups with --rtos groups="
+    elif echo "$out" | grep -q "not recognized"; then
+        ok "--rtos groups= is not a directive"
     else
-        echo "$out" | grep -q "does not know" \
-            && ok "a scheduler user nobody has is reported and stops the DVM" \
-            || bad "prte failed without naming the unknown user: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        bad "--rtos groups= failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     fi
     cleanup_swarm
 }
 
-# Who may bring hosts into an elastic DVM (P02's fix). Naming hosts is for
-# whoever may change the DVM - root, its own user, and the users it was
-# started with - on the allocation route and the spawn route alike. An
-# account to reach a host as ("user@host") is refused from anyone: the DVM
-# reaches every node as its own user. See src/mca/ras/AGENTS.md.
+# Bringing hosts into an elastic DVM, and taking them out, on the allocation
+# route and the spawn route alike. A v5.0 DVM is single-user, so this is for
+# its own user (root here); test_requesters shows another user's tool is
+# refused before it can ask. An account to reach a host as ("user@host") is
+# refused from anyone: the DVM reaches every node as its own user. See
+# src/mca/ras/AGENTS.md.
 test_grow_authz() {
     local out uri
-    local u65534 u65533
 
-    banner "grow: an unlisted user may not bring a host into the DVM"
+    banner "grow: the DVM's own user may bring a host in - but not naming an account"
     cleanup_swarm
-    if ! RUN 'test "$(id -u)" = 0 && command -v setpriv >/dev/null'; then
-        skp "requesting as a second user needs root and setpriv on the head node"
-        return
-    fi
-    if ! prted_dvm_start_mca 'node1:1,node2:1' \
-            '--prtemca prte_elastic_mode 1 --prtemca prte_pmix_no_foreign_tools 0 --rtos users=65533'; then
-        bad "could not start an elastic DVM that accepts other users' tools"
+    if ! prted_dvm_start_mca 'node1:1,node2:1' '--prtemca prte_elastic_mode 1'; then
+        bad "could not start an elastic DVM"
         return
     fi
     uri=$(RUN "head -1 $PRTED_URI" 2>/dev/null | tr -d '\r\n')
-    u65534="setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp PRTE_DVM_URI='$uri'"
-    u65533="setpriv --reuid=65533 --regid=65533 --clear-groups env HOME=/tmp PRTE_DVM_URI='$uri'"
-
-    out=$(RUN "cd /tmp && timeout 60 $u65534 elastic grow node3:1" 2>&1)
-    echo "$out" | grep -q "PHASE 1.*PMIX_ERR_NO_PERMISSIONS" \
-        && ok "its allocation request naming a host is refused" \
-        || bad "an unlisted user's grow was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-    out=$(RUN "cd /tmp && timeout 60 setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp prun --dvm-uri '$uri' --add-host node3 -n 1 hostname" 2>&1)
-    if echo "$out" | grep -q "PMIX_ERR_NO_PERMISSIONS" && echo "$out" | grep -q "hosts to add"; then
-        ok "its spawn adding a host is refused, saying why"
-    else
-        bad "an unlisted user's --add-host was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-    fi
-    out=$(RUN "cd /tmp && timeout 60 $u65534 elastic spawnalloc node3:1 -- hostname" 2>&1)
-    # the refusal is the allocation's, so the spawn fails as a refused
-    # allocation does; its message is the one the grow above already
-    # printed, and a repeated message is not printed twice
-    if echo "$out" | grep -q "SPAWN FAILED: PMIX_ERR_JOB_ALLOC_FAILED" &&
-       echo "$out" | grep -q "ALLOCATION REFUSED"; then
-        ok "its spawn carrying an allocation that names a host is refused"
-    else
-        bad "an unlisted user's PMIX_SPAWN_ALLOC was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-    fi
-    [ "$(prted_count 3)" = 1 ] \
-        && bad "a daemon was started on node3 anyway" \
-        || ok "no daemon was started on node3"
-
-    banner "grow: a user the DVM was started with may - but not naming an account"
-    out=$(RUN "cd /tmp && timeout 90 $u65533 elastic grow node3:1" 2>&1)
+    out=$(RUN "timeout 90 env PRTE_DVM_URI='$uri' elastic grow node3:1" 2>&1)
     if echo "$out" | grep -q "PMIX_DVM_IS_READY" && [ "$(prted_count 3)" = 1 ]; then
-        ok "a listed user's grow brings node3 in"
+        ok "root's grow brings node3 in"
     else
-        bad "a listed user's grow did not complete: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        bad "root's grow did not complete: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     fi
-    out=$(RUN "cd /tmp && timeout 60 $u65533 elastic grow root@node4:1" 2>&1)
-    echo "$out" | grep -q "PHASE 1.*PMIX_ERR_BAD_PARAM" \
-        && ok "a listed user may not name an account to reach a host as" \
-        || bad "a listed user's user@host was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-    [ "$(prted_count 4)" = 1 ] \
-        && bad "a daemon was started on node4 anyway" \
-        || ok "no daemon was started on node4"
-
-    banner "grow: nor may root name an account to reach a host as"
     out=$(RUN "timeout 90 env PRTE_DVM_URI='$uri' elastic grow root@node4:1" 2>&1)
     echo "$out" | grep -q "PHASE 1.*PMIX_ERR_BAD_PARAM" \
         && ok "root's grow onto root@node4 is refused" \
@@ -5655,216 +5343,133 @@ test_grow_authz() {
     else
         bad "root's PMIX_SPAWN_ALLOC of node5 did not run: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     fi
-    banner "grow: a hostfile to add is read as its user, and judged like hosts"
-    ON 1 'mkdir -p /tmp/grow-files && chmod 755 /tmp/grow-files'
-    ON 1 'printf "node6\n" > /tmp/grow-files/u65534 && chown 65534:65534 /tmp/grow-files/u65534 && chmod 600 /tmp/grow-files/u65534'
-    out=$(RUN "cd /tmp && timeout 60 setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp prun --dvm-uri '$uri' --add-hostfile /tmp/grow-files/u65534 -n 1 hostname" 2>&1)
-    if echo "$out" | grep -q "PMIX_ERR_NO_PERMISSIONS" && echo "$out" | grep -q "a hostfile to add"; then
-        ok "an unlisted user's spawn adding a hostfile is refused, saying why"
-    else
-        bad "an unlisted user's --add-hostfile was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-    fi
-    ON 1 'printf "node6\n" > /tmp/grow-files/u65533 && chown 65533:65533 /tmp/grow-files/u65533 && chmod 600 /tmp/grow-files/u65533'
-    out=$(RUN "cd /tmp && timeout 90 setpriv --reuid=65533 --regid=65533 --clear-groups env HOME=/tmp prun --dvm-uri '$uri' --add-hostfile /tmp/grow-files/u65533 -n 1 hostname" 2>&1)
+
+    banner "grow: a hostfile to add is judged like hosts"
+    ON 1 'mkdir -p /tmp/grow-files && chmod 700 /tmp/grow-files'
+    ON 1 'printf "node6\n" > /tmp/grow-files/hosts && chmod 600 /tmp/grow-files/hosts'
+    out=$(RUN "timeout 90 prun --dvm-uri '$uri' --add-hostfile /tmp/grow-files/hosts -n 1 hostname" 2>&1)
     [ "$(prted_count 6)" = 1 ] \
-        && ok "a listed user's own hostfile to add brings node6 in" \
-        || bad "a listed user's --add-hostfile did not bring node6 in: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-    ON 1 'printf "root@node7\n" > /tmp/grow-files/u65533 && chown 65533:65533 /tmp/grow-files/u65533 && chmod 600 /tmp/grow-files/u65533'
-    out=$(RUN "cd /tmp && timeout 60 setpriv --reuid=65533 --regid=65533 --clear-groups env HOME=/tmp prun --dvm-uri '$uri' --add-hostfile /tmp/grow-files/u65533 -n 1 hostname" 2>&1)
+        && ok "root's own hostfile to add brings node6 in" \
+        || bad "root's --add-hostfile did not bring node6 in: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    ON 1 'printf "root@node7\n" > /tmp/grow-files/hosts && chmod 600 /tmp/grow-files/hosts'
+    out=$(RUN "timeout 60 prun --dvm-uri '$uri' --add-hostfile /tmp/grow-files/hosts -n 1 hostname" 2>&1)
     if echo "$out" | grep -q "names an account" && [ "$(prted_count 7)" != 1 ]; then
         ok "an account to reach a host as, named in the file, is refused"
     else
-        bad "a listed user's file naming root@node7 was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        bad "a file naming root@node7 was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     fi
     ON 1 'rm -rf /tmp/grow-files'
 
-    banner "grow: an unlisted user may not take nodes out of the DVM"
-    out=$(RUN "cd /tmp && timeout 60 $u65534 elastic shrink node3" 2>&1)
-    echo "$out" | grep -q "PHASE 1.*PMIX_ERR_NO_PERMISSIONS" \
-        && ok "its release naming a node of the general pool is refused" \
-        || bad "an unlisted user's shrink was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-    out=$(RUN "cd /tmp && timeout 60 $u65534 elastic release 1" 2>&1)
-    echo "$out" | grep -q "PHASE 1.*PMIX_ERR_NO_PERMISSIONS" \
-        && ok "its release of a number of nodes is refused" \
-        || bad "an unlisted user's release by count was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-    [ "$(prted_count 3)" = 1 ] \
-        && ok "node3's daemon is still there" \
-        || bad "node3's daemon was taken out anyway"
-    out=$(RUN "cd /tmp && timeout 90 $u65533 elastic shrink node3" 2>&1)
+    banner "grow: the DVM's own user may take a node out"
+    out=$(RUN "timeout 90 env PRTE_DVM_URI='$uri' elastic shrink node3" 2>&1)
     sleep 3
     if echo "$out" | grep -q "PMIX_DVM_IS_READY" && [ "$(prted_count 3)" = 0 ]; then
-        ok "a listed user's release takes node3 out"
+        ok "root's release takes node3 out"
     else
-        bad "a listed user's shrink did not complete: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        bad "root's shrink did not complete: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     fi
 
     RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
     cleanup_swarm
 }
 
-# A job's processes run as the user the job belongs to. On a root DVM that
-# takes other users' tools, a job of a different user runs as that user on every
-# node - as its processes see themselves, as their PMIx server judges them,
-# and in the session directories they are given. A DVM that cannot become
-# the user (not root) refuses the job, and no DVM acts for another user on a
-# file or host it names. See src/mca/odls/AGENTS.md, "Who the child runs as".
+# A v5.0 DVM is single-user: every process runs as the user the DVM runs
+# as. A DVM run as root does not become another user for a job, and no
+# other user's tool reaches it - nor one of a DVM not run as root - so no job
+# of another user runs at all, however the DVM is started. The files a job
+# names for the master to read or write are opened as the DVM's user. See
+# src/mca/odls/AGENTS.md, "Who the child runs as".
 test_run_as() {
-    local out uri n rq jd ownuri
+    local out uri n jd ownuri
     local probe=/tmp/runas-probe.sh
 
-    banner "run-as: a job of a different user runs as that user, on every node"
+    banner "run-as: no job of another user runs on a root DVM"
     cleanup_swarm
     if ! RUN 'test "$(id -u)" = 0 && command -v setpriv >/dev/null'; then
-        skp "running a job as a second user needs root and setpriv on the head node"
+        skp "running a tool as a second user needs root and setpriv on the head node"
         return
     fi
     if ! prted_dvm_start_mca 'node1:2,node2:2' '--prtemca prte_pmix_no_foreign_tools 0'; then
-        bad "could not start a DVM that accepts other users' tools"
+        bad "could not start a DVM naming the retired prte_pmix_no_foreign_tools"
         return
     fi
     uri=$(RUN "head -1 $PRTED_URI" 2>/dev/null | tr -d '\r\n')
     # HOME too: root's is not readable by the second user
-    rq="setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp prun --dvm-uri '$uri'"
+    out=$(RUN "cd /tmp && timeout 60 setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp prun --dvm-uri '$uri' -n 2 --map-by node sh -c 'echo RUNAS \$(id -u)'" 2>&1)
+    if echo "$out" | grep -q '^RUNAS'; then
+        bad "a job of another user ran: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    elif echo "$out" | grep -q "prun failed to initialize"; then
+        ok "a job of another user does not run: its prun is refused"
+    else
+        bad "another user's prun failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
 
-    out=$(RUN "cd /tmp && timeout 60 $rq -n 4 --map-by node sh -c 'echo RUNAS \$(hostname) \$(id -u) \$(id -g) \$(id -G)'" 2>&1)
-    n=$(echo "$out" | grep -c '^RUNAS node[12] 65534 65534 65534$')
-    [ "$n" = 4 ] \
-        && ok "all 4 processes, on both nodes, run as user 65534 with its group alone" \
-        || bad "a job of a different user did not run as that user (matched $n of 4): $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    banner "run-as: root's own job runs as root, on every node"
+    out=$(RUN "cd /tmp && timeout 60 prun --dvm-uri '$uri' -n 4 --map-by node sh -c 'echo RUNAS \$(hostname) \$(id -u)'" 2>&1)
+    n=$(echo "$out" | grep -c '^RUNAS node[12] 0$')
+    [ "$n" = 4 ] && ok "all 4 of root's processes, on both nodes, run as root" \
+                 || bad "root's job did not run as root (matched $n of 4): $(echo "$out" | tr '\n' ' ' | tail -c 200)"
 
-    banner "run-as: such a process is a client its PMIx server accepts"
-    # PMIx_Init, then gets of every peer's placement - across the two nodes
-    out=$(RUN "cd /tmp && timeout 60 $rq -n 4 --map-by node /opt/prte/prte/bin/peerinfo" 2>&1)
-    n=$(echo "$out" | grep -c '^PEERINFO-DONE')
-    [ "$n" = 4 ] \
-        && ok "all 4 initialized and read their peers" \
-        || bad "another user's processes could not use their PMIx server ($n of 4): $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-
-    banner "run-as: its session directories are its own, and no one else's"
-    # the probe waits while root looks at the job's directories on node2
+    banner "run-as: a job's session directories are its user's alone"
+    # the probe waits while we look at the job's directories on node2. The
+    # daemon's own directories are root's as well, so the job's is the one
+    # that was not there before it started
     ON 2 "printf '#!/bin/sh\\nsleep 8\\n' > $probe && chmod 755 $probe"
-    RUN "cd /tmp && ($rq -n 1 --host node2 $probe > /dev/null 2>&1 &)"
+    ON 2 'find /tmp -mindepth 2 -maxdepth 2 -path "/tmp/prted.*" -type d 2>/dev/null | sort > /tmp/runas-before'
+    RUN "cd /tmp && (prun --dvm-uri '$uri' -n 1 --host node2 $probe > /dev/null 2>&1 &)"
     jd=""
     for _ in $(seq 1 10); do
-        jd=$(ON 2 'find /tmp -mindepth 2 -maxdepth 2 -path "/tmp/prted.*" -type d -user 65534 2>/dev/null | head -1' | tr -d '\r')
+        jd=$(ON 2 'find /tmp -mindepth 2 -maxdepth 2 -path "/tmp/prted.*" -type d 2>/dev/null | sort | comm -13 /tmp/runas-before - | head -1' | tr -d '\r')
         [ -n "$jd" ] && break
         sleep 1
     done
     if [ -z "$jd" ]; then
-        bad "found no session directory of the job's user on node2"
+        bad "found no session directory of the job on node2"
     else
         out=$(ON 2 "stat -c '%a %u' '$jd'" | tr -d '\r')
-        [ "$out" = "700 65534" ] \
-            && ok "the job's directory is the user's own, mode 700" \
-            || bad "the job's directory is $out, not 700 65534"
-        ON 2 "setpriv --reuid=65534 --regid=65534 --clear-groups touch '$jd/runas-probe'" \
-            && ok "the job's user can write in it" \
-            || bad "the job's user cannot write in its own directory"
+        [ "$out" = "700 0" ] \
+            && ok "the job's directory is its user's own, mode 700" \
+            || bad "the job's directory is $out, not 700 0"
         ON 2 "setpriv --reuid=65533 --regid=65533 --clear-groups ls '$jd' >/dev/null 2>&1" \
             && bad "another user can list the job's directory" \
             || ok "another user cannot list it"
     fi
     sleep 8
-    n=$(ON 2 'find /tmp -mindepth 2 -maxdepth 3 -path "/tmp/prted.*" -user 65534 2>/dev/null | wc -l' | tr -d ' \r')
-    [ "$n" = 0 ] \
-        && ok "the job's directories are removed when it ends" \
-        || bad "$n of the job's directories were left behind"
-
-    banner "run-as: its executable is found, and its directory checked, as that user"
-    # The daemon used to resolve a naked program name, and enter the working
-    # directory, as itself - root - before the process became the user. A
-    # PATH whose first directory only root can enter then named a copy there
-    # the user cannot run, and the job failed; searched as the user, the
-    # copy in the next directory is the one found. And a working directory
-    # only root can enter passed the daemon's check.
-    ON 2 'mkdir -p /root/runas-bin && chmod 700 /root/runas-bin && printf "#!/bin/sh\necho RUNAS-PATH root-copy\n" > /root/runas-bin/runas-which && chmod 755 /root/runas-bin/runas-which'
-    ON 2 'mkdir -p /tmp/runas-bin && printf "#!/bin/sh\necho RUNAS-PATH user-copy\n" > /tmp/runas-bin/runas-which && chmod 755 /tmp/runas-bin/runas-which'
-    out=$(RUN "cd /tmp && timeout 60 $rq -n 1 --host node2 -x PATH=/root/runas-bin:/tmp/runas-bin:/usr/bin:/bin runas-which" 2>&1)
-    echo "$out" | grep -q '^RUNAS-PATH user-copy' \
-        && ok "a program on PATH is the one the user can run" \
-        || bad "the user's job did not run the copy it can reach: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-    out=$(RUN "cd /tmp && timeout 60 $rq -n 1 --host node2 --wdir /root/runas-bin hostname" 2>&1)
-    if echo "$out" | tr -d '\r' | grep -q '^node2$'; then
-        bad "the user's job ran in a directory only root can enter"
-    elif echo "$out" | grep -qi "working directory\|wdir"; then
-        ok "a working directory only root can enter is refused for the user"
-    else
-        bad "a root-only working directory was not refused as one: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    if [ -n "$jd" ]; then
+        ON 2 "test -e '$jd'" \
+            && bad "the job's directory $jd was left behind" \
+            || ok "the job's directory is removed when it ends"
     fi
-    ON 2 'rm -rf /root/runas-bin /tmp/runas-bin; true'
-
-    banner "run-as: root's own job still runs as root"
-    out=$(RUN "cd /tmp && timeout 60 prun --dvm-uri '$uri' -n 2 --map-by node sh -c 'echo RUNAS \$(id -u)'" 2>&1)
-    n=$(echo "$out" | grep -c '^RUNAS 0$')
-    [ "$n" = 2 ] && ok "root's job runs as root" \
-                 || bad "root's job did not run as root: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+    ON 2 "rm -f $probe /tmp/runas-before"
 
     # The files a job names for the master to read or write - a hostfile, a
-    # rankfile, the proctable - are opened as the job's owner: what that user
-    # may read is read for it, and nothing else is
-    banner "run-as: another user's own hostfile is read as that user"
-    ON 1 'mkdir -p /tmp/runas-files && chown 65534:65534 /tmp/runas-files && chmod 755 /tmp/runas-files'
-    ON 1 'printf "node1 slots=2\nnode2 slots=2\n" > /tmp/runas-files/hosts && chown 65534:65534 /tmp/runas-files/hosts && chmod 600 /tmp/runas-files/hosts'
-    out=$(RUN "cd /tmp && timeout 60 $rq --hostfile /tmp/runas-files/hosts -n 2 --map-by node hostname" 2>&1)
+    # rankfile, the proctable - are opened as the DVM's user
+    banner "run-as: the DVM's user's own hostfile, rankfile and proctable are used"
+    ON 1 'mkdir -p /tmp/runas-files && chmod 700 /tmp/runas-files'
+    ON 1 'printf "node1 slots=2\nnode2 slots=2\n" > /tmp/runas-files/hosts && chmod 600 /tmp/runas-files/hosts'
+    out=$(RUN "cd /tmp && timeout 60 prun --dvm-uri '$uri' --hostfile /tmp/runas-files/hosts -n 2 --map-by node hostname" 2>&1)
     [ "$(echo "$out" | grep -c '^node[12]$')" = 2 ] \
-        && ok "a hostfile only its user can read is used for that user's job" \
-        || bad "another user's own hostfile was not used: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-
-    banner "run-as: a hostfile the job's user may not read is not read for it"
-    ON 1 'printf "node1 slots=2\nnode2 slots=2\n" > /tmp/runas-hosts && chmod 600 /tmp/runas-hosts'
-    out=$(RUN "cd /tmp && timeout 60 $rq --hostfile /tmp/runas-hosts -n 2 hostname" 2>&1)
-    if echo "$out" | grep -q "unable to open the hostfile" &&
-       [ "$(echo "$out" | grep -c '^node[12]$')" = 0 ]; then
-        ok "root's private hostfile is not opened for a job of a different user"
-    else
-        bad "root's private hostfile was read for another user: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-    fi
-    out=$(RUN "cd /tmp && timeout 60 prun --dvm-uri '$uri' --hostfile /tmp/runas-hosts -n 2 hostname" 2>&1)
-    [ "$(echo "$out" | grep -c '^node')" = 2 ] \
-        && ok "root's hostfile is used for root's job as before" \
-        || bad "root's hostfile was not used: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
-
-    banner "run-as: another user's rankfile is read as that user"
-    ON 1 'printf "rank 1=node1 slot=0\nrank 0=node2 slot=0\n" > /tmp/runas-files/ranks && chown 65534:65534 /tmp/runas-files/ranks && chmod 600 /tmp/runas-files/ranks'
-    out=$(RUN "cd /tmp && timeout 60 $rq --map-by rankfile:FILE=/tmp/runas-files/ranks -n 2 sh -c 'echo RANKAT \$PMIX_RANK \$(hostname)'" 2>&1)
+        && ok "a hostfile only root can read is used for root's job" \
+        || bad "root's own hostfile was not used: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    ON 1 'printf "rank 1=node1 slot=0\nrank 0=node2 slot=0\n" > /tmp/runas-files/ranks && chmod 600 /tmp/runas-files/ranks'
+    out=$(RUN "cd /tmp && timeout 60 prun --dvm-uri '$uri' --map-by rankfile:FILE=/tmp/runas-files/ranks -n 2 sh -c 'echo RANKAT \$PMIX_RANK \$(hostname)'" 2>&1)
     if echo "$out" | grep -q '^RANKAT 0 node2$' && echo "$out" | grep -q '^RANKAT 1 node1$'; then
-        ok "each rank ran where the user's own rankfile put it"
+        ok "each rank ran where root's own rankfile put it"
     else
-        bad "another user's rankfile was not used: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        bad "root's rankfile was not used: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     fi
-
-    banner "run-as: another user's proctable is written as that user"
-    ON 1 'rm -f /tmp/runas-files/ptable /root/runas-ptable'
-    out=$(RUN "cd /tmp && timeout 60 $rq --rtos output-proctable=/tmp/runas-files/ptable -n 2 hostname" 2>&1)
+    out=$(RUN "cd /tmp && timeout 60 prun --dvm-uri '$uri' --rtos output-proctable=/tmp/runas-files/ptable -n 2 hostname" 2>&1)
     n=$(ON 1 "stat -c '%u' /tmp/runas-files/ptable 2>/dev/null" | tr -d '\r')
-    if [ "$n" = 65534 ] && ON 1 'grep -q "rank, host, exe, pid" /tmp/runas-files/ptable'; then
-        ok "the proctable is the job's user's file"
+    if [ "$n" = 0 ] && ON 1 'grep -q "rank, host, exe, pid" /tmp/runas-files/ptable'; then
+        ok "the proctable is root's file"
     else
-        bad "the proctable was not written as the job's user (owner '$n'): $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+        bad "the proctable was not written as root (owner '$n'): $(echo "$out" | tr '\n' ' ' | tail -c 200)"
     fi
-    out=$(RUN "cd /tmp && timeout 60 $rq --rtos output-proctable=/root/runas-ptable -n 2 hostname" 2>&1)
-    if ON 1 'test -e /root/runas-ptable'; then
-        bad "a proctable was written where the job's user may not write"
-    elif [ "$(echo "$out" | grep -c '^node')" != 2 ]; then
-        bad "the job did not run, so the proctable case says nothing: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
-    else
-        ok "a proctable is not written where the job's user may not write, and the job still runs"
-    fi
-
-    banner "run-as: another user may still not have files preloaded"
-    ON 1 'printf "x\n" > /tmp/runas-files/payload && chown 65534:65534 /tmp/runas-files/payload'
-    out=$(RUN "cd /tmp && timeout 60 $rq --preload-files /tmp/runas-files/payload -n 1 hostname" 2>&1)
-    if echo "$out" | grep -q "Asked for: *files to preload" &&
-       echo "$out" | grep -q "PMIX_ERR_NO_PERMISSIONS"; then
-        ok "another user's preload is refused, saying why"
-    else
-        bad "another user's preload was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-    fi
-    ON 1 'rm -rf /tmp/runas-files /tmp/runas-hosts'
+    ON 1 'rm -rf /tmp/runas-files'
     RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
     cleanup_swarm
 
-    banner "run-as: a DVM not running as root refuses a job of a different user"
+    banner "run-as: a DVM not running as root runs its own user's jobs alone"
     ON 1 'mkdir -p /tmp/runas-dvm && chown 65533:65533 /tmp/runas-dvm'
     ownuri=/tmp/runas-dvm/dvm.uri
     EXEC_SH_BG 1 "cd /tmp/runas-dvm && setpriv --reuid=65533 --regid=65533 --clear-groups env HOME=/tmp/runas-dvm TMPDIR=/tmp/runas-dvm timeout -k 5 120 prte --report-uri $ownuri --prtemca prte_pmix_no_foreign_tools 0 --host node1:2 > /tmp/runas-dvm/prte.out 2>&1"
@@ -5881,14 +5486,15 @@ test_run_as() {
         echo "$out" | grep -q '^RUNAS 65533$' \
             && ok "the DVM's own user's job runs" \
             || bad "the DVM's own user's job did not run: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
-        # a tool trusts another user's server only when told to
+        # a tool trusts another user's server only when told to - and
+        # being told to does not make the DVM take the tool
         out=$(RUN "cd /tmp && timeout 60 setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp PMIX_MCA_ptl_base_server_access=users=65533 prun --dvm-uri '$uri' -n 1 sh -c 'echo RUNAS \$(id -u)'" 2>&1)
         if echo "$out" | grep -q '^RUNAS'; then
             bad "a DVM of user 65533 ran a job of a different user"
-        elif echo "$out" | grep -q "cannot run" && echo "$out" | grep -q "PMIX_ERR_NO_PERMISSIONS"; then
-            ok "a job of a different user is refused, saying why"
+        elif echo "$out" | grep -q "prun failed to initialize"; then
+            ok "a job of a different user does not run: its prun is refused"
         else
-            bad "a job of a different user failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            bad "a different user's prun failed oddly: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
         fi
     fi
     ON 1 'pkill -u 65533 -x prte; sleep 1; true'

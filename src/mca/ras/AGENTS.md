@@ -227,8 +227,9 @@ can still be refused cleanly:
 daemons on hosts it holds - changes what it consists of, and the daemons
 started there are given the DVM's key, so it is held to
 `prte_pmix_server_grow_permitted()` (`src/prted/pmix/pmix_server_access.c`),
-the rule creating a session follows: root, the DVM's own user, and the users
-and groups `--rtos users=`/`groups=` named when it started. A file of hosts
+the rule creating a session follows: root and the DVM's own user (a v5.0
+DVM is single-user, and no `--rtos` directive names any other). A file of
+hosts
 (`PMIX_ADD_HOSTFILE`, an activation's `PMIX_HOSTFILE`) is held to the same
 rule as the hosts it names, since it is read as whoever named it - a job's
 owner (`prte_pmix_server_job_user()`) or the request's requester
@@ -631,13 +632,12 @@ Every `PMIX_ALLOC_NEW` or `PMIX_ALLOC_EXTEND` a module is handed carries
 for. `prte_ras_base_alloc_owner()` puts them there before any module is
 called:
 
-- a requester may name its own uid, and root any uid - no one else may name
-  another user, the DVM's own user included, since none of them could act
-  as one;
+- a requester may name its own uid, and only if it is the DVM's own user -
+  a v5.0 DVM is single-user, so no one, root included, may name another
+  user, since nothing the DVM holds may run as one;
 - a requester may name any group it belongs to
   (`prte_pmix_server_in_group()`, which looks the membership up afresh);
-- anything else is refused with `PMIX_ERR_NO_PERMISSIONS`, and a uid other
-  than the requester's named without a group with `PMIX_ERR_BAD_PARAM`;
+- anything else is refused with `PMIX_ERR_NO_PERMISSIONS`;
 - a requester that names neither gets its own, as PMIx stamped them on the
   request (`prte_pmix_server_requester_uid`/`_gid`). A spawn's allocation
   request carries the spawn owner's `PMIX_USERID` and `PMIX_GRPID` for this.

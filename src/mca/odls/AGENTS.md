@@ -613,19 +613,20 @@ under `mem_bind_failure_action=error`.
 
 ### 6a. Who the child runs as — `spawn_caddy_credentials()` + `prte_odls_base_set_credentials()`
 
-A job's processes run as the user the job belongs to. Who that is, here, is
-`prte_pmix_server_job_run_as()` (`src/prted/pmix/pmix_server_access.c`),
-and it has three answers:
+A v5.0 DVM is single-user: a job's processes run as the user the DVM runs
+as. Who that is, here, is `prte_pmix_server_job_run_as()`
+(`src/prted/pmix/pmix_server_access.c`), and it has two answers:
 
 | This daemon runs as | The job belongs to | The processes run as |
 |---|---|---|
-| anyone | that same user, or root's job on a non-root DVM | us, unchanged |
-| root | anyone else | **the owner**, with its group and groups |
-| not root | anyone else | **nobody** - the job is refused (`run-as-refused`) |
+| anyone | that same user | us, unchanged |
+| anyone, root included | anyone else, root included | **nobody** - the job is refused (`run-as-refused`) |
 
 The last row is the one that must never be "simplified" into running the job
 as ourselves: that is lending another user the DVM's privileges, which is
-what this exists to stop. The master refuses such a job at admission
+what this exists to stop. A root daemon does not take on the owner either:
+`*change` is never set, so the credential switch below is reached only by
+its unit test. The master refuses such a job at admission
 (`plm_base_receive.c`), so a daemon meets it only when something got past
 that; it refuses again rather than trusting it did not.
 
@@ -650,9 +651,8 @@ registration (`prte_pmix_server_register_nspace`, and the restart's
 `PMIx_server_register_client`, which uses `cd->cred_uid`), the setup
 application's `PMIX_USERID` (`get_add_procs_data`), and the check made when
 the client connects (`_client_conn` in `prted/pmix`). The job's session
-directories become the owner's too (`src/util/session_dir.c`), and a root
-daemon of a DVM open to other users opens its socket's path to them
-(`pmix_server.c`).
+directories are the owner's too (`src/util/session_dir.c`) - in v5.0,
+always our own user.
 
 `test_set_credentials` (`test/unit/odls`) drives the child half across a
 real fork - as root it checks the switch took and cannot be undone, as

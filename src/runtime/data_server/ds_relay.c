@@ -283,12 +283,12 @@ pmix_status_t prte_ds_relay_directives(const pmix_info_t *info, size_t ninfo,
 
     /* The requester may be a relay itself - a tool acting for a process of
      * its own DVM, which is what a DVM pointed at us that we in turn point
-     * elsewhere sends.  Its claim is honored under the same rule a local
-     * store applies, and it is what we pass on.  Relaying the tool's own
-     * identity in place of the claim attributed every item of that other
-     * DVM to one tool: a NAMESPACE-range item became visible to all of its
-     * jobs, and the first job-end purge took everything any of them had
-     * published. */
+     * elsewhere sends.  The process it claims is honored under the same
+     * rule a local store applies, and it is what we pass on, under the
+     * tool's own uid and gid.  Relaying the tool's own name in place of
+     * the process attributed every item of that other DVM to one tool: a
+     * NAMESPACE-range item became visible to all of its jobs, and the
+     * first job-end purge took everything any of them had published. */
     prte_ds_check_requestor(requestor, &uid, &gid, info, ninfo);
     /* A request naming nobody is one we make ourselves - a purge as a
      * lifetime ends - so over there it is ours */

@@ -2174,6 +2174,105 @@ static void ds_unpub_msg(const char *nspace, pmix_rank_t rank)
     PMIX_DATA_BUFFER_DESTRUCT(&buf);
 }
 
+/* A v5.0 DVM is single-user, so it keeps no access lists: a publish asking
+ * for one - in PMIX_ACCESS_PERMISSIONS, or as a bare PMIX_ACCESS_USERIDS or
+ * PMIX_ACCESS_GRPIDS - is refused whole, and nothing of it is stored */
+static int ds_publish_with(const char *key, const pmix_info_t *access)
+{
+    pmix_data_buffer_t buf, *answer;
+    pmix_proc_t publisher, sender;
+    pmix_info_t info[4];
+    size_t n = 4;
+    uint32_t uid = (uint32_t) prte_process_info.euid, gid = (uint32_t) prte_process_info.egid;
+    int rc;
+
+    PMIX_DATA_BUFFER_CONSTRUCT(&buf);
+    PMIX_LOAD_PROCID(&publisher, "publisher.job", 0);
+    PMIx_Data_pack(NULL, &buf, &publisher, 1, PMIX_PROC);
+    PMIx_Data_pack(NULL, &buf, &n, 1, PMIX_SIZE);
+    PMIX_INFO_LOAD(&info[0], key, "v", PMIX_STRING);
+    PMIX_INFO_XFER(&info[1], (pmix_info_t *) access);
+    PMIX_INFO_LOAD(&info[2], PMIX_USERID, &uid, PMIX_UINT32);
+    PMIX_INFO_LOAD(&info[3], PMIX_GRPID, &gid, PMIX_UINT32);
+    PMIx_Data_pack(NULL, &buf, info, 4, PMIX_INFO);
+    for (n = 0; n < 4; n++) {
+        PMIX_INFO_DESTRUCT(&info[n]);
+    }
+    PMIX_DATA_BUFFER_CREATE(answer);
+    PMIX_LOAD_PROCID(&sender, "prte-daemons", 1);
+    /* a publish that succeeds disposes of "answer" - these tests have no
+     * RML to send it with - and one that fails hands it back */
+    rc = prte_ds_publish(&sender, &buf, answer);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_DATA_BUFFER_RELEASE(answer);
+    }
+    PMIX_DATA_BUFFER_DESTRUCT(&buf);
+    return rc;
+}
+
+static bool ds_store_empty(void)
+{
+    int i;
+
+    for (i = 0; i < prte_data_store.store.size; i++) {
+        if (NULL != pmix_pointer_array_get_item(&prte_data_store.store, i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int test_data_server_access_refused(void)
+{
+    int failures = 0;
+    pmix_info_t access, perms[1];
+    pmix_data_array_t *ids, da;
+    uint32_t other = (uint32_t) prte_process_info.euid + 1;
+    pmix_data_range_t range = PMIX_RANGE_SESSION;
+
+    reset_globals();
+    ds_store_open();
+    PMIX_DATA_ARRAY_CREATE(ids, 1, PMIX_UINT32);
+    ((uint32_t *) ids->array)[0] = other;
+
+    /* the same publish naming only a range is stored - so a refusal below
+     * is the access list's, not the harness's */
+    PMIX_INFO_LOAD(&access, PMIX_RANGE, &range, PMIX_DATA_RANGE);
+    CHECK("access: a publish naming no access list is stored",
+          PMIX_SUCCESS == ds_publish_with("prte.test.acc.none", &access) && !ds_store_empty());
+    PMIX_INFO_DESTRUCT(&access);
+    ds_store_close();
+    ds_store_open();
+
+    PMIX_INFO_LOAD(&access, PMIX_ACCESS_USERIDS, ids, PMIX_DATA_ARRAY);
+    CHECK("access: a publish naming readers is refused",
+          PMIX_ERR_NOT_SUPPORTED == ds_publish_with("prte.test.acc.u", &access));
+    CHECK("access: ...and nothing is stored", ds_store_empty());
+    PMIX_INFO_DESTRUCT(&access);
+
+    PMIX_INFO_LOAD(&access, PMIX_ACCESS_GRPIDS, ids, PMIX_DATA_ARRAY);
+    CHECK("access: a publish naming reader groups is refused",
+          PMIX_ERR_NOT_SUPPORTED == ds_publish_with("prte.test.acc.g", &access));
+    CHECK("access: ...and nothing is stored", ds_store_empty());
+    PMIX_INFO_DESTRUCT(&access);
+
+    PMIX_INFO_LOAD(&perms[0], PMIX_ACCESS_USERIDS, ids, PMIX_DATA_ARRAY);
+    da.type = PMIX_INFO;
+    da.size = 1;
+    da.array = perms;
+    PMIX_INFO_LOAD(&access, PMIX_ACCESS_PERMISSIONS, &da, PMIX_DATA_ARRAY);
+    CHECK("access: a publish carrying access permissions is refused",
+          PMIX_ERR_NOT_SUPPORTED == ds_publish_with("prte.test.acc.p", &access));
+    CHECK("access: ...and nothing is stored", ds_store_empty());
+    PMIX_INFO_DESTRUCT(&access);
+    PMIX_INFO_DESTRUCT(&perms[0]);
+
+    PMIX_DATA_ARRAY_FREE(ids);
+    ds_store_close();
+    reset_globals();
+    return failures;
+}
+
 /* A count of directives comes off the wire and sizes PMIX_INFO_CREATE before
  * anything has checked it.  One chosen so that count * sizeof(pmix_info_t)
  * wraps must not become a short array that the constructor loop runs off the
@@ -2912,21 +3011,23 @@ static int test_data_server_requestor(void)
         prte_ds_check_requestor(&owner, &uid, &gid, info, 1);
         CHECK("requestor: a process of the tool's own user's job may be named",
               PMIX_CHECK_PROCID(&owner, &held) && 8 == uid);
+        /* a v5.0 DVM is single-user: not even its own user speaks for a
+         * job of another */
         PMIX_LOAD_PROCID(&owner, "relay.tool", 0);
         uid = (uint32_t) prte_process_info.euid; gid = 9;
         prte_ds_check_requestor(&owner, &uid, &gid, info, 1);
-        CHECK("requestor: the DVM's own user may name any job's process",
-              PMIX_CHECK_PROCID(&owner, &held));
+        CHECK("requestor: not even the DVM's own user may name another user's job",
+              PMIX_CHECK_NSPACE(owner.nspace, "relay.tool") &&
+              (uint32_t) prte_process_info.euid == uid);
         PMIX_INFO_DESTRUCT(&info[0]);
         pmix_pointer_array_set_item(prte_job_data, heldj->index, NULL);
         PMIX_RELEASE(heldj);
     }
 
-    /* The identity a relay claims includes the uid and gid, and has to:
-     * ownership is decided by the publishing user, and what PMIx appends to
-     * a relayed request is the RELAYING daemon's identity, not the
-     * originating process's.  A tool running as our own user (or root) may
-     * claim anyone */
+    /* A v5.0 DVM is single-user, so the uid and gid are always the
+     * caller's own, as PMIx established them: a claimed PMIX_ORIGIN_USERID
+     * or PMIX_ORIGIN_GRPID is not taken, whoever it names. The process a
+     * tool names stands on its own (above) */
     claim = 4242;
     PMIX_LOAD_PROCID(&owner, "relay.tool", 0);
     uid = (uint32_t) prte_process_info.euid; gid = 9;
@@ -2934,15 +3035,32 @@ static int test_data_server_requestor(void)
     PMIX_INFO_LOAD(&info[1], PMIX_ORIGIN_USERID, &claim, PMIX_UINT32);
     PMIX_INFO_LOAD(&info[2], PMIX_ORIGIN_GRPID, &claim, PMIX_UINT32);
     prte_ds_check_requestor(&owner, &uid, &gid, info, 3);
-    CHECK("requestor: a privileged tool's claimed uid is honored", 4242 == uid);
-    CHECK("requestor: a privileged tool's claimed gid is honored", 4242 == gid);
+    CHECK("requestor: our own user's tool may not claim another user",
+          (uint32_t) prte_process_info.euid == uid && 9 == gid);
+    CHECK("requestor: ...and the process it names is under its own uid",
+          PMIX_CHECK_PROCID(&owner, &behalf));
+    PMIX_INFO_DESTRUCT(&info[0]);
+    PMIX_INFO_DESTRUCT(&info[1]);
+    PMIX_INFO_DESTRUCT(&info[2]);
+
+    /* a claim of its own user changes nothing, and the group it claims is
+     * not taken */
+    PMIX_LOAD_PROCID(&owner, "relay.tool", 0);
+    uid = (uint32_t) prte_process_info.euid; gid = 9;
+    PMIX_INFO_LOAD(&info[0], PMIX_REQUESTOR, &behalf, PMIX_PROC);
+    PMIX_INFO_LOAD(&info[1], PMIX_ORIGIN_USERID, &uid, PMIX_UINT32);
+    PMIX_INFO_LOAD(&info[2], PMIX_ORIGIN_GRPID, &claim, PMIX_UINT32);
+    prte_ds_check_requestor(&owner, &uid, &gid, info, 3);
+    CHECK("requestor: our own user's tool may act for a process of its own user",
+          (uint32_t) prte_process_info.euid == uid && PMIX_CHECK_PROCID(&owner, &behalf));
+    CHECK("requestor: ...under its own group, not the one it claims", 9 == gid);
     PMIX_INFO_DESTRUCT(&info[0]);
     PMIX_INFO_DESTRUCT(&info[1]);
     PMIX_INFO_DESTRUCT(&info[2]);
 
     /* ...but being a tool is not enough to speak for another user - any
-     * user can connect one. A tool of some other user claiming a third is
-     * refused, process name and all */
+     * user can connect one. A tool of some other user claiming a third
+     * keeps its own uid and gid */
     other = (uint32_t) prte_process_info.euid + 1;
     PMIX_LOAD_PROCID(&owner, "relay.tool", 0);
     uid = other; gid = 9;
@@ -2951,12 +3069,11 @@ static int test_data_server_requestor(void)
     PMIX_INFO_LOAD(&info[2], PMIX_ORIGIN_GRPID, &claim, PMIX_UINT32);
     prte_ds_check_requestor(&owner, &uid, &gid, info, 3);
     CHECK("requestor: another user's tool may not claim a third user", other == uid && 9 == gid);
-    CHECK("requestor: ...nor the process it names", PMIX_CHECK_NSPACE(owner.nspace, "relay.tool"));
     PMIX_INFO_DESTRUCT(&info[0]);
     PMIX_INFO_DESTRUCT(&info[1]);
     PMIX_INFO_DESTRUCT(&info[2]);
 
-    /* it may speak for its own user, which claims nothing it lacks */
+    /* a claim of its own user changes nothing either */
     PMIX_LOAD_PROCID(&owner, "relay.tool", 0);
     uid = other; gid = 9;
     PMIX_INFO_LOAD(&info[0], PMIX_REQUESTOR, &behalf, PMIX_PROC);
@@ -2964,7 +3081,7 @@ static int test_data_server_requestor(void)
     PMIX_INFO_LOAD(&info[2], PMIX_ORIGIN_GRPID, &claim, PMIX_UINT32);
     prte_ds_check_requestor(&owner, &uid, &gid, info, 3);
     CHECK("requestor: a tool may act for a process of its own user",
-          other == uid && 4242 == gid && PMIX_CHECK_PROCID(&owner, &behalf));
+          other == uid && 9 == gid && PMIX_CHECK_PROCID(&owner, &behalf));
     PMIX_INFO_DESTRUCT(&info[0]);
     PMIX_INFO_DESTRUCT(&info[1]);
     PMIX_INFO_DESTRUCT(&info[2]);
@@ -3017,11 +3134,13 @@ static int test_data_server_relay_directives(void)
     pmix_info_t in[5], *out = NULL;
     const pmix_info_t *hit;
     size_t nout = 0, count;
-    uint32_t reluid, relgid = 9, claim = 4242;
+    uint32_t reluid, relgid = 9, claim;
 
     reset_globals();
-    /* a tool of our own user, trusted to relay for anyone */
+    /* a tool of our own user, relaying for a process of that user - in a
+     * single-user DVM, the only user there is */
     reluid = (uint32_t) prte_process_info.euid;
+    claim = reluid;
     toolj = make_job("relay.tool");
     PRTE_FLAG_SET(toolj, PRTE_JOB_FLAG_TOOL);
     CHECK("relay: tool job registered", PRTE_SUCCESS == prte_set_job_data_object(toolj));
@@ -3075,6 +3194,20 @@ static int test_data_server_relay_directives(void)
           1 == hit->value.data.proc->rank);
     hit = relay_find(out, nout, PMIX_ORIGIN_USERID, &count);
     CHECK("relay: ...under the uid its server gave",
+          1 == count && NULL != hit && reluid == hit->value.data.uint32);
+    PMIX_INFO_FREE(out, nout);
+
+    /* and a tool of our own user claiming another user goes out under its
+     * own uid: the claim is not taken */
+    claim = reluid + 1;
+    PMIX_INFO_DESTRUCT(&in[2]);
+    PMIX_INFO_LOAD(&in[2], PMIX_ORIGIN_USERID, &claim, PMIX_UINT32);
+    PMIX_LOAD_PROCID(&requestor, "relay.tool", 0);
+    CHECK("relay: a claim of another user builds",
+          PMIX_SUCCESS == prte_ds_relay_directives(in, 5, &requestor, &out, &nout));
+    CHECK("relay: the process it names still goes out", PMIX_CHECK_PROCID(&requestor, &behalf));
+    hit = relay_find(out, nout, PMIX_ORIGIN_USERID, &count);
+    CHECK("relay: ...under the tool's own uid",
           1 == count && NULL != hit && reluid == hit->value.data.uint32);
     PMIX_INFO_FREE(out, nout);
 
@@ -3606,6 +3739,7 @@ int main(void)
     failures += test_data_server_purge_parked();
     failures += test_data_server_max_waiting();
     failures += test_data_server_wire_count();
+    failures += test_data_server_access_refused();
     failures += test_count_fits();
     failures += test_data_server_unpublish_reach();
     failures += test_data_server_same_range();
