@@ -6058,7 +6058,7 @@ test_grow_authz() {
 # the user (not root) refuses the job, and no DVM acts for another user on a
 # file or host it names. See src/mca/odls/AGENTS.md, "Who the child runs as".
 test_run_as() {
-    local out uri n rq jd ownuri
+    local out uri n rq jd ownuri vpid
     local probe=/tmp/runas-probe.sh
 
     banner "run-as: a job of a different user runs as that user, on every node"
@@ -6147,6 +6147,67 @@ test_run_as() {
     n=$(echo "$out" | grep -c '^RUNAS 0$')
     [ "$n" = 2 ] && ok "root's job runs as root" \
                  || bad "root's job did not run as root: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+
+    banner "run-as: killing a job signals only the process groups the daemon made"
+    # Each process is started in a process group of its own, and a kill is
+    # sent to that group so the processes it started die with it. The
+    # process runs its user's code, though, which may move it into another
+    # group of the daemon's session - here, that of a job of root's.
+    # Killing the user's job must not signal that group, and must still
+    # reach the rank and what it started before it moved.
+    local pgf
+    pgf=$(mktemp)
+    cat > "$pgf" <<'PGJOIN'
+#!/bin/sh
+# the rank on node2 starts a worker, joins the group of root's job and
+# waits; the one on node1 then fails, and the job is killed
+if [ "$(hostname)" = node2 ]; then
+    sleep 121 &
+    exec perl -e '$|=1; open(F, "/tmp/pgroot.pid") or die "PGJOIN-FAILED $!\n";
+                  $p = <F>; chomp $p; setpgrp(0, $p) or die "PGJOIN-FAILED $!\n";
+                  print "PGJOINED $p\n"; sleep 120'
+fi
+sleep 5
+exit 3
+PGJOIN
+    for n in 1 2; do
+        COPY_IN "$pgf" $n /tmp/pgjoin.sh >/dev/null 2>&1
+        ON $n 'chmod 755 /tmp/pgjoin.sh; rm -f /tmp/pgroot.pid'
+    done
+    rm -f "$pgf"
+    ON 2 'printf "#!/bin/sh\necho \$\$ > /tmp/pgroot.pid\nexec sleep 120\n" > /tmp/pgroot.sh && chmod 755 /tmp/pgroot.sh'
+    RUN "cd /tmp && (timeout 150 prun --dvm-uri '$uri' -n 1 --host node2 /tmp/pgroot.sh >/dev/null 2>&1 &)"
+    vpid=""
+    for _ in $(seq 1 20); do
+        vpid=$(ON 2 'cat /tmp/pgroot.pid 2>/dev/null' | tr -d '\r\n')
+        [ -n "$vpid" ] && break
+        sleep 0.5
+    done
+    if [ -z "$vpid" ]; then
+        bad "root's job on node2 did not start"
+    else
+        out=$(RUN "cd /tmp && timeout 60 $rq -n 2 --map-by node --host node1,node2 /tmp/pgjoin.sh" 2>&1)
+        sleep 2
+        if ! echo "$out" | grep -q "^PGJOINED $vpid"; then
+            bad "the user's rank could not join the group of root's job: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        elif ON 2 "kill -0 $vpid" 2>/dev/null; then
+            ok "root's job survived the kill of a job whose rank had joined its group"
+        else
+            bad "killing the user's job killed root's job, whose group its rank had joined"
+        fi
+        # the rank is perl by now: its command line carries the script's
+        # PGJOIN messages, not the script's name
+        ON 2 'pgrep -u 65534 -f PGJOIN >/dev/null' \
+            && bad "the rank that left its group survived its job's kill" \
+            || ok "the rank that left its group was killed with its job"
+        ON 2 'pgrep -u 65534 -f "sleep 121" >/dev/null' \
+            && bad "what the rank started before it left its group survived the kill" \
+            || ok "what the rank started before it left its group was killed too"
+    fi
+    ON 2 'pkill -u 65534 -f PGJOIN; pkill -u 65534 -f "sleep 121"; [ -s /tmp/pgroot.pid ] && kill $(cat /tmp/pgroot.pid); rm -f /tmp/pgroot.pid /tmp/pgroot.sh; true'
+    ON 1 'rm -f /tmp/pgjoin.sh'
+    ON 2 'rm -f /tmp/pgjoin.sh'
+    sleep 1
 
     # The files a job names for the master to read or write - a hostfile, a
     # rankfile, the proctable - are opened as the job's owner: what that user

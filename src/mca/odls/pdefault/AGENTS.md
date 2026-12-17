@@ -267,13 +267,21 @@ resolved onto the caddy (`cd->stop_on_exec` and friends) instead.
 ## The signal/kill primitives
 
 - **`odls_default_kill_local(pid, signum)`** — used by the base kill path.
-  When `HAVE_SETPGID`, it targets `-pgrp` (the process group's lead) so the
-  signal reaches any children the app spawned. `ESRCH` (already gone) is
-  treated as success.
+  When `HAVE_SETPGID`, it signals the process group the child was given at
+  fork (`-pid`), so the signal reaches any children the app spawned, and
+  no other group. The child runs the job owner's code, which may move it
+  into another group of the daemon's session; that group is not one the
+  daemon made, so it is not signalled. Instead, when `getpgid(pid) != pid`
+  the child is also signalled on its own, while `-pid` still reaches what
+  it started before it moved. A group with nobody left in it, like a child
+  already gone, answers `ESRCH`, which is treated as success.
 - **`send_signal(pd, signal)`** — used by the base signal path. Honors the
   `prte_odls_globals.signal_direct_children_only` MCA flag: if set, signals
-  only `pd`; otherwise signals the whole group (`-pd`). Maps `kill(2)` errno
-  to PRRTE codes (`ESRCH` ⇒ ignored, `EPERM` ⇒ `PRTE_ERR_PERM`, etc.).
+  only `pd`; otherwise signals the group (`-pd`) and, by the same rule,
+  `pd` itself once it has left it. `send_one()` maps `kill(2)` errno to
+  PRRTE codes (`ESRCH` ⇒ ignored, `EPERM` ⇒ `PRTE_ERR_PERM`, etc.).
+- `prte.c`'s `surekill()` (prterun's last-resort kill of its children)
+  follows the same rule.
 
 Both are static helpers passed as function pointers into the base — the
 base owns the *policy* (which procs, what escalation), the component owns
