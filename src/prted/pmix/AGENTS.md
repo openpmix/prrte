@@ -1679,6 +1679,10 @@ reached the same way — `PMIx_tool_attach_to_server()`:
   because it names a peer by rank in the sender's own namespace. See
   [`../../runtime/data_server/AGENTS.md`](../../runtime/data_server/AGENTS.md).
 
+Both pass `PMIX_SERVER_UID` = the DVM's own uid: in v5.0 the scheduler and
+the data server must run as the DVM's user, and a server of any other -
+root's included - is refused at connect with `PMIX_ERR_INVALID_CRED`.
+
 **PMIx sends a client-side call to whichever attached server is currently
 primary, and only one may be primary at a time.** So *every* operation that
 uses one of these connections must name its own server first:
@@ -1712,7 +1716,7 @@ here that can fail once and be skipped forever needs the same treatment.
 ## Who may act on a job, or a session
 
 **A v5.0 DVM is single-user.** It serves the user it runs as and no other;
-sharing a DVM between users is not available in v5.0. Four places hold
+sharing a DVM between users is not available in v5.0. These places hold
 that, and each is the whole of it for what it covers:
 
 - `prte_pmix_no_foreign_tools` and `prte_pmix_scheduler_uids` are **not
@@ -1741,6 +1745,15 @@ that, and each is the whole of it for what it covers:
 - A session (`pmix_server_session.c`, after the owner pair is checked) or
   an allocation (`prte_ras_base_alloc_owner`) naming another user with
   `PMIX_ALLOC_UID` is refused, from root and the scheduler too.
+- What the DVM and its tools connect *to* is their own user's as well.
+  `prun` and `pterm` give `PMIx_tool_init` `PMIX_SERVER_UID` = their
+  `geteuid()`, and the master's two attaches (below) give it the DVM's
+  `prte_process_info.euid`, so PMIx connects only to a server the kernel
+  reports running as that uid - not root's, not one
+  `ptl_base_server_access` names, and not one the kernel cannot name, even
+  where its address was passed directly. The scheduler attach puts it last,
+  after the directives `ras/pmix` pushed in, so none of those can name
+  another.
 
 `--rtos users=`/`groups=` are gone from the directive table. The code that
 served other users - the access-list records and checks, the DVM rule, the
@@ -1912,8 +1925,8 @@ no thread-shift, and no pointer from one side into the other.
   not know - a tool's job lives only on the HNP - is accepted only from root,
   our own user and ourselves.
 - **The scheduler role** is claimed at tool connection
-  (`PMIX_SERVER_SCHEDULER`), and is accepted only from root or our own user
-  (`prte_pmix_server_scheduler_permitted`) - judged by the uid PMIx
+  (`PMIX_SERVER_SCHEDULER`), and is accepted only from our own user - not
+  root (`prte_pmix_server_scheduler_permitted`) - judged by the uid PMIx
   authenticated for the connection, and only our own reaches it, since no
   other user's tool connects. The `prte_pmix_scheduler_uids` list it also
   consults is not an MCA parameter in v5.0, so it is empty and

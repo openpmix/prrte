@@ -370,6 +370,12 @@ int main(int argc, char *argv[])
         PMIX_INFO_LIST_ADD(rc, tinfo, PMIX_SERVER_URI, opt->values[0], PMIX_STRING);
     }
 
+    /* a v5.0 DVM serves only its own user, so connect only to a DVM
+     * running as ours - as the kernel reports it, whatever named it:
+     * not root's, nor one ptl_base_server_access would otherwise let in */
+    ui32 = (uint32_t) geteuid();
+    PMIX_INFO_LIST_ADD(rc, tinfo, PMIX_SERVER_UID, &ui32, PMIX_UINT32);
+
     /* convert to array of info */
     PMIX_INFO_LIST_CONVERT(rc, tinfo, &darray);
     iptr = (pmix_info_t *) darray.array;

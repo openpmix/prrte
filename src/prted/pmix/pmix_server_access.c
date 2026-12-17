@@ -731,7 +731,9 @@ bool prte_pmix_server_scheduler_permitted(uid_t uid)
 {
     size_t n;
 
-    if (prte_pmix_server_privileged(uid)) {
+    /* a v5.0 DVM serves only its own user, so its scheduler is that
+     * user's too: root is another user like any other */
+    if (prte_process_info.euid == uid) {
         return true;
     }
     for (n = 0; n < prte_pmix_server_globals.nsched_uids; n++) {

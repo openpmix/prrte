@@ -115,7 +115,8 @@ static int init_server(void)
     size_t len;
     FILE *fp;
     pmix_status_t ret;
-    pmix_info_t info[2];
+    pmix_info_t info[3];
+    uint32_t u32;
 
     /* only do this once */
     prte_pmix_server_globals.pubsub_init = true;
@@ -225,10 +226,15 @@ static int init_server(void)
          * not there is an error we want reported now rather than a hang. */
         PMIX_INFO_LOAD(&info[0], key, server, PMIX_STRING);
         PMIX_INFO_LOAD(&info[1], PMIX_PRIMARY_SERVER, NULL, PMIX_BOOL);
+        /* a v5.0 DVM serves only its own user, so the data server it
+         * hands that user's data to must run as that user - not root */
+        u32 = (uint32_t) prte_process_info.euid;
+        PMIX_INFO_LOAD(&info[2], PMIX_SERVER_UID, &u32, PMIX_UINT32);
         ret = PMIx_tool_attach_to_server(NULL, &prte_pmix_server_globals.server,
-                                         info, 2);
+                                         info, 3);
         PMIX_INFO_DESTRUCT(&info[0]);
         PMIX_INFO_DESTRUCT(&info[1]);
+        PMIX_INFO_DESTRUCT(&info[2]);
         free(server);
         if (PMIX_SUCCESS != ret) {
             PMIX_ERROR_LOG(ret);

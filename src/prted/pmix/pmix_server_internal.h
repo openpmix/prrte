@@ -1011,8 +1011,9 @@ PRTE_EXPORT void prte_pmix_server_access_release_dvm(void);
  * parameter and is always empty. */
 PRTE_EXPORT int prte_pmix_server_scheduler_uids_resolve(void);
 
-/* May a tool running as uid be the scheduler? Root, our own user, and the
- * users prte_pmix_server_globals.scheduler_uids names (none in v5.0). */
+/* May a tool running as uid be the scheduler? Our own user - root is not
+ * taken in its place - and the users prte_pmix_server_globals.scheduler_uids
+ * names (none in v5.0). */
 PRTE_EXPORT bool prte_pmix_server_scheduler_permitted(uid_t uid);
 
 /* May the requester an up-call's info names manage session - grow, shrink,

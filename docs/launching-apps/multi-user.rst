@@ -9,6 +9,14 @@ between users is not available in the v5.0 series.
 * Tools of any other user, root's included, are refused when they
   connect, at the daemon on every node of the DVM.
 
+* What a DVM connects to is its user's too. ``prun`` and ``pterm``
+  connect only to a DVM the operating system reports running as the user
+  that runs them, and the DVM attaches only to a scheduler or an external
+  data server (``prte_pmix_server_uri``) running as its own
+  user. A server of any other user - root's included - or one whose user
+  the operating system cannot report is refused, however it was named,
+  with ``PMIX_ERR_INVALID_CRED``.
+
 * Every process the DVM starts runs as the DVM's own user, with that
   user's groups. A job belonging to any other user - root's included - is
   refused, with a message saying why, and the tool that asked is told

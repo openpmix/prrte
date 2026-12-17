@@ -147,6 +147,7 @@ pmix_status_t prte_pmix_set_scheduler(void)
     pmix_status_t rc;
     pmix_info_t *info;
     size_t n, ninfo;
+    uint32_t u32;
 
     if (!prte_pmix_server_globals.scheduler_connected) {
         /* Look for a scheduler to attach to - ONCE.
@@ -170,7 +171,7 @@ pmix_status_t prte_pmix_set_scheduler(void)
          * the two directives that are ours in every case.  Built before the
          * search is latched as done: an array we could not allocate is not a
          * search that happened. */
-        ninfo = prte_pmix_server_globals.nscheddirs + 2;
+        ninfo = prte_pmix_server_globals.nscheddirs + 3;
         PMIX_INFO_CREATE(info, ninfo);
         if (NULL == info) {
             return PMIX_ERR_NOMEM;
@@ -179,8 +180,13 @@ pmix_status_t prte_pmix_set_scheduler(void)
             PMIX_INFO_XFER(&info[n], &prte_pmix_server_globals.scheduler_directives[n]);
         }
         /* make it optional so we don't hang if there is no scheduler */
-        PMIX_INFO_LOAD(&info[ninfo - 2], PMIX_CONNECT_TO_SCHEDULER, NULL, PMIX_BOOL);
-        PMIX_INFO_LOAD(&info[ninfo - 1], PMIX_TOOL_CONNECT_OPTIONAL, NULL, PMIX_BOOL);
+        PMIX_INFO_LOAD(&info[ninfo - 3], PMIX_CONNECT_TO_SCHEDULER, NULL, PMIX_BOOL);
+        PMIX_INFO_LOAD(&info[ninfo - 2], PMIX_TOOL_CONNECT_OPTIONAL, NULL, PMIX_BOOL);
+        /* a v5.0 DVM serves only its own user, and the scheduler it takes
+         * runs as that user too - not as root. Last, so a directive the
+         * allocation passed cannot name another */
+        u32 = (uint32_t) prte_process_info.euid;
+        PMIX_INFO_LOAD(&info[ninfo - 1], PMIX_SERVER_UID, &u32, PMIX_UINT32);
         prte_pmix_server_globals.scheduler_lookup_done = true;
         pmix_output_verbose(2, prte_pmix_server_globals.output,
                             "%s looking for a scheduler to attach to with %"
