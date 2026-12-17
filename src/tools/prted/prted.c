@@ -882,6 +882,8 @@ bootstrap_wait:
         pmix_fd_write(prte_state_base.parent_fd, 1, &ok);
         close(prte_state_base.parent_fd);
         prte_state_base.parent_fd = -1;
+        /* the parent is gone now, and so is anyone to read what we say */
+        (void) prte_daemon_detach_io();
     }
 
     /* loop the event lib until an exit event is detected */
