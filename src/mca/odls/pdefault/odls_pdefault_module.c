@@ -173,7 +173,6 @@ prte_odls_base_module_t prte_odls_pdefault_module = {
 /* deliver a signal to a specified pid. */
 static int odls_default_kill_local(pid_t pid, int signum)
 {
-    pid_t pgrp;
 
     /* Refuse a non-positive pid. Both this function and send_signal() turn
      * a pid into a process GROUP, and kill(0) / kill(-0) means "every
@@ -192,16 +191,26 @@ static int odls_default_kill_local(pid_t pid, int signum)
     }
 
 #if HAVE_SETPGID
-    pgrp = getpgid(pid);
-    if (-1 != pgrp) {
-        /* target the lead process of the process
-         * group so we ensure that the signal is
-         * seen by all members of that group. This
-         * ensures that the signal is seen by any
-         * child processes our child may have
-         * started
-         */
-        pid = -pgrp;
+    /* Signal the process group the child was given at fork, so that any
+     * processes it started see the signal too - that group and no other.
+     * The child, running as the job's owner, may have moved itself into
+     * another group of the session: that one is not ours to signal, so the
+     * child is then signalled on its own as well, while the group we made
+     * still holds whatever it started before it moved. A group with
+     * nobody left in it answers ESRCH. */
+    if (0 != kill(-pid, signum)) {
+        if (ESRCH != errno) {
+            PMIX_OUTPUT_VERBOSE((2, prte_odls_base_framework.framework_output,
+                                 "%s odls:pdefault:SENT KILL %d TO PGRP %d GOT ERRNO %d",
+                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), signum, (int) pid, errno));
+            return errno;
+        }
+    }
+    if (pid == getpgid(pid)) {
+        PMIX_OUTPUT_VERBOSE((2, prte_odls_base_framework.framework_output,
+                             "%s odls:pdefault:SENT KILL %d TO PGRP %d SUCCESS",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), signum, (int) pid));
+        return 0;
     }
 #endif
 
@@ -745,34 +754,13 @@ static int launch_local_procs(pmix_data_buffer_t *data)
 }
 
 /**
- * Send a signal to a pid.  Note that if we get an error, we set the
- * return value and let the upper layer print out the message.
+ * Send a signal to a pid, or to the process group a negative one names.
+ * Note that if we get an error, we set the return value and let the upper
+ * layer print out the message.
  */
-static int send_signal(pid_t pd, int signal)
+static int send_one(pid_t pid, int signal)
 {
     int rc = PRTE_SUCCESS;
-    pid_t pid;
-
-    /* see the note in odls_default_kill_local(): kill(0) / kill(-0) is the
-     * daemon's own process group */
-    if (0 >= pd) {
-        PMIX_OUTPUT_VERBOSE((2, prte_odls_base_framework.framework_output,
-                             "%s odls:pdefault:signal refused for pid %d",
-                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), (int) pd));
-        return PRTE_ERR_BAD_PARAM;
-    }
-
-    if (prte_odls_globals.signal_direct_children_only) {
-        pid = pd;
-    } else {
-#if HAVE_SETPGID
-        /* send to the process group so that any children of our children
-         * also receive the signal*/
-        pid = -pd;
-#else
-        pid = pd;
-#endif
-    }
 
     PMIX_OUTPUT_VERBOSE((1, prte_odls_base_framework.framework_output,
                          "%s sending signal %d to pid %ld", PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
@@ -799,6 +787,34 @@ static int send_signal(pid_t pd, int signal)
     }
 
     return rc;
+}
+
+static int send_signal(pid_t pd, int signal)
+{
+    int rc;
+
+    /* see the note in odls_default_kill_local(): kill(0) / kill(-0) is the
+     * daemon's own process group */
+    if (0 >= pd) {
+        PMIX_OUTPUT_VERBOSE((2, prte_odls_base_framework.framework_output,
+                             "%s odls:pdefault:signal refused for pid %d",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), (int) pd));
+        return PRTE_ERR_BAD_PARAM;
+    }
+
+#if HAVE_SETPGID
+    /* send to the process group the child was given at fork, so that any
+     * children of our children also receive the signal - that group, and
+     * the child on its own once it has left it (see
+     * odls_default_kill_local()) */
+    if (!prte_odls_globals.signal_direct_children_only) {
+        rc = send_one(-pd, signal);
+        if (PRTE_SUCCESS != rc || pd == getpgid(pd)) {
+            return rc;
+        }
+    }
+#endif
+    return send_one(pd, signal);
 }
 
 static int signal_local_procs(const pmix_proc_t *proc, int32_t signal)
