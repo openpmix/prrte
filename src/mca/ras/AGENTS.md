@@ -238,7 +238,13 @@ is judged in three places, with the same rule:
 - `prte_ras_base_modify()`, for an allocation request: a NEW or EXTEND that
   names nodes (`ras_base_names_hosts()`), and every ACTIVATE. A grow is not judged there when `ras/pmix` is the
   selected module: its scheduler decides, and is told who asked
-  (`PMIX_REQUESTOR`). Every other module acts on the names itself.
+  (`PMIX_REQUESTOR`). Every other module acts on the names itself. Under
+  any other scheduler-owned module (`ras/slurm`, `ras/lsf`, `ras/flux`,
+  `ras/gridengine`, `ras/pbs`) every NEW and EXTEND is judged, named nodes
+  or not, and an EXTEND for time alone too: the resource manager grants it
+  in the DVM's own name - `ras/slurm` runs `salloc` as the DVM's user and
+  records the session as that user's - and any nodes it brings join the
+  DVM.
   An allocation a spawn carries (`PMIX_SPAWN_ALLOC`) comes here too, built
   by `prte_ras_base_spawn_alloc()`, and is judged as the job's owner: that
   function drops every identity key from the client's array

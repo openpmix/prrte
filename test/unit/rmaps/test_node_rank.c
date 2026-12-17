@@ -252,8 +252,11 @@ int test_node_proc_limit(void)
           NULL != p[0] && NULL != p[1] && NULL != p[2] && NULL != p[3]);
     CHECK("the one past it is refused", NULL == p[4]);
     CHECK("...and nothing of it is left on the node", 4 == node->num_procs);
+    /* a tool's procs take no slot, so the cap is all that bounds them, and
+     * a spawn marks itself a tool's */
     t = prte_rmaps_base_setup_proc(jtool, 0, node, NULL, &opts);
-    CHECK("a tool proc takes no slot, so is not refused", NULL != t);
+    CHECK("a tool proc on a full node is refused as well", NULL == t);
+    CHECK("...and nothing of it is left on the node", 4 == node->num_procs);
     if (NULL != t) {
         PMIX_RELEASE(t);
     }

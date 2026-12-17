@@ -2220,7 +2220,10 @@ void prte_ras_slurm_extend_abort_request(const char *nspace, const char *request
  * What this module does today: salloc runs as the DVM's own user, so the
  * job Slurm creates is that user's, whoever asked. The answer says so - it
  * returns the DVM's uid and gid as PMIX_ALLOC_UID/GID - and the session
- * prte_ras_slurm_assign_new_session makes records them as its owner.
+ * prte_ras_slurm_assign_new_session makes records them as its owner. That
+ * is why prte_ras_base_modify() hands this module a NEW or EXTEND only from
+ * a requester that may change the DVM (prte_pmix_server_grow_permitted),
+ * whether or not it names hosts.
  *
  * What it does not do, for whoever maintains this component to decide:
  *
