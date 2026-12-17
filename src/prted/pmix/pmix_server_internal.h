@@ -336,6 +336,13 @@ PRTE_EXPORT extern pmix_status_t pmix_server_spawn_fn(const pmix_proc_t *proc,
                                                       const pmix_info_t job_info[], size_t ninfo,
                                                       const pmix_app_t apps[], size_t napps,
                                                       pmix_spawn_cbfunc_t cbfunc, void *cbdata);
+/* Is a connect's PMIX_PROC_INFO_ARRAY / PMIX_JOB_INFO_ARRAY entry the right
+ * shape, naming one participant of procs[] and only that one? Fills exactly
+ * one of proc/nspace, pointing into the entry. */
+PRTE_EXPORT bool prte_pmix_server_connect_endpt_check(const pmix_info_t *entry,
+                                                      const pmix_proc_t *procs, size_t nprocs,
+                                                      const pmix_proc_t **proc,
+                                                      const char **nspace);
 PRTE_EXPORT extern pmix_status_t pmix_server_connect_fn(const pmix_proc_t procs[], size_t nprocs,
                                                         const pmix_info_t info[], size_t ninfo,
                                                         pmix_op_cbfunc_t cbfunc, void *cbdata);

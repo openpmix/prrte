@@ -1312,15 +1312,21 @@ The update is marked with `PMIX_NSPACE_UPDATE` when PMIx has
 attribute a count of zero or more is this node's new number of the job's
 processes, and a connect moves none, so `0` would take the job's
 unregistered ranks out of the count.
-Those entries are not all PMIx's: a client's connect directives reach the
-host in the same array, under whatever key the client chose. Both ends
-therefore go through `connect_endpt_check()`: a data array of info, at
-least one element, the first a `PMIX_PROCID` naming a real process (or a
-`PMIX_NSPACE`) that is a participant of this connect. The contributing
-daemon refuses the connect on an entry that fails; the releasing daemon
-drops it, since by then the connect has completed. Without the check, the
-first element was dereferenced as whatever type was expected, and an entry
-naming a non-participant was registered against that namespace.
+The PMIx server builds those entries, and drops any a client passed under
+those keys among its connect directives - but the blob every daemon
+registers is every daemon's contribution. Both ends therefore go through
+`prte_pmix_server_connect_endpt_check()`: a data array of info, at least one
+element, the first a `PMIX_PROCID` naming a real process (or a
+`PMIX_NSPACE`) that is a participant of this connect, and no other
+identifier in it that disagrees - no `PMIX_RANK`, `PMIX_PROCID` or
+`PMIX_NSPACE` naming anything else. That last part matters because PMIx
+files a process entry under a `PMIX_RANK` found anywhere in it, ahead of
+its `PMIX_PROCID` (`pmix_gds_base_proc_array_id()`), so the element judged
+must be the only one that counts. The contributing daemon refuses the
+connect on an entry that fails; the releasing daemon drops it, since by
+then the connect has completed. Without the check, the first element was
+dereferenced as whatever type was expected, and an entry naming a
+non-participant was registered against that namespace.
 
 `PMIx_Connect` is not a communication operation — the fence it runs is a
 means, not the point. What it asks for is that the host **treat the

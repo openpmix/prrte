@@ -758,9 +758,11 @@ prte_proc_t *prte_rmaps_base_setup_proc(prte_job_t *jdata,
         return NULL;
     }
     /* a full node is refused like any other: every mapper takes a NULL
-     * here as "this node can take no more" and moves on or fails the map */
-    if (!PRTE_FLAG_TEST(app, PRTE_APP_FLAG_TOOL) &&
-        prte_rmaps_base_node_proc_limit(node) <= (int) node->num_procs) {
+     * here as "this node can take no more" and moves on or fails the map.
+     * A tool's procs count too: they take no slot, so nothing else on the
+     * mapping path bounds how many of them a node is given, and a spawn
+     * says for itself that it is a tool's. */
+    if (prte_rmaps_base_node_proc_limit(node) <= (int) node->num_procs) {
         static pmix_nspace_t reported = {0};
 
         /* once per job - the mapper will try every node */

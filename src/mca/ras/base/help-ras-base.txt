@@ -248,7 +248,11 @@ who made it may not ask for what it named:
 Bringing hosts into a DVM changes what it consists of, and is for root,
 the user the DVM runs as, and the users and groups the DVM was started
 with ("--rtos users=..." and "groups=..."). A file of hosts is read as
-the user who named it, and its hosts are judged the same way. A session
+the user who named it, and its hosts are judged the same way. So is a
+request a resource manager grants in the DVM's own name, whether it asks
+for hosts or only for more time: the allocation is the DVM's, and any
+nodes it brings join the DVM.
+A session
 control directive to instantiate
 or extend a session is held to the same rules, including when it comes
 from the session's owner: a user asks for more resources with an
@@ -287,6 +291,16 @@ The component that served the request must return the user and group the
 allocation was granted for, as PMIX_ALLOC_UID and PMIX_ALLOC_GID. Without
 them there is no owner to record for the allocation, so the request was
 treated as failed.
+#
+[ras-base:key-repeated]
+An allocation request named the same thing more than once:
+
+  Request:  %s
+  Key:      %s
+
+A request names its allocation (PMIX_ALLOC_ID), its list of nodes
+(PMIX_ALLOC_NODE_LIST), and the user and group it is for (PMIX_ALLOC_UID,
+PMIX_ALLOC_GID) at most once each. The request was refused.
 #
 [ras-base:alloc-id-requested]
 A request for a new allocation carried an allocation id (PMIX_ALLOC_ID).
