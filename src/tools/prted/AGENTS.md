@@ -63,6 +63,13 @@ event loop
     left the fork's parent blocked forever, accidentally keeping the step
     alive.)
 
+  When it does fork, the parent waits to hear it is up and running, and
+  only stdin is detached at the fork: stdout and stderr stay on the
+  launcher's terminal until the daemon writes its ready byte, then go to
+  `/dev/null` (`prte_daemon_detach_io()`), so a daemon that fails to start
+  says why. `prte --daemonize` does the same, once the DVM is ready
+  (`state_dvm.c`).
+
   Even when it does not fork, a non-debug `prted` still points its
   stdin/stdout/stderr at `/dev/null` via `prte_daemon_detach_io()` — it
   has no more business writing on the launcher's terminal than a

@@ -158,7 +158,10 @@ The DVM startup will abort after the specified interval.
 ``--daemonize``
 ^^^^^^^^^^^^^^^
 
-Daemonize the DVM daemons and controller into the background.
+Daemonize the DVM daemons and controller into the background. The
+command returns once the DVM is ready, with status 0. Until then the DVM
+keeps the terminal's output streams, so a DVM that fails to start says
+why there, and the command returns the DVM's exit status.
 
 ``--no-ready-msg``
 ^^^^^^^^^^^^^^^^^^

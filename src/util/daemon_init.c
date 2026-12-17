@@ -16,7 +16,7 @@
  * Copyright (c) 2020      Cisco Systems, Inc.  All rights reserved
  * Copyright (c) 2020      Triad National Security, LLC. All rights
  *                         reserved.
- * Copyright (c) 2021-2025 Nanook Consulting  All rights reserved.
+ * Copyright (c) 2021-2026 Nanook Consulting  All rights reserved.
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -38,11 +38,11 @@
 #include "constants.h"
 #include "src/util/daemon_init.h"
 
-int prte_daemon_detach_io(void)
+/* connect input to /dev/null */
+static int detach_input(void)
 {
     int fd;
 
-    /* connect input to /dev/null */
     fd = open("/dev/null", O_RDONLY);
     if (0 > fd) {
         return PRTE_ERR_FATAL;
@@ -50,6 +50,16 @@ int prte_daemon_detach_io(void)
     dup2(fd, STDIN_FILENO);
     if (fd != STDIN_FILENO) {
         close(fd);
+    }
+    return PRTE_SUCCESS;
+}
+
+int prte_daemon_detach_io(void)
+{
+    int fd;
+
+    if (PRTE_SUCCESS != detach_input()) {
+        return PRTE_ERR_FATAL;
     }
 
     /* connect outputs to /dev/null */
@@ -99,6 +109,13 @@ int prte_daemon_init_callback(char *working_dir, int (*parent_fn)(pid_t))
         }
     }
 
+    if (NULL != parent_fn) {
+        /* the parent waits to hear we are ready, so whatever we say until
+         * then - why we could not start, above all - still reaches whoever
+         * started us. The caller detaches the outputs once it has said it
+         * is ready (prte_daemon_detach_io) */
+        return detach_input();
+    }
     return prte_daemon_detach_io();
 
 #else /* HAVE_FORK */
