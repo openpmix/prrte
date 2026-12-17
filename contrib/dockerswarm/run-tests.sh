@@ -5268,6 +5268,23 @@ test_requesters() {
             || bad "a tool of another user could not attach to node2's daemon: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     fi
 
+    banner "requesters: a tool whose command line is all blanks attaches at another daemon"
+    # The daemon a tool attaches to passes its command line to the master,
+    # which names the tool's job's app from it. One that splits into no
+    # words is a command line not given, and the master carries on.
+    if [ -z "$d2uri" ]; then
+        skp "a blank command line: no contact for node2's daemon"
+    else
+        out=$(ONT 2 "timeout 60 setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp ROLETOOL_BLANK_ARGV=1 $ROLETOOL '$d2uri' allocids" 2>&1)
+        echo "$out" | grep -q "ROLE INIT PMIX_SUCCESS" \
+            && ok "a tool with a blank command line attached at node2" \
+            || bad "a tool with a blank command line could not attach at node2: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        out=$(RUN "timeout 60 $ROLETOOL '$uri' allocids" 2>&1)
+        echo "$out" | grep -q "ROLE INIT PMIX_SUCCESS" \
+            && ok "...and the master still answers" \
+            || bad "the master did not survive a tool with a blank command line: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+
     banner "requesters: nothing else may hold the scheduler's name"
     # The scheduler attaches to the master alone, and is known there by its
     # name, so the name has to be its alone. A tool of another user that
@@ -6187,6 +6204,35 @@ test_run_as() {
     n=$(echo "$out" | grep -c '^RUNAS 0$')
     [ "$n" = 2 ] && ok "root's job runs as root" \
                  || bad "root's job did not run as root: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+
+    banner "run-as: a staged file is its user's alone, in a directory others may cross"
+    # This DVM accepts other users' tools, so its top session directory is
+    # traversable, and a preloaded file is staged directly in it. The staged
+    # copy has its owner's bits alone; the copy placed in the working
+    # directory still has the mode the file was sent with.
+    ON 1 'rm -rf /tmp/pfmode && mkdir -p /tmp/pfmode && echo X > /tmp/pfmode/pfmode-plain.dat && chmod 644 /tmp/pfmode/pfmode-plain.dat'
+    ON 2 'rm -rf /tmp/pfmode && mkdir -p /tmp/pfmode'
+    RUN "cd /tmp/pfmode && (timeout 60 prun --dvm-uri '$uri' -n 1 --host node2 --preload-files /tmp/pfmode/pfmode-plain.dat sleep 8 >/dev/null 2>&1 &)"
+    out=""
+    for _ in $(seq 1 20); do
+        out=$(ON 2 'find /tmp -mindepth 1 -maxdepth 4 -name pfmode-plain.dat -type f -exec stat -c "%n %a" {} \; 2>/dev/null' | tr -d '\r')
+        [ "$(echo "$out" | grep -c .)" -ge 2 ] && break
+        sleep 0.5
+    done
+    if [ "$(echo "$out" | grep -c .)" -lt 2 ]; then
+        bad "the staged and placed copies were not both found on node2: $(echo "$out" | tr '\n' ' ')"
+    else
+        echo "$out" | grep -qx '/tmp/pfmode/pfmode-plain.dat 644' \
+            && ok "the copy placed in the working directory keeps the mode it was sent with" \
+            || bad "the placed copy lost its mode: $(echo "$out" | tr '\n' ' ')"
+        if echo "$out" | grep -v '^/tmp/pfmode/' | awk '{m=$2; if (substr(m, length(m)-1) != "00") bad=1} END{exit !bad}'; then
+            bad "the staged copy is open to group or others: $(echo "$out" | tr '\n' ' ')"
+        else
+            ok "the staged copy is its user's alone"
+        fi
+    fi
+    sleep 8
+    for n in 1 2; do ON $n 'rm -rf /tmp/pfmode'; done
 
     banner "run-as: killing a job signals only the process groups the daemon made"
     # Each process is started in a process group of its own, and a kill is

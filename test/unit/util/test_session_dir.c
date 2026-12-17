@@ -30,6 +30,7 @@
 
 #include "constants.h"
 #include "src/runtime/prte_globals.h"
+#include "src/util/attr.h"
 #include "src/util/pmix_os_dirpath.h"
 #include "src/util/pmix_os_path.h"
 #include "src/util/pmix_printf.h"
@@ -160,6 +161,115 @@ int test_session_dir(void)
     CHECK("...and keeps its node's marker", has_marker(dir, "node.node7"));
     (void) pmix_os_dirpath_destroy(dir, true, NULL);
     free(dir);
+
+    /* an output- name that is a link is not an output file of ours: it is
+     * not followed, and does not keep the directory */
+    dir = strdup(stem);
+    rc = prte_session_dir_create(&dir, &created);
+    CHECK("a directory for a link is made", PRTE_SUCCESS == rc);
+    {
+        char *target = NULL;
+
+        CHECK("asprintf", 0 <= pmix_asprintf(&target, "%s/outside", base));
+        fd = open(target, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        CHECK("create a non-empty file outside", 0 <= fd && 1 == write(fd, "x", 1));
+        if (0 <= fd) {
+            close(fd);
+        }
+        CHECK("asprintf", 0 <= pmix_asprintf(&path, "%s/output-2", dir));
+        CHECK("link an output- name to it", 0 == symlink(target, path));
+        free(path);
+        finalize_top(dir);
+        CHECK("an output- link does not keep the directory", 0 != access(dir, F_OK));
+        CHECK("...and what it named is untouched", 0 == access(target, F_OK));
+        unlink(target);
+        free(target);
+    }
+    if (0 == access(dir, F_OK)) {
+        (void) pmix_os_dirpath_destroy(dir, true, NULL);
+    }
+    free(dir);
+
+    /* a job's directory is named by the part of its namespace after the
+     * last '@', which must name an entry of the top directory and only
+     * that */
+    {
+        char *save_top = prte_process_info.top_session_dir;
+        const char *bad[] = {"sessdir-test@..", "sessdir-test@.", "sessdir-test@a/b",
+                             "sessdir-test@", NULL};
+        prte_job_t *j;
+        pmix_proc_t p;
+        bool made = false;
+        int k;
+
+        if (NULL == prte_job_data) {
+            prte_job_data = PMIX_NEW(pmix_pointer_array_t);
+            pmix_pointer_array_init(prte_job_data, 8, INT32_MAX, 8);
+            made = true;
+        }
+        prte_process_info.top_session_dir = strdup(stem);
+        for (k = 0; NULL != bad[k]; k++) {
+            j = PMIX_NEW(prte_job_t);
+            PMIX_LOAD_NSPACE(j->nspace, bad[k]);
+            CHECK("file the job", PRTE_SUCCESS == prte_set_job_data_object(j));
+            PMIX_LOAD_PROCID(&p, j->nspace, PMIX_RANK_INVALID);
+            rc = prte_session_dir(&p);
+            if (PRTE_SUCCESS == rc || NULL != j->session_dir) {
+                fprintf(stderr, "FAIL [session_dir:job namespace %s]: given %s\n", bad[k],
+                        (NULL == j->session_dir) ? "(none)" : j->session_dir);
+                failures++;
+            }
+            pmix_pointer_array_set_item(prte_job_data, j->index, NULL);
+            PMIX_RELEASE(j);
+        }
+        j = PMIX_NEW(prte_job_t);
+        PMIX_LOAD_NSPACE(j->nspace, "sessdir-test@5");
+        CHECK("file the job", PRTE_SUCCESS == prte_set_job_data_object(j));
+        PMIX_LOAD_PROCID(&p, j->nspace, PMIX_RANK_INVALID);
+        rc = prte_session_dir(&p);
+        CHECK("an ordinary job namespace gets its directory",
+              PRTE_SUCCESS == rc && NULL != j->session_dir && private_dir(j->session_dir));
+        pmix_pointer_array_set_item(prte_job_data, j->index, NULL);
+        PMIX_RELEASE(j);
+
+        /* a job run as another user is given only a directory just made
+         * for it: one of ours already standing at its name stays ours */
+        {
+            uid_t save_euid = prte_process_info.euid;
+            uint32_t other = 4242, ogid = 4242;
+            char *jd = NULL;
+            struct stat st;
+
+            prte_process_info.euid = 0;   // a DVM that would run it as its owner
+            j = PMIX_NEW(prte_job_t);
+            PMIX_LOAD_NSPACE(j->nspace, "sessdir-test@6");
+            prte_set_attribute(&j->attributes, PRTE_JOB_OWNER_UID, PRTE_ATTR_GLOBAL, &other,
+                               PMIX_UINT32);
+            prte_set_attribute(&j->attributes, PRTE_JOB_OWNER_GID, PRTE_ATTR_GLOBAL, &ogid,
+                               PMIX_UINT32);
+            CHECK("file the job", PRTE_SUCCESS == prte_set_job_data_object(j));
+            CHECK("asprintf", 0 <= pmix_asprintf(&jd, "%s/6", prte_process_info.top_session_dir));
+            CHECK("a directory of ours at the job's name", 0 == mkdir(jd, 0700));
+            PMIX_LOAD_PROCID(&p, j->nspace, PMIX_RANK_INVALID);
+            rc = prte_session_dir(&p);
+            CHECK("an existing directory of ours is used", PRTE_SUCCESS == rc);
+            CHECK("...and is not given to the job's owner",
+                  0 == lstat(jd, &st) && st.st_uid == geteuid());
+            pmix_pointer_array_set_item(prte_job_data, j->index, NULL);
+            PMIX_RELEASE(j);
+            free(jd);
+            prte_process_info.euid = save_euid;
+        }
+        if (NULL != prte_process_info.top_session_dir) {
+            (void) pmix_os_dirpath_destroy(prte_process_info.top_session_dir, true, NULL);
+            free(prte_process_info.top_session_dir);
+        }
+        prte_process_info.top_session_dir = save_top;
+        if (made) {
+            PMIX_RELEASE(prte_job_data);
+            prte_job_data = NULL;
+        }
+    }
 
     /* a '/' in the node's name does not leave the directory */
     prte_process_info.nodename = racknode7;

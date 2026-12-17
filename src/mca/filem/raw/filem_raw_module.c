@@ -1015,7 +1015,8 @@ done:
  * We refuse to overwrite anything that is not already exactly what we
  * would have written - see same_contents().
  */
-static int place_file(const pmix_nspace_t nspace, char *my_dir, char *wdir, char *fname)
+static int place_file(const pmix_nspace_t nspace, char *my_dir, char *wdir, char *fname,
+                      mode_t sent)
 {
     char *src = NULL, *dest = NULL, *tmpname = NULL, *subdir = NULL;
     const char *leaf;
@@ -1096,15 +1097,18 @@ static int place_file(const pmix_nspace_t nspace, char *my_dir, char *wdir, char
         rc = PRTE_ERR_FILE_OPEN_FAILURE;
         goto cleanup;
     }
-    /* the staged copy carries the source file's permissions (recv_files
-     * sets them from the sender), and those are what the user asked us to
-     * deliver - a helper script staged 0755 has to arrive executable. So
-     * give the placed copy the same, and chmod after the fact because
-     * open() would otherwise let this process's umask trim a mode the
-     * user chose deliberately.
+    /* the placed copy carries the source file's permissions, which are
+     * what the user asked us to deliver - a helper script sent 0755 has to
+     * arrive executable. A file sent on its own brings them as `sent`
+     * (recv_files keeps them: its staged copy has the owner's bits alone);
+     * an archive's member, sent 0, has them on its unpacked copy. chmod
+     * after the fact because open() would otherwise let this process's
+     * umask trim a mode the user chose deliberately.
      */
     mode = S_IRUSR | S_IWUSR;
-    if (0 == fstat(fsrc, &sbuf)) {
+    if (0 != sent) {
+        mode = (sent & 0777) | S_IRUSR | S_IWUSR;
+    } else if (0 == fstat(fsrc, &sbuf)) {
         mode = (sbuf.st_mode & 0777) | S_IRUSR | S_IWUSR;
     }
     /* write a temporary alongside the target and rename it into place. The
@@ -1332,8 +1336,12 @@ static int raw_link_local_files(prte_job_t *jdata, prte_app_context_t *app)
                 if (PRTE_FILEM_TYPE_EXE == inbnd->type) {
                     rc = create_link(prte_process_info.top_session_dir, wdir, inbnd->link_pts[k]);
                 } else {
+                    /* a file sent on its own is placed with the mode it
+                     * was sent with; an archive's members with their own */
                     rc = place_file(jdata->nspace, prte_process_info.top_session_dir, wdir,
-                                    inbnd->link_pts[k]);
+                                    inbnd->link_pts[k],
+                                    (PRTE_FILEM_TYPE_FILE == inbnd->type) ?
+                                        (mode_t) inbnd->mode : 0);
                 }
                 if (PRTE_SUCCESS != rc) {
                     if (PRTE_ERR_PRELOAD_CONFLICT != rc) {
@@ -1683,6 +1691,7 @@ static void recv_files(int status, pmix_proc_t *sender, pmix_data_buffer_t *buff
     pmix_list_item_t *item;
     int32_t type = PRTE_FILEM_TYPE_UNKNOWN;
     uint32_t mode = 0;
+    mode_t staged;
     pmix_nspace_t nspace;
     PRTE_HIDE_UNUSED_PARAMS(status, sender, tag, cbdata);
 
@@ -1798,7 +1807,8 @@ static void recv_files(int status, pmix_proc_t *sender, pmix_data_buffer_t *buff
         incoming->fullpath = pmix_os_path(false, session_dir, file, NULL);
         incoming->type = type;
         /* the sender's permissions, less anything that would stop us
-         * writing the file we are about to write
+         * writing the file we are about to write - which is what the copy
+         * placed in the working directory is given
          */
         incoming->mode = (mode & 0777) | S_IRUSR | S_IWUSR;
         PMIX_LOAD_NSPACE(incoming->nspace, nspace);
@@ -1827,10 +1837,16 @@ static void recv_files(int status, pmix_proc_t *sender, pmix_data_buffer_t *buff
             PMIX_RELEASE(incoming);
             return;
         }
+        /* The staged copy itself is given the owner's bits alone. It is
+         * written directly in the top session directory, which a DVM that
+         * accepts other users' tools makes searchable by others; only our
+         * own user's jobs may preload, and they run as our own user, so
+         * the owner's bits are all the staged copy needs.
+         */
+        staged = (mode_t) (incoming->mode & S_IRWXU);
         /* open the file descriptor for writing */
         incoming->fd = pmix_os_dirpath_open_file_under(session_dir, file,
-                                                       O_RDWR | O_CREAT | O_TRUNC,
-                                                       (mode_t) incoming->mode);
+                                                       O_RDWR | O_CREAT | O_TRUNC, staged);
         if (0 > incoming->fd) {
             pmix_output(0, "%s CANNOT CREATE FILE %s", PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
                         incoming->fullpath);
@@ -1842,10 +1858,9 @@ static void recv_files(int status, pmix_proc_t *sender, pmix_data_buffer_t *buff
             return;
         }
         /* open() only applies the mode when it creates the file, and it
-         * trims it by our umask; the staged copy is ours alone, so give
-         * it exactly what the sender had
+         * trims it by our umask, so set it on the descriptor
          */
-        if (0 != fchmod(incoming->fd, (mode_t) incoming->mode)) {
+        if (0 != fchmod(incoming->fd, staged)) {
             PMIX_OUTPUT_VERBOSE((1, prte_filem_base_framework.framework_output,
                                  "%s filem:raw: could not set mode on %s",
                                  PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), incoming->fullpath));

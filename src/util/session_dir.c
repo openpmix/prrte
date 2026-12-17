@@ -108,11 +108,13 @@ static bool setup_base_complete = false;
  *
  * A job whose processes we start as the user it belongs to has its
  * directories made that user's (`owner`, `group`): ours when they were
- * just made, given away through the descriptor checked, and that user's
- * when they already were. PRTE_INVALID_UID means they stay ours.
+ * just made (`made`), given away through the descriptor checked, and that
+ * user's when they already were. One we did not just make is never given
+ * away: what stands at the name may be a directory of ours that something
+ * else uses. PRTE_INVALID_UID means they stay ours.
  */
-static int _check_owner(const pmix_nspace_t nspace, const char *directory, uid_t owner,
-                        gid_t group)
+static int _check_owner(const pmix_nspace_t nspace, const char *directory, bool made,
+                        uid_t owner, gid_t group)
 {
     struct stat buf;
     int fd, save;
@@ -131,7 +133,7 @@ static int _check_owner(const pmix_nspace_t nspace, const char *directory, uid_t
                        directory, strerror(save));
         return PRTE_ERR_SILENT;
     }
-    if (PRTE_INVALID_UID != owner && owner != geteuid() && buf.st_uid == geteuid()) {
+    if (made && PRTE_INVALID_UID != owner && owner != geteuid() && buf.st_uid == geteuid()) {
         if (0 != fchown(fd, owner, group) || 0 != fstat(fd, &buf)) {
             save = errno;
             close(fd);
@@ -162,6 +164,7 @@ static int _create_dir(const pmix_nspace_t nspace, const char *directory, bool *
                        uid_t owner, gid_t group)
 {
     mode_t my_mode = S_IRWXU; /* I'm looking for full rights */
+    bool made = false;
     int ret;
 
     if (NULL != created) {
@@ -169,8 +172,11 @@ static int _create_dir(const pmix_nspace_t nspace, const char *directory, bool *
     }
     /* attempt to create it */
     ret = pmix_os_dirpath_create(directory, my_mode);
-    if (PMIX_SUCCESS == ret && NULL != created) {
-        *created = true;
+    if (PMIX_SUCCESS == ret) {
+        made = true;
+        if (NULL != created) {
+            *created = true;
+        }
     }
     if (PMIX_ERR_EXISTS == ret) {
         // existence is good enough - provided it is ours
@@ -182,7 +188,7 @@ static int _create_dir(const pmix_nspace_t nspace, const char *directory, bool *
     // check a freshly created directory as well: the check is cheap,
     // and pmix_os_dirpath_create() answers success, not EXISTS, when
     // the final component appeared while it was building the tree
-    return _check_owner(nspace, directory, owner, group);
+    return _check_owner(nspace, directory, made, owner, group);
 }
 
 /*
@@ -338,11 +344,22 @@ static int _setup_job_session_dir(prte_job_t *jdata)
     int rc = PRTE_SUCCESS;
     uid_t owner;
     gid_t group;
+    const char *name;
 
     if (NULL == jdata->session_dir) {
+        /* the directory is named by the part of the namespace after its
+         * last '@', or all of it - which has to name an entry of the top
+         * directory, and only that: the directory is given to the job's
+         * owner and destroyed, recursively, when the job ends */
+        name = PRTE_LOCAL_JOBID_PRINT(jdata->nspace);
+        if (NULL == name || '\0' == name[0] || NULL != strchr(name, '/') ||
+            0 == strcmp(name, ".") || 0 == strcmp(name, "..")) {
+            prte_show_help(jdata->nspace, "help-prte-runtime.txt", "prte:session:dir:name", true,
+                           jdata->nspace);
+            return PRTE_ERR_SILENT;
+        }
         if (0 > pmix_asprintf(&jdata->session_dir, "%s/%s",
-                              prte_process_info.top_session_dir,
-                              PRTE_LOCAL_JOBID_PRINT(jdata->nspace))) {
+                              prte_process_info.top_session_dir, name)) {
             return PRTE_ERR_OUT_OF_RESOURCE;
         }
         _job_dir_owner(jdata, &owner, &group);
@@ -562,19 +579,24 @@ static bool _check_file(const char *root, const char *path)
 
     /*
      * Keep:
-     *  - non-zero files starting with "output-"
+     *  - non-zero regular files starting with "output-"
+     *
+     * Looked at, not followed: the job's own processes may write in its
+     * directories, which may be another user's, and a link they leave is
+     * not an output file of ours - and following it would have us look
+     * at whatever it names.
      */
     if (0 == strncmp(path, "output-", strlen("output-"))) {
         memset(&st, 0, sizeof(struct stat));
         fullpath = pmix_os_path(false, root, path, NULL);
-        if (0 != stat(fullpath, &st)) {
+        if (0 != lstat(fullpath, &st)) {
             pmix_output(0, "%s Syscall failure for stat: %s(%d)",
                         PMIX_NAME_PRINT(&pmix_globals.myid), strerror(errno), errno);
             free(fullpath);
             return true;
         }
         free(fullpath);
-        if (0 == st.st_size) {
+        if (!S_ISREG(st.st_mode) || 0 == st.st_size) {
             return true;
         }
         return false;
