@@ -71,6 +71,7 @@
 #include "src/mca/plm/plm.h"
 #include "src/mca/plm/plm_types.h"
 #include "src/mca/plm/ssh/plm_ssh.h"
+#include "src/prted/pmix/pmix_server_internal.h"
 
 #define CHECK(label, cond)                                              \
     do {                                                                \
@@ -624,6 +625,20 @@ static int test_naming(void)
         CHECK("next_jobid for a host-named tool succeeds",
               PRTE_SUCCESS == prte_plm_base_next_jobid(pjid));
         CHECK("it skips the name a tool holds too", PMIX_CHECK_NSPACE(pjid, expect4));
+        /* nor the scheduler's: it names itself, and holds no job object,
+         * and a request in its namespace is taken for its own */
+        {
+            pmix_proc_t savesched = prte_pmix_server_globals.scheduler;
+            char expect5[PMIX_MAX_NSLEN + 1];
+
+            PMIX_LOAD_PROCID(&prte_pmix_server_globals.scheduler, expect4, 0);
+            prte_plm_globals.next_jobid = 3;
+            CHECK("next_jobid past the scheduler's name succeeds",
+                  PRTE_SUCCESS == prte_plm_base_next_jobid(pjid));
+            snprintf(expect5, sizeof(expect5), "%s@5", prte_plm_globals.base_nspace);
+            CHECK("it skips the scheduler's namespace", PMIX_CHECK_NSPACE(pjid, expect5));
+            prte_pmix_server_globals.scheduler = savesched;
+        }
         PMIX_RELEASE(jdata3);
         pmix_pointer_array_set_item(prte_job_data, tool->index, NULL);
         PMIX_RELEASE(tool);

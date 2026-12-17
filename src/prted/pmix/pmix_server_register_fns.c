@@ -1171,11 +1171,19 @@ errout:
  * connection, must be one permitted on the job
  * (prte_pmix_server_job_permitted). A tool refused for that is told the
  * name exists, as for a rank it may not add, so one that took the name
- * from its environment is connected again under a namespace of its own. */
-int prte_pmix_server_tool_may_join(prte_job_t *jdata, pmix_rank_t rank, uid_t uid)
+ * from its environment is connected again under a namespace of its own.
+ *
+ * The scheduler's namespace is held by the scheduler alone, which holds no
+ * job object here, so no tool may join it under any rank: a request in that
+ * namespace is taken for the scheduler's (prte_pmix_server_is_scheduler). */
+int prte_pmix_server_tool_may_join(const char *nspace, prte_job_t *jdata, pmix_rank_t rank,
+                                   uid_t uid)
 {
     if (PMIX_RANK_VALID <= rank || (pmix_rank_t) INT_MAX < rank) {
         return PRTE_ERR_BAD_PARAM;
+    }
+    if (prte_pmix_server_scheduler_nspace(nspace)) {
+        return PRTE_EXISTS;
     }
     if (NULL != jdata && !prte_pmix_server_job_permitted(uid, jdata)) {
         return PRTE_EXISTS;
@@ -1212,7 +1220,7 @@ int prte_pmix_server_register_tool(prte_pmix_server_req_t *cd)
 
     // see if we already did this
     jdata = prte_get_job_data_object(cd->target.nspace);
-    rc = prte_pmix_server_tool_may_join(jdata, cd->target.rank, cd->uid);
+    rc = prte_pmix_server_tool_may_join(cd->target.nspace, jdata, cd->target.rank, cd->uid);
     if (PRTE_SUCCESS != rc) {
         return rc;
     }

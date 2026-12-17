@@ -488,8 +488,8 @@ PRTE_EXPORT extern void pmix_server_query_resp(int status, pmix_proc_t *sender,
                                                pmix_data_buffer_t *buffer, prte_rml_tag_t tg,
                                                void *cbdata);
 
-PRTE_EXPORT extern int prte_pmix_server_tool_may_join(prte_job_t *jdata, pmix_rank_t rank,
-                                                      uid_t uid);
+PRTE_EXPORT extern int prte_pmix_server_tool_may_join(const char *nspace, prte_job_t *jdata,
+                                                      pmix_rank_t rank, uid_t uid);
 PRTE_EXPORT extern int prte_pmix_server_register_tool(prte_pmix_server_req_t *cd);
 
 PRTE_EXPORT extern int pmix_server_cache_job_info(prte_job_t *jdata, pmix_info_t *info);
@@ -994,6 +994,12 @@ PRTE_EXPORT bool prte_pmix_server_request_permitted(const pmix_proc_t *requestor
 PRTE_EXPORT bool prte_pmix_server_parent_permitted(const pmix_proc_t *requestor,
                                                    const pmix_info_t *info, size_t ninfo,
                                                    const pmix_proc_t *parent);
+
+/* Whether a name is the DVM's scheduler's (strictly), and whether a
+ * namespace is its. Nothing else may hold that namespace - see
+ * pmix_server_access.c */
+PRTE_EXPORT bool prte_pmix_server_is_scheduler(const pmix_proc_t *proc);
+PRTE_EXPORT bool prte_pmix_server_scheduler_nspace(const char *nspace);
 
 /* May the requester an up-call's info names change what the DVM consists
  * of - create a session, say? The scheduler, ourselves, root, our own user,

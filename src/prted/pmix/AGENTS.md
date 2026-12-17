@@ -1950,6 +1950,23 @@ no thread-shift, and no pointer from one side into the other.
   never root. A scheduler that departs is forgotten
   (`prte_pmix_server_tool_departed`), so the DVM stops deferring session
   requests to it and tools may spawn into the default session again.
+- **The scheduler is known by its name, so the name is its alone.** It
+  attaches to the master only - `_toolconn()` refuses the role at any other
+  daemon - and everything after that recognizes it by name
+  (`prte_pmix_server_is_scheduler()`, compared strictly, and
+  `prte_pmix_server_scheduler_nspace()`). So nothing else may hold its
+  namespace: `prte_pmix_server_tool_may_join()` refuses any tool that names
+  itself into it, at any rank, with `PMIX_ERR_EXISTS` - whether it attaches
+  to the master or to a daemon that relays the attach, which has never seen
+  the scheduler; the master names no job or tool into it
+  (`prte_plm_base_next_jobid()`); and a scheduler whose namespace a job or
+  tool already holds is refused. A request relayed by another daemon is never
+  the scheduler's, since the scheduler attaches to the master alone, and
+  `pmix_server_sched()` refuses one made in its namespace. A tool attached to
+  another daemon is served nothing until the master accepts it: PMIx reads
+  nothing from the tool until `_toolconn()` answers, and that daemon answers
+  only when the master's reply arrives (`pmix_server_tconn_return()`, which
+  takes a reply only from the master).
 
 ## Who may have a job's data
 

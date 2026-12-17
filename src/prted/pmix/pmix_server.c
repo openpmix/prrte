@@ -3115,6 +3115,19 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
         PMIX_ERROR_LOG(rc);
         goto reply;
     }
+    /* Every request here was relayed by another daemon for a process
+     * attached to it, and the scheduler attaches to the master alone. A
+     * relayed request in the scheduler's namespace therefore comes from
+     * something else under its name, and the scheduler's authority is never
+     * taken from one. */
+    if (prte_pmix_server_scheduler_nspace(source.nspace)) {
+        pmix_output_verbose(2, prte_pmix_server_globals.output,
+                            "%s refusing a request %s relayed in the scheduler's name %s",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(sender),
+                            PRTE_NAME_PRINT(&source));
+        rc = PMIX_ERR_NO_PERMISSIONS;
+        goto reply;
+    }
 
     if (PRTE_PMIX_ALLOC_REQ == cmd) {
         /* allocation request - unpack the directive */
@@ -3321,14 +3334,14 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
      * since a DVM running without one is its own authority over its sessions */
     rc = prte_pmix_set_scheduler();
 
-    /* A directive that originated with the scheduler is a directive to this
-     * DVM and is executed here; so is one from anybody else when there is no
-     * scheduler to defer to. This has to match the decision pass_request()
-     * makes for a request that arrives at the master directly, or the same
-     * request would be served or refused depending on which daemon the caller
-     * happened to be attached to. */
-    if (PMIX_SUCCESS != rc ||
-        PMIX_CHECK_PROCID(&prte_pmix_server_globals.scheduler, &req->tproc)) {
+    /* A request is executed here when there is no scheduler to defer to,
+     * and passed to the scheduler otherwise. This is the decision
+     * pass_request() makes for a request that arrives at the master
+     * directly, so the same request is served or refused alike whichever
+     * daemon the caller is attached to - except that a relayed request is
+     * never the scheduler's own (see above), which pass_request() serves
+     * here. */
+    if (PMIX_SUCCESS != rc) {
         /* Hand it to the progress thread; it takes over the request from
          * there, answering through send_alloc_resp.
          *

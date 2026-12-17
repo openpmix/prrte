@@ -13,7 +13,7 @@
  * have, so the harness can run it as a user other than the DVM's and see
  * what it is given.
  *
- *   roletool <uri> scheduler
+ *   roletool <uri> scheduler [seconds]
  *   roletool <uri> spawn
  *   roletool <uri> parent <nspace> <rank>
  *   roletool <uri> instantiate <session-id> <hosts>
@@ -42,7 +42,8 @@
  * connects to the daemon on this node by its rendezvous file instead, which
  * is how a tool reaches a non-master daemon.
  *
- *   scheduler    connect declaring itself the DVM's scheduler, then leave
+ *   scheduler    connect declaring itself the DVM's scheduler, then leave -
+ *                after [seconds], when given, so it is the scheduler meanwhile
  *   spawn        start /bin/true, naming no parent
  *   parent       start /bin/true, naming <nspace>:<rank> as its parent
  *   instantiate  create session <session-id> holding <hosts>, with
@@ -88,10 +89,14 @@
  *   alloc-extend-reqid  extend by PMIX_ALLOC_REQ_ID <req-id> alone, for
  *                <time>
  *
+ * ROLETOOL_CLAIM=<nspace>:<rank> in the environment connects any other op
+ * under that name, as claim does, and reports the name it got.
+ *
  * Output lines, all prefixed ROLE so the harness can grep:
  *
  *   ROLE INIT <status>
- *   ROLE NAME <nspace> <rank>    (claim: the name it connected under)
+ *   ROLE NAME <nspace> <rank>    (claim, ROLETOOL_CLAIM: the name it
+ *                                connected under)
  *   ROLE SPAWN <status>
  *   ROLE SESSION <status>
  *   ROLE TERMINATE <status>
@@ -180,7 +185,7 @@ static void ctrl_cb(pmix_status_t status, pmix_info_t *info, size_t ninfo, void 
 static void usage(const char *name)
 {
     fprintf(stderr,
-            "usage: %s <uri> scheduler | spawn | parent <nspace> <rank> |"
+            "usage: %s <uri> scheduler [seconds] | spawn | parent <nspace> <rank> |"
             " instantiate <session-id> <hosts> | pset <name> <nspace> <rank> |"
             " claim <nspace> <rank> | purge <nspace> <rank> | notify <nspace> |"
             " allocids | namespaces | instantiate-for <session-id> <hosts> <nspace> <rank> |"
@@ -316,6 +321,7 @@ int main(int argc, char **argv)
         (0 == strcmp(op, "instantiate") && 5 != argc) ||
         (0 == strcmp(op, "pset") && 6 != argc) ||
         (0 == strcmp(op, "claim") && 5 != argc && 6 != argc) ||
+        (0 == strcmp(op, "scheduler") && 3 != argc && 4 != argc) ||
         (0 == strcmp(op, "purge") && 5 != argc) ||
         (0 == strcmp(op, "signal") && 5 > argc) ||
         (0 == strcmp(op, "notify") && 4 != argc) ||
@@ -362,6 +368,27 @@ int main(int argc, char **argv)
         PMIX_INFO_LOAD(&iinfo[ninit++], PMIX_SERVER_SCHEDULER, &flag, PMIX_BOOL);
         PMIX_INFO_LOAD(&iinfo[ninit++], PMIX_TOOL_NSPACE, "roletool-scheduler", PMIX_STRING);
         PMIX_INFO_LOAD(&iinfo[ninit++], PMIX_TOOL_RANK, &rank, PMIX_PROC_RANK);
+    } else if (NULL != getenv("ROLETOOL_CLAIM")) {
+        /* any other op, under a name of the caller's choosing */
+        static char claimns[PMIX_MAX_NSLEN + 1];
+        const char *claim = getenv("ROLETOOL_CLAIM");
+        const char *colon = strrchr(claim, ':');
+        char *end;
+        unsigned long ul;
+        pmix_rank_t rank;
+
+        errno = 0;
+        ul = (NULL == colon) ? 0 : strtoul(colon + 1, &end, 10);
+        if (NULL == colon || colon == claim || (size_t) (colon - claim) > PMIX_MAX_NSLEN ||
+            0 != errno || end == colon + 1 || '\0' != *end || PMIX_RANK_VALID <= ul) {
+            fprintf(stderr, "%s: ROLETOOL_CLAIM='%s' is not <nspace>:<rank>\n", argv[0], claim);
+            return 1;
+        }
+        memcpy(claimns, claim, (size_t) (colon - claim));
+        claimns[colon - claim] = '\0';
+        rank = (pmix_rank_t) ul;
+        PMIX_INFO_LOAD(&iinfo[ninit++], PMIX_TOOL_NSPACE, claimns, PMIX_STRING);
+        PMIX_INFO_LOAD(&iinfo[ninit++], PMIX_TOOL_RANK, &rank, PMIX_PROC_RANK);
     }
     rc = PMIx_tool_init(&myproc, iinfo, ninit);
     printf("ROLE INIT %s\n", PMIx_Error_string(rc));
@@ -369,8 +396,15 @@ int main(int argc, char **argv)
     if (PMIX_SUCCESS != rc) {
         return 1;
     }
+    if (0 != strcmp(op, "claim") && NULL != getenv("ROLETOOL_CLAIM")) {
+        printf("ROLE NAME %s %u\n", myproc.nspace, myproc.rank);
+        fflush(stdout);
+    }
 
     if (0 == strcmp(op, "scheduler")) {
+        if (4 == argc) {
+            sleep((unsigned) strtoul(argv[3], NULL, 10));
+        }
         rc = PMIX_SUCCESS;
 
     } else if (0 == strcmp(op, "claim")) {
