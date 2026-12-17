@@ -827,6 +827,12 @@ int prun_common(pmix_cli_result_t *results,
         PMIX_INFO_LIST_ADD(ret, tinfo, PMIX_SERVER_URI, opt->values[0], PMIX_STRING);
     }
 
+    /* a v5.0 DVM serves only its own user, so connect only to a DVM
+     * running as ours - as the kernel reports it, whatever named it:
+     * not root's, nor one ptl_base_server_access would otherwise let in */
+    ui32 = (uint32_t) geteuid();
+    PMIX_INFO_LIST_ADD(ret, tinfo, PMIX_SERVER_UID, &ui32, PMIX_UINT32);
+
     /* output all IOF */
     PMIX_INFO_LIST_ADD(ret, tinfo, PMIX_IOF_LOCAL_OUTPUT, NULL, PMIX_BOOL);
 

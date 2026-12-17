@@ -5250,14 +5250,17 @@ static int test_access(void)
         PMIX_RELEASE(dvm);
     }
 
-    /* the users a scheduler may run as: root, our own user, and the ones
-     * prte_pmix_scheduler_uids names - by number or by name */
+    /* the users a scheduler may run as: our own user - not root - and the
+     * ones prte_pmix_scheduler_uids names, by number or by name */
     {
         char *saveuids = prte_pmix_server_globals.scheduler_uids;
+        uid_t save_euid = prte_process_info.euid;
         char list[64];
 
-        CHECK("sched/root", prte_pmix_server_scheduler_permitted(0));
-        CHECK("sched/our-user", prte_pmix_server_scheduler_permitted(prte_process_info.euid));
+        /* a DVM that is not root's, so root is another user */
+        prte_process_info.euid = ACC_OWNER;
+        CHECK("sched/root-refused", !prte_pmix_server_scheduler_permitted(0));
+        CHECK("sched/our-user", prte_pmix_server_scheduler_permitted(ACC_OWNER));
         CHECK("sched/unlisted", !prte_pmix_server_scheduler_permitted(ACC_LISTED));
         snprintf(list, sizeof(list), "%u,root", (unsigned) ACC_LISTED);
         prte_pmix_server_globals.scheduler_uids = list;
@@ -5270,6 +5273,7 @@ static int test_access(void)
         CHECK("sched/unknown-cleared", !prte_pmix_server_scheduler_permitted(ACC_LISTED));
         prte_pmix_server_globals.scheduler_uids = saveuids;
         (void) prte_pmix_server_scheduler_uids_resolve();
+        prte_process_info.euid = save_euid;
     }
 
     /* naming a spawn's parent: a process of one's own job, or of a job one

@@ -692,9 +692,9 @@ static void _toolconn(int sd, short args, void *cbdata)
             return;
         } else if (!uid_given || !prte_pmix_server_scheduler_permitted(cd->uid)) {
             /* the scheduler decides every session and receives every
-             * allocation request, so it has to run as root or as the user
-             * this DVM runs as. (cd->uid is the one PMIx authenticated for
-             * the connection.) */
+             * allocation request, so it has to run as the user this DVM
+             * runs as. (cd->uid is the one PMIx authenticated for the
+             * connection.) */
             prte_show_help_proc(&cd->target, "help-prte-runtime.txt",
                                 "scheduler-refused", true, cd->target.nspace,
                                 uid_given ? (unsigned) cd->uid : 0, uid_given ? "" : " (not given)");
