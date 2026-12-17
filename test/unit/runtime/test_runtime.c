@@ -2247,7 +2247,119 @@ static int test_data_server_purge_parked(void)
         CHECK("purge: ...and its parked lookup", !ds_parked(pt));
     }
 
+    /* A relay's lookup is for the process it names, which need be no
+     * process that ever ends here - so it goes with the relay too */
+    {
+        prte_data_req_t *rl;
+
+        rl = ds_park("claimed.job", 0);
+        PMIX_LOAD_PROCID(&rl->caller, "relay.tool", 0);
+        PMIX_LOAD_PROCID(&t, "relay.tool", 0);
+        prte_data_server_purge_local(&t, PMIX_PERSIST_PROC, UINT32_MAX);
+        CHECK("purge: a relay's parked lookup goes with the relay", !ds_parked(rl));
+    }
+
     ds_store_close();
+    return failures;
+}
+
+/* A waiting lookup sent by tool "caller" as user "uid", for process
+ * "behalf" - a relay reissuing its own client's lookup */
+static pmix_status_t ds_relay_wait_lookup(const char *caller, const char *behalf, uint32_t uid)
+{
+    pmix_data_buffer_t buf, *answer;
+    pmix_proc_t requestor, sender, who;
+    size_t n = 1;
+    char *key = "prte.test.never.published";
+    pmix_info_t info[3];
+    bool wait = true;
+    pmix_status_t rc;
+
+    PMIX_DATA_BUFFER_CONSTRUCT(&buf);
+    PMIX_LOAD_PROCID(&requestor, caller, 0);
+    PMIX_LOAD_PROCID(&who, behalf, 0);
+    PMIx_Data_pack(NULL, &buf, &requestor, 1, PMIX_PROC);
+    PMIx_Data_pack(NULL, &buf, &n, 1, PMIX_SIZE);
+    PMIx_Data_pack(NULL, &buf, &key, 1, PMIX_STRING);
+    PMIX_INFO_LOAD(&info[0], PMIX_WAIT, &wait, PMIX_BOOL);
+    PMIX_INFO_LOAD(&info[1], PMIX_REQUESTOR, &who, PMIX_PROC);
+    PMIX_INFO_LOAD(&info[2], PMIX_USERID, &uid, PMIX_UINT32);
+    n = 3;
+    PMIx_Data_pack(NULL, &buf, &n, 1, PMIX_SIZE);
+    PMIx_Data_pack(NULL, &buf, info, 3, PMIX_INFO);
+    for (n = 0; n < 3; n++) {
+        PMIX_INFO_DESTRUCT(&info[n]);
+    }
+    PMIX_LOAD_PROCID(&sender, "prte-daemons", 1);
+    PMIX_DATA_BUFFER_CREATE(answer);
+    rc = prte_ds_lookup(&sender, 0, &buf, answer);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_DATA_BUFFER_RELEASE(answer);
+    }
+    PMIX_DATA_BUFFER_DESTRUCT(&buf);
+    return rc;
+}
+
+/* The cap on parked lookups counts the process that sent them, not the
+ * requestor each names: a relay names whom it likes. The exception is a
+ * relay that may act for any user - root or the DVM's own - which reissues
+ * a whole DVM's lookups, and whose are counted as the processes they are
+ * for. */
+static int test_data_server_park_cap(void)
+{
+    int failures = 0;
+    int saved = prte_data_store.max_waiting;
+    uint32_t mine = (uint32_t) prte_process_info.euid;
+    uint32_t other = (0 == mine) ? 4242 : mine + 1;
+    prte_job_t *toolj;
+    prte_data_req_t *req;
+    bool ok;
+    int i;
+    char ns[32];
+
+    reset_globals();
+    toolj = make_job("relay.tool");
+    PRTE_FLAG_SET(toolj, PRTE_JOB_FLAG_TOOL);
+    CHECK("park-cap: tool job registered", PRTE_SUCCESS == prte_set_job_data_object(toolj));
+    ds_store_open();
+    prte_data_store.max_waiting = 2;
+
+    ok = true;
+    for (i = 0; i < 2; i++) {
+        snprintf(ns, sizeof(ns), "claimed.job%d", i);
+        ok = ok && (PMIX_SUCCESS == ds_relay_wait_lookup("relay.tool", ns, other));
+    }
+    CHECK("park-cap: a caller's lookups are parked up to the cap", ok);
+    fprintf(stdout, "-- the next case refuses a lookup; the message it prints is expected --\n");
+    CHECK("park-cap: ...whatever requestors they name",
+          PMIX_ERR_OUT_OF_RESOURCE == ds_relay_wait_lookup("relay.tool", "claimed.job2", other));
+    while (NULL != (req = (prte_data_req_t *) pmix_list_get_first(&prte_data_store.pending)) &&
+           (pmix_list_item_t *) req != pmix_list_get_end(&prte_data_store.pending)) {
+        prte_ds_unpark(req);
+        PMIX_RELEASE(req);
+    }
+
+    ok = true;
+    for (i = 0; i < 4; i++) {
+        snprintf(ns, sizeof(ns), "far.job%d", i);
+        ok = ok && (PMIX_SUCCESS == ds_relay_wait_lookup("relay.tool", ns, mine));
+    }
+    CHECK("park-cap: the DVM's own relay is counted per process it relays for", ok);
+    CHECK("park-cap: ...and each of those still has the cap",
+          PMIX_SUCCESS == ds_relay_wait_lookup("relay.tool", "far.job0", mine) &&
+              PMIX_ERR_OUT_OF_RESOURCE == ds_relay_wait_lookup("relay.tool", "far.job0", mine));
+    while (NULL != (req = (prte_data_req_t *) pmix_list_get_first(&prte_data_store.pending)) &&
+           (pmix_list_item_t *) req != pmix_list_get_end(&prte_data_store.pending)) {
+        prte_ds_unpark(req);
+        PMIX_RELEASE(req);
+    }
+
+    prte_data_store.max_waiting = saved;
+    ds_store_close();
+    reset_globals();
+    if (0 == failures) {
+        fprintf(stderr, "test_data_server_park_cap: PASS\n");
+    }
     return failures;
 }
 
@@ -3083,7 +3195,9 @@ static int test_data_server_requestor(void)
     PMIX_INFO_DESTRUCT(&info[1]);
     PMIX_INFO_DESTRUCT(&info[2]);
 
-    /* it may speak for its own user, which claims nothing it lacks */
+    /* it may speak for its own user, which claims nothing it lacks - but
+     * not for a group of its choosing: an item published for a group is
+     * read on the group alone, so the group stays the one PMIx stamped */
     PMIX_LOAD_PROCID(&owner, "relay.tool", 0);
     uid = other; gid = 9;
     PMIX_INFO_LOAD(&info[0], PMIX_REQUESTOR, &behalf, PMIX_PROC);
@@ -3091,7 +3205,8 @@ static int test_data_server_requestor(void)
     PMIX_INFO_LOAD(&info[2], PMIX_ORIGIN_GRPID, &claim, PMIX_UINT32);
     prte_ds_check_requestor(&owner, &uid, &gid, info, 3);
     CHECK("requestor: a tool may act for a process of its own user",
-          other == uid && 4242 == gid && PMIX_CHECK_PROCID(&owner, &behalf));
+          other == uid && PMIX_CHECK_PROCID(&owner, &behalf));
+    CHECK("requestor: ...in its own group, not the one it names", 9 == gid);
     PMIX_INFO_DESTRUCT(&info[0]);
     PMIX_INFO_DESTRUCT(&info[1]);
     PMIX_INFO_DESTRUCT(&info[2]);
@@ -3732,6 +3847,7 @@ int main(void)
     failures += test_data_server_collect();
     failures += test_data_server_cap();
     failures += test_data_server_purge_parked();
+    failures += test_data_server_park_cap();
     failures += test_data_server_max_waiting();
     failures += test_data_server_wire_count();
     failures += test_count_fits();

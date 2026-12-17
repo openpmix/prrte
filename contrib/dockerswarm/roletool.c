@@ -36,6 +36,9 @@
  *   roletool <uri> signal <signum> <nspace:rank|nspace:*>...
  *   roletool <uri> alloc-reqid <req-id> <count> <seconds>
  *   roletool <uri> alloc-extend-reqid <req-id> <time>
+ *   roletool <uri> alloc-watch <seconds>
+ *   roletool <uri> warn <alloc-id>
+ *   roletool <uri> sched-warn <alloc-id>
  *
  * It connects to the DVM by its URI rather than by rendezvous file, since a
  * DVM's rendezvous files are readable by its own user only. A <uri> of "-"
@@ -88,6 +91,12 @@
  *                leave after <seconds>
  *   alloc-extend-reqid  extend by PMIX_ALLOC_REQ_ID <req-id> alone, for
  *                <time>
+ *   alloc-watch  ask for a new allocation of no nodes and wait <seconds>
+ *                for an allocation-timeout warning about it
+ *   warn         raise an allocation-timeout warning
+ *                (PMIX_ALLOC_TIMEOUT_WARNING) for <alloc-id>, as the
+ *                scheduler does
+ *   sched-warn   the same, connected declaring itself the scheduler
  *
  * ROLETOOL_CLAIM=<nspace>:<rank> in the environment connects any other op
  * under that name, as claim does, and reports the name it got.
@@ -114,6 +123,9 @@
  *   ROLE ALLOCNODES <status>
  *   ROLE SIGNAL <status>
  *   ROLE REQID-EXTEND <status>
+ *   ROLE WATCHING                (alloc-watch: the handler is in place)
+ *   ROLE WARNED <alloc-id>       (alloc-watch: a warning arrived)
+ *   ROLE WARN <status>
  *
  * Why this cannot be a unit test: what is being asked is whether the DVM
  * judges the requester by the user PMIx authenticated for its connection,
@@ -163,6 +175,39 @@ static void lock_wait(lock_t *l)
     pthread_mutex_unlock(&l->mutex);
 }
 
+#if defined(PMIX_ALLOC_TIMEOUT_WARNING)
+static void warned(size_t evhdlr_registration_id, pmix_status_t status,
+                   const pmix_proc_t *source, pmix_info_t info[], size_t ninfo,
+                   pmix_info_t *results, size_t nresults,
+                   pmix_event_notification_cbfunc_fn_t cbfunc, void *cbdata)
+{
+    size_t n;
+    const char *id = "?";
+
+    (void) evhdlr_registration_id;
+    (void) status;
+    (void) source;
+    (void) results;
+    (void) nresults;
+    for (n = 0; n < ninfo; n++) {
+        if (PMIX_CHECK_KEY(&info[n], PMIX_ALLOC_ID) && PMIX_STRING == info[n].value.type) {
+            id = info[n].value.data.string;
+        }
+    }
+    printf("ROLE WARNED %s\n", id);
+    fflush(stdout);
+    if (NULL != cbfunc) {
+        cbfunc(PMIX_EVENT_ACTION_COMPLETE, NULL, 0, NULL, NULL, cbdata);
+    }
+}
+
+static void registered(pmix_status_t status, size_t refid, void *cbdata)
+{
+    (void) refid;
+    lock_wake((lock_t *) cbdata, status);
+}
+#endif
+
 /* a spawn whose requester does not wait for the answer */
 static void leave_cb(pmix_status_t status, pmix_nspace_t nspace, void *cbdata)
 {
@@ -198,7 +243,8 @@ static void usage(const char *name)
             " alloc-naming <alloc-id> | allocprops <alloc-id> | allocnodes [<alloc-id>] |"
             " signal <signum> <nspace:rank|nspace:*>... |"
             " alloc-reqid <req-id> <count> <seconds> |"
-            " alloc-extend-reqid <req-id> <time> | spawn-leave <usec> <cmd> [args...]\n",
+            " alloc-extend-reqid <req-id> <time> | spawn-leave <usec> <cmd> [args...] |"
+            " alloc-watch <seconds> | warn <alloc-id> | sched-warn <alloc-id>\n",
             name);
 }
 
@@ -339,6 +385,8 @@ int main(int argc, char **argv)
         (0 == strcmp(op, "allocnodes") && 3 != argc && 4 != argc) ||
         (0 == strcmp(op, "alloc-reqid") && 6 != argc) ||
         (0 == strcmp(op, "alloc-extend-reqid") && 5 != argc) ||
+        (0 == strcmp(op, "alloc-watch") && 4 != argc) ||
+        ((0 == strcmp(op, "warn") || 0 == strcmp(op, "sched-warn")) && 4 != argc) ||
         (0 == strcmp(op, "spawn-leave") && 5 > argc)) {
         usage(argv[0]);
         return 1;
@@ -362,7 +410,8 @@ int main(int argc, char **argv)
         rank = (pmix_rank_t) ul;
         PMIX_INFO_LOAD(&iinfo[ninit++], PMIX_TOOL_NSPACE, argv[3], PMIX_STRING);
         PMIX_INFO_LOAD(&iinfo[ninit++], PMIX_TOOL_RANK, &rank, PMIX_PROC_RANK);
-    } else if (0 == strcmp(op, "scheduler") || 0 == strcmp(op, "sched-instantiate")) {
+    } else if (0 == strcmp(op, "scheduler") || 0 == strcmp(op, "sched-instantiate") ||
+               0 == strcmp(op, "sched-warn")) {
         /* a scheduler names itself */
         pmix_rank_t rank = 0;
         PMIX_INFO_LOAD(&iinfo[ninit++], PMIX_SERVER_SCHEDULER, &flag, PMIX_BOOL);
@@ -697,6 +746,52 @@ int main(int argc, char **argv)
 
     } else if (0 == strcmp(op, "alloc-extend-reqid")) {
         rc = extend_by_req_id(argv[3], argv[4]);
+
+    } else if (0 == strcmp(op, "alloc-watch")) {
+#if defined(PMIX_ALLOC_TIMEOUT_WARNING)
+        pmix_status_t code = PMIX_ALLOC_TIMEOUT_WARNING;
+        pmix_info_t *results = NULL;
+        size_t nresults = 0, n;
+
+        lock_init(&lock);
+        PMIx_Register_event_handler(&code, 1, NULL, 0, warned, registered, &lock);
+        lock_wait(&lock);
+        rc = lock.status;
+        if (PMIX_SUCCESS == rc) {
+            printf("ROLE WATCHING\n");
+            rc = PMIx_Allocation_request(PMIX_ALLOC_NEW, NULL, 0, &results, &nresults);
+        }
+        for (n = 0; PMIX_SUCCESS == rc && n < nresults; n++) {
+            if (PMIX_CHECK_KEY(&results[n], PMIX_ALLOC_ID) &&
+                PMIX_STRING == results[n].value.type) {
+                printf("ROLE ALLOCATED %s\n", results[n].value.data.string);
+            }
+        }
+        printf("ROLE ALLOC %s\n", PMIx_Error_string(rc));
+        fflush(stdout);
+        if (NULL != results) {
+            PMIX_INFO_FREE(results, nresults);
+        }
+        sleep((unsigned) strtoul(argv[3], NULL, 10));
+#else
+        rc = PMIX_ERR_NOT_SUPPORTED;
+        printf("ROLE ALLOC %s\n", PMIx_Error_string(rc));
+#endif
+
+    } else if (0 == strcmp(op, "warn") || 0 == strcmp(op, "sched-warn")) {
+#if defined(PMIX_ALLOC_TIMEOUT_WARNING)
+        uint32_t remaining = 7;
+
+        PMIX_INFO_LOAD(&dirs[0], PMIX_ALLOC_ID, argv[3], PMIX_STRING);
+        PMIX_INFO_LOAD(&dirs[1], PMIX_TIME_REMAINING, &remaining, PMIX_UINT32);
+        rc = PMIx_Notify_event(PMIX_ALLOC_TIMEOUT_WARNING, NULL, PMIX_RANGE_RM, dirs, 2, NULL,
+                               NULL);
+        PMIX_INFO_DESTRUCT(&dirs[0]);
+        PMIX_INFO_DESTRUCT(&dirs[1]);
+#else
+        rc = PMIX_ERR_NOT_SUPPORTED;
+#endif
+        printf("ROLE WARN %s\n", PMIx_Error_string(rc));
 
     } else if (0 == strcmp(op, "alloc-naming")) {
         pmix_info_t *results = NULL;

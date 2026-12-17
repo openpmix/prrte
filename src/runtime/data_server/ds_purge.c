@@ -221,6 +221,12 @@ static bool purge_takes(prte_data_object_t *data, const pmix_proc_t *target,
  * anybody at all.  An explicit PMIx_Unpublish(NULL, ...) ends nothing: it
  * comes from a live process that is taking its data back, and cancelling
  * the lookups it is waiting on is no part of that. */
+static bool drop_matches(const pmix_proc_t *target, const pmix_proc_t *proc)
+{
+    return (PMIX_CHECK_NSPACE_STRICT(target->nspace, proc->nspace) &&
+            (PMIX_RANK_WILDCARD == target->rank || target->rank == proc->rank));
+}
+
 static void drop_parked(const pmix_proc_t *target, pmix_persistence_t horizon, uint32_t uid)
 {
     prte_data_req_t *req, *rqnext;
@@ -229,11 +235,10 @@ static void drop_parked(const pmix_proc_t *target, pmix_persistence_t horizon, u
         return;
     }
     PMIX_LIST_FOREACH_SAFE(req, rqnext, &prte_data_store.pending, prte_data_req_t) {
-        /* strictly: a namespace we do not know is nobody's */
-        if (!PMIX_CHECK_NSPACE_STRICT(target->nspace, req->requestor.nspace)) {
-            continue;
-        }
-        if (PMIX_RANK_WILDCARD != target->rank && target->rank != req->requestor.rank) {
+        /* the process it is for, or the one that sent it for that process -
+         * a relay's lookups go with the relay. Strictly: a namespace we do
+         * not know is nobody's */
+        if (!drop_matches(target, &req->requestor) && !drop_matches(target, &req->caller)) {
             continue;
         }
         /* a purge a user asked for reaches only that user's requests */

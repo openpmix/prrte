@@ -5220,7 +5220,7 @@ rq_alloc_id() {
 }
 
 test_requesters() {
-    local out uri pns rq rq2 rc dns ons n aid
+    local out uri pns rq rq2 rc dns ons n aid name claim
 
     banner "requesters: a tool of another user is judged as that user"
     cleanup_swarm
@@ -5304,6 +5304,46 @@ test_requesters() {
         RUN 'pkill -f "roletool.* scheduler 60"; rm -f /tmp/rqsched.out; true'
         sleep 2
     fi
+
+    banner "requesters: an allocation-timeout warning is relayed only from the scheduler"
+    # The master relays the scheduler's warning that an allocation is about
+    # to expire to the tool that asked for it, as an event of its own. It is
+    # relayed only when the scheduler raised it, not any other tool.
+    RUN "timeout 60 $ROLETOOL '$uri' alloc-watch 25 >/tmp/rqwatch.out 2>&1 &"
+    aid=""
+    for _ in $(seq 1 20); do
+        aid=$(RUN 'sed -n "s/^ROLE ALLOCATED //p" /tmp/rqwatch.out 2>/dev/null' | tr -d '\r' | head -1)
+        [ -n "$aid" ] && break
+        sleep 0.5
+    done
+    if [ -z "$aid" ]; then
+        bad "the watching tool got no allocation: $(RUN 'cat /tmp/rqwatch.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
+    else
+        out=$(RUN "timeout 30 $rq warn '$aid'" 2>&1)
+        sleep 3
+        if ! echo "$out" | grep -q "ROLE WARN PMIX_SUCCESS"; then
+            bad "another user's tool could not raise the warning: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        elif RUN 'grep -q "^ROLE WARNED" /tmp/rqwatch.out'; then
+            bad "a warning another user's tool raised for allocation $aid was relayed to its requester"
+        else
+            ok "a warning another user's tool raised was not relayed"
+        fi
+        out=$(RUN "timeout 30 $ROLETOOL '$uri' warn '$aid'" 2>&1)
+        sleep 3
+        RUN 'grep -q "^ROLE WARNED" /tmp/rqwatch.out' \
+            && bad "a warning root's own tool raised, not as the scheduler, was relayed" \
+            || ok "nor one root's tool raised, not being the scheduler"
+        out=$(RUN "timeout 30 $ROLETOOL '$uri' sched-warn '$aid'" 2>&1)
+        for _ in $(seq 1 10); do
+            RUN 'grep -q "^ROLE WARNED" /tmp/rqwatch.out' && break
+            sleep 0.5
+        done
+        RUN "grep -q '^ROLE WARNED $aid' /tmp/rqwatch.out" \
+            && ok "the scheduler's warning reached the allocation's requester" \
+            || bad "the scheduler's warning did not reach the requester: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+    fi
+    RUN 'pkill -f "roletool.* alloc-watch"; rm -f /tmp/rqwatch.out; true'
+    sleep 2
 
     banner "requesters: no requester may name a job's parent"
     # A job's parent is the process that asked for it, and the DVM records
