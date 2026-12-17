@@ -147,6 +147,7 @@ pmix_status_t prte_pmix_set_scheduler(void)
     pmix_status_t rc;
     pmix_info_t *info;
     size_t n, ninfo;
+    pmix_proc_t found;
 
     if (!prte_pmix_server_globals.scheduler_connected) {
         /* Look for a scheduler to attach to - ONCE.
@@ -186,8 +187,8 @@ pmix_status_t prte_pmix_set_scheduler(void)
                             "%s looking for a scheduler to attach to with %"
                             PRIsize_t " directives",
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), ninfo);
-        rc = PMIx_tool_attach_to_server(NULL, &prte_pmix_server_globals.scheduler,
-                                        info, ninfo);
+        PMIX_LOAD_PROCID(&found, NULL, PMIX_RANK_INVALID);
+        rc = PMIx_tool_attach_to_server(NULL, &found, info, ninfo);
         pmix_output_verbose(2, prte_pmix_server_globals.output,
                             "%s scheduler attach returned %s",
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
@@ -196,6 +197,20 @@ pmix_status_t prte_pmix_set_scheduler(void)
         if (PMIX_SUCCESS != rc) {
             return rc;
         }
+        /* The scheduler's namespace becomes its alone - a request in it is
+         * taken for the scheduler's - so, as when it attaches to us
+         * (_toolconn), it may not be one a job or a tool already holds.
+         * Nothing is recorded, and the scheduler may still attach to us
+         * once the namespace is free. */
+        if (PMIX_NSPACE_INVALID(found.nspace) ||
+            NULL != prte_get_job_data_object(found.nspace)) {
+            pmix_output_verbose(2, prte_pmix_server_globals.output,
+                                "%s not using scheduler %s: its namespace is held",
+                                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(&found));
+            (void) PMIx_tool_disconnect(&found);
+            return PMIX_ERR_EXISTS;
+        }
+        PMIX_XFER_PROCID(&prte_pmix_server_globals.scheduler, &found);
         prte_pmix_server_globals.scheduler_connected = true;
     }
 

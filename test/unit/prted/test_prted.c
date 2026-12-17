@@ -3566,13 +3566,13 @@ static int test_tool_registration(void)
      * In a tool's own namespace the rank is also how far the array grows,
      * so it is held below prte_pmix_tool_rank_limit. */
     CHECK("a rank above INT_MAX is refused",
-          PRTE_ERR_BAD_PARAM == prte_pmix_server_tool_may_join(NULL, (pmix_rank_t) INT_MAX + 1,
+          PRTE_ERR_BAD_PARAM == prte_pmix_server_tool_may_join(NULL, NULL, (pmix_rank_t) INT_MAX + 1,
                                                                  prte_process_info.euid));
     prte_pmix_server_globals.tool_rank_limit = 16;
     CHECK("a tool rank at the limit is refused",
-          PRTE_ERR_BAD_PARAM == prte_pmix_server_tool_may_join(NULL, 16, prte_process_info.euid));
+          PRTE_ERR_BAD_PARAM == prte_pmix_server_tool_may_join(NULL, NULL, 16, prte_process_info.euid));
     CHECK("...and one below it accepted",
-          PRTE_SUCCESS == prte_pmix_server_tool_may_join(NULL, 15, prte_process_info.euid));
+          PRTE_SUCCESS == prte_pmix_server_tool_may_join(NULL, NULL, 15, prte_process_info.euid));
     req = PMIX_NEW(prte_pmix_server_req_t);
     PMIX_LOAD_PROCID(&req->target, "unit-test-tool@9", (pmix_rank_t) INT_MAX - 1);
     rc = prte_pmix_server_register_tool(req);
@@ -3642,7 +3642,7 @@ static int test_tool_registration(void)
     CHECK("a tool of a user the job does not admit may not join it",
           PRTE_EXISTS == prte_pmix_server_register_tool(req));
     CHECK("...and the relay on the master asks the same question",
-          PRTE_EXISTS == prte_pmix_server_tool_may_join(jdata, 0, (uid_t) 4343));
+          PRTE_EXISTS == prte_pmix_server_tool_may_join(jdata->nspace, jdata, 0, (uid_t) 4343));
     jdata->uid = (uid_t) 4343;
     CHECK("a tool of the job's own user may join it",
           PRTE_SUCCESS == prte_pmix_server_register_tool(req));
@@ -3669,7 +3669,7 @@ static int test_tool_registration(void)
     CHECK("...and a sentinel rank is refused for a known namespace too",
           PRTE_ERR_BAD_PARAM == prte_pmix_server_register_tool(req));
     CHECK("the may-join check refuses the same sentinel on the relay's behalf",
-          PRTE_ERR_BAD_PARAM == prte_pmix_server_tool_may_join(NULL, PMIX_RANK_WILDCARD,
+          PRTE_ERR_BAD_PARAM == prte_pmix_server_tool_may_join(NULL, NULL, PMIX_RANK_WILDCARD,
                                                                  prte_process_info.euid));
     PMIX_RELEASE(req);
 
@@ -5181,6 +5181,41 @@ static int test_access(void)
         PMIX_INFO_LOAD(&info[0], PMIX_USERID, &id, PMIX_UINT32);
         CHECK("dvm/no-scheduler-empty-name", !prte_pmix_server_dvm_permitted(&other, info, 1));
         PMIX_INFO_DESTRUCT(&info[0]);
+        /* the scheduler is its own name exactly: another rank of its
+         * namespace, or a wildcard, is not it */
+        PMIX_LOAD_PROCID(&prte_pmix_server_globals.scheduler, "unit-test-access-sched", 0);
+        CHECK("scheduler/exact", prte_pmix_server_is_scheduler(&prte_pmix_server_globals.scheduler));
+        PMIX_LOAD_PROCID(&other, "unit-test-access-sched", 1);
+        CHECK("scheduler/other-rank", !prte_pmix_server_is_scheduler(&other));
+        PMIX_LOAD_PROCID(&other, "unit-test-access-sched", PMIX_RANK_WILDCARD);
+        CHECK("scheduler/wildcard-rank", !prte_pmix_server_is_scheduler(&other));
+        CHECK("scheduler/namespace", prte_pmix_server_scheduler_nspace("unit-test-access-sched"));
+        CHECK("scheduler/other-namespace",
+              !prte_pmix_server_scheduler_nspace("unit-test-access-sched2"));
+        id = ACC_STRANGER;
+        PMIX_INFO_LOAD(&info[0], PMIX_USERID, &id, PMIX_UINT32);
+        CHECK("dvm/scheduler-other-rank", !prte_pmix_server_dvm_permitted(&other, info, 1));
+        PMIX_INFO_DESTRUCT(&info[0]);
+        /* and nothing may take that namespace as a tool, at any rank - a
+         * tool that took it from its environment is told it exists, so it
+         * connects again under a name of its own */
+        unsigned int savelimit = prte_pmix_server_globals.tool_rank_limit;
+        prte_pmix_server_globals.tool_rank_limit = 1048576;
+        CHECK("scheduler/tool-may-not-join-its-name",
+              PRTE_EXISTS == prte_pmix_server_tool_may_join("unit-test-access-sched", NULL, 0,
+                                                            prte_process_info.euid));
+        CHECK("scheduler/tool-may-not-join-its-namespace",
+              PRTE_EXISTS == prte_pmix_server_tool_may_join("unit-test-access-sched", NULL, 1,
+                                                            prte_process_info.euid));
+        CHECK("scheduler/tool-may-join-another",
+              PRTE_SUCCESS == prte_pmix_server_tool_may_join("unit-test-access-tool", NULL, 0,
+                                                             prte_process_info.euid));
+        PMIX_LOAD_PROCID(&prte_pmix_server_globals.scheduler, NULL, PMIX_RANK_INVALID);
+        CHECK("scheduler/none-reserves-nothing",
+              !prte_pmix_server_scheduler_nspace("unit-test-access-sched") &&
+              !prte_pmix_server_scheduler_nspace(""));
+        prte_pmix_server_globals.tool_rank_limit = savelimit;
+        PMIX_LOAD_PROCID(&other, "unit-test-access-tool", 0);
         prte_pmix_server_globals.scheduler = savesched;
 
         /* the DVM started with --rtos users=: those users too, and only

@@ -5268,6 +5268,43 @@ test_requesters() {
             || bad "a tool of another user could not attach to node2's daemon: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     fi
 
+    banner "requesters: nothing else may hold the scheduler's name"
+    # The scheduler attaches to the master alone, and is known there by its
+    # name, so the name has to be its alone. A tool of another user that
+    # names itself after the scheduler at another daemon - which has never
+    # seen the scheduler, and asks the master - must not be accepted under
+    # it, nor have a request taken for the scheduler's: as the scheduler it
+    # could name root as a session's owner.
+    if [ -z "$d2uri" ]; then
+        skp "the scheduler's name: no contact for node2's daemon"
+    else
+        RUN "timeout 90 $ROLETOOL '$uri' scheduler 60 >/tmp/rqsched.out 2>&1 &"
+        for i in $(seq 1 20); do
+            RUN 'grep -q "ROLE INIT" /tmp/rqsched.out' 2>/dev/null && break
+            sleep 0.5
+        done
+        if ! RUN 'grep -q "ROLE INIT PMIX_SUCCESS" /tmp/rqsched.out' 2>/dev/null; then
+            bad "the control scheduler did not connect: $(RUN 'cat /tmp/rqsched.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
+        else
+            for claim in roletool-scheduler:0 roletool-scheduler:1; do
+                out=$(ONT 2 "timeout 60 setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp ROLETOOL_CLAIM=$claim $ROLETOOL '$d2uri' instantiate-owned 4290 node2:2 0 0" 2>&1)
+                name=$(echo "$out" | sed -n 's/^ROLE NAME \([^ ]*\) .*/\1/p')
+                if echo "$out" | grep -q "ROLE SESSION PMIX_SUCCESS"; then
+                    bad "a tool named $claim at node2 created a session owned by root"
+                    RUN "timeout 60 $SESSCTL terminate 4290" >/dev/null 2>&1
+                elif [ "$name" = "roletool-scheduler" ]; then
+                    bad "a tool was accepted under the scheduler's namespace as $claim: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+                else
+                    ok "a tool claiming $claim at node2 got a name of its own${name:+ ($name)}, and no session"
+                fi
+            done
+        fi
+        # and let the master see it go, so the cases after this one meet a
+        # DVM with no scheduler to defer to, as before
+        RUN 'pkill -f "roletool.* scheduler 60"; rm -f /tmp/rqsched.out; true'
+        sleep 2
+    fi
+
     banner "requesters: another user may not name root's job as a parent"
     ON 1 'printf "#!/bin/sh\necho NS=\$PMIX_NAMESPACE\nexec sleep 180\n" > /tmp/rqparent.sh && chmod +x /tmp/rqparent.sh'
     PRUN_BG /tmp/rqparent.out '--host node1:1 -n 1 /tmp/rqparent.sh'

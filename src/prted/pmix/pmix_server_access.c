@@ -564,16 +564,34 @@ bool prte_pmix_server_parent_permitted(const pmix_proc_t *requestor, const pmix_
                                               prte_get_job_data_object(parent->nspace));
 }
 
+/* The scheduler's name, and only its own: the scheduler connects to the
+ * master alone (_toolconn() refuses the role at any other daemon), and the
+ * master refuses every other connection that claims its namespace, at the
+ * master or relayed by another daemon, and every relayed request made in
+ * that namespace (pmix_server_sched). So on the master a requester of that
+ * name is the scheduler's own connection. Compared strictly: an empty
+ * namespace or a wildcard rank is a wildcard to PMIX_CHECK_PROCID, and
+ * there may be no scheduler at all. */
+bool prte_pmix_server_scheduler_nspace(const char *nspace)
+{
+    return (NULL != nspace &&
+            !PMIX_NSPACE_INVALID(prte_pmix_server_globals.scheduler.nspace) &&
+            PMIX_CHECK_NSPACE_STRICT(prte_pmix_server_globals.scheduler.nspace, nspace));
+}
+
+bool prte_pmix_server_is_scheduler(const pmix_proc_t *proc)
+{
+    return (NULL != proc && prte_pmix_server_scheduler_nspace(proc->nspace) &&
+            proc->rank == prte_pmix_server_globals.scheduler.rank);
+}
+
 bool prte_pmix_server_dvm_permitted(const pmix_proc_t *requestor, const pmix_info_t *info,
                                     size_t ninfo)
 {
     uid_t uid;
 
-    /* the scheduler - only if there IS one: an empty nspace is
-     * PMIX_CHECK_PROCID's wildcard */
-    if (NULL != requestor &&
-        !PMIX_NSPACE_INVALID(prte_pmix_server_globals.scheduler.nspace) &&
-        PMIX_CHECK_PROCID(&prte_pmix_server_globals.scheduler, requestor)) {
+    /* the scheduler - see prte_pmix_server_is_scheduler */
+    if (prte_pmix_server_is_scheduler(requestor)) {
         return true;
     }
     if (!prte_pmix_server_requester_uid(info, ninfo, &uid)) {
@@ -618,11 +636,8 @@ bool prte_pmix_server_grow_permitted(const pmix_proc_t *requestor, const pmix_in
 {
     uid_t uid;
 
-    /* the scheduler - only if there IS one: an empty nspace is
-     * PMIX_CHECK_PROCID's wildcard */
-    if (NULL != requestor &&
-        !PMIX_NSPACE_INVALID(prte_pmix_server_globals.scheduler.nspace) &&
-        PMIX_CHECK_PROCID(&prte_pmix_server_globals.scheduler, requestor)) {
+    /* the scheduler - see prte_pmix_server_is_scheduler */
+    if (prte_pmix_server_is_scheduler(requestor)) {
         return true;
     }
     if (!prte_pmix_server_requester_uid(info, ninfo, &uid)) {
@@ -784,11 +799,8 @@ static bool session_requester_permitted(prte_session_t *session, const pmix_proc
     }
     /* the scheduler manages every session - it said so when it connected,
      * and requestor is who PMIx says is asking, not a PMIX_REQUESTOR the
-     * request names for itself. Only if there IS one: an empty nspace is
-     * PMIX_CHECK_NSPACE's wildcard */
-    if (NULL != requestor &&
-        !PMIX_NSPACE_INVALID(prte_pmix_server_globals.scheduler.nspace) &&
-        PMIX_CHECK_PROCID(&prte_pmix_server_globals.scheduler, requestor)) {
+     * request names for itself */
+    if (prte_pmix_server_is_scheduler(requestor)) {
         return true;
     }
     if (!prte_pmix_server_requester_uid(info, ninfo, &uid)) {
