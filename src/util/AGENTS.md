@@ -208,7 +208,9 @@ processes are handed their job and rank directories as `PMIX_NSDIR` and
 `PMIX_PROCDIR` - where an MPI library keeps its shared-memory files. So
 `_check_owner()` is told the user and group the job runs as: a directory
 we just made is given to them through the descriptor it checked
-(`fchown`), still `0700`, and one already theirs is accepted. The
+(`fchown`), still `0700`, one already theirs is accepted, and one of ours
+that was already there is left ours - only `_create_dir()` making it lets
+`_check_owner()` give it away. The
 top-level directory stays ours; `open_to_foreign_tools()` gives it search
 permission only.
 A job whose directory is refused must also forget
@@ -217,10 +219,19 @@ whatever that names. Verifying the foreign-owner refusal needs a second uid,
 so it was checked in the dockerswarm image as root planting the name for the
 `ubuntu` user; a planted *symlink* is already refused by PMIx.
 
-`prte_job_session_dir_finalize()` keeps non-empty `output-*` files (that is
-what `--output file=...` wrote) and removes everything else. The
-`prte_process_info.rm_session_dirs` flag means the resource manager will clean
-up and PRRTE must not.
+`prte_job_session_dir_finalize()` keeps non-empty regular `output-*` files
+(that is what `--output file=...` wrote) and removes everything else.
+`_check_file()` looks at each with `lstat()`: the job's directories may be
+its owner's, and a link left under that name is neither kept nor followed.
+
+A job's directory is named by the part of its namespace after the last `@`
+(`PRTE_LOCAL_JOBID_PRINT`), so `_setup_job_session_dir()` refuses one that
+is empty, contains a `/`, or is `.` or `..` (`prte:session:dir:name`):
+whatever it names is given to the job's owner and destroyed recursively when
+the job ends.
+
+The `prte_process_info.rm_session_dirs` flag means the resource manager will
+clean up and PRRTE must not.
 
 ---
 

@@ -101,6 +101,11 @@
  * ROLETOOL_CLAIM=<nspace>:<rank> in the environment connects any other op
  * under that name, as claim does, and reports the name it got.
  *
+ * ROLETOOL_BLANK_ARGV=1 overwrites the tool's own argument strings with
+ * blanks before it connects, so the command line its PMIx reports
+ * (PMIX_CMD_LINE, read from /proc/self/cmdline on Linux) is nothing but
+ * separators.
+ *
  * Output lines, all prefixed ROLE so the harness can grep:
  *
  *   ROLE INIT <status>
@@ -348,7 +353,7 @@ static pmix_status_t extend_by_req_id(const char *reqid, const char *time)
 int main(int argc, char **argv)
 {
     pmix_proc_t myproc, parent, member;
-    pmix_info_t iinfo[4], jinfo[1], dirs[6];
+    pmix_info_t iinfo[6], jinfo[1], dirs[6];
     pmix_app_t app;
     pmix_nspace_t child;
     pmix_status_t rc;
@@ -361,6 +366,22 @@ int main(int argc, char **argv)
     if (3 > argc) {
         usage(argv[0]);
         return 1;
+    }
+    if (NULL != getenv("ROLETOOL_BLANK_ARGV")) {
+        char **copy = (char **) calloc((size_t) argc + 1, sizeof(char *));
+        int i;
+
+        if (NULL == copy) {
+            return 1;
+        }
+        for (i = 0; i < argc; i++) {
+            copy[i] = strdup(argv[i]);
+            if (NULL == copy[i]) {
+                return 1;
+            }
+            memset(argv[i], ' ', strlen(argv[i]));
+        }
+        argv = copy;
     }
     op = argv[2];
     if ((0 == strcmp(op, "parent") && 5 != argc) ||

@@ -347,10 +347,18 @@ Fires on `PRTE_RML_TAG_FILEM_BASE` for each broadcast chunk:
 3. **On chunk 0**: build `fullpath` under
    `prte_process_info.top_session_dir`, create the parent directory, and
    `open()` the target for writing — `O_RDWR|O_CREAT|O_TRUNC` with the
-   sender's `mode` (plus `S_IRUSR|S_IWUSR` so we can write what we are
-   about to write), followed by an `fchmod` because `open()` applies the
-   mode only on create and trims it by our umask. Then threadshift the
-   incoming to `write_handler`.
+   sender's `mode` **for its owner only** (plus `S_IRUSR|S_IWUSR` so we can
+   write what we are about to write), followed by an `fchmod` because
+   `open()` applies the mode only on create and trims it by our umask.
+   Group and other bits are dropped because the file sits directly in the
+   top session directory, which a DVM that accepts other users' tools makes
+   searchable by others; only our own user's jobs may preload, and they run
+   as our own user, so the owner's bits are all the staged copy needs. The sender's whole mode stays on the incoming record
+   (`incoming->mode`), and `place_file()` gives *that* to the copy in the
+   working directory, so what is placed still arrives with the mode it was
+   sent with. An archive's members are unpacked by `tar` with their own
+   modes, and placed with them. Then threadshift the incoming to
+   `write_handler`.
 4. Copy the payload into a fresh `prte_filem_raw_output_t`, append it to
    `incoming->outputs`, and (if not already pending) activate the write
    event.
