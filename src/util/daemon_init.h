@@ -38,7 +38,11 @@ BEGIN_C_DECLS
  * Providing a value of NULL will cause the function to leave the program in the current working
  * directory.
  * @param parent_fn The function to execute in the parent before exiting
- * a value of NULL will cause the parent to simply exit(0).
+ * a value of NULL will cause the parent to simply exit(0). A parent_fn
+ * that waits for the child to say it is ready leaves the child's stdout
+ * and stderr where they were, so a child that fails to start can still
+ * say why: only stdin is detached, and the child calls
+ * prte_daemon_detach_io() once it has said it is ready.
  *
  * @retval PRTE_SUCCESS Indicates that the conversion was successful
  * @retval PRTE_ERROR Indicates that the conversion was not successful - a fork could not be
@@ -51,7 +55,9 @@ PRTE_EXPORT int prte_daemon_init_callback(char *working_dir, int (*parent_fn)(pi
  *
  * This is the second half of prte_daemon_init_callback - the half that
  * detaches a daemon's *output* from whoever launched it - broken out so
- * that a daemon which must NOT fork can still be silent.  A prted
+ * that a daemon which must NOT fork can still be silent, and so that a
+ * daemonized one whose parent waits for it can detach once it has said it
+ * is ready.  A prted
  * launched by a resource manager is exactly that case: it has to remain
  * the process the RM is tracking (see src/tools/prted/AGENTS.md), but it
  * has no more business writing on the launcher's terminal than a

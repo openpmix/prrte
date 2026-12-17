@@ -23,6 +23,7 @@
 #include "src/pmix/pmix-internal.h"
 #include "src/prted/pmix/pmix_server.h"
 #include "src/prted/pmix/pmix_server_internal.h"
+#include "src/util/daemon_init.h"
 #include "src/util/pmix_argv.h"
 #include "src/util/pmix_fd.h"
 #include "src/util/nidmap.h"
@@ -495,6 +496,8 @@ static void vm_ready(int fd, short args, void *cbdata)
             pmix_fd_write(prte_state_base.parent_fd, 1, &ok);
             close(prte_state_base.parent_fd);
             prte_state_base.parent_fd = -1;
+            /* the parent is gone now, and so is anyone to read what we say */
+            (void) prte_daemon_detach_io();
         }
         prte_plm_base_release_cached_jobs();
         /* progress the job */

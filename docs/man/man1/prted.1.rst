@@ -115,7 +115,9 @@ Self-construct the DVM based on a configuration file.
 ^^^^^^^^^^^^^^^
 
 Daemonize this ``prted`` into the background, detaching it from the
-terminal that started it and closing its output streams. This is what
+terminal that started it and closing its output streams once it is up and
+running - until then, a ``prted`` that fails to start says why on them.
+This is what
 the DVM controller normally directs a remotely-launched daemon to do;
 see ``--leave-session-attached`` for the way to keep those streams open
 instead.
