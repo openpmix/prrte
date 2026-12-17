@@ -9065,6 +9065,93 @@ test_odls() {
                    || bad "the DVM was left wedged: $(echo "$out" | tr '\n' ' ' | tail -c 300)"
         RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
     fi
+
+    banner "odls: killing a job signals only the process groups the daemon made"
+    # Each process is started in a process group of its own, and a kill is
+    # sent to that group so the processes it started die with it. The
+    # process runs the job's code, though, which may move it into another
+    # group of the daemon's session: that of another job, or the daemon's
+    # own. Killing the job must not signal that group, and must still reach
+    # the rank and what it started before it moved. The rank on node2 below
+    # starts a worker, joins the group named in the file it is given, and
+    # waits; the rank on node1 then fails, and the job is killed.
+    cleanup_swarm
+    local pgf pgid
+    pgf=$(mktemp)
+    cat > "$pgf" <<'PGJOIN'
+#!/bin/sh
+if [ "$(hostname)" = node2 ]; then
+    sleep 121 &
+    exec perl -e '$|=1; open(F, $ARGV[0]) or die "PGJOIN-FAILED $!\n";
+                  $p = <F>; $p =~ s/\s//g; setpgrp(0, $p) or die "PGJOIN-FAILED $!\n";
+                  print "PGJOINED $p\n"; sleep 120' "$1"
+fi
+sleep 5
+exit 3
+PGJOIN
+    for n in 1 2; do
+        COPY_IN "$pgf" $n /tmp/pgjoin.sh >/dev/null 2>&1
+        ON $n 'chmod 755 /tmp/pgjoin.sh'
+    done
+    rm -f "$pgf"
+    # the bracketed patterns keep pgrep from matching the shell running it
+    pg_left() {
+        ON 2 'pgrep -f "PGJOI[N]-FAILED" >/dev/null' \
+            && bad "the rank that left its group survived its job's kill ($1)" \
+            || ok "the rank that left its group was killed with its job ($1)"
+        ON 2 'pgrep -f "sleep 12[1]" >/dev/null' \
+            && bad "what the rank started before it left its group survived the kill ($1)" \
+            || ok "what the rank started before it left its group was killed too ($1)"
+        ON 2 'pkill -f "PGJOI[N]-FAILED"; pkill -f "sleep 12[1]"; true'
+    }
+    if ! prted_dvm_start 'node1:2,node2:2'; then
+        bad "could not start a DVM for the process-group kill test"
+    else
+        ON 2 'rm -f /tmp/pgroot.pid; printf "#!/bin/sh\necho \$\$ > /tmp/pgroot.pid\nexec sleep 120\n" > /tmp/pgroot.sh && chmod 755 /tmp/pgroot.sh'
+        RUN "cd /tmp && (timeout 150 prun --dvm-uri file:$PRTED_URI -n 1 --host node2 /tmp/pgroot.sh >/dev/null 2>&1 &)"
+        pgid=""
+        for _ in $(seq 1 20); do
+            pgid=$(ON 2 'cat /tmp/pgroot.pid 2>/dev/null' | tr -d '\r\n')
+            [ -n "$pgid" ] && break
+            sleep 0.5
+        done
+        if [ -z "$pgid" ]; then
+            bad "the first job on node2 did not start"
+        else
+            out=$(PRUN "-n 2 --map-by node --host node1,node2 /tmp/pgjoin.sh /tmp/pgroot.pid" 2>&1)
+            sleep 2
+            if ! echo "$out" | grep -q "^PGJOINED $pgid"; then
+                bad "the rank could not join the first job's group: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            else
+                ON 2 "kill -0 $pgid" 2>/dev/null \
+                    && ok "a job survived the kill of a job whose rank had joined its group" \
+                    || bad "killing a job killed another job, whose group its rank had joined"
+                pg_left "another job's group"
+            fi
+        fi
+        ON 2 '[ -s /tmp/pgroot.pid ] && kill $(cat /tmp/pgroot.pid); rm -f /tmp/pgroot.pid /tmp/pgroot.sh; true'
+
+        # the daemon's own group: signalling it would take the daemon down
+        ON 2 'awk "{print \$5}" /proc/$(pgrep -x prted | head -1)/stat > /tmp/pgdaemon.pid'
+        pgid=$(ON 2 'cat /tmp/pgdaemon.pid' | tr -d '\r\n')
+        out=$(PRUN "-n 2 --map-by node --host node1,node2 /tmp/pgjoin.sh /tmp/pgdaemon.pid" 2>&1)
+        sleep 2
+        if ! echo "$out" | grep -q "^PGJOINED $pgid"; then
+            bad "the rank could not join the daemon's group: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        else
+            ON 2 'pgrep -x prted >/dev/null' \
+                && ok "the daemon survived the kill of a job whose rank had joined its group" \
+                || bad "killing a job killed the daemon, whose group its rank had joined"
+            pg_left "the daemon's group"
+            out=$(PRUN "-n 1 --host node2 hostname" 2>&1)
+            echo "$out" | tr -d '\r' | grep -q '^node2$' \
+                && ok "the DVM still runs a job on that node" \
+                || bad "the DVM no longer runs a job on node2: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        fi
+        ON 2 'rm -f /tmp/pgdaemon.pid'
+        RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
+    fi
+    for n in 1 2; do ON $n 'rm -f /tmp/pgjoin.sh'; done
     cleanup_swarm
 }
 
