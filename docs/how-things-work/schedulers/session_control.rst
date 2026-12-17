@@ -59,17 +59,12 @@ Where it is decided depends on who asked:
   session control usable on a standalone ``prte`` DVM.
 
 In the last case the requestor must be entitled to act on the session. A
+v5.0 DVM serves one user (see :doc:`/launching-apps/multi-user`), and a
 session may be created or extended - the directives a scheduler would
-otherwise give - by root, by the user the DVM runs as, or by a user or
-group named when the DVM was started (``prte --rtos
-users=<list>,groups=<list>``, each a ``:``-separated list of names or
-numbers), and that holds for the user a session is for as well. A user
-asks for more for its own session with ``PMIx_Allocation_request``. To
-pause, resume, signal or terminate an existing session, it is enough to be
-the user it was granted to. Members of its group may run jobs in it, when
-the scheduler named that group with ``PMIX_ALLOC_GID``, but may not change
-or end it; a group taken from whoever asked is recorded but shared with no
-one. Ownership is by user, not by namespace, so a
+otherwise give - by that user's tools. A user asks for more for its own
+session with ``PMIx_Allocation_request``. To pause, resume, signal or
+terminate an existing session, it is enough to be the user it was granted
+to. Ownership is by user, not by namespace, so a
 second command run by the same person reaches an allocation their first
 command created, even though the tool namespace of the first command is
 long gone.
@@ -246,9 +241,7 @@ No limit is in force unless one was asked for.
 With no scheduler attached, an allocation request (``PMIx_Allocation_request``)
 may ask for a time limit with ``PMIX_ALLOC_TIME`` as well, on
 ``PMIX_ALLOC_NEW`` or ``PMIX_ALLOC_EXTEND``, and the DVM applies it the same
-way. A limit set by session control, or by a request from root, the DVM's own
-user or a user named by ``--rtos users=``/``groups=``, cannot then be changed
-by an allocation request from the session's owner.
+way.
 
 When a session is reclaimed, ``PMIX_ALLOC_INHERITANCE`` decides what becomes
 of its nodes: ``PMIX_ALLOC_INHERIT_NONE`` and ``PMIX_ALLOC_INHERIT_CHILD``
@@ -292,10 +285,10 @@ What PRRTE does not support
   ``PMIX_GRPID`` cannot say whom a session is for: PMIx sets them to the
   identity of the process that made the request.
 
-  The applications a session is created to run (``PMIX_SESSION_APP``) are
-  its owner's, and run as that user. A DVM not run as root cannot start
-  processes as another user, and refuses to start a session's applications
-  whose owner it cannot run them as.
+  The owner must be the user the DVM runs as: a session for any other user
+  is refused with ``PMIX_ERR_NO_PERMISSIONS``, whoever asks for it. The
+  applications a session is created to run (``PMIX_SESSION_APP``) run as
+  that user.
 
 An unrecognized directive is not an error. A request may be addressed at more
 than one kind of RTE, and refusing on a key PRRTE simply has no opinion about

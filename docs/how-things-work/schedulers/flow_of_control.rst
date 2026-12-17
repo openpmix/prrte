@@ -22,10 +22,9 @@ of a session that needs to be instantiated.
 
 A scheduler attaches to the DVM master as a tool that declares itself the
 scheduler (``PMIX_SERVER_SCHEDULER``), naming its own namespace and rank.
-The master accepts that only from a tool running as root, as the user the
-DVM runs as, or as a user named by the ``prte_pmix_scheduler_uids`` MCA
-parameter - a comma-separated list of user names or numeric ids, for a
-scheduler that runs as a service user of its own. It forgets the scheduler
+The master accepts that only from a tool running as the user the DVM runs
+as: a v5.0 DVM serves one user (see :doc:`/launching-apps/multi-user`), so
+a scheduler runs as that user. It forgets the scheduler
 when it disconnects, after which the DVM answers session and allocation
 requests itself again.
 
@@ -38,16 +37,17 @@ data server - the scheduler's PMIx tells it that PRRTE is asking, and
 PRRTE says whom it asks for in ``PMIX_ORIGIN_USERID``,
 ``PMIX_ORIGIN_GRPID`` and the other ``PMIX_ORIGIN_*`` attributes, beside
 ``PMIX_REQUESTOR``. Whether to believe that is the receiving host's
-decision. PRRTE, receiving a relayed request itself, believes it from a
-relay running as the same user it names, as root, or as the user the DVM
-runs as. Any other relay's request is taken as the relay's own.
+decision. PRRTE, receiving a relayed request itself, takes it as the
+relay's own, with the user and group the operating system reports for the
+relay's connection: a ``PMIX_ORIGIN_USERID`` or ``PMIX_ORIGIN_GRPID`` it
+gives is not taken.
 
 Every request for new or extended resources (``PMIX_ALLOC_NEW``,
 ``PMIX_ALLOC_EXTEND``) also says whom the allocation is for, as
 ``PMIX_ALLOC_UID`` and ``PMIX_ALLOC_GID``. A requester may name its own
-user - root may name any user - and any group it belongs to; naming
-anything else is refused with ``PMIX_ERR_NO_PERMISSIONS`` before the
-request goes anywhere. Where the requester names neither, PRRTE adds its
+user, which must be the user the DVM runs as, and any group it belongs to;
+naming anything else is refused with ``PMIX_ERR_NO_PERMISSIONS`` before
+the request goes anywhere. Where the requester names neither, PRRTE adds its
 own user and group. The scheduler is to grant the allocation for exactly
 that user and group and return both in its answer; an answer that names
 another, or none, is an error, and PRRTE hands what was granted back.
