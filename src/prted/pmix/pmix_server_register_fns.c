@@ -1167,9 +1167,10 @@ errout:
  * A namespace we hold is also the job's owner's: whatever later asks who a
  * request came from by its namespace - the job a spawn belongs to, the
  * process a data-server request names - takes the joining tool for that
- * job. So uid, the user the tool's PMIx server established for its
- * connection, must be one permitted on the job
- * (prte_pmix_server_job_permitted). A tool refused for that is told the
+ * job, and what it does is done as that job's owner. So uid, the user the
+ * tool's PMIx server established for its connection, must be one that may
+ * act as the job's owner (prte_pmix_server_job_owner_permitted) - being on
+ * the job's access list is not enough. A tool refused for that is told the
  * name exists, as for a rank it may not add, so one that took the name
  * from its environment is connected again under a namespace of its own.
  *
@@ -1185,7 +1186,7 @@ int prte_pmix_server_tool_may_join(const char *nspace, prte_job_t *jdata, pmix_r
     if (prte_pmix_server_scheduler_nspace(nspace)) {
         return PRTE_EXISTS;
     }
-    if (NULL != jdata && !prte_pmix_server_job_permitted(uid, jdata)) {
+    if (NULL != jdata && !prte_pmix_server_job_owner_permitted(uid, jdata)) {
         return PRTE_EXISTS;
     }
     if (NULL == jdata || PRTE_FLAG_TEST(jdata, PRTE_JOB_FLAG_TOOL)) {

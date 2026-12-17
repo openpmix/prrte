@@ -987,13 +987,17 @@ PRTE_EXPORT bool prte_pmix_server_request_permitted(const pmix_proc_t *requestor
  * of the job it asks to start? A job's parent decides the session it runs
  * in, whose allocation it may draw on, and whose job it is connected to,
  * so naming one is acting for the parent's job: a process of the
- * requester's own job may always be named, and any other only by a
- * requester permitted on the parent's job (prte_pmix_server_request_permitted).
- * A parent whose job is not known here admits only root, our own user and
- * ourselves. */
+ * requester's own job may always be named, and any other only by ourselves
+ * or by a user that may act as the parent job's owner
+ * (prte_pmix_server_job_owner_permitted). A parent whose job is not known
+ * here admits only root, our own user and ourselves. */
 PRTE_EXPORT bool prte_pmix_server_parent_permitted(const pmix_proc_t *requestor,
                                                    const pmix_info_t *info, size_t ninfo,
                                                    const pmix_proc_t *parent);
+
+/* May uid act as the job's owner: the owner, root or our own user - not a
+ * user the job's access list admits */
+PRTE_EXPORT bool prte_pmix_server_job_owner_permitted(uid_t uid, prte_job_t *jdata);
 
 /* Whether a name is the DVM's scheduler's (strictly), and whether a
  * namespace is its. Nothing else may hold that namespace - see
