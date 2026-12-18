@@ -3999,9 +3999,13 @@ static int unpack_signature(pmix_data_buffer_t *buffer,
         return prte_pmix_convert_status(rc);
     }
 
-    // unpack the groupID
+    // unpack the groupID.  Every consumer compares or copies it as a string,
+    // and an empty one - which unpacks as NULL - names no group
     cnt = 1;
     rc = PMIx_Data_unpack(NULL, buffer, &s->groupID, &cnt, PMIX_STRING);
+    if (PMIX_SUCCESS == rc && (NULL == s->groupID || '\0' == s->groupID[0])) {
+        rc = PMIX_ERR_BAD_PARAM;
+    }
     if (PMIX_SUCCESS != rc) {
         PMIX_ERROR_LOG(rc);
         PMIX_RELEASE(s);

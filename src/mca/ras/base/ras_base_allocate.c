@@ -3696,7 +3696,7 @@ int prte_ras_base_add_hosts(prte_job_t *jdata)
         PMIx_Argv_free(addhosts);
     }
     /* add this request to our local request tracker array */
-    req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+    prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_LOCAL);
 
     // pass this to the RAS framework for handling
     prte_event_set(prte_event_base, &req->ev, -1, PRTE_EV_WRITE, prte_ras_base_modify, req);
@@ -3882,7 +3882,7 @@ int prte_ras_base_spawn_alloc(prte_job_t *jdata, bool *posted)
     req->jdata = jdata;
     req->cbdata = jdata;
     req->infocbfunc = spawn_alloc_complete;
-    req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+    prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_LOCAL);
 
     /* Note what is NOT done here: the job is not parked in the cache and the
      * DVM is not marked un-ready.  The request itself is what holds the job
@@ -3981,7 +3981,7 @@ int prte_ras_base_release_spawn_alloc(prte_job_t *jdata, const char *alloc_id)
     req->jdata = jdata;
     req->cbdata = jdata;
     req->infocbfunc = spawn_alloc_release_complete;
-    req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+    prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_LOCAL);
 
     prte_event_set(prte_event_base, &req->ev, -1, PRTE_EV_WRITE, prte_ras_base_modify, req);
     PMIX_POST_OBJECT(req);

@@ -59,9 +59,33 @@ BEGIN_C_DECLS
 
 /* object for tracking requests so we can
  * correctly route the eventual reply */
+/* What a tracked request is waiting for.  Every kind of request shares one
+ * table, prte_pmix_server_globals.local_reqs, and its room number is what an
+ * answer echoes back to find it.  The room arrives on the wire, and a room is
+ * reused the moment its previous occupant retires, so an answer that crossed
+ * a retirement - or one that is simply wrong - can name a live request of
+ * another kind.  So a request is filed under its kind
+ * (prte_pmix_server_req_track) and an answer finds it only under the kind it
+ * answers (prte_pmix_server_req_find).  LOCAL marks a request this process
+ * answers itself, which no message may complete; UNKNOWN, the constructor's
+ * value, matches nothing. */
+typedef enum {
+    PRTE_PMIX_SERVER_REQ_UNKNOWN = 0,
+    PRTE_PMIX_SERVER_REQ_LOCAL,
+    PRTE_PMIX_SERVER_REQ_DMODEX,
+    PRTE_PMIX_SERVER_REQ_SPAWN,
+    PRTE_PMIX_SERVER_REQ_TOOL,
+    PRTE_PMIX_SERVER_REQ_LOG,
+    PRTE_PMIX_SERVER_REQ_MONITOR,
+    PRTE_PMIX_SERVER_REQ_DATA,
+    PRTE_PMIX_SERVER_REQ_SCHED,
+    PRTE_PMIX_SERVER_REQ_QUERY
+} prte_pmix_server_req_kind_t;
+
 typedef struct {
     pmix_object_t super;
     prte_event_t ev;
+    prte_pmix_server_req_kind_t kind;
     bool event_active;
     prte_event_t cycle;
     bool cycle_active;
@@ -168,6 +192,15 @@ typedef struct {
     size_t nkeys;
 } prte_pmix_server_req_t;
 PMIX_CLASS_DECLARATION(prte_pmix_server_req_t);
+
+/* File a request in local_reqs under its kind; sets and returns its room
+ * number, -1 if it could not be filed. */
+PRTE_EXPORT int prte_pmix_server_req_track(prte_pmix_server_req_t *req,
+                                           prte_pmix_server_req_kind_t kind);
+/* The request in a room, if one of this kind is there; NULL otherwise.  The
+ * room is not cleared. */
+PRTE_EXPORT prte_pmix_server_req_t *prte_pmix_server_req_find(int room,
+                                                              prte_pmix_server_req_kind_t kind);
 
 /* Answering for a proc out of the job object rather than out of the local
  * PMIx server's store.  prte_pmix_server_derivable_key() is the closed set

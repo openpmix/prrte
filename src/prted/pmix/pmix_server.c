@@ -2944,7 +2944,7 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
         /* as on the session-control branch below, being on the tracker array
          * is not a reference - send_alloc_resp takes the second one that its
          * two releases consume */
-        req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+        prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_LOCAL);
         req->infocbfunc = send_alloc_resp;
         req->cbdata = req;
         rc = prte_grpcomm_assign_context_id(&ctxid);
@@ -2984,7 +2984,7 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
          * releases the req, AND hands it prte_pmix_server_req_release
          * as the release callback, which releases it again */
         PMIX_RETAIN(req);
-        req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+        prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_LOCAL);
         // point to the proper callback function
         req->infocbfunc = send_alloc_resp;
         req->cbdata = req;  // so the callback function finds it correctly
@@ -3011,7 +3011,7 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
      * cleanup tail of send_alloc_resp releases this req (the
      * release callback on this path belongs to the PMIx library),
      * so an extra retain would leak it */
-    req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+    prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_LOCAL);
     req->infocbfunc = send_alloc_resp;
     req->cbdata = req;
 
@@ -3144,8 +3144,32 @@ void prte_pmix_server_req_release(void *cbdata)
     prte_event_active(&req->ev, PRTE_EV_WRITE, 1);
 }
 
+int prte_pmix_server_req_track(prte_pmix_server_req_t *req,
+                               prte_pmix_server_req_kind_t kind)
+{
+    req->kind = kind;
+    req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+    return req->local_index;
+}
+
+prte_pmix_server_req_t *prte_pmix_server_req_find(int room, prte_pmix_server_req_kind_t kind)
+{
+    prte_pmix_server_req_t *req;
+
+    if (0 > room || PRTE_PMIX_SERVER_REQ_UNKNOWN == kind) {
+        return NULL;
+    }
+    req = (prte_pmix_server_req_t *) pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs,
+                                                                 room);
+    if (NULL == req || kind != req->kind) {
+        return NULL;
+    }
+    return req;
+}
+
 static void rqcon(prte_pmix_server_req_t *p)
 {
+    p->kind = PRTE_PMIX_SERVER_REQ_UNKNOWN;
     p->event_active = false;
     p->cycle_active = false;
     p->awaiting_job = false;

@@ -367,6 +367,9 @@ void prte_rml_recv_failures_notice(
     cnt = 1;
     pmix_data_array_t failed_ranks = PMIX_DATA_ARRAY_STATIC_INIT;
     ret = PMIx_Data_unpack(NULL, buf, &failed_ranks, &cnt, PMIX_DATA_ARRAY);
+    if (PMIX_SUCCESS == ret && !prte_rml_ranks_ok(&failed_ranks)) {
+        ret = PMIX_ERR_BAD_PARAM;
+    }
     if (PMIX_SUCCESS != ret) {
         PMIX_ERROR_LOG(ret);
         PRTE_ACTIVATE_JOB_STATE(NULL, PRTE_JOB_STATE_FORCED_EXIT);
@@ -394,6 +397,9 @@ void prte_rml_recv_failures_notice(
         pmix_data_array_t report = PMIX_DATA_ARRAY_STATIC_INIT;
         cnt = 1;
         ret = PMIx_Data_unpack(NULL, buf, &report, &cnt, PMIX_DATA_ARRAY);
+        if (PMIX_SUCCESS == ret && !prte_rml_ranks_ok(&report)) {
+            ret = PMIX_ERR_BAD_PARAM;
+        }
         if (PMIX_SUCCESS != ret) {
             /* Advisory payload: losing it costs us the early convergence, not
              * the DVM, and the failures above have already been applied. */
@@ -414,6 +420,9 @@ void prte_rml_recv_adoption_notice(
     int cnt = 1;
     pmix_data_array_t report = PMIX_DATA_ARRAY_STATIC_INIT;
     int ret = PMIx_Data_unpack(NULL, buf, &report, &cnt, PMIX_DATA_ARRAY);
+    if (PMIX_SUCCESS == ret && !prte_rml_ranks_ok(&report)) {
+        ret = PMIX_ERR_BAD_PARAM;
+    }
     if (PMIX_SUCCESS != ret) {
         PMIX_ERROR_LOG(ret);
         PRTE_ACTIVATE_JOB_STATE(NULL, PRTE_JOB_STATE_FORCED_EXIT);

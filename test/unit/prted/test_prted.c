@@ -2359,7 +2359,7 @@ static prte_pmix_server_req_t *mon_req(pmix_info_t *monitor, pmix_rank_t nexpect
         pmix_bitmap_set_bit(&req->expected_dmns, (int) r);
     }
     req->ndaemons = nexpect;
-    req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+    prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_MONITOR);
     return req;
 }
 
@@ -4471,6 +4471,163 @@ static void dep_drop_job(prte_job_t *jdata)
     }
 }
 
+/*
+ * An answer finds its request by the room number it echoes back, and that
+ * number comes off the wire into a table every kind of request shares.  A
+ * room is reused as soon as its occupant retires, so an answer that crossed a
+ * retirement - or a wrong one - can name a live request of another kind, and
+ * completing it calls a callback that request never set up and empties a room
+ * somebody else is waiting on.  Each answer must find only its own kind.
+ *
+ * The foreign request below has every callback these answers could call; it is filed
+ * as a monitor request, which none of them answers.  Each answer is then sent
+ * once more to a request of its own kind, so the test cannot pass by finding
+ * nothing at all.
+ */
+static int kind_calls;
+static void kind_opcb(pmix_status_t status, void *cbdata)
+{
+    PRTE_HIDE_UNUSED_PARAMS(status, cbdata);
+    ++kind_calls;
+}
+static void kind_spcb(pmix_status_t status, char nspace[], void *cbdata)
+{
+    PRTE_HIDE_UNUSED_PARAMS(status, nspace, cbdata);
+    ++kind_calls;
+}
+static void kind_infocb(pmix_status_t status, pmix_info_t *info, size_t ninfo, void *cbdata,
+                        pmix_release_cbfunc_t release_fn, void *release_cbdata)
+{
+    PRTE_HIDE_UNUSED_PARAMS(status, info, ninfo, cbdata, release_fn, release_cbdata);
+    ++kind_calls;
+}
+static void kind_lkcb(pmix_status_t status, pmix_pdata_t data[], size_t ndata, void *cbdata)
+{
+    PRTE_HIDE_UNUSED_PARAMS(status, data, ndata, cbdata);
+    ++kind_calls;
+}
+
+static prte_pmix_server_req_t *kind_req(prte_pmix_server_req_kind_t kind)
+{
+    prte_pmix_server_req_t *req = PMIX_NEW(prte_pmix_server_req_t);
+
+    req->opcbfunc = kind_opcb;
+    req->spcbfunc = kind_spcb;
+    req->infocbfunc = kind_infocb;
+    req->lkcbfunc = kind_lkcb;
+    prte_pmix_server_req_track(req, kind);
+    return req;
+}
+
+/* send each of the four answers to a room */
+static void answer_log(pmix_proc_t *hnp, int room)
+{
+    pmix_data_buffer_t *buf;
+    pmix_status_t st = PMIX_ERROR;
+
+    PMIX_DATA_BUFFER_CREATE(buf);
+    (void) PMIx_Data_pack(NULL, buf, &room, 1, PMIX_INT);
+    (void) PMIx_Data_pack(NULL, buf, &st, 1, PMIX_STATUS);
+    pmix_server_logging_resp(PRTE_SUCCESS, hnp, buf, PRTE_RML_TAG_LOGGING_RESP, NULL);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+}
+static void answer_data(pmix_proc_t *hnp, int room)
+{
+    pmix_data_buffer_t *buf;
+
+    /* the room alone: the command cannot be read, which is answered as a
+     * failure to whoever is in the room */
+    PMIX_DATA_BUFFER_CREATE(buf);
+    (void) PMIx_Data_pack(NULL, buf, &room, 1, PMIX_INT);
+    pmix_server_keyval_client(PRTE_SUCCESS, hnp, buf, PRTE_RML_TAG_DATA_CLIENT, NULL);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+}
+static void answer_sched(pmix_proc_t *hnp, int room)
+{
+    pmix_data_buffer_t *buf;
+    pmix_status_t st = PMIX_ERROR;
+
+    PMIX_DATA_BUFFER_CREATE(buf);
+    (void) PMIx_Data_pack(NULL, buf, &st, 1, PMIX_STATUS);
+    (void) PMIx_Data_pack(NULL, buf, &room, 1, PMIX_INT);
+    pmix_server_alloc_request_resp(PRTE_SUCCESS, hnp, buf, PRTE_RML_TAG_SCHED_RESP, NULL);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+}
+static void answer_spawn(pmix_proc_t *hnp, int room)
+{
+    pmix_nspace_t none;
+
+    PRTE_HIDE_UNUSED_PARAMS(hnp);
+    PMIX_LOAD_NSPACE(none, NULL);
+    pmix_server_notify_spawn(none, room, PMIX_ERROR);
+}
+
+static int test_request_kinds(void)
+{
+    int failures = 0;
+    prte_pmix_server_req_t *foreign, *own;
+    pmix_proc_t hnp;
+    struct {
+        const char *what;
+        prte_pmix_server_req_kind_t kind;
+        void (*answer)(pmix_proc_t *, int);
+    } a[] = {
+        {"a log answer", PRTE_PMIX_SERVER_REQ_LOG, answer_log},
+        {"a data-server answer", PRTE_PMIX_SERVER_REQ_DATA, answer_data},
+        {"a scheduler answer", PRTE_PMIX_SERVER_REQ_SCHED, answer_sched},
+        {"a spawn answer", PRTE_PMIX_SERVER_REQ_SPAWN, answer_spawn},
+    };
+    char label[160];
+    int room;
+
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.local_reqs, pmix_pointer_array_t);
+    pmix_pointer_array_init(&prte_pmix_server_globals.local_reqs, 8, INT32_MAX, 8);
+    PMIX_LOAD_PROCID(&hnp, PRTE_PROC_MY_NAME->nspace, 0);
+
+    CHECK("an unfiled request has no kind",
+          NULL == prte_pmix_server_req_find(-1, PRTE_PMIX_SERVER_REQ_LOG));
+
+    foreign = kind_req(PRTE_PMIX_SERVER_REQ_MONITOR);
+    room = foreign->local_index;
+    CHECK("the foreign request is filed", 0 <= room);
+    CHECK("...and found under its own kind",
+          foreign == prte_pmix_server_req_find(room, PRTE_PMIX_SERVER_REQ_MONITOR));
+
+    for (size_t n = 0; n < sizeof(a) / sizeof(a[0]); n++) {
+        kind_calls = 0;
+        a[n].answer(&hnp, room);
+        snprintf(label, sizeof(label), "%s does not complete another kind of request", a[n].what);
+        CHECK(label, 0 == kind_calls);
+        snprintf(label, sizeof(label), "%s leaves another kind's room occupied", a[n].what);
+        CHECK(label, foreign == pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs,
+                                                           room));
+
+        own = kind_req(a[n].kind);
+        PMIX_RETAIN(own);   // so it can be inspected after an answer releases it
+        kind_calls = 0;
+        a[n].answer(&hnp, own->local_index);
+        snprintf(label, sizeof(label), "%s completes its own kind of request", a[n].what);
+        CHECK(label, 1 == kind_calls);
+        /* an answer that empties the room has released the request with it;
+         * the scheduler's leaves both to the release callback it passes on */
+        if (own == pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs,
+                                               own->local_index)) {
+            pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs,
+                                        own->local_index, NULL);
+            PMIX_RELEASE(own);
+        }
+        PMIX_RELEASE(own);
+    }
+
+    pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, room, NULL);
+    PMIX_RELEASE(foreign);
+    PMIX_DESTRUCT(&prte_pmix_server_globals.local_reqs);
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_request_kinds\n");
+    }
+    return failures;
+}
+
 static int test_connection_departures(void)
 {
     int failures = 0;
@@ -5579,6 +5736,8 @@ int main(void)
     failures += test_connection_departures();
     /* it packs the master's answers, which needs PMIx up as well */
     failures += test_tconn_return();
+    /* the answers are unpacked from buffers, which needs PMIx up too */
+    failures += test_request_kinds();
 
     (void) pmix_mca_base_framework_close(&prte_schizo_base_framework);
     (void) pmix_mca_base_framework_close(&prte_state_base_framework);
