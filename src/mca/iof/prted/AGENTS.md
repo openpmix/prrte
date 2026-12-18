@@ -109,15 +109,24 @@ forwarding output HNP-ward:
    that and not `PRTE_IOF_STDIN` is a protocol error
    (`PRTE_ERR_COMM_FAILURE`). (Flow-control tags are handled by the HNP,
    not here.)
-2. Unpack the target proc, then the byte count, then `malloc` storage of
+2. Take stdin only from the HNP: sent by its rank directly, or broadcast,
+   which grpcomm hands to the tag as a message from this daemon itself.
+   Only the HNP sends stdin to a daemon — a tool attached to some other
+   daemon has its push relayed through the HNP — so anything else is
+   logged and dropped. With every sender the HNP, the queue past the XOFF
+   below is bounded by what was already in transit when it went out: every
+   PMIx PRRTE accepts has `PMIx_server_IOF_flow_control`, so the HNP does
+   stop its producers.
+3. Unpack the target proc, then the byte count, then `malloc` storage of
    exactly that size and unpack the data into it. A count of zero means
    "close this proc's stdin" and carries no payload.
-3. Walk `procs`, matching the target by nspace and by rank
-   (`PMIX_CHECK_RANK` honors wildcard, so a broadcast reaches every local
-   proc that pulled stdin). For each match with a live `stdinev`, call
+4. Walk `procs`, matching the target by nspace **strictly** — an empty
+   namespace names no job, and `PMIX_CHECK_NSPACE` would take it as a match
+   for every one — and by rank (`PMIX_CHECK_RANK` honors wildcard, so a
+   broadcast reaches every local proc of the job that pulled stdin). For each match with a live `stdinev`, call
    `prte_iof_base_write_output(&target, stream, data, numbytes,
    proct->stdinev->wev)`.
-4. If that write backs up past `PRTE_IOF_MAX_INPUT_BUFFERS` (50) and we
+5. If that write backs up past `PRTE_IOF_MAX_INPUT_BUFFERS` (50) and we
    haven't already, latch `xoff = true` and
    `prte_iof_prted_send_xonxoff(PRTE_IOF_XOFF)` to tell the HNP to stop
    sending stdin.
@@ -141,10 +150,11 @@ latch and sends `PRTE_IOF_XON` to resume stdin from the HNP. The inline
 `RHC:` comment flags the unsolved case of several procs fighting over
 XON/XOFF at different consumption rates.
 
-**Do not build on that recovery.** The HNP recognizes XON/XOFF but does not
-act on it, because nothing upstream of the HNP honors a refusal — see the
-framework guide's *Flow control* section. The latch is real, the message is
-real, and the throttle is not; a backed-up stdin sink here simply queues.
+The HNP acts on both: it hands them to `PMIx_server_IOF_flow_control`,
+wildcard, which suspends and resumes the producers of stdin at their source
+— see the framework guide's *Flow control* section. Every PMIx PRRTE accepts
+has that call. A sink here therefore stops growing once what was in transit
+when the XOFF went out has arrived.
 
 ### Relaying a tool's stdin (`prted_push_stdin`)
 

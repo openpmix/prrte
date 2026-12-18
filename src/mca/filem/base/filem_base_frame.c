@@ -49,7 +49,8 @@ PRTE_EXPORT prte_filem_base_module_t prte_filem
        .wait = prte_filem_base_none_wait,
        .wait_all = prte_filem_base_none_wait_all,
        .preposition_files = prte_filem_base_none_preposition_files,
-       .link_local_files = prte_filem_base_none_link_local_files};
+       .link_local_files = prte_filem_base_none_link_local_files,
+       .job_complete = prte_filem_base_none_job_complete};
 
 static int prte_filem_base_close(void)
 {
