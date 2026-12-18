@@ -2296,6 +2296,112 @@ static void mon_drop(prte_pmix_server_req_t *req)
     PMIX_RELEASE(req);
 }
 
+/* The answer a daemon gets back from the master for a tool attach it relayed
+ * (pmix_server_tconn_return). Only the master's answer is taken; the slot it
+ * names must hold a tool-attach request, since local_reqs is shared by every
+ * kind of request; and an acceptance whose namespace cannot be unpacked
+ * refuses the tool rather than leaving it waiting for PMIx's timeout. */
+static int tconn_calls;
+static pmix_status_t tconn_status;
+
+static void tconn_cbfunc(pmix_status_t status, pmix_proc_t *proc, void *cbdata)
+{
+    PRTE_HIDE_UNUSED_PARAMS(proc, cbdata);
+    tconn_status = status;
+    ++tconn_calls;
+}
+
+/* an answer as the master sends it: the status and the room, and, for an
+ * acceptance, the tool's namespace when nspace is not NULL */
+static void tconn_answer(pmix_data_buffer_t *buf, int32_t status, int room, const char *nspace)
+{
+    pmix_nspace_t ns;
+
+    PMIx_Data_buffer_construct(buf);
+    (void) PMIx_Data_pack(NULL, buf, &status, 1, PMIX_INT32);
+    (void) PMIx_Data_pack(NULL, buf, &room, 1, PMIX_INT);
+    if (NULL != nspace) {
+        PMIX_LOAD_NSPACE(ns, nspace);
+        (void) PMIx_Data_pack(NULL, buf, &ns, 1, PMIX_PROC_NSPACE);
+    }
+}
+
+static int test_tconn_return(void)
+{
+    int failures = 0;
+    prte_pmix_server_req_t *req, *other;
+    pmix_data_buffer_t buf;
+    pmix_proc_t savehnp = prte_process_info.my_hnp;
+    pmix_proc_t master, daemon;
+    int room;
+
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.local_reqs, pmix_pointer_array_t);
+    pmix_pointer_array_init(&prte_pmix_server_globals.local_reqs, 8, INT32_MAX, 8);
+    PMIX_LOAD_PROCID(&prte_process_info.my_hnp, "unit-test-tconn-dvm", 0);
+    PMIX_LOAD_PROCID(&master, "unit-test-tconn-dvm", 0);
+    PMIX_LOAD_PROCID(&daemon, "unit-test-tconn-dvm", 2);
+
+    req = PMIX_NEW(prte_pmix_server_req_t);
+    req->toolcbfunc = tconn_cbfunc;
+    room = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+
+    /* an answer from a daemon that is not the master */
+    tconn_calls = 0;
+    tconn_answer(&buf, PMIX_ERR_NO_PERMISSIONS, room, NULL);
+    pmix_server_tconn_return(PRTE_SUCCESS, &daemon, &buf, 0, NULL);
+    PMIx_Data_buffer_destruct(&buf);
+    CHECK("an answer from a daemon other than the master is not taken",
+          0 == tconn_calls &&
+          req == pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs, room));
+
+    /* a slot holding another kind of request */
+    other = PMIX_NEW(prte_pmix_server_req_t);
+    other->infocbfunc = mon_cbfunc;
+    other->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, other);
+    tconn_calls = 0;
+    tconn_answer(&buf, PMIX_SUCCESS, other->local_index, "unit-test-tconn-tool");
+    pmix_server_tconn_return(PRTE_SUCCESS, &master, &buf, 0, NULL);
+    PMIx_Data_buffer_destruct(&buf);
+    CHECK("an answer naming a slot that holds no tool attach leaves the slot alone",
+          other == pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs,
+                                               other->local_index));
+    CHECK("...and answers no tool", 0 == tconn_calls);
+    mon_drop(other);
+
+    /* the master accepts the tool, but its namespace cannot be read */
+    PMIX_RETAIN(req);
+    tconn_calls = 0;
+    tconn_answer(&buf, PMIX_SUCCESS, room, NULL);
+    pmix_server_tconn_return(PRTE_SUCCESS, &master, &buf, 0, NULL);
+    PMIx_Data_buffer_destruct(&buf);
+    CHECK("an acceptance whose namespace cannot be read answers the tool",
+          1 == tconn_calls);
+    CHECK("...with a refusal", PMIX_SUCCESS != tconn_status);
+    CHECK("...and frees the slot",
+          NULL == pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs, room));
+    PMIX_RELEASE(req);
+
+    /* and the master's refusal is passed on as it is */
+    req = PMIX_NEW(prte_pmix_server_req_t);
+    req->toolcbfunc = tconn_cbfunc;
+    room = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+    tconn_calls = 0;
+    tconn_answer(&buf, PMIX_ERR_NO_PERMISSIONS, room, NULL);
+    pmix_server_tconn_return(PRTE_SUCCESS, &master, &buf, 0, NULL);
+    PMIx_Data_buffer_destruct(&buf);
+    CHECK("the master's refusal reaches the tool",
+          1 == tconn_calls && PMIX_ERR_NO_PERMISSIONS == tconn_status);
+    CHECK("...and frees the slot",
+          NULL == pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs, room));
+
+    prte_process_info.my_hnp = savehnp;
+    PMIX_DESTRUCT(&prte_pmix_server_globals.local_reqs);
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_tconn_return\n");
+    }
+    return failures;
+}
+
 static int test_monitor_accounting(void)
 {
     int failures = 0;
@@ -5198,6 +5304,26 @@ static int test_access(void)
         PMIX_INFO_LOAD(&info[0], PMIX_USERID, &id, PMIX_UINT32);
         CHECK("dvm/no-scheduler-empty-name", !prte_pmix_server_dvm_permitted(&other, info, 1));
         PMIX_INFO_DESTRUCT(&info[0]);
+        /* the scheduler is its own name exactly: another rank of its
+         * namespace, or a wildcard, is not it */
+        PMIX_LOAD_PROCID(&prte_pmix_server_globals.scheduler, "unit-test-access-sched", 0);
+        CHECK("scheduler/exact", prte_pmix_server_is_scheduler(&prte_pmix_server_globals.scheduler));
+        PMIX_LOAD_PROCID(&other, "unit-test-access-sched", 1);
+        CHECK("scheduler/other-rank", !prte_pmix_server_is_scheduler(&other));
+        PMIX_LOAD_PROCID(&other, "unit-test-access-sched", PMIX_RANK_WILDCARD);
+        CHECK("scheduler/wildcard-rank", !prte_pmix_server_is_scheduler(&other));
+        CHECK("scheduler/namespace", prte_pmix_server_scheduler_nspace("unit-test-access-sched"));
+        CHECK("scheduler/other-namespace",
+              !prte_pmix_server_scheduler_nspace("unit-test-access-sched2"));
+        id = ACC_STRANGER;
+        PMIX_INFO_LOAD(&info[0], PMIX_USERID, &id, PMIX_UINT32);
+        CHECK("dvm/scheduler-other-rank", !prte_pmix_server_dvm_permitted(&other, info, 1));
+        PMIX_INFO_DESTRUCT(&info[0]);
+        PMIX_LOAD_PROCID(&prte_pmix_server_globals.scheduler, NULL, PMIX_RANK_INVALID);
+        CHECK("scheduler/none-reserves-nothing",
+              !prte_pmix_server_scheduler_nspace("unit-test-access-sched") &&
+              !prte_pmix_server_scheduler_nspace(""));
+        PMIX_LOAD_PROCID(&other, "unit-test-access-tool", 0);
         prte_pmix_server_globals.scheduler = savesched;
 
         /* the users a DVM's access list names: those users too, and only
@@ -5626,6 +5752,8 @@ int main(void)
     /* it packs what it would broadcast, which needs the PMIx that
      * test_access() leaves up */
     failures += test_connection_departures();
+    /* it packs the master's answers, which needs PMIx up as well */
+    failures += test_tconn_return();
 
     (void) pmix_mca_base_framework_close(&prte_schizo_base_framework);
     (void) pmix_mca_base_framework_close(&prte_state_base_framework);

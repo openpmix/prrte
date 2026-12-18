@@ -992,6 +992,11 @@ PRTE_EXPORT bool prte_pmix_server_parent_permitted(const pmix_proc_t *requestor,
                                                    const pmix_info_t *info, size_t ninfo,
                                                    const pmix_proc_t *parent);
 
+/* Whether a name is the DVM's scheduler's (strictly), and whether a
+ * namespace is its - see pmix_server_access.c */
+PRTE_EXPORT bool prte_pmix_server_is_scheduler(const pmix_proc_t *proc);
+PRTE_EXPORT bool prte_pmix_server_scheduler_nspace(const char *nspace);
+
 /* May the requester an up-call's info names change what the DVM consists
  * of - create a session, say? The scheduler, ourselves, root, our own user,
  * and the users and groups on the DVM's access list (none in v5.0). */

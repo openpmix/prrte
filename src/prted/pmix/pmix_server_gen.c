@@ -249,8 +249,7 @@ void prte_pmix_server_tool_departed(pmix_proc_t *tool)
     int rc;
 
     if (PRTE_PROC_IS_MASTER) {
-        if (!PMIX_NSPACE_INVALID(prte_pmix_server_globals.scheduler.nspace) &&
-            PMIX_CHECK_PROCID_STRICT(tool, &prte_pmix_server_globals.scheduler)) {
+        if (prte_pmix_server_is_scheduler(tool)) {
             /* the scheduler has gone - forget it, so the DVM stops
              * deferring to it */
             PMIX_LOAD_PROCID(&prte_pmix_server_globals.scheduler, NULL, PMIX_RANK_INVALID);
@@ -487,12 +486,24 @@ void pmix_server_tconn_return(int status, pmix_proc_t *sender,
     int rc, room;
     int32_t ret, cnt;
     pmix_nspace_t jobid;
-    PRTE_HIDE_UNUSED_PARAMS(status, sender, tg, cbdata);
+    PRTE_HIDE_UNUSED_PARAMS(status, tg, cbdata);
+
+    /* Only the master decides whether a tool may attach (see _toolconn).
+     * PMIx reads nothing from the tool until this answer is given, so an
+     * answer from anyone else must not be taken - the master's still comes */
+    if (!PMIX_CHECK_PROCID_STRICT(sender, PRTE_PROC_MY_HNP)) {
+        pmix_output_verbose(2, prte_pmix_server_globals.output,
+                            "%s ignoring a tool-attach answer from %s",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(sender));
+        return;
+    }
 
     /* unpack the status - this is already a PMIx value */
     cnt = 1;
     rc = PMIx_Data_unpack(NULL, buffer, &ret, &cnt, PMIX_INT32);
     if (PMIX_SUCCESS != rc) {
+        /* without the room there is no request to find, and so nobody we
+         * can answer: the master sent something we cannot read */
         PMIX_ERROR_LOG(rc);
         return;
     }
@@ -502,37 +513,38 @@ void pmix_server_tconn_return(int status, pmix_proc_t *sender,
     rc = PMIx_Data_unpack(NULL, buffer, &room, &cnt, PMIX_INT);
     if (PMIX_SUCCESS != rc) {
         PMIX_ERROR_LOG(rc);
-        /* we are hosed */
         return;
     }
 
-    /* retrieve the request */
+    /* retrieve the request - only one that is waiting for a tool's answer:
+     * the array is shared by every kind of request */
     req = (prte_pmix_server_req_t*)pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs, room);
-    pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, room, NULL);
-
-    if (NULL == req) {
+    if (NULL == req || NULL == req->toolcbfunc) {
         /* we are hosed - note that the jobid has not been unpacked yet,
          * so it must not be reported here */
         PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
         pmix_output(0, "UNABLE TO RETRIEVE TOOL CONNECTION REQ [room=%d]", room);
         return;
     }
+    pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, room, NULL);
 
     if (PMIX_SUCCESS == ret) {
         /* unpack the jobid */
         cnt = 1;
         rc = PMIx_Data_unpack(NULL, buffer, &jobid, &cnt, PMIX_PROC_NSPACE);
         if (PMIX_SUCCESS != rc) {
+            /* the master accepted a name we cannot read: refuse the tool
+             * rather than leave it waiting */
             PMIX_ERROR_LOG(rc);
-            PMIX_RELEASE(req);
-            return;
-        }
-        PMIX_LOAD_NSPACE(req->target.nspace, jobid);
-        /* the tool is not a client of ours, but we track its job */
-        rc = prte_pmix_server_register_tool(req);
-        if (PRTE_SUCCESS != rc) {
-            PRTE_ERROR_LOG(rc);
-            // we can live without it
+            ret = rc;
+        } else {
+            PMIX_LOAD_NSPACE(req->target.nspace, jobid);
+            /* the tool is not a client of ours, but we track its job */
+            rc = prte_pmix_server_register_tool(req);
+            if (PRTE_SUCCESS != rc) {
+                PRTE_ERROR_LOG(rc);
+                // we can live without it
+            }
         }
     }
 
