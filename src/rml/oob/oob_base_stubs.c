@@ -33,7 +33,6 @@
 #include "src/rml/oob/oob_tcp_connection.h"
 #include "src/rml/oob/oob_tcp_peer.h"
 
-static prte_oob_tcp_peer_t* process_uri(char *uri);
 
 /* Run a send's completion callback on the main progress thread.
  *
@@ -174,8 +173,8 @@ resolve_hop:
         /* the macro reports a PMIx status, not a PRRTE error code */
         PRTE_MODEX_RECV_VALUE_OPTIONAL(rc, PMIX_PROC_URI, &hop, (char **) &uri, PMIX_STRING);
         if (PMIX_SUCCESS == rc && NULL != uri) {
-            peer = process_uri(uri);
-            /* process_uri only reads (and temporarily splits) the string - the
+            peer = prte_oob_base_process_uri(uri, &hop);
+            /* prte_oob_base_process_uri only reads (and temporarily splits) the string - the
              * copy the modex handed us is ours to release */
             free(uri);
             uri = NULL;
@@ -208,7 +207,7 @@ resolve_hop:
             char *synth = NULL;
             if (PRTE_SUCCESS == prte_ess_base_bootstrap_peer_uri(hop.rank, &synth)
                 && NULL != synth) {
-                peer = process_uri(synth);
+                peer = prte_oob_base_process_uri(synth, &hop);
                 free(synth);
             }
         }
@@ -587,7 +586,11 @@ static void set_addr(pmix_proc_t *peer, char **uris)
 
 static prte_oob_tcp_peer_t *get_peer(const pmix_proc_t *pr);
 
-static prte_oob_tcp_peer_t* process_uri(char *uri)
+/* Make, or find, the peer `hop` from the contact URI fetched for it.  The
+ * URI names the process it is for, and a URI that names any other is
+ * refused: the peer is made under the name in the URI, so taking it would
+ * file `hop`'s messages under another rank, a wildcard one included. */
+prte_oob_tcp_peer_t *prte_oob_base_process_uri(char *uri, const pmix_proc_t *hop)
 {
     pmix_proc_t peer;
     char *cptr;
@@ -615,11 +618,17 @@ static prte_oob_tcp_peer_t* process_uri(char *uri)
         PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
         return NULL;
     }
+    if (PMIX_RANK_VALID < peer.rank || !PMIX_CHECK_PROCID_STRICT(&peer, hop)) {
+        pmix_output(0, "%s the contact information for %s is for %s - ignored",
+                    PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(hop),
+                    PRTE_NAME_PRINT(&peer));
+        return NULL;
+    }
 
     /* if the peer is us, no need to go further as we already
      * know our own contact info
      */
-    if (PMIX_CHECK_PROCID(&peer, PRTE_PROC_MY_NAME)) {
+    if (PMIX_CHECK_PROCID_STRICT(&peer, PRTE_PROC_MY_NAME)) {
         pmix_output_verbose(5, prte_oob_base.output,
                             "%s:set_addr peer %s is me",
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
@@ -649,7 +658,7 @@ static prte_oob_tcp_peer_t *get_peer(const pmix_proc_t *pr)
 
     PMIX_LIST_FOREACH(peer, &prte_oob_base.peers, prte_oob_tcp_peer_t)
     {
-        if (PMIX_CHECK_PROCID(pr, &peer->name)) {
+        if (PMIX_CHECK_PROCID_STRICT(pr, &peer->name)) {
             return peer;
         }
     }

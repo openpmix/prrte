@@ -1548,6 +1548,109 @@ int prte_oob_tcp_peer_send_blocking(int sd, void *data, size_t size)
  *  connected socket and verify the expected response. If so, move the
  *  socket to a connected state.
  */
+/* Give up the connection the peer holds, or is making, for the socket `sd`
+ * the caller accepted and is finishing the handshake on.
+ *
+ * What we abandon may be a working connection, whose events live on a
+ * worker base and are armed by prte_oob_tcp_queue_msg under the peer lock
+ * whenever the peer reads CONNECTED.  So leave CONNECTED under that lock
+ * first - after it, nothing re-arms the send event behind the deletes below,
+ * and the deletes then wait out any handler already running (including one
+ * closing the peer, whose own teardown this state keeps quiet). */
+static void adopt(prte_oob_tcp_peer_t *peer, int sd)
+{
+    pmix_mutex_lock(&peer->lock);
+    peer->state = MCA_OOB_TCP_UNCONNECTED;
+    pmix_mutex_unlock(&peer->lock);
+    if (peer->send_ev_active) {
+        prte_event_del(&peer->send_event);
+        peer->send_ev_active = false;
+    }
+    if (peer->recv_ev_active) {
+        prte_event_del(&peer->recv_event);
+        peer->recv_ev_active = false;
+    }
+    CLOSE_THE_SOCKET(peer->sd);
+    /* our attempt is abandoned, and with it the clock on its handshake */
+    prte_oob_tcp_peer_disarm_deadline(peer);
+    /* We have just thrown away our own socket in favour of the one the
+     * caller accepted, and the caller carries on to finish the handshake
+     * there, so that socket is the peer's from here on.  Say so: leaving
+     * the descriptor we closed in the field invites a second close of a
+     * number the kernel has since handed to somebody else, and leaves
+     * anything that fails later in the handshake unable to tell that this
+     * peer owns the socket it failed on. */
+    peer->sd = sd;
+    /* Nothing part way through the old stream means anything on the new
+     * one - the far end threw it away with its end of that connection.  A
+     * half-read message would have the new stream's bytes appended to it,
+     * and a half-sent one would carry on from the middle; drop the first,
+     * and start the second again from its header. */
+    prte_oob_tcp_recv_reset(peer);
+    pmix_mutex_lock(&peer->lock);
+    if (NULL != peer->send_msg) {
+        /* and the new connection has keys and a sequence of its own, so
+         * the message is tagged again when it goes out on it - and a
+         * fragmented one starts again from its FRAG_START, since the far
+         * end has thrown away what it had reassembled */
+        prte_oob_tcp_send_restart(peer->send_msg);
+    }
+    peer->state = MCA_OOB_TCP_UNCONNECTED;
+    pmix_mutex_unlock(&peer->lock);
+}
+
+/* Whether the socket of a CONNECTED peer has already failed: the far end
+ * has closed it or reset it, or the kernel holds an error for it.  Only
+ * looked at, never read from - a byte waiting in it is the worker's - and a
+ * socket that merely went quiet does not count: keepalive is what finds a
+ * half-open one. */
+static bool socket_failed(int sd)
+{
+    struct pollfd pfd;
+    char c;
+    ssize_t n;
+
+    if (0 > sd) {
+        return true;
+    }
+    pfd.fd = sd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    if (0 >= poll(&pfd, 1, 0)) {
+        return false;
+    }
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+        return true;
+    }
+    if (!(pfd.revents & POLLIN)) {
+        return false;
+    }
+    n = recv(sd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (0 == n) {
+        return true;
+    }
+    return 0 > n && EAGAIN != errno && EWOULDBLOCK != errno && EINTR != errno;
+}
+
+/* A daemon we hold a working connection to has dialed us again.  The new
+ * connection replaces the old one only when the old one is no longer of use
+ * - its socket has already failed, or the handshake comes from a later
+ * instance of that daemon (a later boot epoch than the old connection's) -
+ * and is refused otherwise.  Neither end of a working connection has reason
+ * to dial again, and taking every such dial would let any connection that
+ * authenticates as a rank displace that rank's. */
+static bool connection_replaceable(prte_oob_tcp_peer_t *peer, uint64_t epoch)
+{
+    if (0 != peer->epoch && epoch > peer->epoch) {
+        return true;
+    }
+    return socket_failed(peer->sd);
+}
+
+/* Both ends dialed at once: the higher-ranked one's connection is kept.
+ * False if that is the one the caller accepted, which the peer now holds;
+ * true if it is ours, in which case the caller's socket is answered with a
+ * nack and closed. */
 static bool retry(prte_oob_tcp_peer_t *peer, int sd)
 {
     int cmpval;
@@ -1557,55 +1660,8 @@ static bool retry(prte_oob_tcp_peer_t *peer, int sd)
                         PRTE_NAME_PRINT(&peer->name));
     cmpval = prte_util_compare_name_fields(PRTE_NS_CMP_ALL, &peer->name, PRTE_PROC_MY_NAME);
     if (PRTE_VALUE1_GREATER == cmpval) {
-        /* The other end will retry the connection.
-         *
-         * What we abandon may be a working connection, whose events live
-         * on a worker base and are armed by prte_oob_tcp_queue_msg under
-         * the peer lock whenever the peer reads CONNECTED.  So leave
-         * CONNECTED under that lock first - after it, nothing re-arms the
-         * send event behind the deletes below, and the deletes then wait
-         * out any handler already running (including one closing the
-         * peer, whose own teardown this state keeps quiet). */
-        pmix_mutex_lock(&peer->lock);
-        peer->state = MCA_OOB_TCP_UNCONNECTED;
-        pmix_mutex_unlock(&peer->lock);
-        if (peer->send_ev_active) {
-            prte_event_del(&peer->send_event);
-            peer->send_ev_active = false;
-        }
-        if (peer->recv_ev_active) {
-            prte_event_del(&peer->recv_event);
-            peer->recv_ev_active = false;
-        }
-        CLOSE_THE_SOCKET(peer->sd);
-        /* our attempt is abandoned, and with it the clock on its handshake */
-        prte_oob_tcp_peer_disarm_deadline(peer);
-        /* We have just thrown away our own socket in favour of the one
-         * the caller accepted, and the caller carries on to finish the
-         * handshake there, so that socket is the peer's from here on.
-         * Say so: leaving the descriptor we closed in the field invites a
-         * second close of a number the kernel has since handed to
-         * somebody else, and leaves anything that fails later in the
-         * handshake unable to tell that this peer owns the socket it
-         * failed on. */
-        peer->sd = sd;
-        /* Nothing part way through the old stream means anything on the
-         * new one - the far end threw it away with its end of that
-         * connection.  A half-read message would have the new stream's
-         * bytes appended to it, and a half-sent one would carry on from
-         * the middle; drop the first, and start the second again from its
-         * header. */
-        prte_oob_tcp_recv_reset(peer);
-        pmix_mutex_lock(&peer->lock);
-        if (NULL != peer->send_msg) {
-            /* and the new connection has keys and a sequence of its own,
-             * so the message is tagged again when it goes out on it - and
-             * a fragmented one starts again from its FRAG_START, since the
-             * far end has thrown away what it had reassembled */
-            prte_oob_tcp_send_restart(peer->send_msg);
-        }
-        peer->state = MCA_OOB_TCP_UNCONNECTED;
-        pmix_mutex_unlock(&peer->lock);
+        /* The other end will retry the connection */
+        adopt(peer, sd);
         return false;
     } else {
         /* The connection will be retried */
@@ -1726,6 +1782,48 @@ int prte_oob_tcp_peer_recv_connect_ack(prte_oob_tcp_peer_t *pr, int sd,
         return PRTE_SUCCESS;
     }
 
+    /* Check the type of acknowledgement */
+    memcpy(&ack_flag, msg + offset, sizeof(ack_flag));
+    offset += sizeof(ack_flag);
+    ack_flag = ntohs(ack_flag);
+
+    /* An ack must come from a matching version, and is checked for one
+     * before anything is done about the peer: a connection that is going to
+     * be refused creates no peer and disturbs no connection the peer has. A
+     * nack carries no version. */
+    if (ack_flag) {
+        if (hdr.nbytes == offset) {
+            // missing version string
+            prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-oob-tcp.txt", "missing version", true,
+                           prte_process_info.nodename, PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                           prte_version_string, pmix_fd_get_peer_name(sd),
+                           PRTE_NAME_PRINT(&sender));
+            abort_handshake(peer, sd);
+            free(msg);
+            return PRTE_ERR_CONNECTION_REFUSED;
+        }
+
+        /* The reader terminated the payload, so this is a string even if the
+         * peer sent none */
+        version = (char *) ((char *) msg + offset);
+        if (0 != strcmp(version, prte_version_string)) {
+            char shown[PRTE_OOB_TCP_IDENT_MAX];
+
+            printable_copy(shown, sizeof(shown), version);
+            prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-oob-tcp.txt", "version mismatch", true,
+                           prte_process_info.nodename, PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                           prte_version_string, pmix_fd_get_peer_name(sd),
+                           PRTE_NAME_PRINT(&sender), shown);
+            abort_handshake(peer, sd);
+            free(msg);
+            return PRTE_ERR_CONNECTION_REFUSED;
+        }
+        pmix_output_verbose(OOB_TCP_DEBUG_CONNECT, prte_oob_base.output,
+                            "%s connect-ack version from %s matches ours",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(&sender));
+    }
+    free(msg);
+
     /* if we don't already have it, get the peer */
     if (NULL == peer) {
         peer = prte_oob_tcp_peer_lookup(&sender);
@@ -1740,13 +1838,12 @@ int prte_oob_tcp_peer_recv_connect_ack(prte_oob_tcp_peer_t *pr, int sd,
         }
     } else {
         /* compare the peers name to the expected value */
-        if (!PMIX_CHECK_PROCID(&peer->name, &sender)) {
+        if (!PMIX_CHECK_PROCID_STRICT(&peer->name, &sender)) {
             pmix_output(0,
                         "%s tcp_peer_recv_connect_ack: "
                         "received unexpected process identifier %s from %s\n",
                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(&sender),
                         PRTE_NAME_PRINT(&(peer->name)));
-            free(msg);
             peer->state = MCA_OOB_TCP_FAILED;
             prte_oob_tcp_peer_close(peer);
             return PRTE_ERR_CONNECTION_REFUSED;
@@ -1757,13 +1854,7 @@ int prte_oob_tcp_peer_recv_connect_ack(prte_oob_tcp_peer_t *pr, int sd,
                         "%s connect-ack header from %s is okay", PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
                         PRTE_NAME_PRINT(&peer->name));
 
-    /* Check the type of acknowledgement */
-    memcpy(&ack_flag, msg + offset, sizeof(ack_flag));
-    offset += sizeof(ack_flag);
-
-    ack_flag = ntohs(ack_flag);
     if (!ack_flag) {
-        free(msg);
         if (is_new) {
             /* A nack says "you dialed me while I was dialing you, and I am
              * the one who will finish it".  That is an answer to a call we
@@ -1807,46 +1898,29 @@ int prte_oob_tcp_peer_recv_connect_ack(prte_oob_tcp_peer_t *pr, int sd,
      * let the higher ranked process retry - if I'm the lower ranked
      * process, I'll simply defer until I receive the request
      */
-    if (is_new
-        && (MCA_OOB_TCP_CONNECTED == peer->state || MCA_OOB_TCP_CONNECTING == peer->state
-            || MCA_OOB_TCP_CONNECT_ACK == peer->state)) {
+    if (is_new && MCA_OOB_TCP_CONNECTED == peer->state) {
+        /* not a race: a dial for a rank we already have a working
+         * connection to */
+        if (!connection_replaceable(peer, hdr.epoch)) {
+            char why[64 + PMIX_MAX_NSLEN];
+
+            snprintf(why, sizeof(why), "it is %s, which is already connected",
+                     PRTE_NAME_PRINT(&peer->name));
+            report_refusal(NULL, sd, why);
+            CLOSE_THE_SOCKET(sd);
+            return PRTE_ERR_CONNECTION_REFUSED;
+        }
+        pmix_output_verbose(OOB_TCP_DEBUG_CONNECT, prte_oob_base.output,
+                            "%s replacing the connection to %s",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(&peer->name));
+        adopt(peer, sd);
+    } else if (is_new && (MCA_OOB_TCP_CONNECTING == peer->state ||
+                          MCA_OOB_TCP_CONNECT_ACK == peer->state)) {
         if (retry(peer, sd)) {
-            free(msg);
             return PRTE_ERR_UNREACH;
         }
     }
 
-    if (hdr.nbytes == offset) {
-        // missing version string
-        prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-oob-tcp.txt", "missing version", true,
-                       prte_process_info.nodename, PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
-                       prte_version_string, pmix_fd_get_peer_name(sd),
-                       PRTE_NAME_PRINT(&(peer->name)));
-        abort_handshake(peer, sd);
-        free(msg);
-        return PRTE_ERR_CONNECTION_REFUSED;
-    }
-
-    /* check that this is from a matching version.  The reader terminated the
-     * payload, so this is a string even if the peer sent none */
-    version = (char *) ((char *) msg + offset);
-    if (0 != strcmp(version, prte_version_string)) {
-        char shown[PRTE_OOB_TCP_IDENT_MAX];
-
-        printable_copy(shown, sizeof(shown), version);
-        prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-oob-tcp.txt", "version mismatch", true, prte_process_info.nodename,
-                       PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), prte_version_string,
-                       pmix_fd_get_peer_name(sd), PRTE_NAME_PRINT(&(peer->name)), shown);
-
-        abort_handshake(peer, sd);
-        free(msg);
-        return PRTE_ERR_CONNECTION_REFUSED;
-    }
-    free(msg);
-
-    pmix_output_verbose(OOB_TCP_DEBUG_CONNECT, prte_oob_base.output,
-                        "%s connect-ack version from %s matches ours",
-                        PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(&peer->name));
 
     /* The handshake has succeeded, and retry() has settled which socket the
      * peer keeps, so make the keys its messages are tagged under - here,
@@ -1858,6 +1932,7 @@ int prte_oob_tcp_peer_recv_connect_ack(prte_oob_tcp_peer_t *pr, int sd,
      * use, and the inbound caller turns this connection away. */
     if (MCA_OOB_TCP_CONNECTED != peer->state) {
         tcp_peer_install_msg_keys(peer, &hs->auth, is_new);
+        peer->epoch = hdr.epoch;
     }
 
     /* if the requestor wanted the header returned, then they
