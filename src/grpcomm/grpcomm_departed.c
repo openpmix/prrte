@@ -289,12 +289,22 @@ void prte_grpcomm_departed_recv(int status, pmix_proc_t *sender,
 {
     pmix_nspace_t nspace;
     pmix_rank_t *ranks = NULL, *fresh = NULL;
-    size_t nranks = 0, nfresh;
+    size_t nranks = 0, nfresh, n, nkept;
     int32_t cnt;
     uint8_t op = DEPARTED_OP_GONE;
     uint32_t stamp;
+    prte_job_t *jdata;
     int rc;
     PRTE_HIDE_UNUSED_PARAMS(status, tag, cbdata);
+
+    /* only a daemon of this DVM reports to its parent */
+    if (!PMIX_CHECK_NSPACE_STRICT(sender->nspace, PRTE_PROC_MY_NAME->nspace) ||
+        prte_rml_base.n_dmns <= sender->rank) {
+        pmix_output_verbose(1, prte_grpcomm_globals.output,
+                            "%s grpcomm: departure notice from %s, not a daemon - ignored",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(sender));
+        return;
+    }
 
     /* A recovery rebuilds the set (prte_grpcomm_departed_resend), so a notice
      * has to land on the side of the rebuild it was sent from. One sent
@@ -353,6 +363,34 @@ void prte_grpcomm_departed_recv(int status, pmix_proc_t *sender,
     rc = PMIx_Data_unpack(NULL, buffer, ranks, &cnt, PMIX_PROC_RANK);
     if (PMIX_SUCCESS != rc || (size_t) cnt != nranks) {
         PMIX_ERROR_LOG((PMIX_SUCCESS != rc) ? rc : PMIX_ERR_UNPACK_FAILURE);
+        goto done;
+    }
+
+    /* Only a survivable job records departures (prte_grpcomm_proc_terminated),
+     * and every daemon holds the job, its launch message having reached them
+     * all; and only a rank the job has is one of its procs. */
+    jdata = prte_get_job_data_object(nspace);
+    if (PMIX_NSPACE_INVALID(nspace) || NULL == jdata ||
+        !(PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_RECOVERABLE) ||
+          PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_CONTINUOUS))) {
+        pmix_output_verbose(1, prte_grpcomm_globals.output,
+                            "%s grpcomm: %s reports on %s, not a survivable job here - ignored",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(sender), nspace);
+        goto done;
+    }
+    for (n = 0, nkept = 0; n < nranks; n++) {
+        if (ranks[n] < jdata->num_procs) {
+            ranks[nkept++] = ranks[n];
+        }
+    }
+    if (nkept < nranks) {
+        pmix_output_verbose(1, prte_grpcomm_globals.output,
+                            "%s grpcomm: %s reports %u ranks %s does not have - ignored",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(sender),
+                            (unsigned) (nranks - nkept), nspace);
+        nranks = nkept;
+    }
+    if (0 == nranks) {
         goto done;
     }
 
@@ -418,11 +456,14 @@ void prte_grpcomm_departed_resend(void)
 {
     prte_grpcomm_departed_t *dp;
     pmix_rank_t *ranks;
-    size_t n, nranks;
+    size_t n, nranks, width;
     int bit, nbits;
 
     PMIX_LIST_FOREACH(dp, &prte_grpcomm_globals.departed, prte_grpcomm_departed_t) {
-        nbits = (int) dp->ranks.array_size * 64;
+        /* a bitmap's bits are indexed by int, and its width in bits can
+         * exceed one: count in size_t, then clamp */
+        width = (size_t) dp->ranks.array_size * 64;
+        nbits = (INT_MAX < width) ? INT_MAX : (int) width;
         for (bit = 0; bit < nbits; bit++) {
             if (pmix_bitmap_is_set_bit(&dp->ranks, bit) && !hosted_here(dp->nspace, bit)) {
                 pmix_bitmap_clear_bit(&dp->ranks, bit);

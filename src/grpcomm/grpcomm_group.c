@@ -520,8 +520,8 @@ static void abort_group_op(prte_grpcomm_group_t *coll, pmix_status_t st)
  * Every subtree then completes, and the controller hears from every node
  * who had called by the time the order reached it.
  */
-#define PRTE_GRP_EXPIRE_REQUEST 0
-#define PRTE_GRP_EXPIRE_ORDER   1
+#define PRTE_GRP_EXPIRE_REQUEST PRTE_GRPCOMM_EXPIRE_REQUEST
+#define PRTE_GRP_EXPIRE_ORDER   PRTE_GRPCOMM_EXPIRE_ORDER
 
 static pmix_status_t send_expire(uint8_t kind, prte_grpcomm_group_t *coll)
 {
@@ -718,7 +718,7 @@ static void expire_cbfunc(pmix_status_t status, void *cbdata)
 }
 
 /* does a member of this operation run here? */
-static bool hosts_member(prte_grpcomm_group_signature_t *sig)
+static bool daemon_hosts_member(prte_grpcomm_group_signature_t *sig, pmix_rank_t daemon)
 {
     pmix_rank_t *dmns = NULL;
     size_t ndmns = 0, n;
@@ -728,13 +728,31 @@ static bool hosts_member(prte_grpcomm_group_signature_t *sig)
         return false;
     }
     for (n = 0; n < ndmns; n++) {
-        if (PRTE_PROC_MY_NAME->rank == dmns[n]) {
+        if (daemon == dmns[n]) {
             found = true;
             break;
         }
     }
     free(dmns);
     return found;
+}
+
+static bool hosts_member(prte_grpcomm_group_signature_t *sig)
+{
+    return daemon_hosts_member(sig, PRTE_PROC_MY_NAME->rank);
+}
+
+/* A bootstrap, a follower or an "add members" construct builds its
+ * membership up as calls arrive (membership_listed), so there the daemon is
+ * all there is to check. */
+bool prte_grpcomm_group_cancel_permitted(const pmix_proc_t *sender,
+                                         prte_grpcomm_group_signature_t *sig)
+{
+    if (!PMIX_CHECK_PROCID_STRICT(sender, PRTE_PROC_MY_NAME) &&
+        !prte_grpcomm_live_daemon(sender)) {
+        return false;
+    }
+    return !membership_listed(sig) || daemon_hosts_member(sig, sender->rank);
 }
 
 void prte_grpcomm_grp_expire(int status, pmix_proc_t *sender, pmix_data_buffer_t *buffer,
@@ -747,7 +765,7 @@ void prte_grpcomm_grp_expire(int status, pmix_proc_t *sender, pmix_data_buffer_t
     int timeout = 0, rrc;
     int32_t cnt;
     pmix_status_t rc;
-    PRTE_HIDE_UNUSED_PARAMS(status, sender, tag, cbdata);
+    PRTE_HIDE_UNUSED_PARAMS(status, tag, cbdata);
 
     cnt = 1;
     rc = PMIx_Data_unpack(NULL, buffer, &kind, &cnt, PMIX_UINT8);
@@ -757,6 +775,13 @@ void prte_grpcomm_grp_expire(int status, pmix_proc_t *sender, pmix_data_buffer_t
     }
     if (PMIX_SUCCESS != rc) {
         PMIX_ERROR_LOG(rc);
+        return;
+    }
+    if (!prte_grpcomm_expire_permitted(kind, sender)) {
+        pmix_output_verbose(1, prte_grpcomm_globals.output,
+                            "%s grpcomm:group expiry of kind %u from %s refused",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), (unsigned) kind,
+                            PRTE_NAME_PRINT(sender));
         return;
     }
     rrc = unpack_signature(buffer, &sig);
@@ -774,7 +799,7 @@ void prte_grpcomm_grp_expire(int status, pmix_proc_t *sender, pmix_data_buffer_t
          * yet - its subtrees are still waiting - so it may need the tracker
          * the rollup will land on, and the backstop the timer would have
          * armed */
-        if (!PRTE_PROC_IS_MASTER || prte_grpcomm_group_gen_is_stale(sig, sig->generation) ||
+        if (prte_grpcomm_group_gen_is_stale(sig, sig->generation) ||
             NULL == (coll = get_tracker(sig, true))) {
             PMIX_RELEASE(sig);
             return;
@@ -1691,8 +1716,14 @@ void prte_grpcomm_grp_recv(int status, pmix_proc_t *sender,
     if (PMIX_GROUP_CANCEL == sig->op) {
         if (PRTE_PROC_IS_MASTER) {
             coll = find_construct_op(sig->groupID);
-            if (NULL != coll) {
+            if (NULL != coll && prte_grpcomm_group_cancel_permitted(sender, coll->sig)) {
                 abort_group_op(coll, PMIX_GROUP_CONSTRUCT_ABORT);
+            } else if (NULL != coll) {
+                pmix_output_verbose(1, prte_grpcomm_globals.output,
+                                    "%s grpcomm: cancel of group %s from %s refused: "
+                                    "not the daemon of a member",
+                                    PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), sig->groupID,
+                                    PRTE_NAME_PRINT(sender));
             }
         }
         PMIX_RELEASE(sig);
@@ -2833,7 +2864,14 @@ void prte_grpcomm_grp_release(int status, pmix_proc_t *sender,
                                      pmix_data_buffer_t *buffer,
                                      prte_rml_tag_t tag, void *cbdata)
 {
-    PRTE_HIDE_UNUSED_PARAMS(status, sender, tag, cbdata);
+    PRTE_HIDE_UNUSED_PARAMS(status, tag, cbdata);
+
+    if (!prte_grpcomm_from_broadcast(sender)) {
+        pmix_output_verbose(1, prte_grpcomm_globals.output,
+                            "%s grpcomm:group release sent by %s, not broadcast - ignored",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(sender));
+        return;
+    }
 
     if (group_release_should_delay()) {
         /* Hold our own processing back while our children get theirs on time
