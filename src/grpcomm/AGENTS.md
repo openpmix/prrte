@@ -571,7 +571,10 @@ list. Anything that looks an op up or places it must compare **both**:
 `test_xcast_tree_identity` (`test/unit/grpcomm`) drives the controller's
 receive and ack paths with one op of each tree held in flight. `test_xcast_relay_origin` drives
 the controller's relay check: what each sender may have broadcast, and that
-a refused relay leaves no gap in the numbering.
+a refused relay leaves no gap in the numbering. `test_xcast_ack_awaited`
+drives a relay daemon's ack count: repeated, stranger's and other-namespace
+acks, and the round a repair opens on the routing tree and on the release
+tree.
 
 ### Ordering and fault tolerance
 
@@ -592,6 +595,18 @@ The in-file comments are the real spec — read them. The load-bearing ideas:
   invalidates upward ack-ids, resets `nexpected`, starts new ack rounds,
   and holds replays (`replay_pending_parent`) after a promotion until the
   parent replays in order.
+- **Who an ack counts from.** The round's id alone says nothing of who
+  sent the ack, so each op also records the daemons its current round
+  awaits (`awaited`): every one it forwarded the op to or polled since the
+  round began (`awaited_add()`, in `forward_payload_to()` and in the fault
+  handler's walk of the children), less every one that has acked
+  (`awaited_take()`). An ack counts only from a daemon of this DVM that the
+  round awaits, and only once; a forward that fails late takes a place off
+  the count only for a daemon still awaited. The record restarts wherever
+  the count does (`forward_op()`, `release_tree_fault()`, the routing
+  repair). It is deliberately **not** "our children now": a grow can move a
+  child under a new daemon without opening a round, and the ack of the
+  forward we sent it before the grow is still owed to us.
 - **`op_id_completed_at_promotion`** stops a promoted daemon wrongly
   assuming its *newly-acquired* subtree finished ops it completed before
   promotion.

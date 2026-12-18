@@ -2452,6 +2452,197 @@ static int test_xcast_grow_new_parent(void)
     return failures;
 }
 
+#if PRTE_TEST_GRPCOMM_INTERNALS
+/* an ack for the routing-tree op op_id, under ack round ack_id, from rank of
+ * nspace */
+static void xcast_ack_on(prte_grpcomm_topology_t topo, const char *nspace,
+                         pmix_rank_t rank, size_t op_id, pmix_rank_t ack_id)
+{
+    pmix_data_buffer_t *buf;
+    pmix_proc_t from;
+    uint8_t t = (uint8_t) topo;
+    bool is_request = false;
+
+    PMIX_DATA_BUFFER_CREATE(buf);
+    (void) PMIx_Data_pack(NULL, buf, &t, 1, PMIX_UINT8);
+    (void) PMIx_Data_pack(NULL, buf, &op_id, 1, PMIX_SIZE);
+    (void) PMIx_Data_pack(NULL, buf, &prte_rml_base.n_dmns, 1, PMIX_PROC_RANK);
+    (void) PMIx_Data_pack(NULL, buf, &ack_id, 1, PMIX_PROC_RANK);
+    (void) PMIx_Data_pack(NULL, buf, &is_request, 1, PMIX_BOOL);
+    PMIX_LOAD_PROCID(&from, nspace, rank);
+    prte_grpcomm_xcast_ack(PRTE_SUCCESS, &from, buf, PRTE_RML_TAG_XCAST_ACK, NULL);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+}
+
+static void xcast_ack_from(const char *nspace, pmix_rank_t rank, size_t op_id,
+                           pmix_rank_t ack_id)
+{
+    xcast_ack_on(PRTE_GRPCOMM_TOPO_ROUTING, nspace, rank, op_id, ack_id);
+}
+#endif
+
+/*
+ * A daemon holding a broadcast retires it once every daemon it sent it to has
+ * acked.  An ack counted whenever it carried the round's id, so one child's
+ * ack sent twice, or an ack from a daemon the op was never sent to, stood in
+ * for a child still working - and the op retired, and acked up, before its
+ * subtree had it.  An ack now counts only from a daemon the round sent the
+ * op to or polled, and only once.
+ */
+static int test_xcast_ack_awaited(void)
+{
+    int failures = 0;
+#if PRTE_TEST_GRPCOMM_INTERNALS
+    pmix_proc_t save_name = *PRTE_PROC_MY_NAME;
+    pmix_rank_t save_ndaemons = prte_process_info.num_daemons;
+    prte_proc_type_t save_type = prte_process_info.proc_type;
+    int save_radix = prte_rml_base.radix;
+    prte_grpcomm_tree_state_t *routing;
+    const pmix_rank_t *kids;
+    pmix_rank_t a = PMIX_RANK_INVALID, b = PMIX_RANK_INVALID, stranger;
+    size_t i;
+
+    if (PRTE_SUCCESS != prte_event_base_open()) {
+        fprintf(stderr, "FAIL [xcast ack]: cannot open an event base\n");
+        return 1;
+    }
+    PMIX_LOAD_NSPACE(PRTE_PROC_MY_NAME->nspace, "ack-test-dvm");
+    /* daemon 1 of a radix-2 tree of seven, holding every op up to 10 */
+    grow_view(1, 7, NULL, 0);
+    routing = &prte_grpcomm_globals.xcast_ops.tree[PRTE_GRPCOMM_TOPO_ROUTING];
+    kids = (const pmix_rank_t *) prte_rml_base.children.array;
+    for (i = 0; i < prte_rml_base.children.size; i++) {
+        if (PMIX_RANK_INVALID == kids[i]) {
+            continue;
+        }
+        if (PMIX_RANK_INVALID == a) {
+            a = kids[i];
+        } else if (PMIX_RANK_INVALID == b) {
+            b = kids[i];
+        }
+    }
+    CHECK("xcast ack: daemon 1 has two children", PMIX_RANK_INVALID != b &&
+                                                  2 == prte_rml_base.n_children);
+    /* a daemon of the DVM that is not one of them */
+    for (stranger = 2; stranger == a || stranger == b; stranger++) {
+    }
+
+    CHECK("xcast ack: the forward is taken", grow_forward_taken(PRTE_PROC_MY_PARENT->rank, 7));
+    xcast_ack_from("ack-test-dvm", a, 11, 0);
+    CHECK("xcast ack: one child's ack does not retire it", 10 == routing->op_id_completed);
+    xcast_ack_from("ack-test-dvm", a, 11, 0);
+    CHECK("xcast ack: nor does that child's ack again", 10 == routing->op_id_completed);
+    xcast_ack_from("ack-test-dvm", stranger, 11, 0);
+    CHECK("xcast ack: nor one from a daemon it was not sent to",
+          10 == routing->op_id_completed);
+    xcast_ack_from("ack-test-other", b, 11, 0);
+    CHECK("xcast ack: nor one from another namespace", 10 == routing->op_id_completed);
+    xcast_ack_from("ack-test-dvm", b, 11, 1);
+    CHECK("xcast ack: nor the other child's under another round",
+          10 == routing->op_id_completed);
+    xcast_ack_from("ack-test-dvm", b, 11, 0);
+    CHECK("xcast ack: the other child's retires it", 11 == routing->op_id_completed);
+
+    /* A repair opens a new round.  a has acked op 12 under the old one; the
+     * repair then takes b away from us.  The new round awaits a again, and
+     * not b, which still holds the forward and could still ack it. */
+    CHECK("xcast ack: the next forward is taken",
+          grow_forward_taken(PRTE_PROC_MY_PARENT->rank, 7));
+    xcast_ack_from("ack-test-dvm", a, 12, 0);
+    {
+        prte_rml_recovery_status_t status;
+        pmix_rank_t *now = (pmix_rank_t *) prte_rml_base.children.array;
+        pmix_rank_t prev[2];
+
+        memset(&status, 0, sizeof(status));
+        status.scope = PRTE_RML_FAULT_SCOPE_LOCAL;
+        status.children_changed = true;
+        prev[0] = now[0];
+        prev[1] = now[1];
+        status.prev_children.array = prev;
+        status.prev_children.size = 2;
+        status.prev_children.type = PMIX_PROC_RANK;
+        for (i = 0; i < prte_rml_base.children.size; i++) {
+            if (b == now[i]) {
+                now[i] = PMIX_RANK_INVALID;
+            }
+        }
+        prte_rml_base.n_children = 1;
+        prte_grpcomm_xcast_fault_handler(&status);
+    }
+    xcast_ack_from("ack-test-dvm", b, 12, 1);
+    CHECK("xcast ack: after a repair, a daemon no longer a child does not retire it",
+          11 == routing->op_id_completed);
+    xcast_ack_from("ack-test-dvm", a, 12, 1);
+    CHECK("xcast ack: the child that acked the old round is awaited in the new",
+          12 == routing->op_id_completed);
+
+    /* The same on a derived tree, which no daemon is told has changed: the
+     * fault handler re-derives it and re-forwards each op held on it.  Daemon
+     * 1 of eight on a radix-2 release tree; one of its release children
+     * fails, and the round that follows does not await it. */
+    {
+        prte_grpcomm_tree_state_t *release =
+            &prte_grpcomm_globals.xcast_ops.tree[PRTE_GRPCOMM_TOPO_RELEASE];
+        prte_rml_recovery_status_t status;
+        pmix_rank_t parent = PMIX_RANK_INVALID, *rkids = NULL, gone;
+        size_t nrkids = 0;
+        pmix_data_buffer_t *buf;
+        pmix_proc_t from;
+
+        prte_rml_base.n_dmns = 8;
+        prte_rml_base.radix2 = 2;
+        pmix_bitmap_init(&prte_rml_base.failed_dmns, 64);
+        CHECK("xcast ack: daemon 1 has release children",
+              PRTE_SUCCESS == prte_rml_release_tree(1, &parent, &rkids, &nrkids) &&
+              0 < nrkids && PMIX_RANK_INVALID != parent);
+        if (NULL != rkids && 0 < nrkids) {
+            gone = rkids[0];
+            PMIX_LOAD_PROCID(&from, PRTE_PROC_MY_NAME->nspace, parent);
+            buf = xcast_forward_from(PRTE_GRPCOMM_TOPO_RELEASE, 1, 8);
+            prte_grpcomm_xcast_recv(PRTE_SUCCESS, &from, buf, PRTE_RML_TAG_XCAST, NULL);
+            PMIX_DATA_BUFFER_RELEASE(buf);
+            CHECK("xcast ack: the release forward is taken", 1 == release->op_id_inited);
+            free(rkids);
+            rkids = NULL;
+
+            pmix_bitmap_set_bit(&prte_rml_base.failed_dmns, gone);
+            memset(&status, 0, sizeof(status));
+            status.scope = PRTE_RML_FAULT_SCOPE_LOCAL;
+            prte_grpcomm_xcast_fault_handler(&status);
+            xcast_ack_on(PRTE_GRPCOMM_TOPO_RELEASE, "ack-test-dvm", gone, 1, 1);
+            CHECK("xcast ack: a failed release child's ack in the new round does "
+                  "not retire it", 0 == release->op_id_completed);
+            CHECK("xcast ack: daemon 1 still has release children after the failure",
+                  PRTE_SUCCESS == prte_rml_release_tree(1, &parent, &rkids, &nrkids) &&
+                  0 < nrkids);
+            for (i = 0; NULL != rkids && i + 1 < nrkids; i++) {
+                xcast_ack_on(PRTE_GRPCOMM_TOPO_RELEASE, "ack-test-dvm", rkids[i], 1, 1);
+            }
+            CHECK("xcast ack: nor does it stand in for the last remaining child",
+                  0 == release->op_id_completed);
+            if (NULL != rkids && 0 < nrkids) {
+                xcast_ack_on(PRTE_GRPCOMM_TOPO_RELEASE, "ack-test-dvm", rkids[nrkids - 1], 1, 1);
+            }
+            free(rkids);
+            CHECK("xcast ack: the remaining release children's retire it",
+                  1 == release->op_id_completed);
+        }
+    }
+    grow_view_release();
+
+    prte_rml_base.radix = save_radix;
+    prte_process_info.num_daemons = save_ndaemons;
+    prte_process_info.proc_type = save_type;
+    *PRTE_PROC_MY_NAME = save_name;
+    prte_event_base_close();
+#endif
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_xcast_ack_awaited\n");
+    }
+    return failures;
+}
+
 /*
  * A survivable job's fence must not wait for a daemon whose processes have
  * all departed.
@@ -3695,6 +3886,7 @@ int main(void)
     failures += test_xcast_tree_identity();
     failures += test_xcast_relay_origin();
     failures += test_xcast_grow_new_parent();
+    failures += test_xcast_ack_awaited();
     failures += test_fence_departed();
     failures += test_fence_tracker_unmapped_daemon();
     failures += test_xcast_pieces();
