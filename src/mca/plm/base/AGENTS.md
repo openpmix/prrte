@@ -403,7 +403,7 @@ reads it.
 
 | Layer | What it reaches |
 |-------|-----------------|
-| [`test/unit/plm`](../../../../test/unit/plm/) | `plm_types.h` code uniqueness, the module vtable, `wrap_args`, `setup_prted_cmd`, the full `prted_append_basic_args` command line, `set_hnp_name`/`create_jobid`, the `UPDATE_PROC_STATE` round trip, and `setup_virtual_machine`'s per-launch accounting (`test_setup_vm`, which builds the global job/node pools by hand as `test/unit/ras` does) |
+| [`test/unit/plm`](../../../../test/unit/plm/) | `plm_types.h` code uniqueness, the module vtable, `wrap_args`, `setup_prted_cmd`, the full `prted_append_basic_args` command line, `set_hnp_name`/`create_jobid`, the `UPDATE_PROC_STATE` round trip, the sender checks on the proc reports (`test_reports_from_host_daemon`), and `setup_virtual_machine`'s per-launch accounting (`test_setup_vm`, which builds the global job/node pools by hand as `test/unit/ras` does) |
 | [`test/offline`](../../../../test/offline/) | `setup_virtual_machine` on the `DO_NOT_LAUNCH` path, across the mapper matrix |
 | [`contrib/dockerswarm`](../../../../contrib/dockerswarm/) | everything that needs daemons to actually come up: tree-spawn, throttling, the `=`-bearing MCA value, alias reconciliation, and a second launch adding a daemon to a running DVM |
 

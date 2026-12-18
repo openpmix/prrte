@@ -913,8 +913,11 @@ computed proc state.
   **every local child of the named job, by name**, so those procs are
   handed to us as a matter of course. Both branches of
   `signal_local_procs` gate on `0 >= child->pid && ALIVE`, and both
-  primitives refuse a non-positive pid on their own. Keep both layers: the
-  cost of missing it once is a node's daemon killing itself.
+  primitives refuse, on their own, any pid that
+  `prte_odls_base_child_pid_ok()` does not take: 0 and below, 1 (whose
+  group `kill(-1)` is every process the daemon may signal), and the
+  daemon's own pid and group. Keep both layers: the cost of missing it once
+  is a node's daemon killing itself.
 - **A child that is gone keeps its pid; `ALIVE` is what says it is gone.**
   The reaper and the SIGKILL arm of `kill_local_procs` both clear
   `PRTE_PROC_FLAG_ALIVE` and leave `child->pid` alone, because the report
