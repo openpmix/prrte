@@ -23,7 +23,7 @@ transport actually exists; that abstraction is precisely what was removed.
 | File | Responsibility |
 |------|----------------|
 | `oob.h` | The `prte_oob_base` global (peers list, interfaces, listeners, TCP tuning params) and the `PRTE_OOB_SEND` entry macro that thread-shifts a send onto the progress thread. |
-| `oob_base_stubs.c` | `prte_oob_base_send_nb` — resolve the next hop (via `prte_rml_get_route`, or the target itself for a `direct` send), find or create its TCP peer, and queue the message (connecting first if needed). Also URI build (`get_addr`) and parse (`process_uri` / `set_addr`), including the bootstrap fallbacks. |
+| `oob_base_stubs.c` | `prte_oob_base_send_nb` — resolve the next hop (via `prte_rml_get_route`, or the target itself for a `direct` send), find or create its TCP peer, and queue the message (connecting first if needed). Also URI build (`get_addr`) and parse (`prte_oob_base_process_uri` / `set_addr`), including the bootstrap fallbacks. |
 | `oob_tcp.c` | OOB `open`/`close`/`register`: MCA parameter registration, local interface discovery, listener startup, the connection-handshake `recv_handler`, and `simulate_node_failure` (test hook). |
 | `oob_tcp_component.c` | Class instances for peers/addresses/messages, plus the `lost_connection` and `failed_to_connect` event handlers. |
 | `oob_tcp_connection.c` | The per-peer connection state machine: connect with retry/backoff, the IDENT ack/nack handshake, accept, and close. |
@@ -45,7 +45,13 @@ back to the routed hop if that peer cannot be resolved — and looks up that
 hop's `prte_oob_tcp_peer_t`. If no
 peer exists it obtains the contact URI (directly for the HNP, from the PMIx
 store otherwise, or — in a bootstrapped DVM — synthesized via
-`prte_ess_base_bootstrap_peer_uri`) and builds one with `process_uri`. If the
+`prte_ess_base_bootstrap_peer_uri`) and builds one with
+`prte_oob_base_process_uri`, which refuses a URI that names any process but
+the hop it was fetched for - the peer is made under the URI's name, so one
+naming another rank, or a wildcard, would file the hop's messages under it.
+Peers are found by exact name (`PMIX_CHECK_PROCID_STRICT` in
+`prte_oob_tcp_peer_lookup`): a wildcard rank names no peer, and the plain
+check would match it to the first one on the list. If the
 peer is connected the message is queued for immediate send
 (`MCA_OOB_TCP_QUEUE_SEND`); otherwise it is queued pending
 (`MCA_OOB_TCP_QUEUE_PENDING`) and the connection state machine in
@@ -633,8 +639,26 @@ main thread reconnecting it:
   is posted after it, to the same queue, so the answer is the same one the
   close would have got.
 
-`retry()`, adopting an inbound socket for a peer that may still read
-`CONNECTED`, follows the first rule's order too: out of `CONNECTED` under the
+**A working connection is replaced only when it is of no further use.** When
+a daemon we hold `CONNECTED` dials us again, that is not the
+simultaneous-connect race `retry()` settles - neither end of a working
+connection has reason to dial - and the new connection is refused and
+logged, the old one left as it was, unless `connection_replaceable()` says
+otherwise: the handshake gives a later boot epoch than the one the working
+connection was made with (`peer->epoch`, set where the keys are installed),
+so it is a new instance of that daemon; or the old socket has already failed
+(`socket_failed()`: closed or reset by the far end, or an error pending -
+looked at with `poll` and a `MSG_PEEK`, never read). A socket that merely
+went quiet does not count: keepalive is what retires a half-open one. Taking
+every such dial, as this once did, let any connection that authenticated as
+a rank displace that rank's. The version check runs **before** any of this,
+and before a peer is looked up or created, so a connection that is going to
+be refused for its version neither disturbs a connection the rank has nor
+leaves a peer behind for a rank that had none.
+
+`adopt()`, which `retry()` and that replacement both use to take an inbound
+socket for a peer that may still read `CONNECTED`, follows the first rule's
+order too: out of `CONNECTED` under the
 lock, then the deletes (which wait out a handler in flight). It also throws
 away the old stream's half-read message and restarts its half-sent one from
 the header - the far end discarded both with its end of that connection, and
@@ -805,7 +829,13 @@ handshake refused when the two ends' settings differ;
 resumed from every boundary, a message over many writes;
 `test_adopted_connection_retags`; `test_recv_checks_tags`: a tag read in
 pieces, and a changed byte, a repeat, a gap and a reflected message each
-closing the connection), and the
+closing the connection), the rules for a rank that is already connected
+(`test_live_connection_kept`: the same or an earlier instance refused and the
+connection kept, a later instance or a closed far end taking over, a version
+mismatch refused before either is decided and leaving no peer), exact names
+(`test_peer_names_strict`: a wildcard lookup, a URI naming another rank or a
+wildcard) and sentinel ranks in a data header
+(`test_recv_refuses_sentinel_ranks`), and the
 queued-send drain above (`test_queued_sends_complete_on_close`), driven through
 `prte_oob_tcp_peer_close()` because that is the one give-up path reachable
 without sockets; the arms in `prte_oob_tcp_peer_try_connect()` share the same

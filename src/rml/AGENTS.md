@@ -59,7 +59,7 @@ The transport lives in [`oob/`](oob/AGENTS.md), which has its own editing map.
 | File | Responsibility |
 |------|----------------|
 | `oob/oob.h` | `prte_oob_base` global + the `PRTE_OOB_SEND` entry macro. |
-| `oob/oob_base_stubs.c` | `prte_oob_base_send_nb` — resolve the next hop, find/create its TCP peer, queue the message (connecting first if needed). Plus URI build (`get_addr`) and parse (`process_uri`/`set_addr`). |
+| `oob/oob_base_stubs.c` | `prte_oob_base_send_nb` — resolve the next hop, find/create its TCP peer, queue the message (connecting first if needed). Plus URI build (`get_addr`) and parse (`prte_oob_base_process_uri`/`set_addr`). |
 | `oob/oob_tcp.c` | OOB open/close/register: MCA params, interface discovery, listener startup; `recv_handler` (connection handshake); `simulate_node_failure` (test hook). |
 | `oob/oob_tcp_component.c` | Class instances; the `lost_connection` / `failed_to_connect` event handlers. |
 | `oob/oob_tcp_listener.c` | Listening sockets and the accept path. |
