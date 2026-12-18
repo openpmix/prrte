@@ -5238,9 +5238,12 @@ test_requesters() {
     fi
     # the URI is the file's first line; the rest describe the server
     uri=$(RUN "head -1 $PRTED_URI" 2>/dev/null | tr -d '\r\n')
-    # HOME too: root's is not readable by the second user
-    rq="setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp $ROLETOOL '$uri'"
-    rq2="setpriv --reuid=65533 --regid=65533 --clear-groups env HOME=/tmp $ROLETOOL '$uri'"
+    # HOME too: root's is not readable by the second user. The DVM runs
+    # as root, which a tool takes only when told to: roletool, a test
+    # program with no options for it, is told by the parameter a site
+    # would set
+    rq="setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp PMIX_MCA_ptl_base_server_access=users=root $ROLETOOL '$uri'"
+    rq2="setpriv --reuid=65533 --regid=65533 --clear-groups env HOME=/tmp PMIX_MCA_ptl_base_server_access=users=root $ROLETOOL '$uri'"
 
     # the control: without it, every refusal below could just as well be a
     # tool that cannot reach the DVM at all
@@ -5253,6 +5256,54 @@ test_requesters() {
     fi
     ok "a tool of another user can start a job of its own"
 
+    banner "requesters: --dvm-user names the user a DVM must run as"
+    # A tool takes a DVM run by root only when told to. prun, pterm and
+    # prterun --dvm are told by --dvm-user, a name or a uid; a DVM of any
+    # other user than the one named is refused, and a value that names
+    # no user is refused before anything connects.
+    up="setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp"
+    out=$(RUN "cd /tmp && timeout 60 $up prun --dvm-uri '$uri' -n 1 echo DVMUSER-RAN" 2>&1)
+    if ! echo "$out" | grep -q DVMUSER-RAN && echo "$out" | tr '\n' ' ' | grep -q "uid 0, gid 0"; then
+        ok "without it, another user's prun refuses root's DVM, naming uid 0"
+    else
+        bad "another user's prun took root's DVM unasked: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+    for who in root 0; do
+        out=$(RUN "cd /tmp && timeout 60 $up prun --dvm-user $who --dvm-uri '$uri' -n 1 echo DVMUSER-RAN" 2>&1)
+        echo "$out" | grep -q DVMUSER-RAN \
+            && ok "--dvm-user $who takes root's DVM" \
+            || bad "--dvm-user $who did not take root's DVM: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    done
+    out=$(RUN "cd /tmp && timeout 60 $up prterun --dvm 'uri:$uri' --dvm-user root -n 1 echo DVMUSER-RAN" 2>&1)
+    echo "$out" | grep -q DVMUSER-RAN \
+        && ok "prterun --dvm takes root's DVM with --dvm-user root" \
+        || bad "prterun --dvm --dvm-user root did not take root's DVM: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    out=$(RUN "cd /tmp && timeout 60 $up prun --dvm-user 65534 --dvm-uri '$uri' -n 1 echo DVMUSER-RAN" 2>&1)
+    if ! echo "$out" | grep -q DVMUSER-RAN && echo "$out" | tr '\n' ' ' | grep -q "as PMIX_SERVER_UID requires"; then
+        ok "--dvm-user naming another user refuses root's DVM"
+    else
+        bad "--dvm-user 65534 took root's DVM: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+    for v in nosuchuser 12x; do
+        out=$(RUN "cd /tmp && timeout 60 $up prun --dvm-user $v --dvm-uri '$uri' -n 1 echo DVMUSER-RAN" 2>&1)
+        if ! echo "$out" | grep -q DVMUSER-RAN && echo "$out" | grep -q "a user known on this host, or a uid"; then
+            ok "prun --dvm-user $v is refused as naming no user"
+        else
+            bad "prun --dvm-user $v was not refused as naming no user: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        fi
+    done
+    # pterm's error path only: one that connected would end the DVM
+    out=$(RUN "cd /tmp && timeout 60 $up pterm --dvm-user nosuchuser --dvm-uri '$uri'" 2>&1)
+    echo "$out" | grep -q "a user known on this host, or a uid" \
+        && ok "pterm --dvm-user nosuchuser is refused as naming no user" \
+        || bad "pterm --dvm-user nosuchuser was not refused as naming no user: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    out=$(RUN "cd /tmp && timeout 60 $up prterun --dvm-user root -n 1 echo DVMUSER-RAN" 2>&1)
+    if ! echo "$out" | grep -q DVMUSER-RAN && echo "$out" | tr '\n' ' ' | grep -q "without --dvm"; then
+        ok "prterun --dvm-user without --dvm is refused"
+    else
+        bad "prterun --dvm-user without --dvm was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+
     banner "requesters: another user's tool may attach to any daemon"
     # A tool attaches to the daemon on its own node - a prun in a job
     # script, the one its environment names - so every daemon of a DVM that
@@ -5262,7 +5313,7 @@ test_requesters() {
     if [ -z "$d2uri" ]; then
         bad "could not find node2's daemon contact"
     else
-        out=$(ONT 2 "timeout 60 setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp $ROLETOOL '$d2uri' spawn" 2>&1)
+        out=$(ONT 2 "timeout 60 setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp PMIX_MCA_ptl_base_server_access=users=root $ROLETOOL '$d2uri' spawn" 2>&1)
         echo "$out" | grep -q "ROLE SPAWN PMIX_SUCCESS" \
             && ok "a tool of another user attached to a daemon that is not the master" \
             || bad "a tool of another user could not attach to node2's daemon: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
@@ -5275,7 +5326,7 @@ test_requesters() {
     if [ -z "$d2uri" ]; then
         skp "a blank command line: no contact for node2's daemon"
     else
-        out=$(ONT 2 "timeout 60 setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp ROLETOOL_BLANK_ARGV=1 $ROLETOOL '$d2uri' allocids" 2>&1)
+        out=$(ONT 2 "timeout 60 setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp PMIX_MCA_ptl_base_server_access=users=root ROLETOOL_BLANK_ARGV=1 $ROLETOOL '$d2uri' allocids" 2>&1)
         echo "$out" | grep -q "ROLE INIT PMIX_SUCCESS" \
             && ok "a tool with a blank command line attached at node2" \
             || bad "a tool with a blank command line could not attach at node2: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
@@ -5304,7 +5355,7 @@ test_requesters() {
             bad "the control scheduler did not connect: $(RUN 'cat /tmp/rqsched.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
         else
             for claim in roletool-scheduler:0 roletool-scheduler:1; do
-                out=$(ONT 2 "timeout 60 setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp ROLETOOL_CLAIM=$claim $ROLETOOL '$d2uri' instantiate-owned 4290 node2:2 0 0" 2>&1)
+                out=$(ONT 2 "timeout 60 setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp PMIX_MCA_ptl_base_server_access=users=root ROLETOOL_CLAIM=$claim $ROLETOOL '$d2uri' instantiate-owned 4290 node2:2 0 0" 2>&1)
                 name=$(echo "$out" | sed -n 's/^ROLE NAME \([^ ]*\) .*/\1/p')
                 if echo "$out" | grep -q "ROLE SESSION PMIX_SUCCESS"; then
                     bad "a tool named $claim at node2 created a session owned by root"
@@ -5817,7 +5868,7 @@ test_requesters() {
         bad "could not start a DVM naming a second user"
     else
         uri=$(RUN "head -1 $PRTED_URI" 2>/dev/null | tr -d '\r\n')
-        rq="setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp $ROLETOOL '$uri'"
+        rq="setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp PMIX_MCA_ptl_base_server_access=users=root $ROLETOOL '$uri'"
         out=$(RUN "timeout 60 $rq instantiate 4271 node2:2" 2>&1)
         echo "$out" | grep -q "ROLE SESSION PMIX_SUCCESS" \
             && ok "a user named by --rtos users= created a session" \
@@ -6005,14 +6056,16 @@ test_grow_authz() {
         return
     fi
     uri=$(RUN "head -1 $PRTED_URI" 2>/dev/null | tr -d '\r\n')
-    u65534="setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp PRTE_DVM_URI='$uri'"
-    u65533="setpriv --reuid=65533 --regid=65533 --clear-groups env HOME=/tmp PRTE_DVM_URI='$uri'"
+    # elastic is a test program, so it takes root's DVM by the parameter a
+    # site would set; prun is told by --dvm-user
+    u65534="setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp PMIX_MCA_ptl_base_server_access=users=root PRTE_DVM_URI='$uri'"
+    u65533="setpriv --reuid=65533 --regid=65533 --clear-groups env HOME=/tmp PMIX_MCA_ptl_base_server_access=users=root PRTE_DVM_URI='$uri'"
 
     out=$(RUN "cd /tmp && timeout 60 $u65534 elastic grow node3:1" 2>&1)
     echo "$out" | grep -q "PHASE 1.*PMIX_ERR_NO_PERMISSIONS" \
         && ok "its allocation request naming a host is refused" \
         || bad "an unlisted user's grow was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-    out=$(RUN "cd /tmp && timeout 60 setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp prun --dvm-uri '$uri' --add-host node3 -n 1 hostname" 2>&1)
+    out=$(RUN "cd /tmp && timeout 60 setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp prun --dvm-user root --dvm-uri '$uri' --add-host node3 -n 1 hostname" 2>&1)
     if echo "$out" | grep -q "PMIX_ERR_NO_PERMISSIONS" && echo "$out" | grep -q "hosts to add"; then
         ok "its spawn adding a host is refused, saying why"
     else
@@ -6064,19 +6117,19 @@ test_grow_authz() {
     banner "grow: a hostfile to add is read as its user, and judged like hosts"
     ON 1 'mkdir -p /tmp/grow-files && chmod 755 /tmp/grow-files'
     ON 1 'printf "node6\n" > /tmp/grow-files/u65534 && chown 65534:65534 /tmp/grow-files/u65534 && chmod 600 /tmp/grow-files/u65534'
-    out=$(RUN "cd /tmp && timeout 60 setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp prun --dvm-uri '$uri' --add-hostfile /tmp/grow-files/u65534 -n 1 hostname" 2>&1)
+    out=$(RUN "cd /tmp && timeout 60 setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp prun --dvm-user root --dvm-uri '$uri' --add-hostfile /tmp/grow-files/u65534 -n 1 hostname" 2>&1)
     if echo "$out" | grep -q "PMIX_ERR_NO_PERMISSIONS" && echo "$out" | grep -q "a hostfile to add"; then
         ok "an unlisted user's spawn adding a hostfile is refused, saying why"
     else
         bad "an unlisted user's --add-hostfile was not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     fi
     ON 1 'printf "node6\n" > /tmp/grow-files/u65533 && chown 65533:65533 /tmp/grow-files/u65533 && chmod 600 /tmp/grow-files/u65533'
-    out=$(RUN "cd /tmp && timeout 90 setpriv --reuid=65533 --regid=65533 --clear-groups env HOME=/tmp prun --dvm-uri '$uri' --add-hostfile /tmp/grow-files/u65533 -n 1 hostname" 2>&1)
+    out=$(RUN "cd /tmp && timeout 90 setpriv --reuid=65533 --regid=65533 --clear-groups env HOME=/tmp prun --dvm-user root --dvm-uri '$uri' --add-hostfile /tmp/grow-files/u65533 -n 1 hostname" 2>&1)
     [ "$(prted_count 6)" = 1 ] \
         && ok "a listed user's own hostfile to add brings node6 in" \
         || bad "a listed user's --add-hostfile did not bring node6 in: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     ON 1 'printf "root@node7\n" > /tmp/grow-files/u65533 && chown 65533:65533 /tmp/grow-files/u65533 && chmod 600 /tmp/grow-files/u65533'
-    out=$(RUN "cd /tmp && timeout 60 setpriv --reuid=65533 --regid=65533 --clear-groups env HOME=/tmp prun --dvm-uri '$uri' --add-hostfile /tmp/grow-files/u65533 -n 1 hostname" 2>&1)
+    out=$(RUN "cd /tmp && timeout 60 setpriv --reuid=65533 --regid=65533 --clear-groups env HOME=/tmp prun --dvm-user root --dvm-uri '$uri' --add-hostfile /tmp/grow-files/u65533 -n 1 hostname" 2>&1)
     if echo "$out" | grep -q "names an account" && [ "$(prted_count 7)" != 1 ]; then
         ok "an account to reach a host as, named in the file, is refused"
     else
@@ -6130,7 +6183,7 @@ test_run_as() {
     fi
     uri=$(RUN "head -1 $PRTED_URI" 2>/dev/null | tr -d '\r\n')
     # HOME too: root's is not readable by the second user
-    rq="setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp prun --dvm-uri '$uri'"
+    rq="setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp prun --dvm-user root --dvm-uri '$uri'"
 
     out=$(RUN "cd /tmp && timeout 60 $rq -n 4 --map-by node sh -c 'echo RUNAS \$(hostname) \$(id -u) \$(id -g) \$(id -G)'" 2>&1)
     n=$(echo "$out" | grep -c '^RUNAS node[12] 65534 65534 65534$')
@@ -7749,7 +7802,7 @@ test_spawn_grow() {
         as2="setpriv --reuid=65533 --regid=65533 --clear-groups env HOME=/tmp"
         for who in owner root; do
             RUN 'rm -f /tmp/sg-wait.out' >/dev/null 2>&1
-            EXEC_TOOL_BG 1 "cd /tmp && $as1 prun --dvm-uri '$uri' --host node2:2,node3:2 --map-by node -n 2 $SG --wait 2 > /tmp/sg-wait.out 2>&1"
+            EXEC_TOOL_BG 1 "cd /tmp && $as1 prun --dvm-user root --dvm-uri '$uri' --host node2:2,node3:2 --map-by node -n 2 $SG --wait 2 > /tmp/sg-wait.out 2>&1"
             ns=
             for a in $(seq 1 20); do
                 if [ "$(RUN "grep -c ' waiting in ' /tmp/sg-wait.out" 2>/dev/null | tr -d '\r\n')" = 2 ]; then
@@ -7763,11 +7816,11 @@ test_spawn_grow() {
                 continue
             fi
             if [ "$who" = owner ]; then
-                out=$(RUN "cd /tmp && timeout 60 $as2 $SG --tool '$uri' $ns 2 2" 2>&1)
+                out=$(RUN "cd /tmp && timeout 60 $as2 PMIX_MCA_ptl_base_server_access=users=root $SG --tool '$uri' $ns 2 2" 2>&1)
                 echo "$out" | grep -q 'PMIx_Spawn failed: PMIX_ERR_NO_PERMISSIONS' \
                     && ok "a tool of another user (65533) was refused: PMIX_ERR_NO_PERMISSIONS" \
                     || bad "a tool of another user was not refused as unpermitted: $(echo "$out" | tr '\n' ' ' | tail -c 300)"
-                out=$(RUN "cd /tmp && timeout 60 $as1 $SG --tool '$uri' $ns 2 2" 2>&1); rc=$?
+                out=$(RUN "cd /tmp && timeout 60 $as1 PMIX_MCA_ptl_base_server_access=users=root $SG --tool '$uri' $ns 2 2" 2>&1); rc=$?
                 what="a tool run by the job's owner (65534)"
             else
                 out=$(RUN "cd /tmp && timeout 60 $SG --tool '$uri' $ns 2 2" 2>&1); rc=$?
