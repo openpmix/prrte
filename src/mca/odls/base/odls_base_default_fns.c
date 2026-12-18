@@ -3798,3 +3798,8 @@ CLEANUP:
 
     return rc;
 }
+
+bool prte_odls_base_child_pid_ok(pid_t pid)
+{
+    return 1 < pid && getpid() != pid && getpgrp() != pid;
+}

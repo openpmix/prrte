@@ -228,6 +228,20 @@ void prte_iof_prted_recv(int status, pmix_proc_t *sender, pmix_data_buffer_t *bu
     int rc;
     PRTE_HIDE_UNUSED_PARAMS(status, tag, cbdata);
 
+    /* Only the HNP sends on this tag: stdin to one proc directly, or to a
+     * whole job by broadcast, which grpcomm hands to this tag as a message
+     * from this daemon itself; and a job's output for a tool attached to
+     * us, which the HNP relays (prte_iof_hnp_relay_to_tool). A tool's
+     * stdin pushed to some other daemon is relayed through the HNP, never
+     * sent here. */
+    if (!PMIX_CHECK_PROCID_STRICT(sender, PRTE_PROC_MY_HNP) &&
+        !PMIX_CHECK_PROCID_STRICT(sender, PRTE_PROC_MY_NAME)) {
+        PMIX_OUTPUT_VERBOSE((1, prte_iof_base_framework.framework_output,
+                             "%s stdin or output from %s, not the HNP - ignored",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(sender)));
+        return;
+    }
+
     /* see what stream generated this data */
     count = 1;
     rc = PMIx_Data_unpack(NULL, buffer, &stream, &count, PMIX_UINT16);
@@ -245,18 +259,6 @@ void prte_iof_prted_recv(int status, pmix_proc_t *sender, pmix_data_buffer_t *bu
     /* anything else on this tag has to be stdin */
     if (PRTE_IOF_STDIN != stream) {
         PRTE_ERROR_LOG(PRTE_ERR_COMM_FAILURE);
-        return;
-    }
-
-    /* Only the HNP sends stdin to a daemon - to one proc directly, or to a
-     * whole job by broadcast, which grpcomm hands to this tag as a message
-     * from this daemon itself. A tool's push to some other daemon is
-     * relayed through the HNP, never sent here. */
-    if (!PMIX_CHECK_PROCID_STRICT(sender, PRTE_PROC_MY_HNP) &&
-        !PMIX_CHECK_PROCID_STRICT(sender, PRTE_PROC_MY_NAME)) {
-        PMIX_OUTPUT_VERBOSE((1, prte_iof_base_framework.framework_output,
-                             "%s stdin from %s, not the HNP - ignored",
-                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(sender)));
         return;
     }
 

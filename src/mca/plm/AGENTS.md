@@ -401,6 +401,17 @@ thread-safe on the progress thread) and switches on
   namespace in the DVM. `prte_plm_base_create_jobid()` runs immediately
   after the unpack, before anything else looks at the job. Registering it
   in `prte_job_data` is a separate, later step — see the base guide.
+- **Who may send.** Every command on this tag is taken only from a daemon
+  of this DVM (strict namespace, and a rank the daemon job holds). The
+  four reports on a proc - `UPDATE_PROC_STATE`, `REGISTERED_CMD`,
+  `READY_FOR_DEBUG_CMD`, `LOCAL_LAUNCH_COMP_CMD` - are taken only from the
+  daemon of the node the proc was placed on (`proc->node->daemon`), since
+  only it knows how the proc is doing; a daemon reports on itself the same
+  way. A report also carrying a pid is refused when the pid is negative or
+  1, which `kill()` reads as a whole set of processes, and one carrying a
+  state is refused when the state is not one a proc can be in
+  (`prte_proc_state_reportable()`). A refused report changes nothing - no
+  pid, state, exit code or count - and is logged at verbosity 1.
 - **`PRTE_PLM_UPDATE_PROC_STATE`** — daemons report per-proc pid/state/
   exit-code; the handler activates the corresponding proc state.
 - **`PRTE_PLM_REGISTERED_CMD`** — procs registered for sync; advances to
@@ -770,7 +781,7 @@ Launching daemons needs real nodes, so the coverage is split in three:
 
 | Layer | What it covers |
 |-------|----------------|
-| [`test/unit/plm/test_plm.c`](../../../test/unit/plm/) (`make check`) | Everything the launch path builds *before* it forks: `plm_types.h` state/command-code uniqueness and the UNTERMINATED/TERMINATED/ERROR boundaries, the module vtable contract (default + `ssh`), `prte_plm_base_wrap_args`, `prte_plm_base_setup_prted_cmd` (plain / wrapped / custom agent), the full `prte_plm_base_prted_append_basic_args` command line (vpid template slot, rmaps/ras/plm suppression, `=`-bearing MCA values, the `pass_environ_mca_params` opt-out), `set_hnp_name`/`create_jobid` nspace assignment, the `UPDATE_PROC_STATE` round trip, and **`setup_virtual_machine`'s per-launch accounting** (`test_setup_vm`: each pass reports its own `num_new_daemons`/`daemon_vpid_start`, including the second launch that adds one node and the no-op third pass). It builds the global job/node pools by hand, as `test/unit/ras` does. |
+| [`test/unit/plm/test_plm.c`](../../../test/unit/plm/) (`make check`) | Everything the launch path builds *before* it forks: `plm_types.h` state/command-code uniqueness and the UNTERMINATED/TERMINATED/ERROR boundaries, the module vtable contract (default + `ssh`), `prte_plm_base_wrap_args`, `prte_plm_base_setup_prted_cmd` (plain / wrapped / custom agent), the full `prte_plm_base_prted_append_basic_args` command line (vpid template slot, rmaps/ras/plm suppression, `=`-bearing MCA values, the `pass_environ_mca_params` opt-out), `set_hnp_name`/`create_jobid` nspace assignment, the `UPDATE_PROC_STATE` round trip, the sender checks on the proc reports (`test_reports_from_host_daemon`), and **`setup_virtual_machine`'s per-launch accounting** (`test_setup_vm`: each pass reports its own `num_new_daemons`/`daemon_vpid_start`, including the second launch that adds one node and the no-op third pass). It builds the global job/node pools by hand, as `test/unit/ras` does. |
 | [`test/offline`](../../../test/offline/) (`make -C test/offline check-offline`) | `setup_virtual_machine` on the `DO_NOT_LAUNCH` path, via the mapper matrix. |
 | [`contrib/dockerswarm`](../../../contrib/dockerswarm/) (`run-tests.sh linux`) | The real launch: radix-2 **tree-spawn** fan-out across 8 nodes (only a multi-level tree proves `remote_spawn` recursed), flat `no_tree_spawn` launch, `num_concurrent=1` throttled launch, an `=`-bearing MCA value surviving onto the prted cmd line, `pass_environ_mca_params 0`, node-name/alias reconciliation (allocate by IP, then `--host` by both the reported name and the original address), and a **second launch into a running DVM** (`--add-host`) adding exactly the one daemon it needs. |
 

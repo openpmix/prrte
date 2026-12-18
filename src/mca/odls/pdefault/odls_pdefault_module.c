@@ -174,16 +174,17 @@ prte_odls_base_module_t prte_odls_pdefault_module = {
 static int odls_default_kill_local(pid_t pid, int signum)
 {
 
-    /* Refuse a non-positive pid. Both this function and send_signal() turn
-     * a pid into a process GROUP, and kill(0) / kill(-0) means "every
-     * process in the CALLER's group" - which is the daemon itself, its
-     * other children, and in a prterun the launching tool too. A child
-     * sits at pid 0 whenever it has not forked yet, failed to launch, or
-     * has already been reaped, so this is reachable rather than
-     * theoretical; the base layer gates on it, and so do we, because the
-     * consequence of getting it wrong once is the node's daemon killing
-     * itself. */
-    if (0 >= pid) {
+    /* Refuse anything but a child's own group (prte_odls_base_child_pid_ok).
+     * Both this function and send_signal() turn a pid into a process GROUP, and
+     * kill(0) / kill(-0) means "every process in the CALLER's group" -
+     * which is the daemon itself, its other children, and in a prterun the
+     * launching tool too. A child sits at pid 0 whenever it has not forked
+     * yet, failed to launch, or has already been reaped, so this is
+     * reachable rather than theoretical; the base layer gates on it, and so
+     * do we, because the consequence of getting it wrong once is the node's
+     * daemon killing itself. A pid of 1 is worse: kill(-1) signals every
+     * process the daemon may. */
+    if (!prte_odls_base_child_pid_ok(pid)) {
         PMIX_OUTPUT_VERBOSE((2, prte_odls_base_framework.framework_output,
                              "%s odls:pdefault:kill refused for pid %d",
                              PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), (int) pid));
@@ -794,8 +795,8 @@ static int send_signal(pid_t pd, int signal)
     int rc;
 
     /* see the note in odls_default_kill_local(): kill(0) / kill(-0) is the
-     * daemon's own process group */
-    if (0 >= pd) {
+     * daemon's own process group, and kill(-1) every process it may signal */
+    if (!prte_odls_base_child_pid_ok(pd)) {
         PMIX_OUTPUT_VERBOSE((2, prte_odls_base_framework.framework_output,
                              "%s odls:pdefault:signal refused for pid %d",
                              PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), (int) pd));
