@@ -332,6 +332,89 @@ static prte_job_t *fresh_job(void)
 /*
  * prte_pmix_xfer_job_info() -- the spawn directive translator.
  */
+/*
+ * prte_pmix_server_connect_endpt_check() -- a connect's endpoint entries.
+ * PMIx files a process entry under a PMIX_RANK anywhere in it ahead of its
+ * PMIX_PROCID, so the first element, which is what is judged, must be the
+ * only identifier that says anything.
+ */
+static bool endpt(const char *key, pmix_info_t *els, size_t nels,
+                  const pmix_proc_t *procs, size_t nprocs)
+{
+    pmix_info_t entry;
+    pmix_data_array_t darray;
+    const pmix_proc_t *proc;
+    const char *ns;
+
+    darray.type = PMIX_INFO;
+    darray.size = nels;
+    darray.array = els;
+    PMIX_INFO_CONSTRUCT(&entry);
+    PMIX_LOAD_KEY(entry.key, key);
+    entry.value.type = PMIX_DATA_ARRAY;
+    entry.value.data.darray = &darray;
+    return prte_pmix_server_connect_endpt_check(&entry, procs, nprocs, &proc, &ns);
+}
+
+static int test_connect_endpt(void)
+{
+    int failures = 0;
+    pmix_proc_t parts[2], me, other;
+    pmix_info_t els[3];
+    pmix_rank_t r;
+    pmix_nspace_t ns;
+
+    PMIX_LOAD_PROCID(&parts[0], "unit-test-cx@1", 0);
+    PMIX_LOAD_PROCID(&parts[1], "unit-test-cy@2", 0);
+    PMIX_LOAD_PROCID(&me, "unit-test-cx@1", 0);
+    PMIX_LOAD_PROCID(&other, "unit-test-cy@2", 5);
+
+    PMIX_INFO_LOAD(&els[0], PMIX_PROCID, &me, PMIX_PROC);
+    PMIX_INFO_LOAD(&els[1], "unit.test.key", "value", PMIX_STRING);
+    CHECK("endpt/participant", endpt(PMIX_PROC_INFO_ARRAY, els, 2, parts, 2));
+    PMIX_INFO_DESTRUCT(&els[1]);
+
+    r = 0;
+    PMIX_INFO_LOAD(&els[1], PMIX_RANK, &r, PMIX_PROC_RANK);
+    CHECK("endpt/agreeing-rank", endpt(PMIX_PROC_INFO_ARRAY, els, 2, parts, 2));
+    PMIX_INFO_DESTRUCT(&els[1]);
+    r = 5;
+    PMIX_INFO_LOAD(&els[1], PMIX_RANK, &r, PMIX_PROC_RANK);
+    CHECK("endpt/other-rank-refused", !endpt(PMIX_PROC_INFO_ARRAY, els, 2, parts, 2));
+    PMIX_INFO_DESTRUCT(&els[1]);
+    PMIX_INFO_LOAD(&els[1], PMIX_PROCID, &other, PMIX_PROC);
+    CHECK("endpt/second-procid-refused", !endpt(PMIX_PROC_INFO_ARRAY, els, 2, parts, 2));
+    PMIX_INFO_DESTRUCT(&els[1]);
+    PMIX_LOAD_NSPACE(ns, "unit-test-cy@2");
+    PMIX_INFO_LOAD(&els[1], PMIX_NSPACE, ns, PMIX_PROC_NSPACE);
+    CHECK("endpt/other-nspace-refused", !endpt(PMIX_PROC_INFO_ARRAY, els, 2, parts, 2));
+    PMIX_INFO_DESTRUCT(&els[1]);
+    PMIX_INFO_DESTRUCT(&els[0]);
+
+    /* a job entry names its namespace, and only it */
+    PMIX_LOAD_NSPACE(ns, "unit-test-cx@1");
+    PMIX_INFO_LOAD(&els[0], PMIX_NSPACE, ns, PMIX_PROC_NSPACE);
+    CHECK("endpt/job", endpt(PMIX_JOB_INFO_ARRAY, els, 1, parts, 2));
+    r = 0;
+    PMIX_INFO_LOAD(&els[1], PMIX_RANK, &r, PMIX_PROC_RANK);
+    CHECK("endpt/job-with-rank-refused", !endpt(PMIX_JOB_INFO_ARRAY, els, 2, parts, 2));
+    PMIX_INFO_DESTRUCT(&els[1]);
+    PMIX_INFO_LOAD(&els[1], PMIX_NSPACE, "unit-test-cy@2", PMIX_STRING);
+    CHECK("endpt/job-second-nspace-refused", !endpt(PMIX_JOB_INFO_ARRAY, els, 2, parts, 2));
+    PMIX_INFO_DESTRUCT(&els[1]);
+    PMIX_INFO_DESTRUCT(&els[0]);
+
+    /* still: a non-participant is refused */
+    PMIX_INFO_LOAD(&els[0], PMIX_PROCID, &other, PMIX_PROC);
+    CHECK("endpt/non-participant-refused", !endpt(PMIX_PROC_INFO_ARRAY, els, 1, parts, 2));
+    PMIX_INFO_DESTRUCT(&els[0]);
+
+    if (0 == failures) {
+        fprintf(stderr, "test_connect_endpt: PASS\n");
+    }
+    return failures;
+}
+
 static int test_xfer_job_info(void)
 {
     int failures = 0;
@@ -5732,6 +5815,7 @@ int main(void)
     failures += test_singleton_id();
     failures += test_appfile();
     failures += test_xfer_job_info();
+    failures += test_connect_endpt();
     failures += test_xfer_app();
     failures += test_job_info_cache();
     failures += test_session_time();

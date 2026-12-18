@@ -1140,14 +1140,21 @@ pmix_status_t prte_ras_base_alloc_owner(prte_pmix_server_req_t *req)
     pmix_info_t *xfer;
     size_t n, nadd;
     pmix_status_t rc;
+    bool add_host;
 
-    if ((PMIX_ALLOC_NEW != req->allocdir && PMIX_ALLOC_EXTEND != req->allocdir) ||
-        ras_base_is_add_host(req)) {
+    if (PMIX_ALLOC_NEW != req->allocdir && PMIX_ALLOC_EXTEND != req->allocdir) {
         return PMIX_SUCCESS;
     }
     rc = ras_base_get_alloc_owner(req->info, req->ninfo, &uid, &have_uid, &gid, &have_gid);
     if (PMIX_SUCCESS != rc) {
         return rc;
+    }
+    /* hosts added to the DVM are no one's allocation, so nothing is filled
+     * in for one - but whom it names, if it names anyone, is judged as for
+     * any other request */
+    add_host = ras_base_is_add_host(req);
+    if (add_host && !have_uid && !have_gid) {
+        return PMIX_SUCCESS;
     }
     /* whether a reservation made for it is shared with its group - only if
      * the group was asked for (PRTE_SESSION_FLAG_GROUP_ACCESS) */
@@ -1181,7 +1188,7 @@ pmix_status_t prte_ras_base_alloc_owner(prte_pmix_server_req_t *req)
     /* the component, and any scheduler behind it, is always told whom the
      * allocation is for - the requester, unless it said otherwise */
     nadd = (have_uid ? 0 : 1) + (have_gid ? 0 : 1);
-    if (0 == nadd) {
+    if (0 == nadd || add_host) {
         return PMIX_SUCCESS;
     }
     if (!have_gid && PRTE_INVALID_GID == rgid) {
@@ -1396,6 +1403,36 @@ void prte_ras_base_modify(int fd, short args, void *cbdata)
             prte_show_help_proc(&req->tproc, "help-ras-base.txt",
                                 "ras-base:release-not-permitted", true, what);
             req->pstatus = PMIX_ERR_NO_PERMISSIONS;
+            goto respond;
+        }
+    }
+
+    /* A request names its allocation, the nodes it means, and the user and
+     * group it is for, once: the paths after this - and the scheduler the
+     * request is passed to - read whichever entry they look for first or
+     * last, and must all read the same one */
+    {
+        static const char *const once[] = {PMIX_ALLOC_ID, PMIX_ALLOC_NODE_LIST,
+                                           PMIX_ALLOC_UID, PMIX_ALLOC_GID, NULL};
+        const char *repeated = NULL;
+        size_t k, count;
+
+        for (k = 0; NULL == repeated && NULL != once[k]; k++) {
+            count = 0;
+            for (size_t n = 0; n < req->ninfo; n++) {
+                if (PMIx_Check_key(req->info[n].key, once[k])) {
+                    ++count;
+                }
+            }
+            if (1 < count) {
+                repeated = once[k];
+            }
+        }
+        if (NULL != repeated) {
+            prte_show_help_proc(&req->tproc, "help-ras-base.txt",
+                                "ras-base:key-repeated", true,
+                                PMIx_Alloc_directive_string(req->allocdir), repeated);
+            req->pstatus = PMIX_ERR_BAD_PARAM;
             goto respond;
         }
     }

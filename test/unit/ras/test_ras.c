@@ -194,6 +194,9 @@ static int setup_globals(void)
      * test does not reach; prte_finalize() destructs them on the way out */
     PMIX_CONSTRUCT(&prte_shrink_campaigns, pmix_list_t);
     PMIX_CONSTRUCT(&prte_grow_campaigns, pmix_list_t);
+    /* the users the access checks look up - constructed by the server's
+     * initialization, which this test does not run */
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.users, pmix_list_t);
 
     /* the daemon job -- node_insert looks it up to test DO_NOT_LAUNCH */
     djob = PMIX_NEW(prte_job_t);
@@ -2920,6 +2923,37 @@ static int test_alloc_owner(void)
           req_owner(req, &uid, &gid) && me == uid && mygrp == gid);
     PMIX_RELEASE(req);
 
+    /* hosts added to the DVM are no one's allocation: nothing is filled in
+     * for them - but an owner they name is judged as any other is */
+    PMIX_INFO_LOAD(&x[0], PMIX_ADD_HOST, "", PMIX_STRING);
+    req = mkalloc_req(PMIX_ALLOC_NEW, me, mygrp, x, 1);
+    rc = prte_ras_base_alloc_owner(req);
+    CHECK("alloc_owner: an add-host naming no owner is accepted",
+          PMIX_SUCCESS == rc && !req_owner(req, &uid, &gid));
+    PMIX_RELEASE(req);
+    {
+        /* requested by an ordinary user, whoever runs this test */
+        uint32_t ord = 4242, ordgrp = 4242, ordother = 4243;
+
+        PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_UID, &ordother, PMIX_UINT32);
+        PMIX_INFO_LOAD(&x[2], PMIX_ALLOC_GID, &ordgrp, PMIX_UINT32);
+        req = mkalloc_req(PMIX_ALLOC_NEW, ord, ordgrp, x, 3);
+        rc = prte_ras_base_alloc_owner(req);
+        CHECK("alloc_owner: an add-host may not name another user either",
+              PMIX_ERR_NO_PERMISSIONS == rc);
+        PMIX_RELEASE(req);
+        PMIX_INFO_DESTRUCT(&x[1]);
+        PMIX_INFO_DESTRUCT(&x[2]);
+        PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_GID, &nogrp, PMIX_UINT32);
+        req = mkalloc_req(PMIX_ALLOC_NEW, ord, ordgrp, x, 2);
+        rc = prte_ras_base_alloc_owner(req);
+        CHECK("alloc_owner: nor a group its requester is not in",
+              PMIX_ERR_NO_PERMISSIONS == rc);
+        PMIX_RELEASE(req);
+    }
+    PMIX_INFO_DESTRUCT(&x[1]);
+    PMIX_INFO_DESTRUCT(&x[0]);
+
     /* what allocates nothing is left alone */
     req = mkalloc_req(PMIX_ALLOC_RELEASE, me, mygrp, NULL, 0);
     rc = prte_ras_base_alloc_owner(req);
@@ -2991,6 +3025,101 @@ static pmix_status_t time_extend(uint32_t ruid, uint32_t rgid, uint32_t ouid, ui
                                  const char *aid, const char *time)
 {
     return time_change(PMIX_ALLOC_EXTEND, ruid, rgid, ouid, ogid, aid, PMIX_ALLOC_TIME, time);
+}
+
+/* A request names its allocation, its node list, and its user and group
+ * once: the paths after prte_ras_base_modify()'s check, and the scheduler
+ * the request is passed to, read whichever entry they find first or last */
+static int test_repeated_keys(void)
+{
+    int failures = 0;
+    bool saved_elastic = prte_elastic_mode;
+    uint32_t me = (uint32_t) prte_process_info.euid;
+    uint32_t mygrp = (uint32_t) prte_process_info.egid;
+    pmix_list_t saved_mods;
+
+    /* no module selected: a request that is not refused falls through to
+     * "not supported" */
+    PMIX_CONSTRUCT(&saved_mods, pmix_list_t);
+    pmix_list_join(&saved_mods, pmix_list_get_first(&saved_mods), &prte_ras_base.selected_modules);
+    prte_elastic_mode = true;
+    fprintf(stdout, "-- the next test refuses requests that repeat a key; the messages it "
+                    "prints are expected --\n");
+    /* a request names its allocation and its node list once */
+    {
+        prte_pmix_server_req_t *req;
+        pmix_info_t x[3];
+
+        PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_NODE_LIST, "nodeA", PMIX_STRING);
+        PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_NODE_LIST, "nodeB", PMIX_STRING);
+        req = mkalloc_req(PMIX_ALLOC_RELEASE, me, mygrp, x, 2);
+        req->infocbfunc = resize_cb;
+        resize_answered = false;
+        prte_ras_base_modify(0, 0, req);
+        CHECK("repeated: a release naming two node lists is refused",
+              resize_answered && PMIX_ERR_BAD_PARAM == resize_status);
+        PMIX_INFO_DESTRUCT(&x[0]);
+        PMIX_INFO_DESTRUCT(&x[1]);
+        PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_ID, "a.1", PMIX_STRING);
+        PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_ID, "a.2", PMIX_STRING);
+        req = mkalloc_req(PMIX_ALLOC_EXTEND, me, mygrp, x, 2);
+        req->infocbfunc = resize_cb;
+        resize_answered = false;
+        prte_ras_base_modify(0, 0, req);
+        CHECK("repeated: an extend naming two allocations is refused",
+              resize_answered && PMIX_ERR_BAD_PARAM == resize_status);
+        PMIX_INFO_DESTRUCT(&x[0]);
+        PMIX_INFO_DESTRUCT(&x[1]);
+        PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_UID, &me, PMIX_UINT32);
+        PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_UID, &me, PMIX_UINT32);
+        PMIX_INFO_LOAD(&x[2], PMIX_ALLOC_GID, &mygrp, PMIX_UINT32);
+        req = mkalloc_req(PMIX_ALLOC_NEW, me, mygrp, x, 3);
+        req->infocbfunc = resize_cb;
+        resize_answered = false;
+        prte_ras_base_modify(0, 0, req);
+        CHECK("repeated: a request naming its user twice is refused",
+              resize_answered && PMIX_ERR_BAD_PARAM == resize_status);
+        PMIX_INFO_DESTRUCT(&x[0]);
+        PMIX_INFO_DESTRUCT(&x[1]);
+        PMIX_INFO_DESTRUCT(&x[2]);
+        PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_GID, &mygrp, PMIX_UINT32);
+        PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_GID, &mygrp, PMIX_UINT32);
+        req = mkalloc_req(PMIX_ALLOC_NEW, me, mygrp, x, 2);
+        req->infocbfunc = resize_cb;
+        resize_answered = false;
+        prte_ras_base_modify(0, 0, req);
+        CHECK("repeated: ...or a group twice, even the same one",
+              resize_answered && PMIX_ERR_BAD_PARAM == resize_status);
+        PMIX_INFO_DESTRUCT(&x[0]);
+        PMIX_INFO_DESTRUCT(&x[1]);
+    }
+
+    /* and one naming each once is not refused for it */
+    {
+        prte_pmix_server_req_t *req;
+        pmix_info_t x[2];
+
+        PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_UID, &me, PMIX_UINT32);
+        PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_GID, &mygrp, PMIX_UINT32);
+        req = mkalloc_req(PMIX_ALLOC_NEW, me, mygrp, x, 2);
+        req->infocbfunc = resize_cb;
+        resize_answered = false;
+        prte_ras_base_modify(0, 0, req);
+        CHECK("repeated: a request naming its user and group once is not refused for it",
+              resize_answered && PMIX_ERR_BAD_PARAM != resize_status);
+        PMIX_INFO_DESTRUCT(&x[0]);
+        PMIX_INFO_DESTRUCT(&x[1]);
+    }
+
+    pmix_list_join(&prte_ras_base.selected_modules,
+                   pmix_list_get_first(&prte_ras_base.selected_modules), &saved_mods);
+    PMIX_DESTRUCT(&saved_mods);
+    prte_elastic_mode = saved_elastic;
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_repeated_keys\n");
+    }
+    return failures;
 }
 
 static int test_alloc_time(void)
@@ -3733,6 +3862,7 @@ int main(void)
     failures += test_flag_string();
     failures += test_dvm_growing();
     failures += test_resize_requires_elastic();
+    failures += test_repeated_keys();
     failures += test_modify_stamps_submit_time();
     failures += test_activate_hosts();
     failures += test_activate_nodes();

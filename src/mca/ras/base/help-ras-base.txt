@@ -284,6 +284,16 @@ allocation was granted for, as PMIX_ALLOC_UID and PMIX_ALLOC_GID. Without
 them there is no owner to record for the allocation, so the request was
 treated as failed.
 #
+[ras-base:key-repeated]
+An allocation request named the same thing more than once:
+
+  Request:  %s
+  Key:      %s
+
+A request names its allocation (PMIX_ALLOC_ID), its list of nodes
+(PMIX_ALLOC_NODE_LIST), and the user and group it is for (PMIX_ALLOC_UID,
+PMIX_ALLOC_GID) at most once each. The request was refused.
+#
 [ras-base:alloc-id-requested]
 A request for a new allocation carried an allocation id (PMIX_ALLOC_ID).
 
