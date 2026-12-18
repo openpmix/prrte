@@ -12,7 +12,7 @@
  * Copyright (c) 2011-2020 Cisco Systems, Inc.  All rights reserved
  * Copyright (c) 2013      Los Alamos National Security, LLC.  All rights reserved.
  * Copyright (c) 2017-2019 Intel, Inc.  All rights reserved.
- * Copyright (c) 2021-2025 Nanook Consulting  All rights reserved.
+ * Copyright (c) 2021-2026 Nanook Consulting  All rights reserved.
  * Copyright (c) 2026      SiPearl.  All rights reserved.
  * $COPYRIGHT$
  *
@@ -308,6 +308,14 @@ PRTE_EXPORT void prte_odls_base_child_warn(int write_fd, prte_odls_child_err_t w
  * pipe, which does not return. Nothing to do when no switch is asked for.
  * Async-signal-safe; see odls_base_cred.c. */
 PRTE_EXPORT void prte_odls_base_set_credentials(prte_odls_spawn_caddy_t *cd, int write_fd);
+
+/* Whether `pid` names a child a module may signal, as its process group or
+ * on its own.  A child is put in a group of its own at fork, whose id is
+ * its pid, so nothing else qualifies: not 0 or a negative value - kill(0)
+ * and kill(-0) are the caller's own group, the daemon's - and not 1, since
+ * kill(-1) is every process the daemon may signal; nor the daemon itself
+ * or its own group. */
+PRTE_EXPORT bool prte_odls_base_child_pid_ok(pid_t pid);
 
 
 /* Fail every local child of job "ns" belonging to app index "j" (UINT_MAX

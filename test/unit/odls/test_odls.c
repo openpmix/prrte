@@ -683,6 +683,43 @@ static int test_set_credentials(void)
 }
 
 /*
+ * The local kill and signal primitives turn a child's pid into its process
+ * group, so they take only a pid that is a child's own group: a child is put
+ * in a group of its own at fork, whose id is its pid.  Not 0 or a negative
+ * value - kill(0) and kill(-0) are the daemon's own group - not 1, whose
+ * group kill(-1) is every process the daemon may signal, and not the
+ * daemon itself or its own group.
+ */
+static int test_child_pid_ok(void)
+{
+    int failures = 0, st;
+    pid_t child;
+
+    child = fork();
+    if (0 == child) {
+        setpgid(0, 0);
+        pause();
+        _exit(0);
+    }
+    CHECK("fork a child", 0 < child);
+    if (0 < child) {
+        CHECK("a child's pid is taken", prte_odls_base_child_pid_ok(child));
+        kill(child, SIGKILL);
+        (void) waitpid(child, &st, 0);
+    }
+    CHECK("pid 1 is refused", !prte_odls_base_child_pid_ok(1));
+    CHECK("pid 0 is refused", !prte_odls_base_child_pid_ok(0));
+    CHECK("a negative pid is refused", !prte_odls_base_child_pid_ok(-1));
+    CHECK("the daemon itself is refused", !prte_odls_base_child_pid_ok(getpid()));
+    CHECK("and so is its own group", !prte_odls_base_child_pid_ok(getpgrp()));
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_child_pid_ok\n");
+    }
+    return failures;
+}
+
+/*
  * Signalling a proc that has no pid must not reach the daemon.
  *
  * Both component primitives turn a pid into a process GROUP (-pid) so a
@@ -1300,6 +1337,7 @@ int main(void)
     failures += test_set_credentials();
     failures += test_check_as_owner();
     failures += test_signal_skips_dead_procs();
+    failures += test_child_pid_ok();
     failures += test_mempolicy();
     failures += test_slice_discard();
     failures += test_kill_during_launch();

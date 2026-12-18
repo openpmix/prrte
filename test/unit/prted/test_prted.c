@@ -93,6 +93,8 @@
 #include "src/mca/schizo/base/base.h"
 #include "src/mca/state/base/base.h"
 #include "src/prted/prted.h"
+#include "src/mca/filem/filem.h"
+#include "src/mca/odls/odls_types.h"
 #include "src/util/prte_cmd_line.h"
 #include "src/hwloc/hwloc-internal.h"
 #include "src/grpcomm/grpcomm.h"
@@ -5783,6 +5785,67 @@ static int test_access(void)
     return failures;
 }
 
+/* what the daemon command handler handed filem's job_complete, if anything */
+static pmix_nspace_t completed_job;
+static void record_job_complete(const pmix_nspace_t job)
+{
+    PMIX_LOAD_NSPACE(completed_job, job);
+}
+
+/* a job-cleanup command for `job`, from `from` */
+static void cleanup_cmd(const pmix_proc_t *from, const char *job)
+{
+    prte_daemon_cmd_flag_t cmd = PRTE_DAEMON_DVM_CLEANUP_JOB_CMD;
+    pmix_data_buffer_t *buf;
+    pmix_proc_t sender = *from;
+    pmix_nspace_t ns;
+
+    PMIX_LOAD_NSPACE(ns, job);
+    PMIX_DATA_BUFFER_CREATE(buf);
+    (void) PMIx_Data_pack(NULL, buf, &cmd, 1, PMIX_UINT8);
+    (void) PMIx_Data_pack(NULL, buf, &ns, 1, PMIX_PROC_NSPACE);
+    prte_daemon_recv(PRTE_SUCCESS, &sender, buf, PRTE_RML_TAG_DAEMON, NULL);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+}
+
+/*
+ * Only the master commands a daemon: directly, or by a broadcast, which
+ * grpcomm hands to the command tag as a message from the daemon itself.  A
+ * command from any other daemon is ignored.  The job-cleanup command shows
+ * it: before anything else, it has filem release what was staged for the
+ * job, whether or not this daemon knows the job.
+ */
+static int test_daemon_commands_from_master(void)
+{
+    int failures = 0;
+    pmix_proc_t save_me = *PRTE_PROC_MY_NAME, save_hnp = *PRTE_PROC_MY_HNP, peer;
+    prte_filem_base_job_complete_fn_t save_fn = prte_filem.job_complete;
+
+    PMIX_LOAD_PROCID(PRTE_PROC_MY_NAME, "prted-test-dvm", 3);
+    PMIX_LOAD_PROCID(PRTE_PROC_MY_HNP, "prted-test-dvm", 0);
+    PMIX_LOAD_PROCID(&peer, "prted-test-dvm", 5);
+    prte_filem.job_complete = record_job_complete;
+
+    memset(completed_job, 0, sizeof(completed_job));
+    cleanup_cmd(&peer, "prted-test-gone");
+    CHECK("a command from another daemon is ignored", '\0' == completed_job[0]);
+    cleanup_cmd(PRTE_PROC_MY_HNP, "prted-test-gone");
+    CHECK("one from the master is carried out",
+          PMIX_CHECK_NSPACE_STRICT(completed_job, "prted-test-gone"));
+    memset(completed_job, 0, sizeof(completed_job));
+    cleanup_cmd(PRTE_PROC_MY_NAME, "prted-test-gone");
+    CHECK("and so is one broadcast to us",
+          PMIX_CHECK_NSPACE_STRICT(completed_job, "prted-test-gone"));
+
+    prte_filem.job_complete = save_fn;
+    *PRTE_PROC_MY_NAME = save_me;
+    *PRTE_PROC_MY_HNP = save_hnp;
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_daemon_commands_from_master\n");
+    }
+    return failures;
+}
+
 int main(void)
 {
     int rc, failures = 0, skipped = 0;
@@ -5887,6 +5950,7 @@ int main(void)
     /* the answers are unpacked from buffers, which needs PMIx up too */
     failures += test_request_kinds();
     failures += test_nidmap_decode();
+    failures += test_daemon_commands_from_master();
 
     (void) pmix_mca_base_framework_close(&prte_schizo_base_framework);
     (void) pmix_mca_base_framework_close(&prte_state_base_framework);

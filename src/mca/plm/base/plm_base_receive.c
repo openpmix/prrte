@@ -551,6 +551,34 @@ int prte_plm_base_job_owner(prte_job_t *jdata, const pmix_proc_t *proxy)
     return PRTE_SUCCESS;
 }
 
+/* Whether `sender` is the daemon that may report on `proc`: the one the
+ * proc was placed on, which alone knows how it is doing.  A daemon reports
+ * on itself the same way, being its own node's daemon. */
+static bool from_host_daemon(const pmix_proc_t *sender, const prte_proc_t *proc)
+{
+    return PMIX_CHECK_NSPACE_STRICT(sender->nspace, PRTE_PROC_MY_NAME->nspace) &&
+           NULL != proc->node && NULL != proc->node->daemon &&
+           sender->rank == proc->node->daemon->name.rank;
+}
+
+/* A pid a daemon may report for a proc: none (0), or a real one.  A pid of
+ * 1, or a negative one, names a whole set of processes to kill(), not a
+ * child. */
+static bool pid_reportable(pid_t pid)
+{
+    return 0 == pid || 1 < pid;
+}
+
+/* say why a report on `proc` was not taken */
+static void report_refused(const pmix_proc_t *sender, const pmix_proc_t *proc, const char *what)
+{
+    pmix_output_verbose(1, prte_plm_base_framework.framework_output,
+                        "%s %s for %s from %s refused: %s",
+                        PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), what, PRTE_NAME_PRINT(proc),
+                        PRTE_NAME_PRINT(sender),
+                        "not from its daemon, or a pid or state no proc can have");
+}
+
 void prte_plm_base_recv(int status, pmix_proc_t *sender,
                         pmix_data_buffer_t *buffer,
                         prte_rml_tag_t tag, void *cbdata)
@@ -590,6 +618,17 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
     PMIX_OUTPUT_VERBOSE((5, prte_plm_base_framework.framework_output,
                          "%s plm:base:receive processing msg",
                          PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
+
+    /* Every command on this tag is a daemon of this DVM reporting to us, or
+     * relaying for a tool attached to it - tools reach us through PMIx, not
+     * here */
+    if (!PMIX_CHECK_NSPACE_STRICT(sender->nspace, PRTE_PROC_MY_NAME->nspace) ||
+        NULL == prte_get_proc_object(sender)) {
+        pmix_output_verbose(1, prte_plm_base_framework.framework_output,
+                            "%s plm command from %s, not a daemon of this DVM - ignored",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(sender));
+        return;
+    }
 
     count = 1;
     rc = PMIx_Data_unpack(NULL, buffer, &command, &count, PMIX_UINT8);
@@ -1304,12 +1343,17 @@ moveon:
                         PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_FORCED_EXIT);
                         goto CLEANUP;
                     }
-                    /* NEVER update the proc state before activating the state machine - let
-                     * the state cbfunc update it as it may need to compare this
-                     * state against the prior proc state */
-                    proc->pid = pid;
-                    proc->exit_code = exit_code;
-                    PRTE_ACTIVATE_PROC_STATE(&name, state);
+                    if (!from_host_daemon(sender, proc) || !pid_reportable(pid) ||
+                        !prte_proc_state_reportable(state)) {
+                        report_refused(sender, &name, "state update");
+                    } else {
+                        /* NEVER update the proc state before activating the state
+                         * machine - let the state cbfunc update it as it may need
+                         * to compare this state against the prior proc state */
+                        proc->pid = pid;
+                        proc->exit_code = exit_code;
+                        PRTE_ACTIVATE_PROC_STATE(&name, state);
+                    }
                 }
                 /* get entry from next rank */
                 rc = PMIx_Data_unpack(NULL, buffer, &vpid, &count, PMIX_PROC_RANK);
@@ -1380,12 +1424,16 @@ moveon:
                         PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_FORCED_EXIT);
                         goto CLEANUP;
                     }
-                    /* NEVER update the proc state before activating the state machine - let
-                     * the state cbfunc update it as it may need to compare this
-                     * state against the prior proc state */
-                    proc->pid = pid;
-                    if (debugging) {
-                        jdata->num_ready_for_debug++;
+                    if (!from_host_daemon(sender, proc) || !pid_reportable(pid)) {
+                        report_refused(sender, &name, "ready-for-debug");
+                    } else {
+                        /* NEVER update the proc state before activating the state
+                         * machine - let the state cbfunc update it as it may need
+                         * to compare this state against the prior proc state */
+                        proc->pid = pid;
+                        if (debugging) {
+                            jdata->num_ready_for_debug++;
+                        }
                     }
                 }
                 /* get entry from next rank */
@@ -1437,8 +1485,12 @@ moveon:
                 PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_FORCED_EXIT);
                 goto CLEANUP;
             }
-            proc->state = PRTE_PROC_STATE_REGISTERED;
-            jdata->num_reported++;
+            if (!from_host_daemon(sender, proc)) {
+                report_refused(sender, &proc->name, "registration");
+            } else {
+                proc->state = PRTE_PROC_STATE_REGISTERED;
+                jdata->num_reported++;
+            }
             count = 1;
         }
         if (jdata->num_reported == jdata->num_procs) {
@@ -1510,14 +1562,6 @@ moveon:
                 PMIX_ERROR_LOG(rc);
                 goto CLEANUP;
             }
-            proc->pid = pid;
-            pidval.type = PMIX_PID;
-            pidval.data.pid = pid;
-            /* store the PID for later retrieval */
-            rc = PMIx_Store_internal(&proc->name, PMIX_PROC_PID, &pidval);
-            if (PMIX_SUCCESS != rc) {
-                PMIX_ERROR_LOG(rc);
-            }
             /* unpack the state */
             count = 1;
             rc = PMIx_Data_unpack(NULL, buffer, &state, &count, PMIX_UINT32);
@@ -1530,6 +1574,7 @@ moveon:
                                  PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), vpid,
                                  prte_proc_state_to_str(state)));
             /* if the child failed to start, unpack its exit code */
+            exit_code = 0;
             if (PRTE_PROC_STATE_RUNNING != state) {
                 count = 1;
                 rc = PMIx_Data_unpack(NULL, buffer, &exit_code, &count, PMIX_INT32);
@@ -1537,11 +1582,26 @@ moveon:
                     PMIX_ERROR_LOG(rc);
                     goto CLEANUP;
                 }
+            }
+            count = 1;
+            if (!from_host_daemon(sender, proc) || !pid_reportable(pid) ||
+                !prte_proc_state_reportable(state)) {
+                report_refused(sender, &proc->name, "launch report");
+                continue;
+            }
+            proc->pid = pid;
+            pidval.type = PMIX_PID;
+            pidval.data.pid = pid;
+            /* store the PID for later retrieval */
+            rc = PMIx_Store_internal(&proc->name, PMIX_PROC_PID, &pidval);
+            if (PMIX_SUCCESS != rc) {
+                PMIX_ERROR_LOG(rc);
+            }
+            if (PRTE_PROC_STATE_RUNNING != state) {
                 proc->exit_code = exit_code;
             }
             proc->state = state;
             jdata->num_launched++;
-            count = 1;
         }
         /* record that we heard back from a daemon during app launch */
         jdata->num_daemons_reported++;

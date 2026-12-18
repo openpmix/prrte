@@ -1022,6 +1022,26 @@ static int test_prted_stdin_sender(void)
     PMIX_DATA_BUFFER_DESTRUCT(&buf);
     CHECK("stdin for an empty namespace reaches no proc", iof_got(rfd, NULL));
 
+    /* relayed output, which only the HNP sends too: what is refused is
+     * left unread */
+    {
+        prte_iof_tag_t stream = PRTE_IOF_STDOUT;
+        pmix_proc_t src;
+        int32_t none = 0;
+
+        PMIX_LOAD_PROCID(&src, "iof-job@1", 0);
+        PMIX_DATA_BUFFER_CONSTRUCT(&buf);
+        (void) PMIx_Data_pack(NULL, &buf, &stream, 1, PMIX_UINT16);
+        (void) PMIx_Data_pack(NULL, &buf, &src, 1, PMIX_PROC);
+        (void) PMIx_Data_pack(NULL, &buf, &none, 1, PMIX_INT32);
+        prte_iof_prted_recv(PRTE_SUCCESS, &peer, &buf, PRTE_RML_TAG_IOF_PROXY, NULL);
+        CHECK("output relayed by a daemon other than the HNP is not read",
+              buf.unpack_ptr == buf.base_ptr);
+        prte_iof_prted_recv(PRTE_SUCCESS, PRTE_PROC_MY_HNP, &buf, PRTE_RML_TAG_IOF_PROXY, NULL);
+        CHECK("output relayed by the HNP is", buf.unpack_ptr > buf.base_ptr);
+        PMIX_DATA_BUFFER_DESTRUCT(&buf);
+    }
+
     PMIX_LIST_DESTRUCT(&prte_mca_iof_prted_component.procs);
     close(rfd);
 
