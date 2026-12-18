@@ -734,10 +734,16 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
             }
             app = PMIX_NEW(prte_app_context_t);
             if (NULL != tmp) {
+                /* a command line of nothing but separators splits into no
+                 * words at all, which is a command line not given */
                 app->argv = PMIx_Argv_split(tmp, ' ');
                 free(tmp);
+            }
+            if (NULL != app->argv && NULL != app->argv[0]) {
                 app->app = strdup(app->argv[0]);
             } else {
+                PMIx_Argv_free(app->argv);
+                app->argv = NULL;
                 app->app = strdup("unknown");
                 PMIx_Argv_append_nosize(&app->argv, "unknown");
             }

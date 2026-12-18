@@ -4930,6 +4930,23 @@ test_requesters() {
         fi
     fi
 
+    banner "requesters: a tool whose command line is all blanks attaches at another daemon"
+    # The daemon a tool attaches to passes its command line to the master,
+    # which names the tool's job's app from it. One that splits into no
+    # words is a command line not given, and the master carries on.
+    if [ -z "$d2uri" ]; then
+        skp "a blank command line: no contact for node2's daemon"
+    else
+        out=$(ONT 2 "timeout 60 env ROLETOOL_BLANK_ARGV=1 $ROLETOOL '$d2uri' allocids" 2>&1)
+        echo "$out" | grep -q "ROLE INIT PMIX_SUCCESS" \
+            && ok "a tool with a blank command line attached at node2" \
+            || bad "a tool with a blank command line could not attach at node2: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        out=$(RUN "timeout 60 $ROLETOOL '$uri' allocids" 2>&1)
+        echo "$out" | grep -q "ROLE INIT PMIX_SUCCESS" \
+            && ok "...and the master still answers" \
+            || bad "the master did not survive a tool with a blank command line: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    fi
+
     banner "requesters: root defines a process set over its own job"
     ON 1 'printf "#!/bin/sh\necho NS=\$PMIX_NAMESPACE\nexec sleep 180\n" > /tmp/rqparent.sh && chmod +x /tmp/rqparent.sh'
     PRUN_BG /tmp/rqparent.out '--host node1:1 -n 1 /tmp/rqparent.sh'
