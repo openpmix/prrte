@@ -177,7 +177,7 @@ char *prte_util_print_jobids(const pmix_nspace_t job)
 char *prte_util_print_job_family(const pmix_nspace_t job)
 {
     prte_print_args_buffers_t *ptr;
-    char *cptr;
+    const char *cptr;
 
     ptr = get_print_name_buffer();
 
@@ -195,16 +195,22 @@ char *prte_util_print_job_family(const pmix_nspace_t job)
     if (PMIX_NSPACE_INVALID(job)) {
         snprintf(ptr->buffers[ptr->cntr++], PRTE_PRINT_NAME_ARGS_MAX_SIZE, "%s", "[INVALID]");
     } else {
-        /* find the '@' sign delimiting the job family */
+        /* find the '@' sign delimiting the job family. Copy up to it rather
+         * than punching a temporary '\0' into the caller's nspace: the
+         * argument is almost always a live jdata->nspace or
+         * PRTE_PROC_MY_NAME->nspace, and truncating it in place - even for
+         * the duration of one snprintf - is visible to any other thread
+         * reading that name, and is undefined behavior outright if the
+         * caller handed us a string literal. */
         cptr = strrchr(job, '@');
         if (NULL == cptr) {
             /* this isn't a PRRTE job */
-            snprintf(ptr->buffers[ptr->cntr++], PRTE_PRINT_NAME_ARGS_MAX_SIZE, "%s", job);
+            snprintf(ptr->buffers[ptr->cntr], PRTE_PRINT_NAME_ARGS_MAX_SIZE, "%s", job);
         } else {
-            *cptr = '\0';
-            snprintf(ptr->buffers[ptr->cntr++], PRTE_PRINT_NAME_ARGS_MAX_SIZE, "%s", job);
-            *cptr = '@';
+            snprintf(ptr->buffers[ptr->cntr], PRTE_PRINT_NAME_ARGS_MAX_SIZE, "%.*s",
+                     (int) (cptr - job), job);
         }
+        ptr->cntr++;
     }
     return ptr->buffers[ptr->cntr - 1];
 }
@@ -212,7 +218,7 @@ char *prte_util_print_job_family(const pmix_nspace_t job)
 char *prte_util_print_local_jobid(const pmix_nspace_t job)
 {
     prte_print_args_buffers_t *ptr;
-    char *cptr;
+    const char *cptr;
 
     ptr = get_print_name_buffer();
 
@@ -228,17 +234,19 @@ char *prte_util_print_local_jobid(const pmix_nspace_t job)
 
     /* see if the job is invalid */
     if (PMIX_NSPACE_INVALID(job)) {
-        snprintf(ptr->buffers[ptr->cntr++], PRTE_PRINT_NAME_ARGS_MAX_SIZE, "%s", "[INVALID]");
+        snprintf(ptr->buffers[ptr->cntr], PRTE_PRINT_NAME_ARGS_MAX_SIZE, "%s", "[INVALID]");
+        ptr->cntr++;
     } else {
         /* find the '@' sign delimiting the job family */
         cptr = strrchr(job, '@');
         if (NULL == cptr) {
             /* this isn't a PRRTE job */
-            snprintf(ptr->buffers[ptr->cntr++], PRTE_PRINT_NAME_ARGS_MAX_SIZE, "%s", job);
+            snprintf(ptr->buffers[ptr->cntr], PRTE_PRINT_NAME_ARGS_MAX_SIZE, "%s", job);
         } else {
             ++cptr;
-            snprintf(ptr->buffers[ptr->cntr++], PRTE_PRINT_NAME_ARGS_MAX_SIZE, "%s", cptr);
+            snprintf(ptr->buffers[ptr->cntr], PRTE_PRINT_NAME_ARGS_MAX_SIZE, "%s", cptr);
         }
+        ptr->cntr++;
     }
     return ptr->buffers[ptr->cntr - 1];
 }
@@ -300,10 +308,11 @@ int prte_util_convert_vpid_to_string(char **vpid_string, const pmix_rank_t vpid)
 
 int prte_util_convert_string_to_process_name(pmix_proc_t *name, const char *name_string)
 {
-    char *p;
+    const char *p;
+    size_t len;
 
     /* check for NULL string - error */
-    if (NULL == name_string) {
+    if (NULL == name || NULL == name_string) {
         PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
         return PRTE_ERR_BAD_PARAM;
     }
@@ -315,9 +324,16 @@ int prte_util_convert_string_to_process_name(pmix_proc_t *name, const char *name
         PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
         return PRTE_ERR_BAD_PARAM;
     }
-    *p = '\0';
-    PMIX_LOAD_NSPACE(name->nspace, name_string);
-    *p = '.';
+    /* copy out the nspace rather than punching a temporary '\0' into the
+     * caller's string - it is declared const, and the callers hand us
+     * pointers into a URI they may well have received in read-only storage */
+    len = (size_t) (p - name_string);
+    if (PMIX_MAX_NSLEN < len) {
+        PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
+        return PRTE_ERR_BAD_PARAM;
+    }
+    memset(name->nspace, 0, sizeof(name->nspace));
+    memcpy(name->nspace, name_string, len);
     ++p;
     name->rank = strtoul(p, NULL, 10);
 
