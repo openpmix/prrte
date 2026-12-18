@@ -102,6 +102,16 @@ typedef struct {
     bool timer_active;
     pmix_proc_t proxy;
     pmix_proc_t requestor;
+    /* the process that sent the request, before any claim it makes to act
+     * for another (prte_ds_check_requestor): what a parked lookup goes
+     * with, as the requestor it names need be no process that will ever
+     * end */
+    pmix_proc_t caller;
+    /* what a parked lookup is counted against: the requestor when a relay
+     * that may act for any user (root or the DVM's own) named it - a whole
+     * DVM's processes reach us through one such relay - and otherwise the
+     * caller, whose claim of a name costs it nothing */
+    pmix_proc_t counted;
     int room_number;
     /* effective uid and gid of the requestor - what an accessor list, or
      * the publisher's own identity, is checked against */

@@ -42,6 +42,7 @@
 #include "src/mca/errmgr/errmgr.h"
 #include "src/rml/rml.h"
 #include "src/runtime/prte_globals.h"
+#include "src/prted/pmix/pmix_server_internal.h"
 #include "src/util/name_fns.h"
 
 #include "src/runtime/data_server/prte_data_server.h"
@@ -318,7 +319,9 @@ pmix_status_t prte_ds_lookup(pmix_proc_t *sender, int room_number,
     int32_t count;
     size_t nfound, nkeys;
     pmix_status_t rc, ret;
-    pmix_proc_t requestor;
+    pmix_proc_t requestor, caller;
+    uint32_t relay_uid = UINT32_MAX;
+    bool relayed_for = false;
     size_t n, ninfo;
     char **keys = NULL;
     char *str;
@@ -345,6 +348,8 @@ pmix_status_t prte_ds_lookup(pmix_proc_t *sender, int room_number,
         PMIX_ERROR_LOG(rc);
         return rc;
     }
+    /* who sent it, whoever it goes on to say it is for */
+    memcpy(&caller, &requestor, sizeof(pmix_proc_t));
 
     /* unpack the number of keys */
     count = 1;
@@ -430,7 +435,13 @@ pmix_status_t prte_ds_lookup(pmix_proc_t *sender, int room_number,
         /* a relay looking up on behalf of a process in its own DVM.  After
          * the scan: the uid PMIx appended is the RELAY's, and the access
          * rules have to be answered about the process actually asking. */
+        relay_uid = uid;
         prte_ds_check_requestor(&requestor, &uid, &gid, info, ninfo);
+        /* a relay that may act for any user reissues every process of its
+         * DVM's lookups, so each is counted as the process it is for */
+        relayed_for = (UINT32_MAX != relay_uid &&
+                       prte_pmix_server_privileged((uid_t) relay_uid) &&
+                       !PMIX_CHECK_PROCID_STRICT(&requestor, &caller));
         /* ignore anything else for now */
         PMIX_INFO_FREE(info, ninfo);
     }
@@ -464,6 +475,8 @@ pmix_status_t prte_ds_lookup(pmix_proc_t *sender, int room_number,
         req->room_number = room_number;
         req->proxy = *sender;
         memcpy(&req->requestor, &requestor, sizeof(pmix_proc_t));
+        memcpy(&req->caller, &caller, sizeof(pmix_proc_t));
+        memcpy(&req->counted, relayed_for ? &requestor : &caller, sizeof(pmix_proc_t));
         req->uid = uid;
         req->gid = gid;
         req->range = range;
