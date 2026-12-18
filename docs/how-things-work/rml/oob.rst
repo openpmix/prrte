@@ -90,10 +90,15 @@ collective's restart - as for any other message.
 A message, fragmented or not, is bounded by PMIx's
 ``bfrops_base_max_unpack_size``, the one size limit PMIx holds its own
 messages and unpacks to, and is checked by the sender before it sends and
-by the receiver before it allocates.  It is 0 by default: no limit.  A
-broadcast is checked once more at its origin, whose own copy never crosses
-the transport, so that an oversize one fails the operation that sent it
-instead of being refused after it arrived.  ``prte_max_msg_size`` (MBytes)
+by the receiver before it allocates.  It is 0 by default: no limit of
+its own.  Whatever it allows, a message is no larger than
+``prte_msg_size_ceiling`` - 4 GiB by default, settable with an M or G
+suffix, and 0 for no ceiling - so a fragmented message cannot announce a
+length the receiver would then grow toward without end.  A broadcast is
+checked once more at its origin, whose own copy never crosses the
+transport, so that an oversize one fails the operation that sent it
+instead of being refused after it arrived, and its payload is checked
+again when it is decompressed.  ``prte_max_msg_size`` (MBytes)
 is deprecated, and still applied when set; a daemon whose
 ``prte_max_msg_size`` is set larger than PMIx's limit refuses to start.
 

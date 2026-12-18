@@ -341,7 +341,7 @@ static pmix_status_t unpack_directives(pmix_data_buffer_t *buffer,
     if (0 == *ninfo) {
         return PMIX_SUCCESS;
     }
-    if (!prte_pmix_count_fits(buffer, *ninfo)) {
+    if (!prte_pmix_count_fits_type(buffer, *ninfo, PMIX_INFO)) {
         *ninfo = 0;
         return PMIX_ERR_BAD_PARAM;
     }

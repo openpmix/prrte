@@ -347,7 +347,7 @@ void prte_ds_purge(pmix_proc_t *sender,
         PMIX_ERROR_LOG(rc);
         goto done;
     }
-    if (!prte_pmix_count_fits(buffer, ninfo)) {
+    if (!prte_pmix_count_fits_type(buffer, ninfo, PMIX_INFO)) {
         rc = PMIX_ERR_BAD_PARAM;
         PMIX_ERROR_LOG(rc);
         goto done;

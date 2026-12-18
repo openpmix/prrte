@@ -367,6 +367,10 @@ Three things about this are load-bearing:
   WIREUP brings it into the tree (the HNP's `n_dmns` moves only then), and
   `grow_rollback` must be able to tell such a daemon to leave. Held to the
   bound, every such message was refused and the daemon stayed up.
+  A sentinel rank - anything above `PMIX_RANK_VALID` - is refused either
+  way: it names no daemon, a rank read from a message's header can be one,
+  and a non-strict peer lookup would match WILDCARD to whichever peer it
+  found first.
 
 ### Losing a lateral link is not a routing-tree fault
 

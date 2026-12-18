@@ -357,7 +357,7 @@ pmix_status_t prte_ds_publish(pmix_proc_t *sender,
 
     /* if it isn't at least one, or is more than the message holds, then
      * that's an error */
-    if (1 > ninfo || !prte_pmix_count_fits(buffer, ninfo)) {
+    if (1 > ninfo || !prte_pmix_count_fits_type(buffer, ninfo, PMIX_INFO)) {
         ret = PMIX_ERR_BAD_PARAM;
         PMIX_ERROR_LOG(ret);
         PMIX_RELEASE(data);
