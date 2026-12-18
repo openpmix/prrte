@@ -525,8 +525,8 @@ static void abort_fence_op(prte_grpcomm_fence_t *coll, pmix_status_t st)
  * also carries the operation, its purpose and its round, so that a daemon
  * whose PMIx server held nothing can contribute to the right tracker.
  */
-#define PRTE_FENCE_EXPIRE_REQUEST 0
-#define PRTE_FENCE_EXPIRE_ORDER   1
+#define PRTE_FENCE_EXPIRE_REQUEST PRTE_GRPCOMM_EXPIRE_REQUEST
+#define PRTE_FENCE_EXPIRE_ORDER   PRTE_GRPCOMM_EXPIRE_ORDER
 
 static pmix_status_t send_fence_expire(uint8_t kind, prte_grpcomm_fence_t *coll)
 {
@@ -802,7 +802,7 @@ void prte_grpcomm_fence_expire(int status, pmix_proc_t *sender, pmix_data_buffer
     int timeout = 0, rrc;
     int32_t cnt;
     pmix_status_t rc;
-    PRTE_HIDE_UNUSED_PARAMS(status, sender, tag, cbdata);
+    PRTE_HIDE_UNUSED_PARAMS(status, tag, cbdata);
 
     cnt = 1;
     rc = PMIx_Data_unpack(NULL, buffer, &kind, &cnt, PMIX_UINT8);
@@ -812,6 +812,13 @@ void prte_grpcomm_fence_expire(int status, pmix_proc_t *sender, pmix_data_buffer
     }
     if (PMIX_SUCCESS != rc) {
         PMIX_ERROR_LOG(rc);
+        return;
+    }
+    if (!prte_grpcomm_expire_permitted(kind, sender)) {
+        pmix_output_verbose(1, prte_grpcomm_globals.output,
+                            "%s grpcomm:fence expiry of kind %u from %s refused",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), (unsigned) kind,
+                            PRTE_NAME_PRINT(sender));
         return;
     }
     rrc = fence_sig_unpack(buffer, &sig);
@@ -830,7 +837,7 @@ void prte_grpcomm_fence_expire(int status, pmix_proc_t *sender, pmix_data_buffer
     }
 
     if (PRTE_FENCE_EXPIRE_REQUEST == kind) {
-        if (!PRTE_PROC_IS_MASTER || prte_grpcomm_fence_gen_is_stale(sig, gen) ||
+        if (prte_grpcomm_fence_gen_is_stale(sig, gen) ||
             NULL == (coll = get_tracker(sig, gen, PRTE_GRPCOMM_FENCE_STEP_ROLLUP, true))) {
             PMIX_RELEASE(sig);
             return;
@@ -2064,7 +2071,14 @@ void prte_grpcomm_fence_release(int status, pmix_proc_t *sender,
                                        pmix_data_buffer_t *buffer,
                                        prte_rml_tag_t tag, void *cbdata)
 {
-    PRTE_HIDE_UNUSED_PARAMS(status, sender, tag, cbdata);
+    PRTE_HIDE_UNUSED_PARAMS(status, tag, cbdata);
+
+    if (!prte_grpcomm_from_broadcast(sender)) {
+        pmix_output_verbose(1, prte_grpcomm_globals.output,
+                            "%s grpcomm:fence release sent by %s, not broadcast - ignored",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(sender));
+        return;
+    }
 
     if (release_should_delay()) {
         /* Hold our own processing back while our children get theirs on time
