@@ -1652,21 +1652,27 @@ pmix_status_t pmix_server_spawn_fn(const pmix_proc_t *proc, const pmix_info_t jo
  * that type. And an entry naming a namespace outside the connect was
  * registered against that namespace all the same.
  *
- * Entries under those keys are not all built by the PMIx server: what a
- * client passes as connect directives reaches us too, under whatever key
- * the client chose. So an entry is accepted only when it is the right
- * shape and names a participant of this connect - a process that is one
- * of them (or of a namespace given whole, by wildcard rank), or a
- * namespace one of them belongs to. The participant list is the one the
- * fence was run over, so every daemon applies the same test to the same
- * blob and comes to the same answer.
+ * The PMIx server builds these entries, and removes any a client passed
+ * under those keys among its connect directives - but the blob registered
+ * on every daemon is every daemon's contribution, so an entry is accepted
+ * only when it is the right shape and names a participant of this connect
+ * - a process that is one of them (or of a namespace given whole, by
+ * wildcard rank), or a namespace one of them belongs to. The participant
+ * list is the one the fence was run over, so every daemon applies the same
+ * test to the same blob and comes to the same answer.
+ *
+ * And it must name only that participant. PMIx files a process entry under
+ * the rank of a PMIX_RANK anywhere in it, ahead of its PMIX_PROCID
+ * (pmix_gds_base_proc_array_id), and a job entry under its namespace, so an
+ * entry whose other identifiers disagree with its first element is refused
+ * too: the first element is the one judged.
  *
  * Returns true and fills exactly one of "proc"/"nspace" when the entry is
  * usable. "proc" and "nspace" point into the entry, which keeps ownership.
  */
-static bool connect_endpt_check(const pmix_info_t *entry,
-                                const pmix_proc_t *procs, size_t nprocs,
-                                const pmix_proc_t **proc, const char **nspace)
+bool prte_pmix_server_connect_endpt_check(const pmix_info_t *entry,
+                                          const pmix_proc_t *procs, size_t nprocs,
+                                          const pmix_proc_t **proc, const char **nspace)
 {
     const pmix_data_array_t *darray;
     const pmix_info_t *first;
@@ -1718,6 +1724,34 @@ static bool connect_endpt_check(const pmix_info_t *entry,
         ns = *first->value.data.nspace;
         if (PMIX_NSPACE_INVALID(ns)) {
             return false;
+        }
+    }
+
+    /* no other identifier may say otherwise */
+    for (n = 1; n < darray->size; n++) {
+        const pmix_info_t *el = &((const pmix_info_t *) darray->array)[n];
+
+        if (PMIX_CHECK_KEY(el, PMIX_RANK)) {
+            if (!isproc || PMIX_PROC_RANK != el->value.type || el->value.data.rank != p->rank) {
+                return false;
+            }
+        } else if (PMIX_CHECK_KEY(el, PMIX_PROCID)) {
+            if (!isproc || PMIX_PROC != el->value.type || NULL == el->value.data.proc ||
+                !PMIX_CHECK_PROCID_STRICT(el->value.data.proc, p)) {
+                return false;
+            }
+        } else if (PMIX_CHECK_KEY(el, PMIX_NSPACE)) {
+            if (PMIX_PROC_NSPACE == el->value.type && NULL != el->value.data.nspace) {
+                if (!PMIX_CHECK_NSPACE_STRICT(*el->value.data.nspace, ns)) {
+                    return false;
+                }
+            } else if (PMIX_STRING == el->value.type && NULL != el->value.data.string) {
+                if (!PMIX_CHECK_NSPACE_STRICT(el->value.data.string, ns)) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
         }
     }
 
@@ -1787,8 +1821,8 @@ static void connect_release(pmix_status_t status,
                  * contribution, so check it again before dereferencing it.
                  * An entry that fails is dropped - the rest of the exchange is
                  * still good, and the connect itself has completed. */
-                if (!connect_endpt_check(&infostat, md->procs, md->nprocs,
-                                         &procID, &nspace)) {
+                if (!prte_pmix_server_connect_endpt_check(&infostat, md->procs, md->nprocs,
+                                                          &procID, &nspace)) {
                     pmix_output_verbose(2, prte_pmix_server_globals.output,
                                         "%s connect: dropping a malformed or "
                                         "non-participant endpoint entry",
@@ -1872,16 +1906,18 @@ pmix_status_t pmix_server_connect_fn(const pmix_proc_t procs[], size_t nprocs,
     for (n=0; n < ninfo; n++) {
         if (PMIX_CHECK_KEY(&info[n], PMIX_PROC_INFO_ARRAY) ||
             PMIX_CHECK_KEY(&info[n], PMIX_JOB_INFO_ARRAY)) {
-            /* Not every entry under these keys was built by the PMIx
-             * server: a client's own connect directives arrive in this same
-             * array. Whatever goes into the blob is registered on every
-             * daemon in the fence, so refuse the connect rather than
-             * forward an entry that is malformed or names a process or
-             * namespace outside it. A conforming client never sends one. */
+            /* Whatever goes into the blob is registered on every daemon in
+             * the fence, so refuse the connect rather than forward an entry
+             * that is malformed or names a process or namespace outside it.
+             * The PMIx server builds the process entries from what each
+             * participant committed, drops any a client passed among its
+             * directives, and takes job-level data only for the sender's
+             * own namespace, so a well-formed request never has a bad
+             * one. */
             const pmix_proc_t *eproc;
             const char *ens;
 
-            if (!connect_endpt_check(&info[n], procs, nprocs, &eproc, &ens)) {
+            if (!prte_pmix_server_connect_endpt_check(&info[n], procs, nprocs, &eproc, &ens)) {
                 pmix_output_verbose(2, prte_pmix_server_globals.output,
                                     "%s connect: refusing a malformed or "
                                     "non-participant endpoint entry",

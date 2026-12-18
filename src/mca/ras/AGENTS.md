@@ -647,7 +647,15 @@ called:
   `PRTE_SESSION_FLAG_GROUP_ACCESS`) lets its members use the reservation.
 
 Requests that grow the general pool by `--add-host`/`--add-hostfile` ask
-for no allocation and are left alone.
+for no allocation, so nothing is filled in for one - but a uid or gid one
+names is judged by the same rules as any other request's.
+
+A request names its allocation (`PMIX_ALLOC_ID`), its nodes
+(`PMIX_ALLOC_NODE_LIST`), and its user and group (`PMIX_ALLOC_UID`,
+`PMIX_ALLOC_GID`) at most once each. `prte_ras_base_modify()` refuses one
+that repeats any of them (`ras-base:key-repeated`) before a module sees it:
+the paths after it, and the scheduler the request is passed to, read
+whichever entry they find first or last, and must all read the same one.
 
 **The module that serves the request owns the rest**, because only it knows
 what it actually asked its scheduler for. It passes the uid/gid on, checks
