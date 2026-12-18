@@ -2327,7 +2327,7 @@ void pmix_server_query_resp(int status, pmix_proc_t *sender,
         ninfo = 0;
         goto complete;
     }
-    if (!prte_pmix_count_fits(buffer, ninfo)) {
+    if (!prte_pmix_count_fits_type(buffer, ninfo, PMIX_INFO)) {
         rc = PMIX_ERR_BAD_PARAM;
         PMIX_ERROR_LOG(rc);
         ret = rc;

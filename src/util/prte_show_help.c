@@ -779,7 +779,7 @@ void prte_show_help_recv(int status, pmix_proc_t *sender,
     /* checked against what is left to read before anything is sized
      * from it */
     if (0 < nwho) {
-        if (!prte_pmix_count_fits(buffer, nwho)) {
+        if (!prte_pmix_count_fits_type(buffer, nwho, PMIX_PROC)) {
             PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
             nwho = 0;
             goto cleanup;
