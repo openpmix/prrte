@@ -2043,14 +2043,13 @@ static int test_fence_release_failure(void)
 #if PRTE_TEST_GRPCOMM_INTERNALS
 /* A forward, packed the way pack_forward_msg() packs one. An op id of zero is
  * an originator's relay, which the controller numbers on receipt. */
-static pmix_data_buffer_t *xcast_forward_from(prte_grpcomm_topology_t topo, size_t op_id,
-                                              pmix_rank_t span)
+static pmix_data_buffer_t *xcast_forward_tagged(prte_grpcomm_topology_t topo, size_t op_id,
+                                                pmix_rank_t span, prte_rml_tag_t tag)
 {
     pmix_data_buffer_t *buf;
     uint8_t t = (uint8_t) topo;
     uint32_t version = 0;
     pmix_rank_t ack_id = 0;
-    prte_rml_tag_t tag = PRTE_RML_TAG_INVALID;
     bool compressed = false;
     char payload[] = "payload";
     pmix_byte_object_t bo;
@@ -2067,6 +2066,13 @@ static pmix_data_buffer_t *xcast_forward_from(prte_grpcomm_topology_t topo, size
     (void) PMIx_Data_pack(NULL, buf, &compressed, 1, PMIX_BOOL);
     (void) PMIx_Data_pack(NULL, buf, &bo, 1, PMIX_BYTE_OBJECT);
     return buf;
+}
+
+/* ...for no tag in particular */
+static pmix_data_buffer_t *xcast_forward_from(prte_grpcomm_topology_t topo, size_t op_id,
+                                              pmix_rank_t span)
+{
+    return xcast_forward_tagged(topo, op_id, span, PRTE_RML_TAG_INVALID);
 }
 
 /* ...from a sender whose tree spans the daemons ours does */
@@ -2100,7 +2106,7 @@ static int test_xcast_tree_identity(void)
     int save_nchildren = prte_rml_base.n_children;
     int save_delay = prte_grpcomm_globals.xcast_delay_ms;
     int save_vpid = prte_grpcomm_globals.xcast_delay_vpid;
-    pmix_rank_t save_rank = PRTE_PROC_MY_NAME->rank;
+    pmix_proc_t save_name = *PRTE_PROC_MY_NAME;
     prte_grpcomm_tree_state_t *routing, *release;
 
     /* the held forward arms a timer, and delivery posts the payload - both
@@ -2117,8 +2123,9 @@ static int test_xcast_tree_identity(void)
     routing = &prte_grpcomm_globals.xcast_ops.tree[PRTE_GRPCOMM_TOPO_ROUTING];
     release = &prte_grpcomm_globals.xcast_ops.tree[PRTE_GRPCOMM_TOPO_RELEASE];
 
-    /* the controller has one release-tree child and no routing-tree ones */
-    PRTE_PROC_MY_NAME->rank = 0;
+    /* the controller has one release-tree child and no routing-tree ones;
+     * it broadcasts only as a daemon of a DVM, which has a namespace */
+    PMIX_LOAD_PROCID(PRTE_PROC_MY_NAME, "xcast-test-dvm", 0);
     prte_rml_base.n_dmns = 2;
     prte_rml_base.radix2 = 4;
     prte_rml_base.n_children = 0;
@@ -2175,12 +2182,137 @@ static int test_xcast_tree_identity(void)
     prte_rml_base.n_children = save_nchildren;
     prte_grpcomm_globals.xcast_delay_ms = save_delay;
     prte_grpcomm_globals.xcast_delay_vpid = save_vpid;
-    PRTE_PROC_MY_NAME->rank = save_rank;
+    *PRTE_PROC_MY_NAME = save_name;
     prte_event_base_close();
 #endif
 
     if (0 == failures) {
         fprintf(stdout, "PASSED test_xcast_tree_identity\n");
+    }
+    return failures;
+}
+
+/*
+ * Every broadcast reaches the master first, as a relay it numbers and sends
+ * down the tree, and every daemon then delivers it to its tag as a message
+ * from itself.  So the master is where it is decided who may broadcast what.
+ * It broadcasts its own to any tag; another daemon of this DVM, and only a
+ * live one, may have it broadcast only a daemon command, a monitor request
+ * or an event notification - the three a daemon originates.  A refused relay
+ * is not numbered, since the ids of a tree retire strictly in order and one
+ * that never completes would hold up every broadcast after it.
+ *
+ * Driven on a master with no routing-tree children, so a relay it takes
+ * completes on receipt.
+ */
+static int test_xcast_relay_origin(void)
+{
+    int failures = 0;
+#if PRTE_TEST_GRPCOMM_INTERNALS
+    pmix_data_buffer_t *buf;
+    pmix_proc_t from;
+    pmix_rank_t save_dmns = prte_rml_base.n_dmns;
+    int save_nchildren = prte_rml_base.n_children;
+    pmix_proc_t save_name = *PRTE_PROC_MY_NAME;
+    prte_grpcomm_tree_state_t *routing;
+    prte_job_t *daemons, *app;
+    prte_proc_t *dmn;
+    size_t want = 0;
+    int i;
+    struct {
+        const char *what;
+        const char *nspace;
+        pmix_rank_t rank;
+        prte_rml_tag_t tag;
+        bool taken;
+    } cases[] = {
+        {"the master's own, to a tag only it sends to", "xcast-relay-dvm", 0,
+         PRTE_RML_TAG_WIREUP, true},
+        {"a daemon's command", "xcast-relay-dvm", 1, PRTE_RML_TAG_DAEMON, true},
+        {"a daemon's monitor request", "xcast-relay-dvm", 1, PRTE_RML_TAG_MONITOR_REQUEST, true},
+        {"a daemon's notification", "xcast-relay-dvm", 1, PRTE_RML_TAG_NOTIFICATION, true},
+        {"a daemon's wireup", "xcast-relay-dvm", 1, PRTE_RML_TAG_WIREUP, false},
+        {"a daemon's fault notice", "xcast-relay-dvm", 1, PRTE_RML_TAG_DAEMON_DIED, false},
+        {"a daemon's fence release", "xcast-relay-dvm", 1, PRTE_RML_TAG_FENCE_RELEASE, false},
+        {"a daemon's group release", "xcast-relay-dvm", 1, PRTE_RML_TAG_GROUP_RELEASE, false},
+        {"a daemon's launch", "xcast-relay-dvm", 1, PRTE_RML_TAG_DAEMON_LAUNCH, false},
+        {"a daemon's IOF", "xcast-relay-dvm", 1, PRTE_RML_TAG_IOF_PROXY, false},
+        {"a daemon's xcast", "xcast-relay-dvm", 1, PRTE_RML_TAG_XCAST, false},
+        {"a failed daemon's command", "xcast-relay-dvm", 2, PRTE_RML_TAG_DAEMON, false},
+        {"a command from a rank the DVM has no daemon for", "xcast-relay-dvm", 5,
+         PRTE_RML_TAG_DAEMON, false},
+        {"a command from a proc of another job", "xcast-relay-app", 1, PRTE_RML_TAG_DAEMON,
+         false},
+        {"a command from no namespace", "", 1, PRTE_RML_TAG_DAEMON, false},
+        {"a command from the wildcard rank", "xcast-relay-dvm", PMIX_RANK_WILDCARD,
+         PRTE_RML_TAG_DAEMON, false},
+        {"a daemon's command after all that", "xcast-relay-dvm", 1, PRTE_RML_TAG_DAEMON, true},
+    };
+
+    if (PRTE_SUCCESS != prte_event_base_open()) {
+        fprintf(stderr, "FAIL [xcast relay]: cannot open an event base\n");
+        return 1;
+    }
+    if (NULL == prte_job_data) {
+        prte_job_data = PMIX_NEW(pmix_pointer_array_t);
+        pmix_pointer_array_init(prte_job_data, 8, INT_MAX, 8);
+    }
+    PMIX_CONSTRUCT(&prte_grpcomm_globals.xcast_ops, prte_grpcomm_xcast_t);
+    PMIX_CONSTRUCT(&prte_rml_base.failed_dmns, pmix_bitmap_t);
+    pmix_bitmap_init(&prte_rml_base.failed_dmns, 8);
+    routing = &prte_grpcomm_globals.xcast_ops.tree[PRTE_GRPCOMM_TOPO_ROUTING];
+
+    /* a DVM of three daemons, of which daemon 2 has failed */
+    PMIX_LOAD_PROCID(PRTE_PROC_MY_NAME, "xcast-relay-dvm", 0);
+    daemons = add_job("xcast-relay-dvm", PRTE_JOB_STATE_RUNNING);
+    for (i = 0; i < 3; i++) {
+        dmn = PMIX_NEW(prte_proc_t);
+        PMIX_LOAD_PROCID(&dmn->name, daemons->nspace, i);
+        pmix_pointer_array_set_item(daemons->procs, i, dmn);
+    }
+    daemons->num_procs = 3;
+    pmix_bitmap_set_bit(&prte_rml_base.failed_dmns, 2);
+    /* and an application job, whose procs have ranks too */
+    app = add_job("xcast-relay-app", PRTE_JOB_STATE_RUNNING);
+    for (i = 0; i < 2; i++) {
+        dmn = PMIX_NEW(prte_proc_t);
+        PMIX_LOAD_PROCID(&dmn->name, app->nspace, i);
+        pmix_pointer_array_set_item(app->procs, i, dmn);
+    }
+    app->num_procs = 2;
+    prte_rml_base.n_dmns = 3;
+    prte_rml_base.n_children = 0;
+
+    for (i = 0; i < (int) (sizeof(cases) / sizeof(cases[0])); i++) {
+        char label[160];
+
+        PMIX_LOAD_PROCID(&from, cases[i].nspace, cases[i].rank);
+        buf = xcast_forward_tagged(PRTE_GRPCOMM_TOPO_ROUTING, 0, prte_rml_base.n_dmns,
+                                   cases[i].tag);
+        prte_grpcomm_xcast_recv(PRTE_SUCCESS, &from, buf, PRTE_RML_TAG_XCAST, NULL);
+        PMIX_DATA_BUFFER_RELEASE(buf);
+        if (cases[i].taken) {
+            want++;
+        }
+        snprintf(label, sizeof(label), "xcast relay: %s is %s", cases[i].what,
+                 cases[i].taken ? "broadcast" : "refused, and not numbered");
+        CHECK(label, want == routing->op_id_inited && want == routing->op_id_completed);
+    }
+
+    PMIX_DESTRUCT(&prte_grpcomm_globals.xcast_ops);
+    PMIX_DESTRUCT(&prte_rml_base.failed_dmns);
+    pmix_pointer_array_set_item(prte_job_data, daemons->index, NULL);
+    PMIX_RELEASE(daemons);
+    pmix_pointer_array_set_item(prte_job_data, app->index, NULL);
+    PMIX_RELEASE(app);
+    prte_rml_base.n_dmns = save_dmns;
+    prte_rml_base.n_children = save_nchildren;
+    *PRTE_PROC_MY_NAME = save_name;
+    prte_event_base_close();
+#endif
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_xcast_relay_origin\n");
     }
     return failures;
 }
@@ -3319,6 +3451,7 @@ int main(void)
     failures += test_fence_tracker_mapless();
     failures += test_fence_release_failure();
     failures += test_xcast_tree_identity();
+    failures += test_xcast_relay_origin();
     failures += test_xcast_grow_new_parent();
     failures += test_fence_departed();
     failures += test_fence_tracker_unmapped_daemon();
