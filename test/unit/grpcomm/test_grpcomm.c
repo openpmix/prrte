@@ -2748,6 +2748,269 @@ static void hand_list(pmix_byte_object_t *out, uint64_t total, uint32_t npieces,
     PMIX_DATA_BUFFER_DESTRUCT(&buf);
 }
 
+/* A bootstrap leader's or follower's contribution counts once per proc it
+ * names: a repeated call does not count again, a new proc does, and a blob
+ * naming more than one proc - which no server makes, a solo call going up
+ * alone - counts for nothing and notes nobody.  The procs counted are kept
+ * so each lookup costs the same however many have been counted. */
+static bool solo_blob(const pmix_proc_t *procs, size_t n, pmix_byte_object_t *bo)
+{
+    pmix_info_t dir;
+    pmix_data_array_t arr;
+    bool known = false;
+    pmix_status_t rc;
+
+    arr.type = PMIX_PROC;
+    arr.array = (void *) procs;
+    arr.size = n;
+    PMIX_INFO_LOAD(&dir, PMIX_LOCAL_PARTICIPANTS, &arr, PMIX_DATA_ARRAY);
+    rc = prte_grpcomm_participant_blob(&dir, 1, true, bo, &known);
+    PMIX_INFO_DESTRUCT(&dir);
+    return PMIX_SUCCESS == rc && known && NULL != bo->bytes;
+}
+
+static bool solo_counts(prte_grpcomm_group_t *coll, const pmix_proc_t *procs, size_t n)
+{
+    pmix_byte_object_t bo;
+    bool isnew;
+
+    if (!solo_blob(procs, n, &bo)) {
+        return false;
+    }
+    isnew = prte_grpcomm_solo_is_new(coll, &bo);
+    PMIX_BYTE_OBJECT_DESTRUCT(&bo);
+    return isnew;
+}
+
+static int test_solo_counted_once(void)
+{
+    int failures = 0;
+    prte_grpcomm_group_t *coll = PMIX_NEW(prte_grpcomm_group_t);
+    pmix_proc_t p[3], pair[2];
+    pmix_byte_object_t none = PMIX_BYTE_OBJECT_STATIC_INIT;
+    bool all = true;
+
+    PMIX_LOAD_PROCID(&p[0], "solo-ns", 0);
+    PMIX_LOAD_PROCID(&p[1], "solo-ns", 1);
+    PMIX_LOAD_PROCID(&p[2], "solo-ns", 2);
+    CHECK("solo: a blob that names nobody counts, as before",
+          prte_grpcomm_solo_is_new(coll, &none));
+    CHECK("solo: a first call counts", solo_counts(coll, &p[0], 1));
+    CHECK("solo: the same proc's call again does not", !solo_counts(coll, &p[0], 1));
+    CHECK("solo: another proc's call does", solo_counts(coll, &p[1], 1));
+
+    pair[0] = p[2];
+    pair[1] = p[0];
+    CHECK("solo: a blob naming two procs counts for nothing", !solo_counts(coll, pair, 2));
+    CHECK("solo: ...and notes neither", solo_counts(coll, &p[2], 1));
+
+    /* many leaders: each counts once */
+    for (pmix_rank_t r = 3; r < 20003; r++) {
+        pmix_proc_t q;
+        PMIX_LOAD_PROCID(&q, "solo-ns", r);
+        if (!solo_counts(coll, &q, 1)) {
+            all = false;
+        }
+    }
+    CHECK("solo: twenty thousand leaders each count", all);
+    {
+        pmix_proc_t q;
+        PMIX_LOAD_PROCID(&q, "solo-ns", 10000);
+        CHECK("solo: ...and once", !solo_counts(coll, &q, 1));
+        PMIX_LOAD_PROCID(&q, "other-ns", 10000);
+        CHECK("solo: the same rank of another namespace is another proc",
+              solo_counts(coll, &q, 1));
+    }
+    PMIX_RELEASE(coll);
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_solo_counted_once\n");
+    }
+    return failures;
+}
+
+/* A group's membership is merged and made into one list under
+ * PMIX_CHECK_PROCID's rules, in which an empty namespace and a WILDCARD rank
+ * each match anything, and an entry an incoming WILDCARD matches is widened
+ * to one. The merge used to search the list end to end for each proc; it is
+ * now indexed. The index has to give exactly the old answers, so the old
+ * loops are kept here, and both are run over random lists drawn from few
+ * enough names that every kind of match happens. */
+static void ref_merge(pmix_proc_t **have, size_t *nhave, const pmix_proc_t *in, size_t nin)
+{
+    pmix_proc_t *add = malloc((nin + 1) * sizeof(pmix_proc_t)), *p;
+    size_t nadd = 0, n, m;
+    bool found;
+
+    for (n = 0; n < nin; n++) {
+        found = false;
+        for (m = 0; m < *nhave; m++) {
+            if (PMIX_CHECK_PROCID(&in[n], &(*have)[m])) {
+                found = true;
+                if (PMIX_RANK_WILDCARD == in[n].rank) {
+                    (*have)[m].rank = PMIX_RANK_WILDCARD;
+                }
+                break;
+            }
+        }
+        if (!found) {
+            add[nadd++] = in[n];
+        }
+    }
+    if (0 < nadd) {
+        p = malloc((*nhave + nadd) * sizeof(pmix_proc_t));
+        if (0 < *nhave) {
+            memcpy(p, *have, *nhave * sizeof(pmix_proc_t));
+        }
+        memcpy(&p[*nhave], add, nadd * sizeof(pmix_proc_t));
+        free(*have);
+        *have = p;
+        *nhave += nadd;
+    }
+    free(add);
+}
+
+/* the union made at a release: each proc against the list made so far */
+static size_t ref_union(const pmix_proc_t *in, size_t nin, pmix_proc_t *out)
+{
+    size_t n, m, nout = 0;
+    bool found;
+
+    for (n = 0; n < nin; n++) {
+        found = false;
+        for (m = 0; m < nout; m++) {
+            if (PMIX_CHECK_PROCID(&in[n], &out[m])) {
+                found = true;
+                if (PMIX_RANK_WILDCARD == in[n].rank) {
+                    out[m].rank = PMIX_RANK_WILDCARD;
+                }
+                break;
+            }
+        }
+        if (!found) {
+            out[nout++] = in[n];
+        }
+    }
+    return nout;
+}
+
+static size_t idx_union(const pmix_proc_t *in, size_t nin, pmix_proc_t *out)
+{
+    prte_grpcomm_procidx_t *idx = PMIX_NEW(prte_grpcomm_procidx_t);
+    size_t n, f, nout = 0;
+
+    for (n = 0; n < nin; n++) {
+        f = prte_grpcomm_procidx_find(idx, &in[n]);
+        if (0 < f) {
+            if (PMIX_RANK_WILDCARD == in[n].rank) {
+                out[f - 1].rank = PMIX_RANK_WILDCARD;
+                prte_grpcomm_procidx_widen(idx, &out[f - 1], f - 1);
+            }
+            continue;
+        }
+        out[nout] = in[n];
+        (void) prte_grpcomm_procidx_add(idx, &in[n]);
+        nout++;
+    }
+    PMIX_RELEASE(idx);
+    return nout;
+}
+
+static void random_proc(pmix_proc_t *p)
+{
+    static const char *ns[] = {"", "a", "b", "c"};
+    unsigned r = noise_byte();
+
+    memset(p, 0, sizeof(*p));
+    PMIX_LOAD_NSPACE(p->nspace, ns[r % 4]);
+    r = noise_byte() % 8;
+    p->rank = (7 == r) ? PMIX_RANK_WILDCARD : (pmix_rank_t) r;
+}
+
+static bool same_procs(const pmix_proc_t *a, size_t na, const pmix_proc_t *b, size_t nb)
+{
+    if (na != nb) {
+        return false;
+    }
+    for (size_t n = 0; n < na; n++) {
+        if (a[n].rank != b[n].rank || 0 != strncmp(a[n].nspace, b[n].nspace, PMIX_MAX_NSLEN)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int test_member_merge_matches(void)
+{
+    int failures = 0, trial, round;
+    bool merges = true, unions = true;
+
+    for (trial = 0; trial < 400; trial++) {
+        pmix_proc_t *ref = NULL, *got = NULL, in[12];
+        size_t nref = 0, ngot = 0, nin, n;
+        prte_grpcomm_procidx_t *idx = NULL;
+
+        for (round = 0; round < 6; round++) {
+            nin = noise_byte() % 12;
+            for (n = 0; n < nin; n++) {
+                random_proc(&in[n]);
+            }
+            ref_merge(&ref, &nref, in, nin);
+            if (PMIX_SUCCESS != prte_grpcomm_merge_procs(&got, &ngot, &idx, in, nin) ||
+                !same_procs(ref, nref, got, ngot)) {
+                merges = false;
+            }
+        }
+        free(ref);
+        if (NULL != got) {
+            PMIX_PROC_FREE(got, ngot);
+        }
+        if (NULL != idx) {
+            PMIX_RELEASE(idx);
+        }
+
+        {
+            pmix_proc_t all[40], a[40], b[40];
+            size_t nall = 1 + noise_byte() % 39, na, nb;
+
+            for (n = 0; n < nall; n++) {
+                random_proc(&all[n]);
+            }
+            na = ref_union(all, nall, a);
+            nb = idx_union(all, nall, b);
+            if (!same_procs(a, na, b, nb)) {
+                unions = false;
+            }
+        }
+    }
+    CHECK("members: an indexed merge gives what the search did", merges);
+    CHECK("members: an indexed union gives what the search did", unions);
+
+    /* and a merge into an array that already has members indexes them
+     * first - including a WILDCARD that must absorb what follows */
+    {
+        pmix_proc_t *have, in[2];
+        size_t nhave = 2;
+        prte_grpcomm_procidx_t *idx = NULL;
+
+        PMIX_PROC_CREATE(have, 2);
+        PMIX_LOAD_PROCID(&have[0], "x", PMIX_RANK_WILDCARD);
+        PMIX_LOAD_PROCID(&have[1], "y", 3);
+        PMIX_LOAD_PROCID(&in[0], "x", 9);
+        PMIX_LOAD_PROCID(&in[1], "y", PMIX_RANK_WILDCARD);
+        CHECK("members: merging into an existing list",
+              PMIX_SUCCESS == prte_grpcomm_merge_procs(&have, &nhave, &idx, in, 2));
+        CHECK("members: ...adds no proc a WILDCARD covers", 2 == nhave);
+        CHECK("members: ...and widens the entry an incoming WILDCARD matched",
+              PMIX_RANK_WILDCARD == have[1].rank);
+        PMIX_PROC_FREE(have, nhave);
+        PMIX_RELEASE(idx);
+    }
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_member_merge_matches\n");
+    }
+    return failures;
+}
+
 static int test_xcast_pieces(void)
 {
     int failures = 0;
@@ -2804,6 +3067,51 @@ static int test_xcast_pieces(void)
           PRTE_SUCCESS == prte_grpcomm_xcast_decompress(&list, &back) && 80 == back.size);
     PMIX_BYTE_OBJECT_DESTRUCT(&list);
     PMIX_BYTE_OBJECT_DESTRUCT(&back);
+    /* a piece that holds nothing is not one a sender makes, and a list of
+     * them would cost a piece's framing for no bytes at all */
+    hand_list(&list, 80, 3, 2, 40);
+    {
+        /* the same list with an empty third piece */
+        pmix_data_buffer_t buf;
+        pmix_byte_object_t empty = PMIX_BYTE_OBJECT_STATIC_INIT;
+        bool zipped = false;
+
+        PMIX_DATA_BUFFER_CONSTRUCT(&buf);
+        PMIx_Data_load(&buf, &list);
+        buf.pack_ptr = buf.base_ptr + buf.bytes_used;
+        PMIx_Data_pack(NULL, &buf, &zipped, 1, PMIX_BOOL);
+        PMIx_Data_pack(NULL, &buf, &empty, 1, PMIX_BYTE_OBJECT);
+        PMIx_Data_unload(&buf, &list);
+        PMIX_DATA_BUFFER_DESTRUCT(&buf);
+    }
+    CHECK("an empty piece is refused",
+          PRTE_SUCCESS != prte_grpcomm_xcast_decompress(&list, &back) && NULL == back.bytes);
+    PMIX_BYTE_OBJECT_DESTRUCT(&list);
+
+    /* A payload larger than this daemon will unpack is refused before any of
+     * it is assembled: the list is a fraction of the payload's size, so the
+     * message limit, which the list passed, says nothing about the payload */
+    {
+        size_t saved = prte_oob_base.max_msg_size, big = 3 * 1024 * 1024;
+        uint8_t *lots = malloc(big);
+
+        for (n = 0; n < big; n++) {
+            lots[n] = (uint8_t) ('a' + (n % 23));
+        }
+        prte_grpcomm_xcast_piece_size = 0;
+        CHECK("a large payload lists", prte_grpcomm_xcast_compress(lots, big, &list));
+        prte_oob_base.max_msg_size = 1; // MiB
+        CHECK("a payload past the message limit is refused",
+              PRTE_SUCCESS != prte_grpcomm_xcast_decompress(&list, &back) && NULL == back.bytes);
+        prte_oob_base.max_msg_size = 4;
+        CHECK("and within it comes back",
+              PRTE_SUCCESS == prte_grpcomm_xcast_decompress(&list, &back) && big == back.size);
+        prte_oob_base.max_msg_size = saved;
+        PMIX_BYTE_OBJECT_DESTRUCT(&list);
+        PMIX_BYTE_OBJECT_DESTRUCT(&back);
+        free(lots);
+        prte_grpcomm_xcast_piece_size = 10000;
+    }
 
     prte_grpcomm_xcast_piece_size = 0;
     free(text);
@@ -3015,6 +3323,8 @@ int main(void)
     failures += test_fence_departed();
     failures += test_fence_tracker_unmapped_daemon();
     failures += test_xcast_pieces();
+    failures += test_solo_counted_once();
+    failures += test_member_merge_matches();
     failures += test_xcast_refused_over_limit();
 
     PMIx_server_finalize();

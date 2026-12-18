@@ -154,7 +154,7 @@ pmix_status_t prte_ds_unpublish(pmix_proc_t *sender,
         PMIX_DESTRUCT(&rq);
         return rc;
     }
-    if (!prte_pmix_count_fits(buffer, ninfo)) {
+    if (!prte_pmix_count_fits_type(buffer, ninfo, PMIX_INFO)) {
         rc = PMIX_ERR_BAD_PARAM;
         PMIX_ERROR_LOG(rc);
         PMIX_DESTRUCT(&rq);

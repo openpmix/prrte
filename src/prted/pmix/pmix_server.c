@@ -1963,7 +1963,7 @@ static void pmix_server_dmdx_recv(int status, pmix_proc_t *sender,
         PMIX_ERROR_LOG(prc);
         return;
     }
-    if (!prte_pmix_count_fits(buffer, ninfo)) {
+    if (!prte_pmix_count_fits_type(buffer, ninfo, PMIX_INFO)) {
         prc = PMIX_ERR_BAD_PARAM;
         PMIX_ERROR_LOG(prc);
         return;
@@ -2551,7 +2551,7 @@ static void pmix_server_log(int status, pmix_proc_t *sender,
         PMIX_ERROR_LOG(rc);
         goto respond;
     }
-    if (!prte_pmix_count_fits(buffer, req->ninfo)) {
+    if (!prte_pmix_count_fits_type(buffer, req->ninfo, PMIX_INFO)) {
         rc = PMIX_ERR_BAD_PARAM;
         PMIX_ERROR_LOG(rc);
         goto respond;
@@ -2574,7 +2574,7 @@ static void pmix_server_log(int status, pmix_proc_t *sender,
         PMIX_ERROR_LOG(rc);
         goto respond;
     }
-    if (!prte_pmix_count_fits(buffer, ndirs)) {
+    if (!prte_pmix_count_fits_type(buffer, ndirs, PMIX_INFO)) {
         rc = PMIX_ERR_BAD_PARAM;
         PMIX_ERROR_LOG(rc);
         goto respond;
@@ -2901,7 +2901,7 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
         PMIX_ERROR_LOG(rc);
         goto reply;
     }
-    if (!prte_pmix_count_fits(buffer, ninfo)) {
+    if (!prte_pmix_count_fits_type(buffer, ninfo, PMIX_INFO)) {
         rc = PMIX_ERR_BAD_PARAM;
         PMIX_ERROR_LOG(rc);
         goto reply;

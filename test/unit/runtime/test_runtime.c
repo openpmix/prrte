@@ -2666,6 +2666,84 @@ static int test_data_server_max_waiting(void)
     return failures;
 }
 
+/* The fewest bytes one element of `type` packs into in this buffer mode:
+ * two elements less one, so the buffer's own framing is not counted. */
+static size_t packed_each(void *two, pmix_data_type_t type)
+{
+    pmix_data_buffer_t b1, b2;
+    size_t n = 0;
+
+    PMIX_DATA_BUFFER_CONSTRUCT(&b1);
+    PMIX_DATA_BUFFER_CONSTRUCT(&b2);
+    if (PMIX_SUCCESS == PMIx_Data_pack(NULL, &b1, two, 1, type) &&
+        PMIX_SUCCESS == PMIx_Data_pack(NULL, &b2, two, 2, type)) {
+        n = b2.bytes_used - b1.bytes_used;
+    }
+    PMIX_DATA_BUFFER_DESTRUCT(&b1);
+    PMIX_DATA_BUFFER_DESTRUCT(&b2);
+    return n;
+}
+
+/* A count of procs, infos or pdata is held to the fewest bytes each packs
+ * into, not to one: their unpacked forms are hundreds of bytes, and PMIx
+ * constructs every one it allocates.  The minimum is checked against PMIx
+ * itself, with the emptiest element each type has - one smaller than the
+ * constant would be refused by the check on the wire. */
+static int test_count_fits_type(void)
+{
+    int failures = 0;
+    pmix_proc_t procs[2];
+    pmix_info_t infos[2];
+    pmix_pdata_t pdata[2];
+    pmix_data_buffer_t buf;
+    size_t n = 10, got, left;
+    int32_t cnt = 1;
+
+    memset(procs, 0, sizeof(procs));
+    memset(infos, 0, sizeof(infos));
+    infos[0].value.type = infos[1].value.type = PMIX_UNDEF;
+    memset(pdata, 0, sizeof(pdata));
+    pdata[0].value.type = pdata[1].value.type = PMIX_UNDEF;
+    CHECK("an empty proc packs into no fewer bytes than the minimum",
+          PRTE_PMIX_MIN_PACKED_PROC <= packed_each(procs, PMIX_PROC));
+    CHECK("an empty info packs into no fewer bytes than the minimum",
+          PRTE_PMIX_MIN_PACKED_INFO <= packed_each(infos, PMIX_INFO));
+    CHECK("an empty pdata packs into no fewer bytes than the minimum",
+          PRTE_PMIX_MIN_PACKED_PDATA <= packed_each(pdata, PMIX_PDATA));
+
+    /* a count of procs followed by that many bytes: enough for bytes, not
+     * for procs */
+    PMIX_DATA_BUFFER_CONSTRUCT(&buf);
+    PMIx_Data_pack(NULL, &buf, &n, 1, PMIX_SIZE);
+    {
+        uint8_t bytes[10] = {0};
+        PMIx_Data_pack(NULL, &buf, bytes, 10, PMIX_BYTE);
+    }
+    CHECK("unpack the count", PMIX_SUCCESS == PMIx_Data_unpack(NULL, &buf, &got, &cnt, PMIX_SIZE));
+    left = buf.bytes_used - (size_t) (buf.unpack_ptr - buf.base_ptr);
+    CHECK("the count fits a byte apiece", prte_pmix_count_fits(&buf, left));
+    CHECK("and a byte apiece is the minimum for other types",
+          prte_pmix_count_fits_type(&buf, left, PMIX_BYTE));
+    CHECK("but not three bytes a proc",
+          !prte_pmix_count_fits_type(&buf, left, PMIX_PROC));
+    CHECK("as many procs as fit three bytes apiece do",
+          prte_pmix_count_fits_type(&buf, left / PRTE_PMIX_MIN_PACKED_PROC, PMIX_PROC));
+    CHECK("one more does not",
+          !prte_pmix_count_fits_type(&buf, left / PRTE_PMIX_MIN_PACKED_PROC + 1, PMIX_PROC));
+    CHECK("an info takes four",
+          !prte_pmix_count_fits_type(&buf, left / PRTE_PMIX_MIN_PACKED_INFO + 1, PMIX_INFO));
+    CHECK("a pdata six",
+          !prte_pmix_count_fits_type(&buf, left / PRTE_PMIX_MIN_PACKED_PDATA + 1, PMIX_PDATA));
+    CHECK("zero always fits", prte_pmix_count_fits_type(NULL, 0, PMIX_INFO));
+    CHECK("SIZE_MAX never does", !prte_pmix_count_fits_type(&buf, SIZE_MAX, PMIX_INFO));
+    PMIX_DATA_BUFFER_DESTRUCT(&buf);
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_count_fits_type\n");
+    }
+    return failures;
+}
+
 /* A count unpacked from a buffer is accepted only if the buffer still has at
  * least that many bytes to unpack, and only if the int32_t count the unpack
  * takes can hold it. */
@@ -3917,6 +3995,7 @@ int main(void)
     failures += test_data_server_wire_count();
     failures += test_data_server_access_refused();
     failures += test_count_fits();
+    failures += test_count_fits_type();
     failures += test_data_server_unpublish_reach();
     failures += test_data_server_same_range();
     failures += test_data_server_named_uint8();

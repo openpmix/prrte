@@ -307,10 +307,10 @@ int prte_grpcomm_xcast_decompress(const pmix_byte_object_t *in, pmix_byte_object
     pmix_byte_object_t bo, piece;
     uint64_t total;
     uint32_t npieces, i;
-    size_t off = 0;
+    size_t off = 0, room = 0, limit;
     int32_t cnt;
     bool zipped;
-    char *dest = NULL;
+    char *dest = NULL, *grown;
     pmix_status_t rc;
     int ret = PRTE_ERR_UNPACK_FAILURE;
 
@@ -327,17 +327,17 @@ int prte_grpcomm_xcast_decompress(const pmix_byte_object_t *in, pmix_byte_object
         cnt = 1;
         rc = PMIx_Data_unpack(NULL, &list, &npieces, &cnt, PMIX_UINT32);
     }
-    /* the length is allocated before a piece is read, so it must be one the
-     * pieces can make up: each holds at most a piece of the sender's size,
-     * which is at most PIECE_MAX, and the list cannot hold more pieces than
-     * it has bytes */
-    if (PMIX_SUCCESS != rc || 0 == total || 0 == npieces || npieces > in->size ||
-        total > (uint64_t) npieces * PIECE_MAX || total > (uint64_t) SIZE_MAX) {
-        goto done;
-    }
-    dest = (char *) malloc((size_t) total);
-    if (NULL == dest) {
-        ret = PRTE_ERR_OUT_OF_RESOURCE;
+    /* The length must be one the pieces can make up: each holds at most a
+     * piece of the sender's size, which is at most PIECE_MAX, and a packed
+     * piece takes at least three bytes - its flag, a length PMIx packs in as
+     * little as one, and a byte of data, since an empty piece is refused -
+     * so the list cannot hold more pieces than a third of its bytes.  It must also be one this daemon would unpack, if it has a
+     * limit.  None of that is a promise the pieces keep, so the payload is
+     * not allocated at its declared length: it grows as pieces arrive. */
+    limit = prte_oob_tcp_msg_limit();
+    if (PMIX_SUCCESS != rc || 0 == total || 0 == npieces || npieces > in->size / 3 ||
+        total > (uint64_t) npieces * PIECE_MAX || total > (uint64_t) SIZE_MAX ||
+        (0 < limit && total > (uint64_t) limit)) {
         goto done;
     }
     for (i = 0; i < npieces; i++) {
@@ -363,13 +363,23 @@ int prte_grpcomm_xcast_decompress(const pmix_byte_object_t *in, pmix_byte_object
             PMIX_BYTE_OBJECT_DESTRUCT(&bo);
             bo = piece;
         }
-        if (bo.size > (size_t) total - off) {
+        if (0 == bo.size || PIECE_MAX < bo.size || bo.size > (size_t) total - off) {
             PMIX_BYTE_OBJECT_DESTRUCT(&bo);
             goto done;
         }
-        if (0 < bo.size) {
-            memcpy(dest + off, bo.bytes, bo.size);
+        if (bo.size > room - off) {
+            /* double what has arrived, never past the declared length */
+            room = (off + bo.size > (size_t) total / 2) ? (size_t) total
+                                                        : 2 * (off + bo.size);
+            grown = (char *) realloc(dest, room);
+            if (NULL == grown) {
+                PMIX_BYTE_OBJECT_DESTRUCT(&bo);
+                ret = PRTE_ERR_OUT_OF_RESOURCE;
+                goto done;
+            }
+            dest = grown;
         }
+        memcpy(dest + off, bo.bytes, bo.size);
         off += bo.size;
         PMIX_BYTE_OBJECT_DESTRUCT(&bo);
     }

@@ -283,7 +283,7 @@ void pmix_server_notify(int status, pmix_proc_t *sender, pmix_data_buffer_t *buf
         PMIX_RELEASE(cd);
         return;
     }
-    if (!prte_pmix_count_fits(buffer, cd->ninfo)) {
+    if (!prte_pmix_count_fits_type(buffer, cd->ninfo, PMIX_INFO)) {
         ret = PMIX_ERR_BAD_PARAM;
         PMIX_ERROR_LOG(ret);
         PMIX_RELEASE(cd);

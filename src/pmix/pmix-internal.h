@@ -269,6 +269,51 @@ static inline bool prte_pmix_count_fits(const pmix_data_buffer_t *buf, size_t co
     return count <= (size_t) INT32_MAX && count <= buf->bytes_used - used;
 }
 
+/* The fewest bytes PMIx packs one element of `type` into, for the types
+ * whose unpacked form is large enough to matter.
+ *
+ * prte_pmix_count_fits() assumes a byte per element, which keeps an array
+ * of bytes or ranks within a small multiple of the message - but a
+ * pmix_info_t is over 500 bytes in memory, and PMIx's create functions
+ * construct every element, so a count that merely fits the message could
+ * still commit hundreds of times its size before the unpack failed.
+ * These are what PMIx 7 packs an empty element into, in either buffer
+ * mode: a proc with an empty namespace, an info with an empty key and no
+ * value, a pdata of both.  test/unit/runtime checks them against PMIx, so
+ * a PMIx that packed an element smaller fails there, not on the wire. */
+#define PRTE_PMIX_MIN_PACKED_PROC  3
+#define PRTE_PMIX_MIN_PACKED_INFO  4
+#define PRTE_PMIX_MIN_PACKED_PDATA 6
+
+static inline size_t prte_pmix_min_packed(pmix_data_type_t type)
+{
+    switch (type) {
+    case PMIX_PROC:
+        return PRTE_PMIX_MIN_PACKED_PROC;
+    case PMIX_INFO:
+        return PRTE_PMIX_MIN_PACKED_INFO;
+    case PMIX_PDATA:
+        return PRTE_PMIX_MIN_PACKED_PDATA;
+    default:
+        return 1;
+    }
+}
+
+/* prte_pmix_count_fits(), counting the bytes each element of `type` takes
+ * at the least: call it before allocating an array of procs, infos or
+ * pdata from a count off the wire. */
+static inline bool prte_pmix_count_fits_type(const pmix_data_buffer_t *buf, size_t count,
+                                             pmix_data_type_t type)
+{
+    size_t used;
+
+    if (!prte_pmix_count_fits(buf, count) || 0 == count) {
+        return 0 == count;
+    }
+    used = (size_t) (buf->unpack_ptr - buf->base_ptr);
+    return count <= (buf->bytes_used - used) / prte_pmix_min_packed(type);
+}
+
 /* Reach the interface version a framework's own header states.
  *
  * The PRRTE counterpart of PMIX_MCA_FW_VER() in PMIx's mca.h, and the
