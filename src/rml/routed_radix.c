@@ -77,6 +77,29 @@ void prte_rml_shrink_ranks(pmix_data_array_t* arr)
     prte_rml_resize_ranks(arr, size);
 }
 
+bool prte_rml_ranks_ok(const pmix_data_array_t* arr)
+{
+    const pmix_rank_t* ranks;
+
+    if (NULL == arr) {
+        return false;
+    }
+    if (0 == arr->size) {
+        return true;
+    }
+    if (PMIX_PROC_RANK != arr->type || NULL == arr->array ||
+        arr->size > prte_rml_base.n_dmns) {
+        return false;
+    }
+    ranks = (const pmix_rank_t*) arr->array;
+    for (size_t i = 0; i < arr->size; i++) {
+        if (PMIX_RANK_INVALID != ranks[i] && ranks[i] >= prte_rml_base.n_dmns) {
+            return false;
+        }
+    }
+    return true;
+}
+
 pmix_rank_t prte_rml_get_route(pmix_rank_t target)
 {
     pmix_rank_t ret = PMIX_RANK_INVALID;

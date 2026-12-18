@@ -1309,6 +1309,137 @@ static int test_remote_launch_wire(void)
     return failures;
 }
 
+/*
+ * What a daemon reports to the HNP when it comes up: its name, contact URI,
+ * node name, aliases, cpus, and (here, since --uniform-nodes is off) its
+ * topology, in a byte object that may be compressed.  prte_plm_base_daemon_
+ * callback() reads it on the HNP, and each of these used to take the HNP down
+ * on a report that was malformed rather than merely failed:
+ *
+ *  - an empty URI or node name unpacks as NULL, which was strdup'd or
+ *    strchr'd;
+ *  - a compressed byte object PMIx will not decompress (too short to hold
+ *    its length) left the output byte object unwritten, and the failure
+ *    branch freed whatever was on the stack;
+ *  - an empty topology string unpacks as success with no topology, which
+ *    went straight to hwloc.
+ *
+ * Each must end the launch as a failed one, without marking the daemon alive
+ * or touching its node.
+ */
+static int recorded_job_state = -1;
+static void record_job_state(prte_job_t *jdata, prte_job_state_t state)
+{
+    PRTE_HIDE_UNUSED_PARAMS(jdata);
+    recorded_job_state = (int) state;
+}
+
+typedef enum {
+    REPORT_NO_URI,
+    REPORT_NO_NODENAME,
+    REPORT_SHORT_COMPRESSED,
+    REPORT_NO_TOPOLOGY
+} report_flaw_t;
+
+static pmix_data_buffer_t *daemon_report(const pmix_proc_t *dname, report_flaw_t flaw)
+{
+    pmix_data_buffer_t *buf, inner;
+    pmix_byte_object_t bo;
+    pmix_topology_t topo;
+    char *uri = (REPORT_NO_URI == flaw) ? "" : "prte-test-uri";
+    char *name = (REPORT_NO_NODENAME == flaw) ? "" : "plm-test-n1";
+    char *alias = NULL, *cpus = NULL;
+    bool compressed = (REPORT_SHORT_COMPRESSED == flaw);
+    uint8_t shortbytes[2] = {0, 1};
+
+    PMIX_DATA_BUFFER_CREATE(buf);
+    (void) PMIx_Data_pack(NULL, buf, (void *) dname, 1, PMIX_PROC);
+    (void) PMIx_Data_pack(NULL, buf, &uri, 1, PMIX_STRING);
+    (void) PMIx_Data_pack(NULL, buf, &name, 1, PMIX_STRING);
+    (void) PMIx_Data_pack(NULL, buf, &alias, 1, PMIX_STRING);
+    (void) PMIx_Data_pack(NULL, buf, &cpus, 1, PMIX_STRING);
+    (void) PMIx_Data_pack(NULL, buf, &compressed, 1, PMIX_BOOL);
+    if (compressed) {
+        bo.bytes = (char *) shortbytes;
+        bo.size = sizeof(shortbytes);
+        (void) PMIx_Data_pack(NULL, buf, &bo, 1, PMIX_BYTE_OBJECT);
+        return buf;
+    }
+    /* a topology with nothing in it packs as an empty string */
+    PMIX_DATA_BUFFER_CONSTRUCT(&inner);
+    topo.source = "hwloc";
+    topo.topology = NULL;
+    (void) PMIx_Data_pack(NULL, &inner, &topo, 1, PMIX_TOPO);
+    (void) PMIx_Data_unload(&inner, &bo);
+    (void) PMIx_Data_pack(NULL, buf, &bo, 1, PMIX_BYTE_OBJECT);
+    PMIX_BYTE_OBJECT_DESTRUCT(&bo);
+    PMIX_DATA_BUFFER_DESTRUCT(&inner);
+    return buf;
+}
+
+static int test_malformed_daemon_report(void)
+{
+    int failures = 0;
+    pmix_proc_t save_me, dname, hnp;
+    prte_job_t *daemons;
+    prte_proc_t *dmn;
+    prte_node_t *nd;
+    pmix_data_buffer_t *buf;
+    void (*save_activate)(prte_job_t *, prte_job_state_t) = prte_state.activate_job_state;
+    const char *what[] = {"an empty URI", "an empty node name",
+                          "a compressed topology too short to decompress",
+                          "an empty topology"};
+
+    memcpy(&save_me, PRTE_PROC_MY_NAME, sizeof(pmix_proc_t));
+    if (PRTE_SUCCESS != setup_vm_globals("plm-test-report")) {
+        fprintf(stderr, "FAIL [daemon report]: could not build globals\n");
+        memcpy(PRTE_PROC_MY_NAME, &save_me, sizeof(pmix_proc_t));
+        return 1;
+    }
+    daemons = prte_get_job_data_object(PRTE_PROC_MY_NAME->nspace);
+    nd = pool_node("plm-test-n1", PRTE_NODE_STATE_ADDED);
+    dmn = PMIX_NEW(prte_proc_t);
+    PMIX_LOAD_PROCID(&dmn->name, PRTE_PROC_MY_NAME->nspace, 1);
+    dmn->state = PRTE_PROC_STATE_INIT;
+    PMIX_RETAIN(nd);
+    dmn->node = nd;
+    PMIX_RETAIN(dmn);
+    nd->daemon = dmn;
+    pmix_pointer_array_set_item(daemons->procs, 1, dmn);
+    daemons->num_procs = 2;
+    PMIX_LOAD_PROCID(&dname, PRTE_PROC_MY_NAME->nspace, 1);
+    PMIX_LOAD_PROCID(&hnp, PRTE_PROC_MY_NAME->nspace, 0);
+
+    prte_state.activate_job_state = record_job_state;
+    for (int flaw = REPORT_NO_URI; flaw <= REPORT_NO_TOPOLOGY; flaw++) {
+        char label[128];
+
+        recorded_job_state = -1;
+        buf = daemon_report(&dname, (report_flaw_t) flaw);
+        prte_plm_base_daemon_callback(PRTE_SUCCESS, &dname, buf, PRTE_RML_TAG_PRTED_CALLBACK,
+                                      NULL);
+        PMIX_DATA_BUFFER_RELEASE(buf);
+        snprintf(label, sizeof(label), "%s fails the launch", what[flaw]);
+        CHECK(label, PRTE_JOB_STATE_FAILED_TO_START == recorded_job_state);
+        snprintf(label, sizeof(label), "%s does not mark the daemon alive", what[flaw]);
+        CHECK(label, !PRTE_FLAG_TEST(dmn, PRTE_PROC_FLAG_ALIVE) &&
+                     PRTE_PROC_STATE_RUNNING != dmn->state);
+        snprintf(label, sizeof(label), "%s is not counted as a report", what[flaw]);
+        CHECK(label, 0 == daemons->num_reported);
+        snprintf(label, sizeof(label), "%s leaves the node its name", what[flaw]);
+        CHECK(label, NULL != nd->name && 0 == strcmp("plm-test-n1", nd->name));
+        snprintf(label, sizeof(label), "%s records no topology", what[flaw]);
+        CHECK(label, NULL == nd->topology);
+    }
+    prte_state.activate_job_state = save_activate;
+
+    memcpy(PRTE_PROC_MY_NAME, &save_me, sizeof(pmix_proc_t));
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_malformed_daemon_report\n");
+    }
+    return failures;
+}
+
 int main(void)
 {
     int rc, failures = 0;
@@ -1363,6 +1494,7 @@ int main(void)
     failures += test_remote_launch_wire();
     failures += test_launch_answered_without_job();
     failures += test_late_report_keeps_termination();
+    failures += test_malformed_daemon_report();
     /* leaves the global job/node pools populated, so run it last */
     failures += test_setup_vm();
 

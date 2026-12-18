@@ -251,7 +251,7 @@ static void mfn(int sd, short args, void *cbdata)
     }
 
     // cache the request
-    req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+    prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_MONITOR);
 
     // create the request
     PMIX_DATA_BUFFER_CONSTRUCT(&msg);

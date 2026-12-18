@@ -504,6 +504,12 @@ PRTE_EXPORT void prte_rml_resize_ranks(pmix_data_array_t* arr, size_t size);
  * everybody's arrays are trimmed by - a second copy of it once drifted into
  * stopping half way, and put PMIX_RANK_INVALID into failure notices. */
 PRTE_EXPORT void prte_rml_shrink_ranks(pmix_data_array_t* arr);
+/* Is an array a peer sent us usable as a rank list?  Every consumer of one
+ * indexes it as pmix_rank_t[] and takes each entry as a daemon of this DVM, so
+ * it must be a PMIX_PROC_RANK array with storage for its size, no longer than
+ * the DVM has daemons, and every entry either PMIX_RANK_INVALID (the padding an
+ * ancestor walk leaves) or a rank below prte_rml_base.n_dmns. */
+PRTE_EXPORT bool prte_rml_ranks_ok(const pmix_data_array_t* arr);
 /* Reconcile a peer's report of THIS daemon's ancestor list (root first, not
  * including us) against prte_rml_base.ancestors.  Both notices that reshape the
  * tree carry such a list - the adoption notice a parent sends down, and the

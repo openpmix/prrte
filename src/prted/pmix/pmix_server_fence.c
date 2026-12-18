@@ -211,7 +211,7 @@ static void dmodex_req(int sd, short args, void *cbdata)
         if (PMIX_CHECK_PROCID(&r->tproc, &req->tproc)) {
             /* save the request in the array until the
              * data is returned */
-            req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+            prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_DMODEX);
             return;
         }
     }
@@ -281,7 +281,7 @@ static void dmodex_req(int sd, short args, void *cbdata)
             req->awaiting_job = true;
             ++prte_pmix_server_globals.dmdx_awaiting_job;
             /* on the array only so that finalize finds the armed timer */
-            req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+            prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_DMODEX);
             prte_event_evtimer_set(prte_event_base, &req->cycle, dmodex_job_recheck, req);
             prte_event_evtimer_add(&req->cycle, &tv);
             req->cycle_active = true;
@@ -466,7 +466,7 @@ static void dmodex_req(int sd, short args, void *cbdata)
     req->proxy = dmn->name;
     /* track the request so we know the function and cbdata
      * to callback upon completion */
-    req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+    prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_DMODEX);
     pmix_output_verbose(2, prte_pmix_server_globals.output,
                         "%s:%d MY REQ INDEX IS %d FOR KEY %s",
                         __FILE__, __LINE__, req->local_index,
