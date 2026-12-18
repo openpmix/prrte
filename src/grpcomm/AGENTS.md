@@ -1125,7 +1125,12 @@ and payload.
 
 - **Cancel short-circuit** (`#if PRTE_PMIX_HAVE_GROUP_FT`): a
   `PMIX_GROUP_CANCEL` op is not a rollup collective — it routes straight
-  to the HNP via `request_group_cancel()` and returns.
+  to the HNP via `request_group_cancel()` and returns. The HNP acts on it
+  only for `prte_grpcomm_group_cancel_permitted()`: from a live daemon (or
+  itself), and where the construct lists its members, from one hosting a
+  member. A bootstrap, follower or add-members construct builds its
+  membership up as calls arrive, so there the daemon is all there is to
+  check.
 - Otherwise it builds the signature from `grpid` + `procs` (a NULL `procs`
   marks a bootstrap **follower**), scans the directives
   (`prte_grpcomm_group_parse_directives()`), gets-or-creates the tracker,
@@ -1359,6 +1364,15 @@ Bootstrap and follower operations are not expired: their calls go to the
 host one at a time, so no server holds anything collecting, and they time
 out by abort as before.
 
+Who an expiry is taken from (`prte_grpcomm_expire_permitted()`, for the
+fence's as well): a request only on the master, from the master itself or a
+live daemon (`prte_grpcomm_live_daemon()`: the DVM's namespace exactly, a
+proc in the daemon job, not in `failed_dmns`); an order only as a broadcast,
+which reaches the tag as a message from the receiving daemon itself; and
+nothing of any kind but those two. The releases are taken the same way as
+the order - only as a broadcast (`prte_grpcomm_from_broadcast()`) - since
+only the master's `release_bcast` sends one.
+
 **Fence, connect and disconnect follow the same protocol**, on
 `PRTE_RML_TAG_FENCE_EXPIRE` (`expire_fence_op()`, `note_fence_timed_out()`,
 `prte_grpcomm_fence_expire()`), with two differences. A fence's payload is
@@ -1416,7 +1430,11 @@ application) hung every survivor in `MPI_Finalize`.
 - **Each daemon reports its own terminations up the routing tree**
   (`prte_grpcomm_proc_terminated()`, called from the state machine's
   termination accounting, `PRTE_RML_TAG_FENCE_DEPARTED`), and passes up
-  whatever its children report. The master hears of everything.
+  whatever its children report. The master hears of everything. A notice is
+  taken only from a daemon of this DVM, for a survivable job this daemon
+  holds (every daemon holds each job, its launch message having reached
+  them all), and only for ranks that job has - a rank is a bit, so one
+  past the job would size the bitmap to it.
   `prte_grpcomm_globals.departed` holds one rank bitmap per job.
 - **A rollup short of its count asks who it is still waiting for**
   (`departed_only()` in `grpcomm_fence.c`): a participant is awaited unless it

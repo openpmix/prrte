@@ -1365,3 +1365,19 @@ void prte_grpcomm_fault_handler(const prte_rml_recovery_status_t* status)
         prte_grpcomm_advance_epoch(status->epoch);
     }
 }
+
+bool prte_grpcomm_live_daemon(const pmix_proc_t *proc)
+{
+    return PMIX_CHECK_NSPACE_STRICT(proc->nspace, PRTE_PROC_MY_NAME->nspace) &&
+           PMIX_RANK_VALID >= proc->rank && NULL != prte_get_proc_object(proc) &&
+           !pmix_bitmap_is_set_bit(&prte_rml_base.failed_dmns, (int) proc->rank);
+}
+
+bool prte_grpcomm_expire_permitted(uint8_t kind, const pmix_proc_t *sender)
+{
+    if (PRTE_GRPCOMM_EXPIRE_REQUEST == kind) {
+        return PRTE_PROC_IS_MASTER && (PMIX_CHECK_PROCID_STRICT(sender, PRTE_PROC_MY_NAME) ||
+                                       prte_grpcomm_live_daemon(sender));
+    }
+    return PRTE_GRPCOMM_EXPIRE_ORDER == kind && prte_grpcomm_from_broadcast(sender);
+}

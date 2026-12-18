@@ -529,6 +529,32 @@ int prte_grpcomm_xcast_topo(prte_rml_tag_t tag, pmix_data_buffer_t *msg,
 typedef int (*prte_grpcomm_release_bcast_fn_t)(prte_rml_tag_t tag, pmix_data_buffer_t *msg);
 PRTE_EXPORT extern prte_grpcomm_release_bcast_fn_t prte_grpcomm_release_bcast;
 
+/* Whether a message reached its tag as a broadcast: xcast delivers each one
+ * to the tag as a message from the receiving daemon itself, and only the
+ * master's broadcast reaches the tags that take nothing else - the
+ * collective releases and the expiry orders (see relay_permitted() in
+ * grpcomm_xcast.c).  No daemon sends to those tags directly. */
+static inline bool prte_grpcomm_from_broadcast(const pmix_proc_t *sender)
+{
+    return PMIX_CHECK_PROCID_STRICT(sender, PRTE_PROC_MY_NAME);
+}
+
+/* Whether `proc` is a daemon of this DVM that has not failed: of the DVM's
+ * namespace exactly, holding a proc in the daemon job, and not in
+ * failed_dmns.  Asked on the master of what a daemon asks of it. */
+PRTE_EXPORT bool prte_grpcomm_live_daemon(const pmix_proc_t *proc);
+
+/* The two kinds of expiry message, for a fence and a group alike: a daemon
+ * whose participant's deadline passed asks the master, and the master orders
+ * every daemon by broadcast. */
+#define PRTE_GRPCOMM_EXPIRE_REQUEST 0
+#define PRTE_GRPCOMM_EXPIRE_ORDER   1
+
+/* Whether this daemon acts on an expiry of this kind from `sender`: a
+ * request only on the master, from the master itself or a live daemon; an
+ * order only by broadcast; nothing of any other kind. */
+PRTE_EXPORT bool prte_grpcomm_expire_permitted(uint8_t kind, const pmix_proc_t *sender);
+
 /* Told by the RML that a lateral link died - see the definition for why a
  * derived tree needs this and the routing tree does not. */
 PRTE_EXPORT void prte_grpcomm_xcast_lateral_lost(pmix_rank_t rank);
@@ -592,6 +618,13 @@ typedef struct {
     uint32_t generation;
 } prte_grpcomm_group_signature_t;
 PRTE_EXPORT PMIX_CLASS_DECLARATION(prte_grpcomm_group_signature_t);
+
+/* Whether the master cancels the group construct `sig` for `sender`: a
+ * cancel comes from the daemon of a participant - so from a live daemon (or
+ * the master itself), and where the construct lists its members, from one
+ * hosting a member. */
+PRTE_EXPORT bool prte_grpcomm_group_cancel_permitted(const pmix_proc_t *sender,
+                                                     prte_grpcomm_group_signature_t *sig);
 
 /* Which of the two operations a fence is running.
  *

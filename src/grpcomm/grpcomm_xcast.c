@@ -614,9 +614,7 @@ static bool relay_permitted(const pmix_proc_t *sender, prte_rml_tag_t msg_tag)
     if (PMIX_CHECK_PROCID_STRICT(sender, PRTE_PROC_MY_NAME)) {
         return true;
     }
-    if (!PMIX_CHECK_NSPACE_STRICT(sender->nspace, PRTE_PROC_MY_NAME->nspace) ||
-        PMIX_RANK_VALID < sender->rank || NULL == prte_get_proc_object(sender) ||
-        pmix_bitmap_is_set_bit(&prte_rml_base.failed_dmns, (int) sender->rank)) {
+    if (!prte_grpcomm_live_daemon(sender)) {
         return false;
     }
     return PRTE_RML_TAG_DAEMON == msg_tag || PRTE_RML_TAG_MONITOR_REQUEST == msg_tag ||
