@@ -12513,42 +12513,31 @@ gcc -o /root/staged_marker /root/staged_marker.c' >/dev/null 2>&1
         # implementation that asserts XOFF once and releases once looks
         # identical to a correct one under a presence test, and so does one
         # that asserts fifty times and releases once.
-        # Two things this case has to get right before it can assert anything.
-        #
-        # It needs the flow-control API at all: without PMIX_CAP_IOF_FLOW_CONTROL
-        # both the XOFF assert and its matching release are compiled out, and the
-        # HNP simply queues (bounded by iof_base_output_limit).  There is then no
-        # XOFF to pair and nothing to test, so skip rather than fail.
-        #
-        # And it needs to be able to SEE the HNP's log.  The DVM this phase runs
+        # This case has to be able to SEE the HNP's log.  The DVM this phase runs
         # against is started with "prte --daemonize", which detaches stdio before
         # any of this is emitted -- /tmp/prte.out is empty by construction, so
         # grepping it can only ever fail.  So this one case drives its own
         # foreground DVM with prterun and reads that process's stderr directly.
         # prterun takes its own session-dir prefix (prtrn.XXXXXX), so it coexists
         # with the daemonized DVM the rest of the phase is using.
-        if ! pmix_cap PMIX_CAP_IOF_FLOW_CONTROL; then
-            skp "PMIx predates PMIX_CAP_IOF_FLOW_CONTROL -- no XOFF to pair"
-        else
-            out=$(RUN 'cd /tmp && timeout 300 prterun --prtemca iof_base_verbose 1 -n 1 \
-                         '"$SC"' /tmp/iof_pair_out.txt 2048 3000 < iof_bulk_in.txt \
-                         2>iof_pair_err.txt; echo "rc=$?"')
-            rc=$(echo "$out" | sed -n 's/^rc=//p')
-            got=$(echo "$out" | sed -n 's/^SLOWCAT-BYTES //p')
-            pairlog=$(RUN 'cat /tmp/iof_pair_err.txt 2>/dev/null')
-            nxoff=$(echo "$pairlog" | grep -c 'buffer backed up - holding')
-            nxon=$(echo "$pairlog" | grep -c 'releasing stdin flow control')
-            [ "$nxoff" -gt 0 ] \
-                && ok "stdin flow control engaged ($nxoff XOFF)" \
-                || bad "stdin flow control never engaged - reader too fast, or the backlog never crossed PRTE_IOF_MAX_INPUT_BUFFERS (50 chunks of 8K; input is $bulksz bytes)"
-            [ "$nxoff" = "$nxon" ] \
-                && ok "every XOFF was paired with an XON ($nxon)" \
-                || bad "unpaired stdin flow control: $nxoff XOFF vs $nxon XON - a producer is left suspended"
-            [ "$rc" = 0 ] && [ "$got" = "$bulksz" ] \
-                && ok "delivery stayed exact across $nxoff suspensions" \
-                || bad "flow-controlled stdin lost data (rc=$rc, sent=$bulksz received=$got)"
-            RUN 'rm -f /tmp/iof_pair_out.txt' >/dev/null 2>&1
-        fi
+        out=$(RUN 'cd /tmp && timeout 300 prterun --prtemca iof_base_verbose 1 -n 1 \
+                     '"$SC"' /tmp/iof_pair_out.txt 2048 3000 < iof_bulk_in.txt \
+                     2>iof_pair_err.txt; echo "rc=$?"')
+        rc=$(echo "$out" | sed -n 's/^rc=//p')
+        got=$(echo "$out" | sed -n 's/^SLOWCAT-BYTES //p')
+        pairlog=$(RUN 'cat /tmp/iof_pair_err.txt 2>/dev/null')
+        nxoff=$(echo "$pairlog" | grep -c 'buffer backed up - holding')
+        nxon=$(echo "$pairlog" | grep -c 'releasing stdin flow control')
+        [ "$nxoff" -gt 0 ] \
+            && ok "stdin flow control engaged ($nxoff XOFF)" \
+            || bad "stdin flow control never engaged - reader too fast, or the backlog never crossed PRTE_IOF_MAX_INPUT_BUFFERS (50 chunks of 8K; input is $bulksz bytes)"
+        [ "$nxoff" = "$nxon" ] \
+            && ok "every XOFF was paired with an XON ($nxon)" \
+            || bad "unpaired stdin flow control: $nxoff XOFF vs $nxon XON - a producer is left suspended"
+        [ "$rc" = 0 ] && [ "$got" = "$bulksz" ] \
+            && ok "delivery stayed exact across $nxoff suspensions" \
+            || bad "flow-controlled stdin lost data (rc=$rc, sent=$bulksz received=$got)"
+        RUN 'rm -f /tmp/iof_pair_out.txt' >/dev/null 2>&1
 
         # And the same slow reader on the HNP node, where push_stdin writes
         # into the proc sink directly instead of going out over the RML: the

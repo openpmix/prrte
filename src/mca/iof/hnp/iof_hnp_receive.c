@@ -112,12 +112,6 @@ void prte_iof_hnp_recv(int status, pmix_proc_t *sender, pmix_data_buffer_t *buff
      * message says only that this daemon is behind - so the request is made
      * wildcard, against every process feeding us stdin. That is the correct
      * conservative reading: any of them may be the one filling that sink.
-     *
-     * Against a PMIx too old to have the API we do what we always did -
-     * consume the message quietly. The daemon's sink then queues, bounded
-     * only by iof_base_output_limit, which is the pre-existing behavior and
-     * is still better than logging an unpack failure at the user every time
-     * a proc reads its stdin slowly.
      */
     if ((PRTE_IOF_XON | PRTE_IOF_XOFF) & stream) {
         PMIX_OUTPUT_VERBOSE((1, prte_iof_base_framework.framework_output,
@@ -125,14 +119,12 @@ void prte_iof_hnp_recv(int status, pmix_proc_t *sender, pmix_data_buffer_t *buff
                              PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
                              (PRTE_IOF_XON & stream) ? "xon" : "xoff",
                              PRTE_NAME_PRINT(sender)));
-#if PRTE_PMIX_IOF_FLOW_CONTROL
         prc = PMIx_server_IOF_flow_control(NULL, PMIX_FWD_STDIN_CHANNEL,
                                            (PRTE_IOF_XOFF & stream) ? true : false,
                                            NULL, 0, NULL, NULL);
         if (PMIX_SUCCESS != prc && PMIX_OPERATION_SUCCEEDED != prc) {
             PMIX_ERROR_LOG(prc);
         }
-#endif
         goto CLEAN_RETURN;
     }
 
