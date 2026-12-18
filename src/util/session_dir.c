@@ -338,11 +338,22 @@ static int _setup_job_session_dir(prte_job_t *jdata)
     int rc = PRTE_SUCCESS;
     uid_t owner;
     gid_t group;
+    const char *name;
 
     if (NULL == jdata->session_dir) {
+        /* the directory is named by the part of the namespace after its
+         * last '@', or all of it - which has to name an entry of the top
+         * directory, and only that: the directory is given to the job's
+         * owner and destroyed, recursively, when the job ends */
+        name = PRTE_LOCAL_JOBID_PRINT(jdata->nspace);
+        if (NULL == name || '\0' == name[0] || NULL != strchr(name, '/') ||
+            0 == strcmp(name, ".") || 0 == strcmp(name, "..")) {
+            prte_show_help(jdata->nspace, "help-prte-runtime.txt", "prte:session:dir:name", true,
+                           jdata->nspace);
+            return PRTE_ERR_SILENT;
+        }
         if (0 > pmix_asprintf(&jdata->session_dir, "%s/%s",
-                              prte_process_info.top_session_dir,
-                              PRTE_LOCAL_JOBID_PRINT(jdata->nspace))) {
+                              prte_process_info.top_session_dir, name)) {
             return PRTE_ERR_OUT_OF_RESOURCE;
         }
         _job_dir_owner(jdata, &owner, &group);
@@ -562,19 +573,24 @@ static bool _check_file(const char *root, const char *path)
 
     /*
      * Keep:
-     *  - non-zero files starting with "output-"
+     *  - non-zero regular files starting with "output-"
+     *
+     * Looked at, not followed: the job's own processes may write in its
+     * directories, which may be another user's, and a link they leave is
+     * not an output file of ours - and following it would have us look
+     * at whatever it names.
      */
     if (0 == strncmp(path, "output-", strlen("output-"))) {
         memset(&st, 0, sizeof(struct stat));
         fullpath = pmix_os_path(false, root, path, NULL);
-        if (0 != stat(fullpath, &st)) {
+        if (0 != lstat(fullpath, &st)) {
             pmix_output(0, "%s Syscall failure for stat: %s(%d)",
                         PMIX_NAME_PRINT(&pmix_globals.myid), strerror(errno), errno);
             free(fullpath);
             return true;
         }
         free(fullpath);
-        if (0 == st.st_size) {
+        if (!S_ISREG(st.st_mode) || 0 == st.st_size) {
             return true;
         }
         return false;

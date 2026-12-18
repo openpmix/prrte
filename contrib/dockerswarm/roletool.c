@@ -85,6 +85,11 @@
  *   alloc-extend-reqid  extend by PMIX_ALLOC_REQ_ID <req-id> alone, for
  *                <time>
  *
+ * ROLETOOL_BLANK_ARGV=1 overwrites the tool's own argument strings with
+ * blanks before it connects, so the command line its PMIx reports
+ * (PMIX_CMD_LINE, read from /proc/self/cmdline on Linux) is nothing but
+ * separators.
+ *
  * Output lines, all prefixed ROLE so the harness can grep:
  *
  *   ROLE INIT <status>
@@ -307,6 +312,22 @@ int main(int argc, char **argv)
     if (3 > argc) {
         usage(argv[0]);
         return 1;
+    }
+    if (NULL != getenv("ROLETOOL_BLANK_ARGV")) {
+        char **copy = (char **) calloc((size_t) argc + 1, sizeof(char *));
+        int i;
+
+        if (NULL == copy) {
+            return 1;
+        }
+        for (i = 0; i < argc; i++) {
+            copy[i] = strdup(argv[i]);
+            if (NULL == copy[i]) {
+                return 1;
+            }
+            memset(argv[i], ' ', strlen(argv[i]));
+        }
+        argv = copy;
     }
     op = argv[2];
     if ((0 == strcmp(op, "parent") && 5 != argc) ||
