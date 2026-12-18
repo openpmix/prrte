@@ -459,8 +459,18 @@ process, and a process using `PMIx_Lookup_nb` could otherwise park any
 number - each holding its keys here and a request on its daemon, and each
 walked by every publish. So nothing goes on or comes off `pending` except
 through `prte_ds_park()` and `prte_ds_unpark()`, which keep a count per
-requesting process (`prte_data_store.waiting`, keyed `"nspace:rank"`, an
-entry only while the count is above zero). A lookup beyond the cap is not
+sending process (`prte_data_store.waiting`, keyed `"nspace:rank"`, an
+entry only while the count is above zero). The count is kept against
+`prte_data_req_t.counted`. That is the *caller* - the process that sent the
+request (`prte_data_req_t.caller`) - not the requestor a relay names for
+it, which may be any name at all and need not be one that ever ends. The
+exception is a relay that may act for any user (root or the DVM's own,
+`prte_pmix_server_privileged()`): another DVM's master reissues every one
+of its processes' lookups as one tool, so each is counted as the process it
+is for, and the cap stays per process. A v5.0 DVM takes tools of its own
+user only, so every relay it serves is such a one. A parked lookup is
+dropped when either its requestor or its caller ends (`drop_parked()`), so
+a relay's lookups go with the relay. A lookup beyond the cap is not
 parked: `prte_ds_lookup()` returns `PMIX_ERR_OUT_OF_RESOURCE`, which the
 report path sends at once, and the daemon reads as a status with no
 payload. The cap is per process, not per user like `server_max_size`,

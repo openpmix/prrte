@@ -764,12 +764,36 @@ static pmix_status_t session_signal(prte_session_t *session, char **nspaces,
 /* Arm (or re-arm) the session's time limit. Passing 0 seconds disarms it. */
 static void session_timeout_cb(int fd, short args, void *cbdata);
 
+/* The longest limit we arm. A limit may be asked for up to LONG_MAX, and an
+ * extend that saturates gives exactly that, but now + seconds - ours for
+ * the expiry, and libevent's for the timer - has to fit in a time_t, or it
+ * wraps into the past and the session ends at once. About 68 years from
+ * now, or what a 32-bit time_t has left, is a limit nobody will reach. */
+static long session_limit_max(time_t now)
+{
+    if (sizeof(time_t) < sizeof(int64_t)) {
+        /* at least a second: 0 would disarm the limit, and a limit that was
+         * asked for is never taken for none */
+        if (0 <= now && 1 < (time_t) INT32_MAX - now) {
+            return (long) ((time_t) INT32_MAX - now);
+        }
+        return 1;
+    }
+    return (long) INT32_MAX;
+}
+
 static void arm_session_timer(prte_session_t *session, long seconds)
 {
+    time_t now;
+
     if (NULL != session->timer) {
         prte_event_evtimer_del(session->timer->ev);
         PMIX_RELEASE(session->timer);
         session->timer = NULL;
+    }
+    now = time(NULL);
+    if (session_limit_max(now) < seconds) {
+        seconds = session_limit_max(now);
     }
     session->timeout.tv_sec = seconds;
     session->timeout.tv_usec = 0;
@@ -777,7 +801,7 @@ static void arm_session_timer(prte_session_t *session, long seconds)
         session->expires = 0;
         return;
     }
-    session->expires = time(NULL) + (time_t) seconds;
+    session->expires = now + (time_t) seconds;
     session->timer = PMIX_NEW(prte_timer_t);
     session->timer->payload = session;
     prte_event_evtimer_set(prte_event_base, session->timer->ev,
