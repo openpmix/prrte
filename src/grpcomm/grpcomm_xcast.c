@@ -125,6 +125,16 @@ typedef struct {
     size_t nexpected;
     // # children confirmed completed
     size_t nreported;
+    /* The daemons whose ack this round still awaits: those it was forwarded
+     * to, or polled for an ack, since the round began (awaited_add), less
+     * those that have acked (awaited_take).  An ack counts only from one of
+     * them, and only once - the round's id alone says nothing of who sent
+     * it.  Not "our children now": a grow can move a child under a new
+     * daemon without opening a round, and its ack for an op sent before the
+     * grow is still owed to us. */
+    pmix_rank_t *awaited;
+    size_t nawaited;
+    size_t awaited_size;
     // track which acks are valid by order of faults reported from HNP
     pmix_rank_t ack_id_up;
     pmix_rank_t ack_id_down;
@@ -176,6 +186,10 @@ static void finish_op(op_t *op);
 static void drive_completions(void);
 // Give up on this op's exchange and get the payload the tree way
 static void tree_whole_forward(op_t *op);
+/* Whose ack the op's current round awaits - see op_t.awaited */
+static void awaited_clear(op_t *op);
+static void awaited_add(op_t *op, pmix_rank_t rank);
+static bool awaited_take(op_t *op, pmix_rank_t rank);
 /* Who this daemon relays to, and who relays to it, in a given tree - see the
  * definitions for why the two trees answer differently. */
 static void topo_children(prte_grpcomm_topology_t topo, pmix_rank_t **children,
@@ -997,6 +1011,17 @@ void prte_grpcomm_xcast_ack(
         }
     } else {
         if(NULL == op || op->ack_id_down != ack_id) return;
+        /* from a daemon this round sent the op to or polled, once */
+        if (!PMIX_CHECK_NSPACE_STRICT(sender->nspace, PRTE_PROC_MY_NAME->nspace) ||
+            !awaited_take(op, sender->rank)) {
+            pmix_output_verbose(1, prte_grpcomm_globals.output,
+                                "%s grpcomm:xcast ack for op %lu on tree %d from %s, "
+                                "which this round does not await - ignored",
+                                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                                (unsigned long) sig.op_id, (int) sig.topology,
+                                PRTE_NAME_PRINT(sender));
+            return;
+        }
         op->nreported++;
         if(op->nreported == op->nexpected){
             /* The subtree has reported. */
@@ -1072,6 +1097,7 @@ static void release_tree_fault(op_t* op)
     /* we cannot tell a surviving child's ack from a dead one's, so nothing
      * counted before this point can be trusted - start a fresh round */
     op->ack_id_down++;
+    awaited_clear(op);
     op->replay_pending_parent = false;
     /* the news we were held for */
     op->awaiting_news = false;
@@ -1205,6 +1231,12 @@ void prte_grpcomm_xcast_fault_handler(
                 op->nreported > 0 || status->promoted || status->demoted;
             if(new_ack_round) op->ack_id_down++;
             op->nreported = 0;
+            /* Nothing has been counted this round - a count would have opened
+             * a new one - so it awaits every child we have now: those replayed
+             * to or polled below, and those left alone, which still owe the
+             * ack of the forward they already hold.  A promoted daemon awaits
+             * nobody until its parent's replay has it forward again. */
+            awaited_clear(op);
 
             // If promoted, we can't begin replays yet b/c we don't know if our
             // new children have completed the same ops we have. We could end up
@@ -1218,7 +1250,9 @@ void prte_grpcomm_xcast_fault_handler(
             for(size_t i = 0; i < prte_rml_base.children.size; i++){
                 if(PMIX_RANK_INVALID == children[i]){
                     continue;
-                } else if(children[i] != prev_children[i] || status->demoted){
+                }
+                awaited_add(op, children[i]);
+                if(children[i] != prev_children[i] || status->demoted){
                     // When demoted, we don't know if an old child that followed
                     // us believed for some short window to have had a different
                     // parent, which could have caused them to discard the
@@ -1866,6 +1900,7 @@ static void forward_op(op_t* op){
     op->replay_pending_parent = false;
     op->nexpected = topo_n_children(op->sig.topology);
     op->nreported = 0;
+    awaited_clear(op);
 
     if (forward_should_delay(op->sig.topology)) {
         xcast_delay_caddy_t *dc = (xcast_delay_caddy_t *) calloc(1, sizeof(*dc));
@@ -1958,6 +1993,12 @@ static void forward_lost(int status, pmix_proc_t *peer,
         PRTE_ERROR_NAME(status)
     ));
 
+    /* Only a daemon this round still awaits takes a place in its count: a
+     * send of an earlier round, failing late, says nothing about this one,
+     * and one that has acked already was counted */
+    if (NULL != peer && !awaited_take(op, peer->rank)) {
+        return;
+    }
     if (0 < op->nexpected) {
         op->nexpected--;
     }
@@ -2046,6 +2087,7 @@ static void forward_payload_to(op_t* op, prte_rml_payload_t* payload,
          * the payload is still the caller's to release */
         return;
     }
+    awaited_add(op, dest);
 }
 
 static void forward_op_to(op_t* op, pmix_rank_t dest){
@@ -2207,6 +2249,52 @@ static void process_msg(op_t* op){
     return;
 }
 
+static void awaited_clear(op_t *op)
+{
+    op->nawaited = 0;
+}
+
+/* A round awaits as many daemons as this one has children, so a few dozen
+ * at most: a list is all it takes. */
+static void awaited_add(op_t *op, pmix_rank_t rank)
+{
+    size_t i;
+
+    for (i = 0; i < op->nawaited; i++) {
+        if (rank == op->awaited[i]) {
+            return;
+        }
+    }
+    if (op->nawaited == op->awaited_size) {
+        size_t size = (0 == op->awaited_size) ? 8 : 2 * op->awaited_size;
+        pmix_rank_t *grown = (pmix_rank_t *) realloc(op->awaited, size * sizeof(pmix_rank_t));
+
+        if (NULL == grown) {
+            /* an ack this round cannot take would never complete the op */
+            PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
+            PRTE_ACTIVATE_JOB_STATE(NULL, PRTE_JOB_STATE_FORCED_EXIT);
+            return;
+        }
+        op->awaited = grown;
+        op->awaited_size = size;
+    }
+    op->awaited[op->nawaited++] = rank;
+}
+
+/* Whether the round awaited this daemon's ack - and if so, it no longer does */
+static bool awaited_take(op_t *op, pmix_rank_t rank)
+{
+    size_t i;
+
+    for (i = 0; i < op->nawaited; i++) {
+        if (rank == op->awaited[i]) {
+            op->awaited[i] = op->awaited[--op->nawaited];
+            return true;
+        }
+    }
+    return false;
+}
+
 static void op_con(op_t* p)
 {
     /* Every field, because PMIX_NEW mallocs without zeroing - a member left
@@ -2223,6 +2311,9 @@ static void op_con(op_t* p)
     p->awaiting_news = false;
 
     p->nreported = 0;
+    p->awaited = NULL;
+    p->nawaited = 0;
+    p->awaited_size = 0;
     /* "not yet computed" - forward_op() sets the real count. Deliberately the
      * largest value rather than zero, so an op that has not been forwarded can
      * never satisfy op_ready() and retire without having been sent anywhere */
@@ -2240,6 +2331,7 @@ static void op_con(op_t* p)
 static void op_des(op_t* p)
 {
     PMIX_BYTE_OBJECT_DESTRUCT(&p->msg);
+    free(p->awaited);
 }
 PMIX_CLASS_INSTANCE(op_t, pmix_list_item_t, op_con, op_des);
 
