@@ -10,6 +10,21 @@ other users' tools connect, to the daemon on any node of the DVM::
 
    prte --prtemca prte_pmix_no_foreign_tools 0 ...
 
+Each user's tool must also agree to connect to it. A tool connects only
+to a DVM run by its own user, or by a user the site names in PMIx's
+``ptl_base_server_access`` parameter, and never to one run by root,
+unless it is told to. A user tells ``prun``, ``pterm`` and ``prterun
+--dvm`` with ``--dvm-user``, naming the user the DVM runs as::
+
+   prun --dvm-user root -n 4 ./a.out
+
+Without it, a tool that reaches a DVM run by root refuses it, and says
+that the server runs as uid 0. A program that is itself a PMIx tool
+asks the same thing by giving ``PMIX_SERVER_UID`` to
+``PMIx_tool_init``. A site whose shared DVM always runs as root can
+instead name root for all its users, with ``users=root`` in
+``ptl_base_server_access``, so that no one has to ask.
+
 What a tool of another user may then do - signal a job, read its output,
 query it - is decided by the job's owner and its access list (see the
 ``users=`` and ``groups=`` runtime options, ``prterun --help

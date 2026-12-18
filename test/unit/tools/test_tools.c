@@ -39,6 +39,10 @@
  *    skipped.  prun used to have a reader of its own that turned a
  *    comment line into an app context whose "executable" was the '#'.
  *
+ *  - prte_parse_user_option(), the "--dvm-user <name | uid>" reader that
+ *    prun, prterun --dvm and pterm share.  Digits alone are a uid, and
+ *    uid -1 - no user - is refused rather than passed on.
+ *
  *  - prte_parse_xterm_option(), the "--xterm <ranks>" reader.  prun checks
  *    the value with it and the daemons apply it with it, so the two cannot
  *    disagree about which ranks were named.  The PMIx range parser it
@@ -57,6 +61,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <pwd.h>
 
 #include "constants.h"
 #include "src/runtime/prte_globals.h"
@@ -242,6 +247,46 @@ static int test_umask(void)
  * test underneath reports anything it does not recognize as false, so
  * accepting "tag=maybe" would silently mean "no tags".
  */
+/*
+ * --dvm-user <value>: a user name, or digits alone as a uid
+ */
+static int test_user_option(void)
+{
+    int failures = 0;
+    struct passwd *pw;
+    uid_t uid;
+
+    uid = 1;
+    CHECK("uid 0 accepted", PRTE_SUCCESS == prte_parse_user_option("0", &uid) && 0 == uid);
+    uid = 1;
+    CHECK("root accepted as uid 0",
+          PRTE_SUCCESS == prte_parse_user_option("root", &uid) && 0 == uid);
+    pw = getpwuid(geteuid());
+    if (NULL != pw && NULL != pw->pw_name) {
+        char *name = strdup(pw->pw_name);
+        uid_t mine = pw->pw_uid;
+
+        uid = (uid_t) -1;
+        CHECK("own name gives own uid",
+              PRTE_SUCCESS == prte_parse_user_option(name, &uid) && mine == uid);
+        free(name);
+    }
+    uid = 0;
+    CHECK("a uid no user has is taken as given",
+          PRTE_SUCCESS == prte_parse_user_option("4242", &uid) && 4242 == uid);
+
+    CHECK("empty rejected", PRTE_SUCCESS != prte_parse_user_option("", &uid));
+    CHECK("NULL value rejected", PRTE_SUCCESS != prte_parse_user_option(NULL, &uid));
+    CHECK("unknown name rejected",
+          PRTE_SUCCESS != prte_parse_user_option("prte-no-such-user", &uid));
+    CHECK("digits then letters rejected", PRTE_SUCCESS != prte_parse_user_option("12x", &uid));
+    CHECK("negative rejected", PRTE_SUCCESS != prte_parse_user_option("-1", &uid));
+    CHECK("uid -1 rejected", PRTE_SUCCESS != prte_parse_user_option("4294967295", &uid));
+    CHECK("past 32 bits rejected",
+          PRTE_SUCCESS != prte_parse_user_option("4294967296", &uid));
+    return failures;
+}
+
 static int test_bool_value(void)
 {
     int failures = 0;
@@ -494,6 +539,7 @@ int main(int argc, char *argv[])
     }
 
     failures += test_pid_option();
+    failures += test_user_option();
     failures += test_umask();
     failures += test_appfile();
     failures += test_bool_value();

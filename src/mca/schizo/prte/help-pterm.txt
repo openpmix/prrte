@@ -45,6 +45,9 @@ Terminate an instance of the PMIx Reference RTE (PRRTE) DVM
 |                      | node, or the name of the file (specified as   |
 |                      | "file:filename") that contains that info      |
 +----------------------+-----------------------------------------------+
+| "--dvm-user <user>"  | Connect only to a DVM run by this user (name  |
+|                      | or uid) - needed for a DVM run by root        |
++----------------------+-----------------------------------------------+
 | "--num-connect-      | Max number of times to try to connect (int)   |
 | retries <num>"       |                                               |
 +----------------------+-----------------------------------------------+
@@ -87,6 +90,16 @@ Specify the URI of the DVM daemon on this node to connect to, or the
 name of the file (specified as "file:<filename>") that contains that
 info. A daemon's URI names a socket on the daemon's own node, so it
 can be used only there.
+#
+[dvm-user]
+
+Connect only to a DVM whose daemons run as the given user: a user name
+known on this node, or a numeric uid. Without this option, the tool
+connects only to a DVM run by its own user, or by a user the site names
+in the PMIx MCA parameter "ptl_base_server_access" - never to one run by
+root. A system-level DVM is usually run by root, so reaching one takes
+"--dvm-user root" (or "--dvm-user 0"). A DVM run by any user other than
+the one named is refused.
 #
 [num-connect-retries]
 

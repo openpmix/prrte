@@ -242,6 +242,19 @@ AC_DEFUN([PRTE_CHECK_PMIX],[
                        [$prte_pmix_have_group_ft],
                        [Whether PMIx supports the group fault-tolerance feature set, including the PMIX_GROUP_CANCEL host operation])
 
+    # --dvm-user passes PMIX_SERVER_UID, which a PMIx without it cannot
+    # honor: there the option is still accepted on the command line, and
+    # refused with an error saying why
+    AC_MSG_CHECKING([for PMIx support of naming the server's user])
+    PRTE_CHECK_PMIX_CAP([SERVER_UID],
+                        [AC_MSG_RESULT([yes])
+                         prte_pmix_have_server_uid=1],
+                        [AC_MSG_RESULT([no])
+                         prte_pmix_have_server_uid=0])
+    AC_DEFINE_UNQUOTED([PRTE_PMIX_HAVE_SERVER_UID],
+                       [$prte_pmix_have_server_uid],
+                       [Whether PMIx supports PMIX_SERVER_UID, the user a tool requires its server to run as])
+
     # Who may act on a job or a session is decided from the requester's
     # identity, which PMIx names on every up-call, and by PMIx's own access
     # rule - so both are required. Every PMIx release at or above the

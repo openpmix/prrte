@@ -63,6 +63,11 @@ Print version and exit.
 
 .. include:: /prrte-rst-content/cli-dvm-uri.rst
 
+``--dvm-user <user>``
+^^^^^^^^^^^^^^^^^^^^^
+
+.. include:: /prrte-rst-content/cli-dvm-user.rst
+
 ``--namespace <name>``
 ^^^^^^^^^^^^^^^^^^^^^^
 

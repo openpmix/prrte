@@ -36,6 +36,7 @@ dist_rst_DATA = \
     cli-do-not-connect.rst \
     cli-dvm-hostfile.rst \
     cli-dvm-uri.rst \
+    cli-dvm-user.rst \
     cli-dvm.rst \
     cli-enable-recovery.rst \
     cli-forward-signals.rst \

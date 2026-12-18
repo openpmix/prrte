@@ -364,6 +364,31 @@ int main(int argc, char *argv[])
         PMIX_INFO_LIST_ADD(rc, tinfo, PMIX_SERVER_NSPACE, opt->values[0], PMIX_STRING);
     }
 
+    /* the user the DVM must run as: without it, PMIx takes only a DVM of
+     * our own user, or of one the site's ptl_base_server_access names -
+     * never root's unless asked */
+    opt = pmix_cmd_line_get_param(&results, PRTE_CLI_DVM_USER);
+    if (NULL != opt) {
+#if PRTE_PMIX_HAVE_SERVER_UID
+        uid_t dvm_uid;
+
+        if (PRTE_SUCCESS != prte_parse_user_option(opt->values[0], &dvm_uid)) {
+            prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prun.txt", "bad-option-input", true,
+                           prte_tool_basename, "--" PRTE_CLI_DVM_USER, opt->values[0],
+                           "a user known on this host, or a uid");
+            PMIX_INFO_LIST_RELEASE(tinfo);
+            return 1;
+        }
+        ui32 = (uint32_t) dvm_uid;
+        PMIX_INFO_LIST_ADD(rc, tinfo, PMIX_SERVER_UID, &ui32, PMIX_UINT32);
+#else
+        prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prun.txt", "dvm-user-unsupported", true,
+                       prte_tool_basename);
+        PMIX_INFO_LIST_RELEASE(tinfo);
+        return 1;
+#endif
+    }
+
     /* if they specified the URI, then pass it along */
     opt = pmix_cmd_line_get_param(&results, PRTE_CLI_DVM_URI);
     if (NULL != opt) {

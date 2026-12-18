@@ -157,6 +157,7 @@ BEGIN_C_DECLS
 #define PRTE_CLI_PID                    "pid"                       // required
 #define PRTE_CLI_NAMESPACE              "namespace"                 // required
 #define PRTE_CLI_DVM_URI                "dvm-uri"                   // required
+#define PRTE_CLI_DVM_USER               "dvm-user"                  // required
 #define PRTE_CLI_DVM                    "dvm"                       // optional
 
 // Daemon-specific CLI options
@@ -573,6 +574,20 @@ PRTE_EXPORT int prte_cli_bool_value(const char *value, bool *flag);
  */
 PRTE_EXPORT int prte_parse_pid_option(const char *value, pid_t *pid,
                                       const char **filename);
+
+/**
+ * Interpret the value of "--dvm-user": a user name known on this host,
+ * or a numeric uid. A value of digits alone is a uid; anything else is
+ * looked up as a name.
+ *
+ * @param value  the option's value
+ * @param uid    filled in on success
+ *
+ * @retval PRTE_SUCCESS
+ * @retval PRTE_ERR_BAD_PARAM  empty, a uid out of range, or a name this
+ *                             host does not know
+ */
+PRTE_EXPORT int prte_parse_user_option(const char *value, uid_t *uid);
 
 /**
  * Append the contents of an appfile to an argument vector, one app

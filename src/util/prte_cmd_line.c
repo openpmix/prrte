@@ -37,6 +37,7 @@
 #ifdef HAVE_UNISTD_H
 #    include <unistd.h>
 #endif
+#include <pwd.h>
 
 #include "src/util/pmix_argv.h"
 #include "src/util/pmix_cmd_line.h"
@@ -382,6 +383,35 @@ int prte_parse_pid_option(const char *value, pid_t *pid, const char **filename)
         return PRTE_ERR_FILE_READ_FAILURE;
     }
     *pid = (pid_t) ul;
+    return PRTE_SUCCESS;
+}
+
+int prte_parse_user_option(const char *value, uid_t *uid)
+{
+    struct passwd pwd, *pwp = NULL;
+    char pwbuf[4096];
+    unsigned long ul;
+    size_t n;
+
+    if (NULL == value || NULL == uid || '\0' == value[0]) {
+        return PRTE_ERR_BAD_PARAM;
+    }
+    /* digits alone are a uid - no user name is all digits */
+    for (n = 0; '\0' != value[n] && isdigit((unsigned char) value[n]); n++) {
+    }
+    if ('\0' == value[n]) {
+        /* the PMIx attribute is 32 bits, and -1 is no user at all */
+        if (PRTE_SUCCESS != prte_parse_uint_option(value, UINT32_MAX, &ul) ||
+            (unsigned long) (uid_t) ul != ul || (uid_t) -1 == (uid_t) ul) {
+            return PRTE_ERR_BAD_PARAM;
+        }
+        *uid = (uid_t) ul;
+        return PRTE_SUCCESS;
+    }
+    if (0 != getpwnam_r(value, &pwd, pwbuf, sizeof(pwbuf), &pwp) || NULL == pwp) {
+        return PRTE_ERR_BAD_PARAM;
+    }
+    *uid = pwp->pw_uid;
     return PRTE_SUCCESS;
 }
 
