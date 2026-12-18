@@ -190,6 +190,15 @@ the proc *has* a node before it starts. `setup_vm` links the two when it
 creates a daemon, so a report naming a rank with no node is a report from
 something we did not launch — a diagnostic, not a segfault in the HNP.
 
+A report that cannot be used fails the launch rather than being used: an
+empty URI or node name (either may unpack as NULL), a compressed topology
+PMIx will not decompress (it can return false without writing the output
+byte object, which is therefore constructed first), and a topology string
+that unpacks as success with no topology. The daemon is marked `RUNNING`
+and alive — and a returning one restored to the daemon count — only after
+its whole report has been read, so a report that fails part way leaves the
+daemon as it was. `test_malformed_daemon_report` sends one of each.
+
 ---
 
 ## `plm_base_receive.c` — the command processor

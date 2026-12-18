@@ -724,7 +724,7 @@ static void _toolconn(int sd, short args, void *cbdata)
         goto packfail;
     }
     // record the request and pass the location along
-    cd->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, cd);
+    prte_pmix_server_req_track(cd, PRTE_PMIX_SERVER_REQ_TOOL);
     xrc = PMIx_Data_pack(NULL, buf, &cd->local_index, 1, PMIX_INT);
     if (PMIX_SUCCESS != xrc) {
         goto packfail;
@@ -874,8 +874,9 @@ void pmix_server_logging_resp(int status, pmix_proc_t *sender,
         return;
     }
 
-    // lookup our req
-    req = (prte_pmix_server_req_t*)pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs, local_index);
+    // lookup our req - only a log request: the index came off the wire,
+    // and the table holds every kind of request
+    req = prte_pmix_server_req_find(local_index, PRTE_PMIX_SERVER_REQ_LOG);
     if (NULL == req) {
         // nothing we can do
         PMIX_ERROR_LOG(PMIX_ERR_NOT_FOUND);
@@ -926,7 +927,7 @@ static void process_log(int sd, short args, void *cbdata)
     PMIX_DATA_BUFFER_CREATE(buf);
 
     // cache the operation
-    req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+    prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_LOG);
     // pack the local index
     rc = PMIx_Data_pack(NULL, buf, &req->local_index, 1, PMIX_INT);
     if (PMIX_SUCCESS != rc) {

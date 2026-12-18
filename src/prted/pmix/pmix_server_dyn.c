@@ -72,8 +72,9 @@ void pmix_server_notify_spawn(pmix_nspace_t jobid, int room, pmix_status_t ret)
         return;
     }
 
-    /* retrieve the request */
-    req = (prte_pmix_server_req_t*)pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs, room);
+    /* retrieve the request - only a spawn: the room may have come off the
+     * wire, and the table holds every kind of request */
+    req = prte_pmix_server_req_find(room, PRTE_PMIX_SERVER_REQ_SPAWN);
     if (NULL == req) {
         /* we are hosed */
         PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
@@ -162,7 +163,7 @@ static void spawn(int sd, short args, void *cbdata)
     PMIX_ACQUIRE_OBJECT(req);
 
     /* add this request to our tracker array */
-    req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+    prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_SPAWN);
 
     /* include the request room number for quick retrieval */
     prte_set_attribute(&req->jdata->attributes, PRTE_JOB_ROOM_NUM,

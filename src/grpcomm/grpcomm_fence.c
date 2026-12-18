@@ -1091,7 +1091,8 @@ static bool fence_should_delay(void)
  * server ran out of time, our blob goes in under PRTE_GRPCOMM_PARTICIPANTS.
  * The array is a shallow copy, so the ordinary fence pays for one small
  * allocation of pointers' worth and no deep copy. */
-static pmix_status_t pack_fence_info(pmix_data_buffer_t *relay, prte_pmix_fence_caddy_t *cd)
+pmix_status_t prte_grpcomm_fence_pack_info(pmix_data_buffer_t *relay,
+                                           prte_pmix_fence_caddy_t *cd)
 {
     pmix_info_t *arr = NULL;
     pmix_byte_object_t bo;
@@ -1105,8 +1106,13 @@ static pmix_status_t pack_fence_info(pmix_data_buffer_t *relay, prte_pmix_fence_
     if (NULL == arr) {
         return PMIX_ERR_NOMEM;
     }
+    /* The participants entry is ours alone: the one this daemon adds below
+     * is the only one the controller may merge.  A caller's directives are
+     * forwarded here as they came, and nothing reserves this key against a
+     * client passing one of its own, so drop any it brought. */
     for (n = 0; NULL != cd->info && n < cd->ninfo; n++) {
-        if (!PMIX_CHECK_KEY(&cd->info[n], PMIX_LOCAL_PARTICIPANTS)) {
+        if (!PMIX_CHECK_KEY(&cd->info[n], PMIX_LOCAL_PARTICIPANTS) &&
+            !PMIX_CHECK_KEY(&cd->info[n], PRTE_GRPCOMM_PARTICIPANTS)) {
             memcpy(&arr[k++], &cd->info[n], sizeof(pmix_info_t));
         }
     }
@@ -1223,7 +1229,7 @@ static void fence(int sd, short args, void *cbdata)
     }
 
     // pack the info structs
-    rc = pack_fence_info(relay, cd);
+    rc = prte_grpcomm_fence_pack_info(relay, cd);
     if (PMIX_SUCCESS != rc) {
         PMIX_ERROR_LOG(rc);
         PMIX_DATA_BUFFER_RELEASE(relay);
