@@ -77,6 +77,9 @@ typedef struct {
     pmix_list_t addrs;
     prte_oob_tcp_addr_t *active_addr;
     prte_oob_tcp_state_t state;
+    uint64_t epoch;            /**< boot epoch the far end gave in the handshake of the
+                                    connection held, 0 if none: a handshake giving a later one
+                                    is a new instance of the daemon, which may replace it */
     bool established;          /**< did the connection currently held ever reach CONNECTED?
                                     Cleared by prte_oob_tcp_peer_close, so it always describes
                                     the connection being closed.  Separates a connection that
