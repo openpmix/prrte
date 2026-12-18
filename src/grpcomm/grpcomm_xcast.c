@@ -594,6 +594,53 @@ int prte_grpcomm_xcast_topo(prte_rml_tag_t tag, pmix_data_buffer_t *msg,
     return PRTE_SUCCESS;
 }
 
+/* Whether the master broadcasts what `sender` relayed to it for `tag`.
+ *
+ * Every broadcast starts as a relay to the master - its own included, since
+ * begin_xcast() sends each one to PRTE_PROC_MY_HNP - and the master numbers
+ * it and sends it down the tree, where each daemon delivers it to `tag` as a
+ * message from itself.  So it is here, and only here, that who asked for a
+ * broadcast can be told apart.
+ *
+ * The master broadcasts its own to any tag.  Another daemon of this DVM, and
+ * a live one, originates only three kinds: a job-control command a local tool
+ * asked for (pmix_server_job_ctrl.c, to PRTE_RML_TAG_DAEMON), a monitor
+ * request (pmix_server_monitor.c) and an event notification
+ * (pmix_server_notify.c, pmix_server_connect.c).  The rest - wireup, the
+ * fault and revival notices, launch, file staging, IOF and the collective
+ * releases - only the master sends. */
+static bool relay_permitted(const pmix_proc_t *sender, prte_rml_tag_t msg_tag)
+{
+    if (PMIX_CHECK_PROCID_STRICT(sender, PRTE_PROC_MY_NAME)) {
+        return true;
+    }
+    if (!PMIX_CHECK_NSPACE_STRICT(sender->nspace, PRTE_PROC_MY_NAME->nspace) ||
+        PMIX_RANK_VALID < sender->rank || NULL == prte_get_proc_object(sender) ||
+        pmix_bitmap_is_set_bit(&prte_rml_base.failed_dmns, (int) sender->rank)) {
+        return false;
+    }
+    return PRTE_RML_TAG_DAEMON == msg_tag || PRTE_RML_TAG_MONITOR_REQUEST == msg_tag ||
+           PRTE_RML_TAG_NOTIFICATION == msg_tag;
+}
+
+/* The tag a relay is for, read without consuming it: it follows the ack id,
+ * and unpacking only moves the buffer's read pointer, so putting the pointer
+ * back leaves the buffer as it was - with no copy of a payload that can be a
+ * whole fence's modex. */
+static bool peek_relay_tag(pmix_data_buffer_t *buffer, prte_rml_tag_t *msg_tag)
+{
+    char *mark = buffer->unpack_ptr;
+    pmix_rank_t ack_id;
+    int32_t cnt = 1;
+    bool ok;
+
+    ok = PMIX_SUCCESS == PMIx_Data_unpack(NULL, buffer, &ack_id, &cnt, PMIX_PROC_RANK);
+    cnt = 1;
+    ok = ok && PMIX_SUCCESS == PMIx_Data_unpack(NULL, buffer, msg_tag, &cnt, PRTE_RML_TAG);
+    buffer->unpack_ptr = mark;
+    return ok;
+}
+
 void prte_grpcomm_xcast_recv(
     int status, pmix_proc_t *sender, pmix_data_buffer_t *buffer,
     prte_rml_tag_t tag, void *cbdata
@@ -678,9 +725,23 @@ void prte_grpcomm_xcast_recv(
     bool late_joiner = !PRTE_PROC_IS_MASTER && (0 == TREE_OF(sig).op_id_inited);
 
     if(PRTE_PROC_IS_MASTER){
+        prte_rml_tag_t msg_tag;
+
         if(sig.op_id){
             // If I'm HNP, I expect sender has not assigned a global ID
             PRTE_ERROR_LOG( PRTE_ERR_DUPLICATE_MSG );
+            return;
+        }
+        /* Before it is numbered: the ids of a tree are retired strictly in
+         * order, so one handed to a relay that is then refused would hold up
+         * every broadcast after it.  A relay whose tag cannot be read is left
+         * to the unpack below, which reports it as it reports any other. */
+        if (peek_relay_tag(buffer, &msg_tag) && !relay_permitted(sender, msg_tag)) {
+            pmix_output_verbose(1, prte_grpcomm_globals.output,
+                                "%s grpcomm:xcast broadcast to tag %u relayed by %s refused: "
+                                "not a live daemon, or a tag only the master sends to",
+                                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), (unsigned) msg_tag,
+                                PRTE_NAME_PRINT(sender));
             return;
         }
         sig.op_id = ++TREE_OF(sig).op_id_inited;

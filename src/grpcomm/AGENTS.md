@@ -217,7 +217,8 @@ The most intricate file. `prte_grpcomm_xcast()` is just
 
 ### Message flow
 
-1. **Originate (`xcast_nb`).** Any daemon can originate. Builds an `op_t`,
+1. **Originate (`xcast_nb`).** Any daemon can originate, though the master
+   broadcasts only some tags for another daemon (step 3). Builds an `op_t`,
    stashes the (possibly compressed) message and tag, records the optional
    completion callback, thread-shifts to `begin_xcast`.
 2. **`begin_xcast`.** Packs the op and reliably sends it **to the HNP**.
@@ -227,6 +228,24 @@ The most intricate file. `prte_grpcomm_xcast()` is just
    `++op_id_inited` for the tree the broadcast travels — unique and
    monotonic **within that tree**, not across trees. A non-zero op-id
    arriving at the HNP is a bug (`PRTE_ERR_DUPLICATE_MSG`).
+   **Before** numbering it, the HNP decides whether to broadcast it at all
+   (`relay_permitted()`), because step 5 delivers every broadcast as a
+   message from the receiving daemon itself, so this is the one place who
+   asked for it can be told apart. Its own relays go out to any tag.
+   Another daemon's go out only if that daemon is a live one of this DVM (strict
+   namespace, a proc in the daemon job, not in `failed_dmns`), and only to
+   the three tags a daemon originates: `DAEMON` (a job-control command a
+   local tool asked for, `pmix_server_job_ctrl.c`), `MONITOR_REQUEST`
+   (`pmix_server_monitor.c`) and `NOTIFICATION` (`pmix_server_notify.c`,
+   `pmix_server_connect.c`). Every other tag - `WIREUP`, the fault and
+   revival notices, launch, file staging, IOF, the collective releases -
+   only the master broadcasts. **A daemon that starts broadcasting a new
+   tag must add it there.** A refused relay is logged at verbosity 1 and
+   dropped; nothing waits on it, since the originator discarded its op in
+   step 2. It must not be numbered first: a tree retires its ids strictly
+   in order, so an id that never completes holds up every later broadcast.
+   The tag is read with `peek_relay_tag()`, which puts the read pointer
+   back rather than copying a payload that can be a whole modex.
 4. **Forward down the tree** to each routing-tree child, then process
    locally.
 5. **Process locally (`process_msg`).** Decompresses and delivers to
@@ -550,7 +569,9 @@ list. Anything that looks an op up or places it must compare **both**:
   ordinary broadcast takes, so keep that case free of the walk.
 
 `test_xcast_tree_identity` (`test/unit/grpcomm`) drives the controller's
-receive and ack paths with one op of each tree held in flight.
+receive and ack paths with one op of each tree held in flight. `test_xcast_relay_origin` drives
+the controller's relay check: what each sender may have broadcast, and that
+a refused relay leaves no gap in the numbering.
 
 ### Ordering and fault tolerance
 
