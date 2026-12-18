@@ -603,3 +603,8 @@ int prte_filem_base_none_link_local_files(prte_job_t *jdata, prte_app_context_t 
     PRTE_HIDE_UNUSED_PARAMS(jdata, app);
     return PRTE_SUCCESS;
 }
+
+void prte_filem_base_none_job_complete(const pmix_nspace_t job)
+{
+    PRTE_HIDE_UNUSED_PARAMS(job);
+}

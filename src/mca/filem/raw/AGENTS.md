@@ -73,31 +73,41 @@ how much of a staged file the daemons hold at once.
 |-------|----------|------|
 | `prte_filem_raw_outbound_t` | HNP | One preposition request. Holds the list of `xfers`, the aggregate `status`, and the caller's `cbfunc`/`cbdata`. When its `xfers` list drains, the callback fires. |
 | `prte_filem_raw_xfer_t` | HNP | One file being sent. Carries the read `fd`, the libevent `ev` (the caddy field — **named `ev`** as required), `src` (local path, for dup detection), `file` (remote-relative path), `type`, `mode` (the source file's permission bits), `nspace` (the job whose transfer it is), `nchunk` (next chunk index), the flow-control state (`inflight`, `paused`, `retired`) described under *flow control*, and the delivery accounting (`nexpected`, `nrecvd`, the `acked` bitmap, `horizon`) described under *completion accounting*. |
-| `prte_filem_raw_incoming_t` | daemon | One file being received. Carries the write `fd`, `ev`, `file`/`fullpath`, `type`, `mode`, `nspace` (the job that sent it), the `outputs` list of pending write buffers, and `link_pts` (the paths, relative to the session dir, to place). |
+| `prte_filem_raw_incoming_t` | daemon | One file of one job being received, keyed by `nspace` and `file` together (`prte_filem_raw_find_incoming()`). Carries the write `fd`, `ev`, `file`, the job's staging directory `dir` and `fullpath` in it, `type`, `mode`, the `receiving`/`failed` state described under *the receive rules*, the `outputs` list of pending write buffers, and `link_pts` (the paths, relative to `dir`, to place). |
 | `prte_filem_raw_output_t` | daemon | One received chunk: `numbytes` + a `PRTE_FILEM_RAW_CHUNK_MAX` data buffer, queued on an incoming file's `outputs` list for the write handler. |
 
-`xfer` and `incoming` both embed `ev` and use `PRTE_PMIX_THREADSHIFT` /
-`prte_event_active` to drive their I/O on the progress thread — they are
-long-lived caddies, released only when the transfer finishes.
+`xfer` and `incoming` both embed `ev` and drive their I/O on the progress
+thread with it — they are long-lived caddies. An `xfer` is released when
+its transfer is retired. An `incoming` lives until its job ends
+(`raw_job_complete`, below), because `raw_link_local_files` reads it at
+launch; its `ev` is set once, by the constructor, and only ever activated
+after that, since a restaged file's first chunk can find it still pending.
 
 ---
 
 ## `raw_init` / `raw_finalize`
 
 `raw_init` constructs the `incoming_files` list and posts a **persistent
-RML recv** on `PRTE_RML_TAG_FILEM_BASE` bound to `recv_files` (this fires
-on every node — HNP and daemons — since the HNP is also a target of its
-own broadcast). If it is the HNP, it also constructs `outbound_files` and
-`positioned_files` and posts a second persistent recv on
-`PRTE_RML_TAG_FILEM_BASE_RESP` bound to `recv_ack`. `raw_finalize`
+RML recv** on `PRTE_RML_TAG_FILEM_BASE` bound to `prte_filem_raw_recv_files`
+(this fires on every node — HNP and daemons — since the HNP is also a
+target of its own broadcast). If it is the HNP, it also constructs
+`outbound_files` and posts a second persistent recv on
+`PRTE_RML_TAG_FILEM_BASE_RESP` bound to `prte_filem_raw_recv_ack`. The two
+handlers are exported so the unit tests (`test/unit/filem`) can call them. `raw_finalize`
 **cancels both recvs** and then drains and destructs those lists — in an
 `--enable-mca-dso` build the framework close that follows unloads this
 component, so a recv left posted is an RML callback pointing into memory
 that is about to be unmapped.
 
-Three file-scoped lists hold all state:
-`outbound_files`/`positioned_files` (HNP) and `incoming_files` (every
-node).
+Two file-scoped lists hold all state: `outbound_files` (HNP) and
+`incoming_files` (every node).
+
+**Nothing is kept from one job for the next.** Each job's files are
+broadcast for that job and staged for it alone, even when an earlier job
+preloaded the same name or the same path: a name can be reused for another
+file and a file can be edited between jobs, and nothing here can tell. A
+record of files already "positioned", which let a later job skip the
+broadcast, was removed for that reason.
 
 ---
 
@@ -150,16 +160,10 @@ The framework entry point on the master. Steps:
 3. If nothing was collected, fire the callback and return `PRTE_SUCCESS`.
 4. Create one `outbound` object, stash `cbfunc`/`cbdata`, append it to
    `outbound_files`.
-5. For each file set, **de-duplicate**: skip anything whose `src` already
-   appears in `positioned_files` **and reached at least as many daemons as
-   the DVM has now**, or appears in any in-flight `outbound->xfers`
-   (already queued). This is why the same file referenced by multiple apps
-   is broadcast only once — and why an **elastic** DVM that grew since the
-   last broadcast sends it again: the daemons that joined afterwards never
-   saw it, and skipping the resend would launch procs there with the file
-   simply absent, with no error anywhere. Any stale `positioned_files`
-   entry for a file being resent is dropped so the list cannot accumulate
-   one dead record per grow.
+5. For each file set, **de-duplicate within the job**: skip anything
+   already in an in-flight `outbound->xfers` for *this* job with the same
+   source and delivered name, so a file named by several of its apps is
+   broadcast once. Another job's transfer of it is not reused (see above).
 6. `open()` the source `O_RDONLY`, set it `O_NONBLOCK`, build a
    `prte_filem_raw_xfer_t`, and `PRTE_PMIX_THREADSHIFT` it to
    `send_chunk`.
@@ -180,21 +184,19 @@ Runs on the progress thread, re-arming itself until EOF:
    from a complete one and will ack it as staged, so this is the only
    place that knows the bytes never left.
 2. If `prte_dvm_abort_ordered`, retire the xfer and stop.
-3. Pack a buffer `{file(string), nchunk(int32), numbytes(int32),
-   data(numbytes bytes)}`, leaving `data` out when `numbytes` is 0.
+3. Pack a buffer `{file(string), nspace, nchunk(int32), numbytes(int32),
+   data(numbytes bytes)}`, leaving `data` out when `numbytes` is 0. Every
+   chunk names the job: a file is staged for one job, and two jobs may be
+   sending a file of the same name at the same time.
    The count travels ahead of the bytes because an unpack must ask for
    exactly the count that was packed (PMIx v7): a receiver that asked
    for `PRTE_FILEM_RAW_CHUNK_MAX` and took what came refused every short
    last chunk, and every preload failed. Then,
-   on the **first chunk** (`nchunk == 0`) also append the `type`, the
-   source file's `mode` and the `nspace` of the job whose transfer it is,
-   which is everything the receiver is told about the file. The mode
-   matters: without it the receiver had to guess, and it guessed `0600`
-   for anything not flagged as the job's executable, so
-   `--preload-files helper.sh` delivered a script the ranks could not run.
-   The job is what lets a daemon that refuses the file say whose request it
-   refused (below). A file is broadcast once, by the first job to name it,
-   so it is that job's.
+   on the **first chunk** (`nchunk == 0`) also append the `type` and the
+   source file's `mode`. The mode matters: without it the receiver had to
+   guess, and it guessed `0600` for anything not flagged as the job's
+   executable, so `--preload-files helper.sh` delivered a script the ranks
+   could not run.
 4. `prte_grpcomm.xcast(PRTE_RML_TAG_FILEM_BASE, &chunk)` — broadcast to
    **all daemons at once**. Increment `nchunk`.
 5. If `numbytes == 0` this was the EOF chunk: close the fd and stop.
@@ -260,14 +262,18 @@ telling its caller: `begin_xcast`'s pack and send failures now go through
 op. Without that a failed broadcast would leave this pump paused forever
 with the job wedged at `VM_READY`.
 
-### `recv_ack` + `xfer_complete` — completion accounting
+### `prte_filem_raw_recv_ack` — completion accounting
 
-Each daemon sends an ack `{file, status}` per file. `recv_ack` finds the
-matching `xfer` in `outbound_files`, records any non-success status, sets
-the sender's bit in `xfer->acked` and bumps `xfer->nrecvd`, then calls
-`xfer_check_complete()`. When `nrecvd >= xfer->nexpected` the file is
-fully positioned: `xfer_complete` moves the xfer from `outbound->xfers` to
-`positioned_files`. When an outbound's `xfers` list is empty, its `cbfunc`
+Each daemon sends an ack `{file, nspace, status}` per file.
+`prte_filem_raw_recv_ack` offers it to each `xfer` in `outbound_files`
+through `prte_filem_raw_take_ack()`, which takes it only for the same job
+and file, and only from a daemon the file was broadcast to — the sender's
+namespace is the DVM's and its rank is below `horizon`. The rank is the
+sender's bit in `acked`, so one from anywhere else would grow that bitmap
+by whatever rank it named. A taken ack records any non-success status, sets
+the bit and bumps `nrecvd` the first time, and `xfer_check_complete()`
+follows. When `nrecvd >= xfer->nexpected` the file is delivered and the
+xfer is retired. When an outbound's `xfers` list is empty, its `cbfunc`
 fires (this is the state machine's `files_ready`) and the outbound is
 released.
 
@@ -310,14 +316,10 @@ leave `send_chunk` pumping bytes for a file the job has been told is in
 place.
 
 **Every exit from a transfer goes through `xfer_retire()`**, which is the
-one place that unlinks the xfer from `outbound->xfers` and, when that list
-empties, fires the completion callback and releases the outbound. Its
-`positioned` argument says whether the transfer actually reached every
-daemon: `true` parks the xfer on `positioned_files` so a later job in this
-DVM does not resend the same bytes, `false` releases it, because a file
-that failed on the way out was never delivered and recording it as
-positioned would make the next job skip a file that is not there.
-`xfer_complete()` is just `xfer_retire(..., true)`.
+one place that unlinks the xfer from `outbound->xfers`, releases it, and,
+when that list empties, fires the completion callback and releases the
+outbound. A non-success status, whether from the pump or from a daemon's
+ack, becomes the outbound's and so the job's.
 
 A bailout that only closes the fd and returns — which every pack and
 `xcast` failure in `send_chunk` used to do — leaves the xfer on the
@@ -331,39 +333,60 @@ walking freed memory.
 
 ## Daemon receive path
 
-### `recv_files` — reassemble chunks
+### `prte_filem_raw_recv_files` — reassemble chunks
 
 Fires on `PRTE_RML_TAG_FILEM_BASE` for each broadcast chunk:
 
-1. Unpack `{file, nchunk}`; if `nchunk < 0` treat as EOF (`nbytes = 0`),
-   else unpack the count, refuse one outside `0..PRTE_FILEM_RAW_CHUNK_MAX`,
-   and unpack exactly that many bytes; on chunk 0 also unpack `type`, `mode` and
-   `nspace`, in that order - the packer and unpacker change together.
-   A name carrying a `..` component is refused here too, even though the
-   sender is supposed to have refused it already — this is the side that
-   would do the `O_TRUNC`.
-2. Find or create the matching `prte_filem_raw_incoming_t` in
-   `incoming_files`.
-3. **On chunk 0**: build `fullpath` under
-   `prte_process_info.top_session_dir`, create the parent directory, and
-   `open()` the target for writing — `O_RDWR|O_CREAT|O_TRUNC` with the
-   sender's `mode` **for its owner only** (plus `S_IRUSR|S_IWUSR` so we can
-   write what we are about to write), followed by an `fchmod` because
-   `open()` applies the mode only on create and trims it by our umask.
-   Group and other bits are dropped because the file sits directly in the
-   top session directory, which a DVM that accepts other users' tools makes
-   searchable by others; only our own user's jobs may preload, and they run
-   as our own user, so the owner's bits are all the staged copy needs. The sender's whole mode stays on the incoming record
+1. **Only a broadcast is taken.** grpcomm hands a broadcast to its tag as a
+   message from this daemon itself, and nothing else sends on this tag, so
+   a chunk from any other sender is dropped.
+2. Unpack `{file, nspace, nchunk, nbytes}`, refuse a negative chunk number
+   or a count outside `0..PRTE_FILEM_RAW_CHUNK_MAX`, and unpack exactly
+   that many bytes; on chunk 0 also unpack `type` and `mode`, in that
+   order - the packer and unpacker change together. A name that is empty,
+   absolute or carries a `..` component is refused here too, even though
+   the sender is supposed to have refused it already — this is the side
+   that would do the `O_TRUNC`.
+3. Find the record for this job's file (`prte_filem_raw_find_incoming`),
+   and apply **the receive rules**:
+   - **A first chunk starts the transfer afresh.** It creates the record,
+     or resets an existing one (`incoming_reset`): an open descriptor is
+     closed, chunks not yet written and the old link points are dropped,
+     and a refusal is cleared. It sets `receiving`.
+   - **A later chunk belongs only to a transfer under way** — a record
+     that is `receiving`. One with no record, a refused record, or a
+     record whose end was already queued is dropped. A later chunk never
+     creates a record: it has no type, mode or directory to stage with.
+   - **The end of the file** (a zero count) clears `receiving` once it is
+     queued, so nothing after it is appended behind the EOF.
+   - **A refusal is kept** (`incoming_failed`): the record stays on the
+     list with `failed` set and its descriptor closed, the HNP is told,
+     and the rest of the file's chunks are dropped against it, until a
+     first chunk stages it again. Releasing the record instead would let
+     the next chunk start one of its own.
+4. **On chunk 0**: stage the file in the job's own directory,
+   `<top_session_dir>/preload/<job dir>` (`prte_filem_raw_stage_dir`;
+   `<job dir>` is the name the job's session directory has, under the same
+   rule — a namespace that does not give a single directory entry is
+   refused), creating it and the file's parent directories with
+   `pmix_os_dirpath_create_under`, and `open()` the target for writing —
+   `O_RDWR|O_CREAT|O_TRUNC` with the sender's `mode` **for its owner
+   only** (plus `S_IRUSR|S_IWUSR` so we can write what we are about to
+   write), followed by an `fchmod` because `open()` applies the mode only
+   on create and trims it by our umask. Only our own user's jobs may
+   preload, and they run as our own user, so the owner's bits are all the
+   staged copy needs. The sender's whole mode stays on the incoming record
    (`incoming->mode`), and `place_file()` gives *that* to the copy in the
    working directory, so what is placed still arrives with the mode it was
    sent with. An archive's members are unpacked by `tar` with their own
-   modes, and placed with them. Then threadshift the incoming to
-   `write_handler`.
-4. Copy the payload into a fresh `prte_filem_raw_output_t`, append it to
+   modes, and placed with them.
+5. Copy the payload into a fresh `prte_filem_raw_output_t`, append it to
    `incoming->outputs`, and (if not already pending) activate the write
    event.
 
-Any failure is reported back to the HNP via `send_complete(file, err)`.
+Every refusal of a file is reported back to the HNP via
+`send_complete(file, nspace, err)`; a dropped stray chunk is not, since the
+transfer it would belong to has already been answered for.
 
 ### `write_handler` — drain to disk, then finalize
 
@@ -374,15 +397,18 @@ Runs on the progress thread; consumes `incoming->outputs`:
 - When it hits the **zero-byte** output (EOF), it closes the fd and
   finalizes by `type`:
   - `FILE`/`EXE`: register the file's own relative path as the single link
-    point, then `send_complete(file, PRTE_SUCCESS)`.
+    point, then `send_complete(file, nspace, PRTE_SUCCESS)`.
   - `TAR`/`BZIP`/`GZIP`: list the archive (`list_archive`), refuse it
     unless `prte_filem_base_archive_members_ok()` accepts the listing,
-    `chdir` to `top_session_dir`, run `tar xf`/`tar xjf`/`tar xzf` on the
+    `chdir` to the job's staging directory, run `tar xf`/`tar xjf`/`tar xzf` on the
     archive's **full path** via `system()`, `chdir` back, then take the
     link points from the same listing (`link_archive`) and ack.
 
-**Link points are always relative to `top_session_dir`**, which is why the
-archive is unpacked *there* rather than beside itself: an archive staged as
+A write error, or any failure finalizing an archive, refuses the file as
+above (`incoming_failed`).
+
+**Link points are always relative to the job's staging directory**, which
+is why the archive is unpacked *there* rather than beside itself: an archive staged as
 `sub/bundle.tar` must still deliver its contents at the paths the archive
 names them by, not under `sub/`. (Unpacking beside itself and naming the
 archive by its staged relative name were both broken for any archive with a
@@ -417,10 +443,11 @@ individual file becomes its own link point.
 `prte_filem_base_shell_quote()`. Without it a perfectly ordinary
 `my data.tar.gz` reaches `tar` as two arguments and the extract fails.
 
-### `send_complete(file, status)`
+### `send_complete(file, nspace, status)`
 
-Packs `{file, status}` and sends it to the HNP on
-`PRTE_RML_TAG_FILEM_BASE_RESP` — the ack that `recv_ack` counts.
+Packs `{file, nspace, status}` and sends it to the HNP on
+`PRTE_RML_TAG_FILEM_BASE_RESP` — the ack that `prte_filem_raw_recv_ack`
+counts.
 
 It goes out with `PRTE_RML_RELIABLE_SEND`, not a plain send. The ack is the
 only thing that retires a transfer on the master, and a plain send in flight
@@ -441,16 +468,25 @@ working directory:
 2. Confirm there is actually a local child of this job/app still to launch
    (`INIT`/`RESTART`, not `ALIVE`). If not, return without touching
    anything — the user's directory is not ours to write in speculatively.
-3. For each wanted file, find the matching `incoming` entry and, for each
-   of its `link_pts`, `place_file()` it from `top_session_dir` into
+3. For each wanted file, find this job's `incoming` record of it — one
+   staged in full, neither `receiving` nor `failed` — and, for each of its
+   `link_pts`, `place_file()` it from the record's `dir` into
    **`app->cwd`** (creating intermediate dirs as needed).
-4. Then check that every wanted file *had* an entry. It always should —
-   the HNP does not advance the job past pre-positioning until every daemon
-   has acked every file — but when the elastic dedup was wrong (see step 5
-   of `raw_preposition_files`) this is precisely where a job arrived with a
-   file that was never sent, and the only symptom was the app failing to
-   open it. It now names the missing file (`preload-not-staged`) and fails
-   the launch.
+4. Then check that every wanted file *had* such a record. It always should
+   — the HNP does not advance the job past pre-positioning until every
+   daemon has acked every file — but when it does not, the only symptom
+   would be the app failing to open it. It names the missing file
+   (`preload-not-staged`) and fails the launch.
+
+### `raw_job_complete(job)` — a job's staged files go with it
+
+The `job_complete` entry point, called from the daemon's job-cleanup
+command (`PRTE_DAEMON_DVM_CLEANUP_JOB_CMD` in `prted_comm.c`), which every
+daemon runs once per job, the master included. It is called **before** that
+command looks the job up, because a daemon holds a job's staged files
+whether or not the job ever had a proc there — the files reach every node
+before the launch says where the procs go. It releases the job's records
+and removes its staging directory, and `preload/` once that is empty.
 
 `app->cwd` is the whole point: it is the directory every one of this app's
 procs will start in, whatever put them there — the user's cwd, `--wdir`, or
@@ -477,9 +513,7 @@ in order to survive a daemon loss is supplied by the layers underneath it.
   acks, so a transfer still owing one to a departed daemon holds its
   outbound forever and the job wedges at `VM_READY`.
 
-So the handler walks `outbound_files` (and `positioned_files`, whose counts
-answer the "does this file still cover the whole DVM?" question the dedup
-check asks), drops each failed rank from what the transfer is owed via
+So the handler walks `outbound_files`, drops each failed rank from what the transfer is owed via
 `credit_departures()`, and calls `xfer_check_complete()` on anything still
 in flight. It is master-only — `outbound_files` exists nowhere else — and
 does nothing at all on a daemon, whose incoming transfers need no repair.
@@ -528,22 +562,25 @@ bootstrap DVM, a daemon **revival**, where nothing had failed at all.
   `send_complete` so the HNP's ack count can complete, and the HNP's
   outbound callback must fire on every path — a dropped ack or missed
   callback hangs the job at `VM_READY`. This is the classic `raw` bug.
-- **De-duplication depends on `src`/`positioned_files`.** The
-  already-sent checks in `raw_preposition_files` compare against both
-  `positioned_files` and in-flight `outbound->xfers`; keep both, or the
-  same file gets broadcast repeatedly across successive jobs in a DVM.
+- **De-duplication is within one job only.** The already-sent check in
+  `raw_preposition_files` compares against this job's in-flight
+  `outbound->xfers`. Do not widen it to other jobs or reintroduce a record
+  of delivered files: a later job may mean different contents by the same
+  name or path (see *raw_init*).
   The comparison is `same_source()` — `stat` identity, not `strcmp` —
   because `./mesh.dat` and `mesh.dat` are the same file and two apps of one
   job may name it each way. Read as different files they dedup as two
   transfers *and*, worse, trip the clash check as "two different files
   under one delivered name" and refuse a launch that was fine.
-- **Chunk-0 carries the metadata.** File `type` (and the fd-open
-  decision) rides only on the first chunk; the zero-byte final chunk
-  triggers finalize. Don't reorder or coalesce these.
+- **Chunk-0 carries the metadata.** File `type` and `mode` (and the
+  fd-open decision) ride only on the first chunk; the zero-byte final chunk
+  triggers finalize. Don't reorder or coalesce these. The job's namespace
+  rides on every chunk and every ack: the job and the file name together
+  are what identify a transfer.
 - **Paths are forced relative** on both the send side (basename for an
   absolute spec, leading `./`/`../` stripped from a relative one, a `..`
-  anywhere else refused) and the write side (rooted at `top_session_dir`,
-  then at `app->cwd`). This is a security property — staging must never
+  anywhere else refused) and the write side (rooted at the job's staging
+  directory, then at `app->cwd`). This is a security property — staging must never
   let a user overwrite an arbitrary path on a remote node. Preserve it,
   and express it through the base helpers
   (`prte_filem_base_strip_leading_dots` / `..._has_dotdot`) rather than
@@ -580,16 +617,14 @@ bootstrap DVM, a daemon **revival**, where nothing had failed at all.
   else observes the changed cwd — but a very large archive stalls the
   daemon. If that ever matters, move the extraction off the progress
   thread rather than trying to make the `chdir` safe.
-- **On an error, unlink an object from its list *before* releasing it.**
-  Several receive-side error paths add an `incoming` (or `xfer`) to a
-  file-scoped list and, on a later failure, must both
-  `pmix_list_remove_item` it and `PMIX_RELEASE` it — releasing without
-  removing leaves a dangling pointer that the next chunk walks. The
-  chunk-0 `recv_files` failure paths (dirpath-create and fd-open) now do
-  this consistently; keep new bailouts consistent too. Likewise
-  `recv_ack` must `free()` the unpacked filename on the no-match fall-off,
-  and the `write_handler` EOF marker output must be `PMIX_RELEASE`d before
-  finalize — both were leaks.
+- **A receive-side failure marks the record; it does not release it.**
+  Use `incoming_failed()`, which closes the descriptor, drops the queued
+  chunks, tells the HNP and keeps the record on `incoming_files` with
+  `failed` set. Releasing it lets the file's next chunk find nothing and,
+  in the code this replaced, start a record of its own whose event had
+  never been set. Likewise `prte_filem_raw_recv_ack` must `free()` the
+  unpacked filename on the no-match fall-off, and the `write_handler` EOF
+  marker output must be `PMIX_RELEASE`d before finalize — both were leaks.
 
 - **On open failure, `raw_preposition_files` records the error and lets
   the async path report it — it must NOT free the `outbound`.** Files are
@@ -698,11 +733,12 @@ non-success, so two things there are load-bearing:
   but must then set `rc = PRTE_SUCCESS` before the `symlink()`; otherwise a
   perfectly good link returns the stale `-11` (which surfaces as
   `PRTE_ERR_IN_ERRNO`) and every preload launch fails.
-- **The symlink *source* is `top_session_dir`, not `jdata->session_dir`.**
-  `recv_files` writes staged bytes under `prte_process_info.top_session_dir`
-  (per-node, shared across jobs), so `raw_link_local_files` passes that as
-  `create_link`'s `my_dir`. Passing the job dir as the source builds a
-  dangling link one level too deep.
+- **The symlink *source* is the job's staging directory, not
+  `jdata->session_dir`.** `prte_filem_raw_recv_files` writes staged bytes
+  under `<top_session_dir>/preload/<job dir>`, the record's `dir`, so
+  `raw_link_local_files` passes that as `create_link`'s `my_dir`. The job's
+  session directory is where a `--preload-binary` app *runs*, and so where
+  the link goes: staging there too would link the file to itself.
 
 Both were live bugs that made `--preload-files`/`--preload-binary` fail
 outright.
@@ -733,4 +769,6 @@ file is in flight, where the job must finish rather than park at `VM_READY`
 and the surviving ranks must still get their file. Run them (or an
 equivalent multi-node test) after touching the send/receive/placement paths
 or the fault handler — the `test/unit/filem` unit test covers the
-base classes, the "none" module, and the naming rules, but not delivery.
+base classes, the "none" module, the naming rules and, through the two
+exported handlers, the receive rules and the ack accounting on one node,
+but not delivery between daemons.

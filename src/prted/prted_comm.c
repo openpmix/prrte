@@ -63,6 +63,7 @@
 #include "src/util/session_dir.h"
 
 #include "src/mca/errmgr/errmgr.h"
+#include "src/mca/filem/filem.h"
 #include "src/mca/ess/ess.h"
 #include "src/grpcomm/grpcomm.h"
 #include "src/mca/iof/base/base.h"
@@ -699,6 +700,12 @@ void prte_daemon_recv(int status, pmix_proc_t *sender,
          * this comes before the job lookup */
         if (!PRTE_PROC_IS_MASTER) {
             prte_odls_base_discard_slices(job);
+        }
+        /* and so are any files staged here for it - which this node holds
+         * whether or not the job ever had a proc here, so this too comes
+         * before the job lookup */
+        if (NULL != prte_filem.job_complete) {
+            prte_filem.job_complete(job);
         }
 
         /* look up job data object */

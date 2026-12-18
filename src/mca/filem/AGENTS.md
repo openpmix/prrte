@@ -25,9 +25,10 @@ Unlike most PRRTE frameworks, `filem` runs on **both** ends of the DVM:
   for preload requests, reads the source files, and broadcasts their
   contents to every daemon.
 - **prted (per-node daemon)** — receives. Each daemon writes the bytes
-  into its node's top session directory, unpacks archives, and later
-  copies the staged files into the working directory of each app it is
-  about to launch.
+  into a staging directory of the job's own under its node's top session
+  directory, unpacks archives, and later copies the staged files into the
+  working directory of each app it is about to launch. The staging
+  directory goes when the job does (`job_complete`, below).
 
 ### Place in the launch flow
 
@@ -100,12 +101,14 @@ pointer:
 | `wait_all` | `int (pmix_list_t *)` | Block until a list of async requests completes. | `PRTE_SUCCESS`/`PRTE_ERROR` |
 | `preposition_files` | `int (prte_job_t *, prte_filem_completion_cbfunc_t, void *)` | **Stage a whole job's preload files to every node (async).** | `PRTE_SUCCESS`, callback on completion |
 | `link_local_files` | `int (prte_job_t *, prte_app_context_t *)` | **Place already-staged files in the app's working directory.** | `PRTE_SUCCESS`/error |
+| `job_complete` | `void (const pmix_nspace_t)` | **A job has ended: release what was staged for it on this node.** Called by every daemon, the master too, from the daemon job-cleanup command — before that command looks the job up, since a node holds a job's staged files whether or not the job had a proc there. | — |
 
 The completion callback type is
 `typedef void (*prte_filem_completion_cbfunc_t)(int status, void *cbdata)`.
 
-**Only `preposition_files` and `link_local_files` are actually invoked
-anywhere in PRRTE today** (from the state machine / PLM and from odls,
+**Only `preposition_files`, `link_local_files` and `job_complete` are
+actually invoked anywhere in PRRTE today** (from the state machine / PLM,
+from odls, and from the daemon's job cleanup in `prted_comm.c`,
 respectively). The put/get/rm/wait half of the vtable is legacy FileM
 API that the `raw` module deliberately wires to the base "none" no-ops.
 If you are adding file-staging behavior, you almost certainly want to
@@ -113,8 +116,8 @@ work through the preposition/link pair, not put/get.
 
 ### The version macro
 
-Components declare `PRTE_MCA_BASE_VERSION(filem)`
-(`PRTE_MCA_BASE_VERSION("filem", 2, 0, 0)`). Note the module
+Components declare `PRTE_MCA_BASE_VERSION(filem)`, which stamps the
+version stated in `filem.h` - 2.1.0 since `job_complete` was added. Note the module
 *struct* is still named `..._1_0_0_t`; the framework version and the
 struct version are independent numbers here.
 
@@ -195,8 +198,8 @@ confirm no unconditional caller dereferences a NULL slot.
 ### The path-safety helpers (`filem_base_fns.c`)
 
 A preloaded file is always delivered *inside* a directory PRRTE chose —
-the node's top session directory on the way in, the app's working
-directory on the way out. Keeping it there is entirely a property of the
+the job's staging directory on the way in, the app's working directory on
+the way out. Keeping it there is entirely a property of the
 **name**, so the naming rules live in the base, next to the classes that
 carry those names, where they can be tested with no DVM:
 

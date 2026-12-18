@@ -117,6 +117,16 @@ before the proc unpack.** The order in the handler is deliberate:
    that closes the target's stdin. See
    [`../prted/AGENTS.md`](../prted/AGENTS.md), "Relaying a tool's stdin".
 
+A third kind, `PRTE_IOF_PULL`, is a daemon recording that a tool attached
+to it wants a job's output (`record_interest()` in
+`src/prted/pmix/pmix_server_gen.c`). It carries no payload: the sender's
+rank becomes its bit in the job's `iof_daemons`, and
+`prte_iof_hnp_relay_to_tool()` sends every output chunk of the job to each
+rank set there. So it is recorded only from a daemon of this DVM — the
+sender's namespace is the DVM's and `prte_get_proc_object()` knows its
+rank — and dropped otherwise; a rank taken as given would size the bitmap,
+and the walk over it on every chunk, by whatever the message named.
+
 ---
 
 ## Stdin injection (`push_stdin`, `hnp_pull`, `iof_hnp_send.c`)
@@ -150,7 +160,12 @@ the HNP's own job family and `prte_dvm_abort_ordered` is set, it drops the
 send (but still forwards to non-daemon tools that may be watching an abort).
 
 The wildcard branch `xcast`s and then releases the buffer — `xcast` copies
-what it needs, so the buffer is the caller's either way. Its return is
+what it needs, so the buffer is the caller's either way. The HNP receives
+its own broadcast too, in `prte_iof_hnp_stdin_recv`, which takes stdin only
+as that broadcast (a message from itself, which is how grpcomm delivers
+one) and matches the target's namespace **strictly**: `PMIX_CHECK_NSPACE`
+takes an empty namespace as a match for every job, so a target of `""` with
+a wildcard rank would have written into every local proc's stdin. Its return is
 reported, not discarded: nothing retries stdin, so a failed broadcast loses
 that fragment outright and returning `PRTE_SUCCESS` over it would make the
 loss silent.
