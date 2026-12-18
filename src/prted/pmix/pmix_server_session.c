@@ -364,8 +364,7 @@ static pmix_status_t scan_resources(prte_sessctrl_t *ctl,
  * matches anything, so that is checked first. */
 static bool from_scheduler(const prte_pmix_server_req_t *req)
 {
-    return (!PMIX_NSPACE_INVALID(prte_pmix_server_globals.scheduler.nspace) &&
-            PMIX_CHECK_PROCID_STRICT(&prte_pmix_server_globals.scheduler, &req->tproc));
+    return prte_pmix_server_is_scheduler(&req->tproc);
 }
 
 /* Walk the request once, recording everything. Nothing is acted on here: an
@@ -2192,8 +2191,7 @@ static void pass_request(int sd, short args, void *cbdata)
      * to defer to - otherwise a standalone DVM could not control its own
      * sessions at all. Everything else is passed up to the scheduler, which
      * owns the decision and will call back down to us to carry it out. */
-    if (PMIX_SUCCESS != rc ||
-        PMIX_CHECK_PROCID(&prte_pmix_server_globals.scheduler, &req->tproc)) {
+    if (PMIX_SUCCESS != rc || prte_pmix_server_is_scheduler(&req->tproc)) {
         prte_pmix_server_session_ctrl_local(req);
         return;
     } else {

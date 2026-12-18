@@ -28,6 +28,7 @@
 #include "src/mca/errmgr/errmgr.h"
 #include "src/mca/plm/base/plm_private.h"
 #include "src/pmix/pmix-internal.h"
+#include "src/prted/pmix/pmix_server_internal.h"
 #include "src/runtime/prte_globals.h"
 #include "src/util/name_fns.h"
 #include "src/util/pmix_printf.h"
@@ -112,7 +113,10 @@ int prte_plm_base_next_jobid(pmix_nspace_t nspace)
             jid = 1;
         }
         (void) snprintf(pjid, PMIX_MAX_NSLEN - 1, "%s@%u", prte_plm_globals.base_nspace, jid);
-        if (NULL == prte_get_job_data_object(pjid)) {
+        /* nor the scheduler's, which it chose itself and holds no job
+         * object for */
+        if (NULL == prte_get_job_data_object(pjid) &&
+            !prte_pmix_server_scheduler_nspace(pjid)) {
             PMIX_LOAD_NSPACE(nspace, pjid);
             prte_plm_globals.next_jobid = jid + 1;
             return PRTE_SUCCESS;

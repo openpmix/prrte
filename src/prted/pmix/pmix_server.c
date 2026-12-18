@@ -3301,8 +3301,7 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
      * makes for a request that arrives at the master directly, or the same
      * request would be served or refused depending on which daemon the caller
      * happened to be attached to. */
-    if (PMIX_SUCCESS != rc ||
-        PMIX_CHECK_PROCID(&prte_pmix_server_globals.scheduler, &req->tproc)) {
+    if (PMIX_SUCCESS != rc || prte_pmix_server_is_scheduler(&req->tproc)) {
         /* Hand it to the progress thread; it takes over the request from
          * there, answering through send_alloc_resp.
          *

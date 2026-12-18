@@ -168,11 +168,7 @@ static bool session_usable(prte_session_t *session, const pmix_proc_t *requestor
     if (NULL == session || prte_default_session == session) {
         return true;
     }
-    /* only if there IS a scheduler: an empty nspace is PMIX_CHECK_NSPACE's
-     * wildcard */
-    if (NULL != requestor &&
-        !PMIX_NSPACE_INVALID(prte_pmix_server_globals.scheduler.nspace) &&
-        PMIX_CHECK_NSPACE(prte_pmix_server_globals.scheduler.nspace, requestor->nspace)) {
+    if (NULL != requestor && prte_pmix_server_scheduler_nspace(requestor->nspace)) {
         return true;
     }
     return prte_pmix_server_session_usable_uid(session, uid);
@@ -1057,7 +1053,7 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
         // (RHC) This next clause merits some thought - not sure I fully
         // understand the conditionals
         } else if (!prte_pmix_server_globals.scheduler_connected ||
-                   PMIX_CHECK_PROCID(nptr, &prte_pmix_server_globals.scheduler)) {
+                   prte_pmix_server_is_scheduler(nptr)) {
             /* The proc requesting the spawn is a tool, hence does not have a session.
              * If we don't have a scheduler connected (or the tool itself is the scheduler) we allow
              * it to spawn into the default session, i.e. the global node pool
