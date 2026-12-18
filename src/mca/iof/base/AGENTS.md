@@ -255,7 +255,7 @@ What remains declared-but-dormant, and deliberately so:
 |--------|--------|
 | `prte_iof_sink_t.closed` | never assigned today, but the HNP's `stdin_write_handler` honors it — releasing the sink once the last queued byte is out. That is the graceful counterpart to the zero-byte close sentinel, and it is a hook worth keeping rather than a leftover. |
 | `prte_iof_sink_t.daemon` | set by the HNP's `pull`, read by nobody |
-| `PRTE_IOF_EXCLUSIVE`, `PRTE_IOF_PULL`, `PRTE_IOF_CLOSE` | tag values nothing sends or tests; kept because the tag word is a wire vocabulary, and the unit test pins them clear of the stream bits so a future user of one cannot collide |
+| `PRTE_IOF_EXCLUSIVE`, `PRTE_IOF_CLOSE` | tag values nothing sends or tests; kept because the tag word is a wire vocabulary, and the unit test pins them clear of the stream bits so a future user of one cannot collide. (`PRTE_IOF_PULL` is in use: a daemon sends it to record a tool's interest in a job's output - see `../hnp/AGENTS.md`.) |
 
 ---
 

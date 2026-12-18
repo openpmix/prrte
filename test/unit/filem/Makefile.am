@@ -14,6 +14,14 @@ test_filem_SOURCES = \
 
 test_filem_LDADD = $(top_builddir)/src/libprrte.la
 
+# filem/raw's receive side is tested only where it is linked into
+# libprrte; as a run-time loaded plugin it is not there to call
+if MCA_BUILD_prte_filem_raw_DSO
+test_filem_CPPFLAGS = $(AM_CPPFLAGS) -DPRTE_TEST_FILEM_RAW=0
+else
+test_filem_CPPFLAGS = $(AM_CPPFLAGS) -DPRTE_TEST_FILEM_RAW=1
+endif
+
 TESTS = test_filem
 
 # Run against the components in this build tree, not just an installed

@@ -15,10 +15,16 @@ MPMD command line can name its own.
    # stage the executable and two input files out to every node
    shell$ prun -n 4 --preload-binary --preload-files inputs/mesh.dat,params.cfg ./solver
 
-The files are read once on the DVM master, broadcast to every daemon, and
-written into that node's session directory.  Just before a daemon forks the
-application processes, it puts them where those processes will look for
-them.
+The files are read on the DVM master, broadcast to every daemon, and
+written into a staging directory of the job's own on each node, which is
+removed when the job ends.  Just before a daemon forks the application
+processes, it puts them where those processes will look for them.
+
+This is done for every job.  A later job that preloads a file of the same
+name, or the same file again, has it read and broadcast afresh, so it gets
+the file as it is when that job is launched: a name may be reused for
+another file, and a file may have been changed, between one job and the
+next.
 
 
 Where the files land

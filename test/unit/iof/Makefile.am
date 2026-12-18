@@ -14,6 +14,19 @@ test_iof_SOURCES = \
 
 test_iof_LDADD = $(top_builddir)/src/libprrte.la
 
+# the component receive handlers are tested only where both components
+# are linked into libprrte; as run-time loaded plugins they are not there
+# to call
+if MCA_BUILD_prte_iof_hnp_DSO
+test_iof_CPPFLAGS = $(AM_CPPFLAGS) -DPRTE_TEST_IOF_COMPONENTS=0
+else
+if MCA_BUILD_prte_iof_prted_DSO
+test_iof_CPPFLAGS = $(AM_CPPFLAGS) -DPRTE_TEST_IOF_COMPONENTS=0
+else
+test_iof_CPPFLAGS = $(AM_CPPFLAGS) -DPRTE_TEST_IOF_COMPONENTS=1
+endif
+endif
+
 TESTS = test_iof
 
 # Run against the components in this build tree, not just an installed

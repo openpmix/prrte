@@ -127,21 +127,62 @@ typedef struct {
 } prte_filem_raw_xfer_t;
 PMIX_CLASS_DECLARATION(prte_filem_raw_xfer_t);
 
+/* One file of one job, as a daemon receives it.
+ *
+ * A file is known by its job and its delivered name together: two jobs may
+ * each preload a file of the same name, and each is staged in a directory
+ * of that job's own (see prte_filem_raw_stage_dir) until the job's launch
+ * places it in the app's working directory.
+ *
+ * "receiving" is set by the first chunk and cleared once the end of the
+ * file is queued; only then does a later chunk belong to this transfer.
+ * "failed" marks a file this daemon could not create or write: it keeps its
+ * place on the list, so the rest of its chunks find it and are dropped
+ * rather than starting a record of their own, until a first chunk restages
+ * it. "ev" is set once, by the constructor, and only ever activated.
+ */
 typedef struct {
     pmix_list_item_t super;
     prte_event_t ev;
     bool pending;
+    bool receiving;
+    bool failed;
     int fd;
     char *file;
+    /* where it is staged: the job's staging directory, and the file in it */
+    char *dir;
     char *fullpath;
     int32_t type;
     uint32_t mode;
-    /* the job that sent it, from the first chunk */
+    /* the job whose file it is - in every chunk */
     pmix_nspace_t nspace;
     char **link_pts;
     pmix_list_t outputs;
 } prte_filem_raw_incoming_t;
 PMIX_CLASS_DECLARATION(prte_filem_raw_incoming_t);
+
+/* The receive handlers, and the record of one job's file. Exported for the
+ * unit tests, which drive the module through them. */
+PRTE_EXPORT void prte_filem_raw_recv_files(int status, pmix_proc_t *sender,
+                                           pmix_data_buffer_t *buffer,
+                                           prte_rml_tag_t tag, void *cbdata);
+PRTE_EXPORT void prte_filem_raw_recv_ack(int status, pmix_proc_t *sender,
+                                         pmix_data_buffer_t *buffer,
+                                         prte_rml_tag_t tag, void *cbdata);
+/* Record one daemon's ack against a transfer, if it is for this one:
+ * 0 if the ack is for some other job or file, 1 if it was recorded
+ * (status kept, the daemon counted once), -1 if it is for this transfer
+ * but from no daemon the file was broadcast to. */
+PRTE_EXPORT int prte_filem_raw_take_ack(prte_filem_raw_xfer_t *xfer, const pmix_proc_t *sender,
+                                        const pmix_nspace_t nspace, const char *file, int st);
+PRTE_EXPORT prte_filem_raw_incoming_t *prte_filem_raw_find_incoming(const pmix_nspace_t nspace,
+                                                                    const char *file);
+
+/* The directory a job's files are staged in on this node:
+ * <top session dir>/preload/<the job's session-directory name>. NULL if the
+ * namespace does not give a name that is a single directory entry - the
+ * same rule its session directory is held to. Caller frees. */
+PRTE_EXPORT char *prte_filem_raw_stage_dir(const pmix_nspace_t nspace);
 
 typedef struct {
     pmix_list_item_t super;
