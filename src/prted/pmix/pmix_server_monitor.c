@@ -558,7 +558,7 @@ void pmix_server_monitor_request(int status, pmix_proc_t *sender,
         PMIx_Info_free(monitor, 1);
         goto errorout;
     }
-    if (!prte_pmix_count_fits(buffer, ndirs)) {
+    if (!prte_pmix_count_fits_type(buffer, ndirs, PMIX_INFO)) {
         rc = PMIX_ERR_BAD_PARAM;
         PMIX_ERROR_LOG(rc);
         PMIx_Info_free(monitor, 1);
@@ -724,7 +724,7 @@ void pmix_server_monitor_resp(int status, pmix_proc_t *sender,
             RECORD_ERROR(req, rc);
             goto complete;
         }
-        if (!prte_pmix_count_fits(buffer, ninfo)) {
+        if (!prte_pmix_count_fits_type(buffer, ninfo, PMIX_INFO)) {
             rc = PMIX_ERR_BAD_PARAM;
             PMIX_ERROR_LOG(rc);
             RECORD_ERROR(req, rc);

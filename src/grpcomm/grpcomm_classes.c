@@ -206,7 +206,8 @@ static void gccon(prte_grpcomm_group_t *p)
     p->punknown = false;
     p->expired = false;
     p->solo_seen = NULL;
-    p->nsolo_seen = 0;
+    p->members_idx = NULL;
+    p->addmembers_idx = NULL;
     p->timeout = 0;
     p->tev_active = false;
     p->my_contribution = NULL;
@@ -237,7 +238,15 @@ static void gcdes(prte_grpcomm_group_t *p)
     if (NULL != p->pblobs) {
         PMIX_DATA_BUFFER_RELEASE(p->pblobs);
     }
-    free(p->solo_seen);
+    if (NULL != p->solo_seen) {
+        PMIX_RELEASE(p->solo_seen);
+    }
+    if (NULL != p->members_idx) {
+        PMIX_RELEASE(p->members_idx);
+    }
+    if (NULL != p->addmembers_idx) {
+        PMIX_RELEASE(p->addmembers_idx);
+    }
     if (NULL != p->dmns) {
         free(p->dmns);
     }

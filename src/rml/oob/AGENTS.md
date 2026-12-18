@@ -407,6 +407,18 @@ is 0, its default. `prte_oob_tcp_msg_limit()` gives the bound in bytes.
 set, a value too large to state in bytes being no limit, and a daemon that
 reads it says once that it is deprecated (`max-msg-size-deprecated`).
 
+**Whatever those allow, the limit is no more than `prte_msg_size_ceiling`**
+(`prte_oob_base.msg_ceiling`; 4 GiB by default, 0 for none). Without it, a
+default DVM bounded nothing: a FRAG_START may announce up to `SIZE_MAX`,
+and reassembly grows toward what it announces. The ceiling is PRRTE's own,
+not PMIx's: PMIx's unpack ceiling bounds every unpack in every PMIx
+process, and is not PRRTE's to default. Being part of
+`prte_oob_tcp_msg_limit()`, it is held wherever the limit is - by the
+sender, by the receiver at the FRAG_START, at a broadcast's origin, and
+when a broadcast's piece list is decompressed. It does not take part in
+`prte_oob_tcp_coordinate_limits()`: a ceiling above PMIx's unpack ceiling
+simply has no effect.
+
 **It agrees with PMIx's unpack ceiling.** A daemon unpacks a whole
 broadcast - a fence release carries the gathered modex - in one
 `PMIx_Data_unpack`, so a message the transport took but PMIx's

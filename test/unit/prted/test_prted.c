@@ -84,6 +84,7 @@
 #include "src/runtime/prte_globals.h"
 #include "src/runtime/runtime.h"
 #include "src/util/proc_info.h"
+#include "src/util/nidmap.h"
 #include "src/util/pmix_environ.h"
 
 #include "src/mca/plm/plm.h"
@@ -107,6 +108,9 @@
             failures++;                                       \
         }                                                     \
     } while (0)
+
+/* the identity PMIx came up with in test_access(), which brings it up */
+static pmix_proc_t pmix_me;
 
 /*
  * --prefix normalization.
@@ -4628,6 +4632,148 @@ static int test_request_kinds(void)
     return failures;
 }
 
+/*
+ * A daemon's map of the DVM arrives from its parent as a nidmap: node names,
+ * aliases, a daemon vpid per node, and each node's slot in the node pool.
+ * The vpids size the daemon job's proc table, the slots size the node pool,
+ * and the vpid span sizes the failure bitmaps - and the message says nothing
+ * else that bounds them.  A slot the pool could not grow to was written past
+ * the end of the "seen" array anyway; an uncompressed name list that was not
+ * NUL-terminated was split past its end; and a list of names was split into a
+ * string per entry before anything checked it against the number of nodes.
+ */
+static void nidmap_bo(pmix_data_buffer_t *buf, const void *data, size_t len)
+{
+    pmix_byte_object_t bo;
+    bool compressed = false;
+
+    bo.bytes = (char *) data;
+    bo.size = len;
+    (void) PMIx_Data_pack(NULL, buf, &compressed, 1, PMIX_BOOL);
+    (void) PMIx_Data_pack(NULL, buf, &bo, 1, PMIX_BYTE_OBJECT);
+}
+
+static pmix_data_buffer_t *nidmap_msg(pmix_rank_t ndmns, const char *names, size_t nameslen,
+                                      const char *aliases, const pmix_rank_t *vpids,
+                                      const int32_t *ndidx, size_t nnodes)
+{
+    pmix_data_buffer_t *buf;
+    uint8_t u8 = 0;
+
+    PMIX_DATA_BUFFER_CREATE(buf);
+    (void) PMIx_Data_pack(NULL, buf, &u8, 1, PMIX_UINT8);
+    (void) PMIx_Data_pack(NULL, buf, &ndmns, 1, PMIX_PROC_RANK);
+    nidmap_bo(buf, names, nameslen);
+    nidmap_bo(buf, aliases, strlen(aliases) + 1);
+    nidmap_bo(buf, vpids, nnodes * sizeof(pmix_rank_t));
+    nidmap_bo(buf, ndidx, nnodes * sizeof(int32_t));
+    return buf;
+}
+
+static int test_nidmap_decode(void)
+{
+    int failures = 0, rc, poolsize;
+    prte_proc_type_t save_type = prte_process_info.proc_type;
+    pmix_rank_t save_ndmns = prte_process_info.num_daemons;
+    pmix_pointer_array_t *save_pool = prte_node_pool, *save_topos = prte_node_topologies;
+    pmix_pointer_array_t *save_jobs = prte_job_data;
+    prte_job_t *daemons;
+    prte_topology_t *t;
+    pmix_data_buffer_t *buf;
+    const char names[] = "nid-a,nid-b";
+    const char aliases[] = "PRTENONE;PRTENONE";
+    pmix_rank_t vp[2] = {0, 1};
+    int32_t ix[2] = {0, 1};
+    char *many;
+    pmix_proc_t save_name = *PRTE_PROC_MY_NAME;
+
+    /* the decoder unpacks as this process, which PMIx finds by nspace */
+    PMIX_LOAD_PROCID(PRTE_PROC_MY_NAME, pmix_me.nspace, 1);
+    prte_job_data = PMIX_NEW(pmix_pointer_array_t);
+    pmix_pointer_array_init(prte_job_data, 2, INT_MAX, 2);
+    prte_node_pool = PMIX_NEW(pmix_pointer_array_t);
+    pmix_pointer_array_init(prte_node_pool, 2, INT_MAX, 2);
+    prte_node_topologies = PMIX_NEW(pmix_pointer_array_t);
+    pmix_pointer_array_init(prte_node_topologies, 2, INT_MAX, 2);
+    t = PMIX_NEW(prte_topology_t);
+    pmix_pointer_array_set_item(prte_node_topologies, 0, t);
+    daemons = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(daemons->nspace, PRTE_PROC_MY_NAME->nspace);
+    prte_set_job_data_object(daemons);
+    /* decode as a daemon, one that already knows the span - so a good map
+     * changes nothing the routing tree would be rebuilt for */
+    prte_process_info.proc_type = PRTE_PROC_DAEMON;
+    prte_process_info.num_daemons = 2;
+
+    /* a map that is fine, so the refusals below are refusals */
+    buf = nidmap_msg(2, names, sizeof(names), aliases, vp, ix, 2);
+    rc = prte_util_decode_nidmap(buf);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+    CHECK("nidmap: a well-formed map decodes", PRTE_SUCCESS == rc);
+    CHECK("...and places both nodes",
+          NULL != pmix_pointer_array_get_item(prte_node_pool, 0) &&
+          NULL != pmix_pointer_array_get_item(prte_node_pool, 1));
+    poolsize = prte_node_pool->size;
+
+    /* an uncompressed name list without its terminator */
+    buf = nidmap_msg(2, names, sizeof(names) - 1, aliases, vp, ix, 2);
+    rc = prte_util_decode_nidmap(buf);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+    CHECK("nidmap: an unterminated name list is refused", PRTE_SUCCESS != rc);
+
+    /* a pool slot no DVM has */
+    ix[1] = (1 << 22) + 8;
+    buf = nidmap_msg(2, names, sizeof(names), aliases, vp, ix, 2);
+    rc = prte_util_decode_nidmap(buf);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+    ix[1] = 1;
+    CHECK("nidmap: a pool slot past any DVM is refused", PRTE_SUCCESS != rc);
+    CHECK("...without growing the pool to it", poolsize == prte_node_pool->size);
+
+    /* a vpid outside the span the message itself declares */
+    vp[1] = 7;
+    buf = nidmap_msg(2, names, sizeof(names), aliases, vp, ix, 2);
+    rc = prte_util_decode_nidmap(buf);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+    vp[1] = 1;
+    CHECK("nidmap: a vpid outside the span is refused", PRTE_SUCCESS != rc);
+    CHECK("...and adds no daemon", NULL == pmix_pointer_array_get_item(daemons->procs, 7));
+
+    /* a vpid span no DVM has */
+    buf = nidmap_msg((pmix_rank_t) (1 << 22) + 8, names, sizeof(names), aliases, vp, ix, 2);
+    rc = prte_util_decode_nidmap(buf);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+    CHECK("nidmap: a vpid span past any DVM is refused", PRTE_SUCCESS != rc);
+    CHECK("...and leaves the daemon count alone", 2 == prte_process_info.num_daemons);
+
+    /* far more names than nodes */
+    many = (char *) malloc(2 * 4096);
+    for (int i = 0; i < 4096; i++) {
+        many[2 * i] = 'a';
+        many[2 * i + 1] = ',';
+    }
+    many[2 * 4096 - 1] = '\0';
+    buf = nidmap_msg(2, many, 2 * 4096, aliases, vp, ix, 2);
+    rc = prte_util_decode_nidmap(buf);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+    free(many);
+    CHECK("nidmap: a name list longer than the vpid list is refused", PRTE_SUCCESS != rc);
+
+    prte_process_info.proc_type = save_type;
+    prte_process_info.num_daemons = save_ndmns;
+    *PRTE_PROC_MY_NAME = save_name;
+    PMIX_RELEASE(prte_job_data);
+    PMIX_RELEASE(prte_node_pool);
+    PMIX_RELEASE(prte_node_topologies);
+    prte_job_data = save_jobs;
+    prte_node_pool = save_pool;
+    prte_node_topologies = save_topos;
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_nidmap_decode\n");
+    }
+    return failures;
+}
+
 static int test_connection_departures(void)
 {
     int failures = 0;
@@ -5270,6 +5416,8 @@ static int test_access(void)
         fprintf(stderr, "FAIL [access]: PMIx_tool_init: %s\n", PMIx_Error_string(prc));
         return 1;
     }
+    /* later tests unpack as this process, which PMIx resolves by nspace */
+    PMIX_XFER_PROCID(&pmix_me, &me);
     /* the users we judge, as the server's initialization would set up */
     PMIX_CONSTRUCT(&prte_pmix_server_globals.users, pmix_list_t);
 
@@ -5738,6 +5886,7 @@ int main(void)
     failures += test_tconn_return();
     /* the answers are unpacked from buffers, which needs PMIx up too */
     failures += test_request_kinds();
+    failures += test_nidmap_decode();
 
     (void) pmix_mca_base_framework_close(&prte_schizo_base_framework);
     (void) pmix_mca_base_framework_close(&prte_state_base_framework);

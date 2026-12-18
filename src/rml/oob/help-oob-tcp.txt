@@ -128,7 +128,8 @@ from another process. Raise it - with an M or G suffix, such as 512M
 or 32G, not a bare number - or remove it, or if you believe the
 message to be inappropriately large, report the problem to a PRRTE
 developer. The deprecated "prte_max_msg_size" parameter, if set,
-applies too.
+applies too. Whatever those allow, the limit is no more than PRRTE's
+"prte_msg_size_ceiling" parameter (4G by default, 0 for no ceiling).
 #
 [max-msg-size-deprecated]
 The prte_max_msg_size parameter is deprecated:

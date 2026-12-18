@@ -1987,6 +1987,35 @@ static int test_ranks_ok(void)
     return failures;
 }
 
+/*
+ * A direct send is not held to the routing tree's size - a daemon a grow has
+ * just started is reachable before the tree counts it - but a sentinel rank
+ * is no daemon at all, and a rank taken from a message's header can be one.
+ */
+static int test_send_refused_sentinels(void)
+{
+    int failures = 0;
+
+    bitmaps_reset();
+    build_dvm(2, 4, 0);
+
+    CHECK("a direct send past the tree's size is not refused",
+          !prte_rml_send_refused(9, true));
+    CHECK("a routed one is", prte_rml_send_refused(9, false));
+    CHECK("a direct send to WILDCARD is refused", prte_rml_send_refused(PMIX_RANK_WILDCARD, true));
+    CHECK("a direct send to INVALID is refused", prte_rml_send_refused(PMIX_RANK_INVALID, true));
+    CHECK("a direct send to LOCAL_NODE is refused",
+          prte_rml_send_refused(PMIX_RANK_LOCAL_NODE, true));
+    CHECK("a direct send to the last valid rank is not",
+          !prte_rml_send_refused(PMIX_RANK_VALID, true));
+    CHECK("a routed send to WILDCARD is refused", prte_rml_send_refused(PMIX_RANK_WILDCARD, false));
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_send_refused_sentinels\n");
+    }
+    return failures;
+}
+
 int main(void)
 {
     int rc, failures = 0;
@@ -2011,6 +2040,7 @@ int main(void)
     failures += test_reconcile_ancestry();
     failures += test_shrink_ranks();
     failures += test_ranks_ok();
+    failures += test_send_refused_sentinels();
     failures += test_dead_dmns_round_trip();
     failures += test_num_contributors();
     failures += test_lateral_links();

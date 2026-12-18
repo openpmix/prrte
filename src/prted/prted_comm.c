@@ -402,7 +402,7 @@ void prte_daemon_recv(int status, pmix_proc_t *sender,
             PMIX_ERROR_LOG(ret);
             goto CLEANUP;
         }
-        if (0 > ntgts || !prte_pmix_count_fits(buffer, (size_t) ntgts)) {
+        if (0 > ntgts || !prte_pmix_count_fits_type(buffer, (size_t) ntgts, PMIX_PROC)) {
             PMIX_ERROR_LOG(PMIX_ERR_BAD_PARAM);
             goto CLEANUP;
         }

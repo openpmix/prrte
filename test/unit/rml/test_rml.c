@@ -2989,15 +2989,19 @@ static int test_fragments_allocated_as_they_arrive(void)
 }
 
 /* A message over prte_max_msg_size is refused by its sender, through the
- * send's callback, before anything is queued; and 0 is no limit. */
+ * send's callback, before anything is queued; and 0 is no limit.  The
+ * ceiling, which bounds even that, is set aside here: test_msg_ceiling
+ * covers it. */
 static int test_sender_refuses_over_limit(void)
 {
     int failures = 0;
     prte_oob_tcp_peer_t *peer;
     prte_oob_send_t *cd;
     prte_oob_tcp_send_t *snd;
+    size_t ceiling = prte_oob_base.msg_ceiling;
 
-    CHECK("no limit by default", 0 == prte_oob_tcp_msg_limit());
+    prte_oob_base.msg_ceiling = 0;
+    CHECK("no limit of its own by default", 0 == prte_oob_tcp_msg_limit());
     prte_oob_base.max_msg_size = SIZE_MAX;
     CHECK("and none for a limit too large to state in bytes", 0 == prte_oob_tcp_msg_limit());
     prte_oob_base.max_msg_size = 1;
@@ -3024,6 +3028,7 @@ static int test_sender_refuses_over_limit(void)
     PMIX_RELEASE(snd);
     PMIX_RELEASE(peer);
     prte_oob_base.max_msg_size = 0;
+    prte_oob_base.msg_ceiling = ceiling;
 
     if (0 == failures) {
         fprintf(stdout, "PASSED test_sender_refuses_over_limit\n");
@@ -3034,7 +3039,8 @@ static int test_sender_refuses_over_limit(void)
 /* The message limit agrees with PMIx's unpack ceiling: with no ceiling it
  * is prte_max_msg_size alone; with one and prte_max_msg_size unset, the
  * ceiling is the limit; set no larger than the ceiling, it stands; set
- * larger, the daemon refuses to start. */
+ * larger, the daemon refuses to start.  PRRTE's own ceiling, which bounds
+ * all of that, is set aside here: test_msg_ceiling covers it. */
 static int set_ceiling(size_t bytes)
 {
     int idx = pmix_mca_base_var_find("pmix", "bfrops", "base", "max_unpack_size");
@@ -3054,7 +3060,9 @@ static int test_limits_coordinate(void)
 {
     int failures = 0;
     const size_t mib = 1024 * 1024;
+    size_t ceiling = prte_oob_base.msg_ceiling;
 
+    prte_oob_base.msg_ceiling = 0;
     CHECK("PMIx's ceiling can be found and set", PMIX_SUCCESS == set_ceiling(0));
     prte_oob_base.max_msg_size = 0;
     CHECK("with no ceiling, there is nothing to agree with",
@@ -3084,9 +3092,66 @@ static int test_limits_coordinate(void)
     prte_oob_base.max_msg_size = 0;
     CHECK("and with the ceiling gone again, no limit",
           PRTE_SUCCESS == prte_oob_tcp_coordinate_limits() && 0 == prte_oob_tcp_msg_limit());
+    prte_oob_base.msg_ceiling = ceiling;
 
     if (0 == failures) {
         fprintf(stdout, "PASSED test_limits_coordinate\n");
+    }
+    return failures;
+}
+
+/* Whatever else bounds a message - PMIx's unpack ceiling, the deprecated
+ * prte_max_msg_size, or nothing, by default - prte_msg_size_ceiling bounds it
+ * too: as registered, it is 4 GiB, so a FRAG_START announcing more than that
+ * is refused on a DVM nobody configured. */
+static int test_msg_ceiling(void)
+{
+    int failures = 0;
+    const size_t mib = 1024 * 1024;
+    uint8_t wire[8 * FRAG_TEST];
+    size_t len, gib4 = ((uint64_t) 4 << 30 > (uint64_t) SIZE_MAX)
+                           ? SIZE_MAX : (size_t) ((uint64_t) 4 << 30);
+
+    /* registered by prte_init_util(), through prte_rml_register() */
+    CHECK("the ceiling defaults to 4 GiB", gib4 == prte_oob_base.msg_ceiling);
+    CHECK("and is registered as prte_msg_size_ceiling",
+          0 <= pmix_mca_base_var_find("prte", "prte", NULL, "msg_size_ceiling"));
+
+    set_ceiling(0);
+    prte_oob_base.max_msg_size = 0;
+    CHECK("with nothing else set, the ceiling is the limit",
+          PRTE_SUCCESS == prte_oob_tcp_coordinate_limits() && gib4 == prte_oob_tcp_msg_limit());
+    prte_oob_base.max_msg_size = SIZE_MAX;
+    CHECK("and with prte_max_msg_size too large to state",
+          PRTE_SUCCESS == prte_oob_tcp_coordinate_limits() && gib4 == prte_oob_tcp_msg_limit());
+    prte_oob_base.max_msg_size = 3;
+    CHECK("a smaller prte_max_msg_size stands",
+          PRTE_SUCCESS == prte_oob_tcp_coordinate_limits() && 3 * mib == prte_oob_tcp_msg_limit());
+    prte_oob_base.max_msg_size = 0;
+    set_ceiling(2 * mib);
+    CHECK("and so does a smaller PMIx unpack ceiling",
+          PRTE_SUCCESS == prte_oob_tcp_coordinate_limits() && 2 * mib == prte_oob_tcp_msg_limit());
+    prte_oob_base.msg_ceiling = mib;
+    CHECK("a ceiling below PMIx's is the limit",
+          PRTE_SUCCESS == prte_oob_tcp_coordinate_limits() && mib == prte_oob_tcp_msg_limit());
+    set_ceiling(0);
+    (void) prte_oob_tcp_coordinate_limits();
+
+    /* held at the FRAG_START, before anything is allocated */
+    frag_setup();
+    len = raw_start(wire, mib + 1);
+    CHECK("a message one byte over the ceiling is refused", frag_refused(wire, len));
+    prte_oob_base.msg_ceiling = gib4;
+    len = raw_start(wire, (uint64_t) 1 << 62);
+    CHECK("and one far over the default", frag_refused(wire, len));
+    frag_teardown();
+
+    prte_oob_base.msg_ceiling = 0;
+    CHECK("set to 0, there is no ceiling",
+          PRTE_SUCCESS == prte_oob_tcp_coordinate_limits() && 0 == prte_oob_tcp_msg_limit());
+    prte_oob_base.msg_ceiling = gib4;
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_msg_ceiling\n");
     }
     return failures;
 }
@@ -3112,6 +3177,7 @@ static int test_large_messages(void)
     failures += test_fragments_allocated_as_they_arrive();
     failures += test_sender_refuses_over_limit();
     failures += test_limits_coordinate();
+    failures += test_msg_ceiling();
     PMIx_server_finalize();
     return failures;
 }

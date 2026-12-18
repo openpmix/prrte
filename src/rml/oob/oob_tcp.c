@@ -475,12 +475,20 @@ size_t prte_oob_tcp_msg_limit(void)
 {
     size_t lim = set_limit();
 
-    /* a limit too large to state in bytes is no limit */
     if (SIZE_MAX == lim) {
-        return 0;
+        /* a limit too large to state in bytes is no limit */
+        lim = 0;
+    } else if (0 == lim) {
+        /* unset, the limit is PMIx's unpack ceiling, if that is set */
+        lim = prte_oob_base.unpack_ceiling;
     }
-    /* unset, the limit is PMIx's unpack ceiling, if that is set */
-    return (0 == lim) ? prte_oob_base.unpack_ceiling : lim;
+    /* and never more than the ceiling: nothing else bounds a message
+     * reassembled from fragments, or a broadcast's decompressed payload,
+     * by default */
+    if (0 < prte_oob_base.msg_ceiling && (0 == lim || lim > prte_oob_base.msg_ceiling)) {
+        lim = prte_oob_base.msg_ceiling;
+    }
+    return lim;
 }
 
 int prte_oob_tcp_coordinate_limits(void)
@@ -781,6 +789,19 @@ int prte_oob_register(void)
                                         "which closes the connection it came on",
                                         PMIX_MCA_BASE_VAR_TYPE_SIZE_T,
                                         &prte_oob_base.max_msg_size);
+
+    /* 4 GiB, or as near as a size_t comes */
+    prte_oob_base.msg_ceiling = ((uint64_t) 4 << 30 > (uint64_t) SIZE_MAX)
+                                    ? SIZE_MAX : (size_t) ((uint64_t) 4 << 30);
+    (void) pmix_mca_base_var_register("prte", "prte", NULL, "msg_size_ceiling",
+                                        "Largest message, in bytes, a daemon sends to or takes "
+                                        "from another, whatever PMIx's "
+                                        "bfrops_base_max_unpack_size allows - including one "
+                                        "reassembled from fragments, and a broadcast's payload "
+                                        "once decompressed. Give it with an M or G suffix, such "
+                                        "as 512M or 32G (default: 4G; 0 for no ceiling)",
+                                        PMIX_MCA_BASE_VAR_TYPE_SIZE_T,
+                                        &prte_oob_base.msg_ceiling);
 
     return PRTE_SUCCESS;
 }

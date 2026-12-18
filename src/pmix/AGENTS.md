@@ -248,11 +248,22 @@ query's other-node answers. Do not add them back to either message.
   count and allocating, so no such array is larger than the message that
   described it - and the message is as large as the transport took
   (PMIx's `bfrops_base_max_unpack_size`, or the deprecated
-  `prte_max_msg_size`; no limit by default).
+  `prte_max_msg_size`, and never more than `prte_msg_size_ceiling`, 4 GiB
+  by default).
   Pass a signed count only after refusing a negative one, or cast it: a
   negative `int32_t` converts to a `size_t` that never fits. See
   [`src/prted/pmix/AGENTS.md`](../prted/pmix/AGENTS.md) for why the range
   screen alone was not enough.
+- **`prte_pmix_count_fits_type(buf, n, type)`** is the same check counting
+  the fewest bytes an element of `type` packs into - 3 for a `PMIX_PROC`, 4
+  for a `PMIX_INFO`, 6 for a `PMIX_PDATA`, 1 for anything else
+  (`PRTE_PMIX_MIN_PACKED_*`). Use it before creating an array of any of
+  those three: they are 260 to 800 bytes in memory and PMIx constructs
+  every one, so a byte per element would still let a message commit
+  hundreds of times its own size. The minima are what PMIx 7 packs an
+  empty element into; `test/unit/runtime` measures them against PMIx, so
+  one that came to pack smaller fails there rather than refusing real
+  messages.
 
 ---
 

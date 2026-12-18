@@ -385,7 +385,7 @@ pmix_status_t prte_ds_lookup(pmix_proc_t *sender, int room_number,
         PMIx_Argv_free(keys);
         return rc;
     }
-    if (!prte_pmix_count_fits(buffer, ninfo)) {
+    if (!prte_pmix_count_fits_type(buffer, ninfo, PMIX_INFO)) {
         rc = PMIX_ERR_BAD_PARAM;
         PMIX_ERROR_LOG(rc);
         PMIx_Argv_free(keys);

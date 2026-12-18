@@ -353,10 +353,18 @@ is the payload itself, as before.
   no list is made: the payload goes whole and uncompressed.
 - **The window makes the pieces free.** deflate's window is 32 KB (see the
   next section), so cutting at 64 MiB loses nothing a single pass would find.
-- **The receiver allocates the length once** and decompresses each piece into
-  place, refusing a list whose pieces do not make up the length it records,
-  and one whose length more pieces than it holds could not make up. A refusal
-  is the `failed-to-uncompress` path, as a failed decompress was.
+- **The receiver grows the payload as pieces arrive**, doubling up to the
+  length it records rather than allocating that length first: the length
+  is what the list says, and nothing has yet shown the pieces will make it
+  up. It refuses a list whose pieces do not make up its length, an empty
+  piece, a piece over `PIECE_MAX` once decompressed, a count of more pieces
+  than a third of the list's bytes (a packed piece is at least its flag, a
+  one-byte length and a byte), a length more pieces than it holds could not
+  make up, and a length over the message limit (`prte_oob_tcp_msg_limit()`,
+  so `prte_msg_size_ceiling` at the least). The list is a fraction of the
+  payload, so having passed the limit as a message says nothing about the
+  payload. A refusal is the `failed-to-uncompress` path, as a failed
+  decompress was.
 - **Over 2 GiB the byte object needs PMIx v7.** The piece list - or a payload
   that went uncompressed - is packed as one `PMIX_BYTE_OBJECT`, and PMIx packs
   one of 2 GiB or more only from v7 on, which PRRTE requires.
@@ -1125,6 +1133,22 @@ ID, not by membership. It used to be sorted, and
 `PMIX_GROUP_FINAL_MEMBERSHIP_ORDER` existed only to undo that; both are
 gone.
 
+**The union is indexed, not searched.** Contributions are merged into the
+tracker's `members`/`addmembers` (`prte_grpcomm_merge_procs()`, from
+`get_tracker`), and the release builds the final list from those. Both
+dedupe under `PMIX_CHECK_PROCID`: an empty namespace and a WILDCARD rank
+each match anything, and an entry an incoming WILDCARD matches is widened to
+WILDCARD. The procs come off the wire, and a bootstrap merges once per
+leader, so both used to search the list end to end for every proc. Now a
+`prte_grpcomm_procidx_t` answers "the first entry matched" from four hash
+lookups: `{nspace, rank}`, `{nspace}`, rank, and the first WILDCARD. The
+tracker keeps one per array (`members_idx`, `addmembers_idx`), made at the
+first merge. **Anything that changes those arrays other than through
+`prte_grpcomm_merge_procs()` must drop the index**, or later merges will
+answer from a list that no longer exists. `test_member_merge_matches` runs
+the old loops against the index over random lists drawn from few enough
+names that every kind of match occurs.
+
 **Completion** is `nleaders_reported >= nleaders && nfollowers_reported >=
 nfollowers` for bootstrap, else `nreported >= nexpected` — `>=` rather
 than `==` because a fault can lower `nexpected` under a tracker that has
@@ -1133,6 +1157,18 @@ from answering twice. A bootstrap additionally requires `0 < nleaders`:
 both counts are zero until the first *leader* arrives to supply them, so
 without that guard a tracker created by a follower would satisfy `>= 0` on
 its own and converge on one contribution with an empty membership.
+
+**A leader or follower counts once per proc.** Its contribution carries the
+participant blob its server reported, and `prte_grpcomm_solo_is_new()`
+counts it only if the proc it names has not been counted yet, so a call
+repeated by the same proc does not count twice. A solo call goes up from
+its server alone, so its blob names exactly one proc. A blob naming more
+counts for nothing and notes nobody: no server makes one. A blob naming
+nobody, or one that cannot be read, still counts, because without a list
+its calls cannot be told apart. The procs counted are kept in a hash table
+(`solo_seen`, made on first use, keyed by zero-padded namespace and rank).
+A bootstrap of N leaders and followers counts N of them on the HNP's
+progress thread, and a list searched end to end cost N²/2 comparisons.
 
 **`grp_release` is a continuation, not a wait.** The
 `PMIx_server_register_resources` call used to be waited on with
