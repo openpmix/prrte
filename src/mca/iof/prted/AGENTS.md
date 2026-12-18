@@ -103,20 +103,21 @@ posted by `init()`. Incoming buffers carry `{ stream (uint16), target
 proc, numbytes (int32), bytes }` — the same shape the daemon uses when
 forwarding output HNP-ward:
 
-1. Unpack the stream. An output stream (`PRTE_IOF_STDOUTALL`) is relayed
+1. Take the message only from the HNP: sent by its rank directly, or
+   broadcast, which grpcomm hands to the tag as a message from this daemon
+   itself. Only the HNP sends on this tag - stdin for a local proc, and
+   output relayed for a tool of ours; a tool attached to some other daemon
+   has its stdin push relayed through the HNP - so anything else is logged
+   and dropped before even the stream is read. With every sender the HNP,
+   the stdin queue past the XOFF below is bounded by what was already in
+   transit when it went out: every PMIx PRRTE accepts has
+   `PMIx_server_IOF_flow_control`, so the HNP does stop its producers.
+2. Unpack the stream. An output stream (`PRTE_IOF_STDOUTALL`) is relayed
    output for a tool of ours — see [Relayed
    output](#relayed-output-deliver_relayed_output). Anything that is not
    that and not `PRTE_IOF_STDIN` is a protocol error
    (`PRTE_ERR_COMM_FAILURE`). (Flow-control tags are handled by the HNP,
    not here.)
-2. Take stdin only from the HNP: sent by its rank directly, or broadcast,
-   which grpcomm hands to the tag as a message from this daemon itself.
-   Only the HNP sends stdin to a daemon — a tool attached to some other
-   daemon has its push relayed through the HNP — so anything else is
-   logged and dropped. With every sender the HNP, the queue past the XOFF
-   below is bounded by what was already in transit when it went out: every
-   PMIx PRRTE accepts has `PMIx_server_IOF_flow_control`, so the HNP does
-   stop its producers.
 3. Unpack the target proc, then the byte count, then `malloc` storage of
    exactly that size and unpack the data into it. A count of zero means
    "close this proc's stdin" and carries no payload.

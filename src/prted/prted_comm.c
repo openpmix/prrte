@@ -317,7 +317,18 @@ void prte_daemon_recv(int status, pmix_proc_t *sender,
     char *tmp;
     pmix_rank_t *ranks;
     prte_daemon_caddy_t *cd;
-    PRTE_HIDE_UNUSED_PARAMS(status, sender, tag, cbdata);
+    PRTE_HIDE_UNUSED_PARAMS(status, tag, cbdata);
+
+    /* Only the master commands a daemon: directly, or by a broadcast, which
+     * grpcomm hands to this tag as a message from this daemon itself. No
+     * other process sends on this tag. */
+    if (!PMIX_CHECK_PROCID_STRICT(sender, PRTE_PROC_MY_NAME) &&
+        !PMIX_CHECK_PROCID_STRICT(sender, PRTE_PROC_MY_HNP)) {
+        pmix_output_verbose(1, prte_debug_output,
+                            "%s daemon command from %s, not the master - ignored",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(sender));
+        return;
+    }
 
     /* unpack the command */
     n = 1;
