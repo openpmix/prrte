@@ -272,6 +272,9 @@ option to the help request as "--help <option>".
 |                      | node, or the name of the file (specified as   |
 |                      | "file:filename") that contains that info      |
 +----------------------+-----------------------------------------------+
+| "--dvm-user <user>"  | Connect only to a DVM run by this user (name  |
+|                      | or uid) - needed for a DVM run by root        |
++----------------------+-----------------------------------------------+
 | "--namespace <name>" | Namespace of the daemon to which we should    |
 |                      | connect                                       |
 +----------------------+-----------------------------------------------+
@@ -319,6 +322,16 @@ Specify the URI of the DVM daemon on this node to connect to, or the
 name of the file (specified as "file:<filename>") that contains that
 info. A daemon's URI names a socket on the daemon's own node, so it
 can be used only there.
+#
+[dvm-user]
+
+Connect only to a DVM whose daemons run as the given user: a user name
+known on this node, or a numeric uid. Without this option, the tool
+connects only to a DVM run by its own user, or by a user the site names
+in the PMIx MCA parameter "ptl_base_server_access" - never to one run by
+root. A system-level DVM is usually run by root, so reaching one takes
+"--dvm-user root" (or "--dvm-user 0"). A DVM run by any user other than
+the one named is refused.
 #
 [num-connect-retries]
 
@@ -1195,6 +1208,12 @@ recognized:
 
 Please see "%s --help dvm" for a list of recognized options and
 examples
+#
+[dvm-user-unsupported]
+
+%s was given the --dvm-user option, but the PMIx library it was built
+against cannot require a server to run as a given user. Rebuild against
+PMIx v7.0 or later to use it.
 #
 [appfile-failure]
 

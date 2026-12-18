@@ -115,6 +115,14 @@ Print version and exit.
 
 .. include:: /prrte-rst-content/cli-dvm.rst
 
+``--dvm-user <user>``
+^^^^^^^^^^^^^^^^^^^^^
+
+Used with ``--dvm``; refused without it, since ``prterun`` then starts a
+DVM of its own.
+
+.. include:: /prrte-rst-content/cli-dvm-user.rst
+
 ``--default-hostfile <filename>``
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

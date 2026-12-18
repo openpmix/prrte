@@ -314,6 +314,10 @@ option to the help request as "--help <option>".
 |                      | argument indicates the PID, URI, file         |
 |                      | containing the URI, or namespace of the DVM.  |
 +----------------------+-----------------------------------------------+
+| "--dvm-user <user>"  | With "--dvm": connect only to a DVM run by    |
+|                      | this user (name or uid) - needed for a DVM    |
+|                      | run by root                                   |
++----------------------+-----------------------------------------------+
 | "--uniform-nodes"    | The allocation contains only one topology,    |
 |                      | so optimize the launch for that scenario.     |
 |                      | This includes ensuring that all CPU           |
@@ -368,6 +372,22 @@ Examples:
    prterun --dvm pid:file:prte_pid.txt --np 4 ./a.out
 
    prterun --dvm search --np 4 ./a.out
+#
+[dvm-user]
+
+Used with "--dvm": connect only to a DVM whose daemons run as the given
+user - a user name known on this node, or a numeric uid. Without this
+option, prterun connects only to a DVM run by its own user, or by a user
+the site names in the PMIx MCA parameter "ptl_base_server_access" -
+never to one run by root. A system-level DVM is usually run by root, so reaching one takes
+"--dvm-user root" (or "--dvm-user 0"). A DVM run by any user other than
+the one named is refused.
+#
+[dvm-user-without-dvm]
+
+%s was given the --dvm-user option without --dvm. The option names the
+user a persistent DVM must run as, and only --dvm connects to one:
+without it, %s starts a DVM of its own.
 #
 [uniform-nodes]
 

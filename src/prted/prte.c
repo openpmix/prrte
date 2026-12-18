@@ -678,6 +678,15 @@ PRTE_EXPORT int prte(int argc, char *argv[])
 
     /** RUN INDEPENDENTLY */
 
+    /* --dvm-user names the user of a DVM to connect to: alone, we start
+     * our own DVM and connect to none, so the user asked for something
+     * that cannot happen */
+    if (NULL != pmix_cmd_line_get_param(&results, PRTE_CLI_DVM_USER)) {
+        prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prterun.txt", "dvm-user-without-dvm",
+                       true, prte_tool_basename, prte_tool_basename);
+        return 1;
+    }
+
     /* -v was accepted and never read: "verbose" was a file-scope bool
      * hardwired to false, so every "if (verbose)" below it was dead and the
      * option did nothing at all */
