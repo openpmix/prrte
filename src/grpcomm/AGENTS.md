@@ -1309,9 +1309,12 @@ the rest of its message, so the participant blobs cannot follow it: they
 travel in the contribution's directives under `PRTE_GRPCOMM_PARTICIPANTS`,
 one byte object of `[known][count][blobs]` (`prte_grpcomm_parts_to_bo()`,
 `prte_grpcomm_parts_merge()`), which `tree_gather_answer()` puts back when
-it rebuilds the directives for its rollup; `pack_fence_info()` leaves the
-server's own `PMIX_LOCAL_PARTICIPANTS` out of the directives it forwards,
-with a shallow copy of the array so an ordinary fence pays no deep copy.
+it rebuilds the directives for its rollup; `prte_grpcomm_fence_pack_info()`
+leaves the server's own `PMIX_LOCAL_PARTICIPANTS` out of the directives it
+forwards, with a shallow copy of the array so an ordinary fence pays no deep
+copy. It also drops any `PRTE_GRPCOMM_PARTICIPANTS` the caller's directives
+brought: the key is not a reserved `pmix.` one, so a client may pass it, and
+the only entry the controller may merge is the one this daemon adds.
 And the order carries the operation, purpose and round, so a daemon whose
 server held nothing (`fence_contribute_nothing()`) contributes to the right
 tracker. These operations return nothing to their callers, so the

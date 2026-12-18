@@ -219,6 +219,7 @@ ownership bugs easy. The parts that matter:
 | `tproc` | The **target** of the operation — for a dmodex, the proc whose data was asked for. |
 | `target` | Only the monitor and tool-connection paths set this. It is `{"", PMIX_RANK_INVALID}` everywhere else. |
 | `proxy` | The peer daemon on the other end of a relayed request. |
+| `kind` | What the request is waiting for (`prte_pmix_server_req_kind_t`). Set only by `prte_pmix_server_req_track()`, which is the one way into `local_reqs`. |
 | `local_index` | Our index into `prte_pmix_server_globals.local_reqs`. Sent on the wire; the peer echoes it back so we can find the request again. |
 | `remote_index` | *Their* index, to echo back to them. |
 | `copy` / `dircopy` / `moncopy` | Does the destructor own `info` / `directives` / `monitor`? Set it when you allocate into those fields, or the array leaks. |
@@ -319,6 +320,21 @@ is marked `awaiting_job`, and both the de-duplication scan and
 `pmix_server_dmdx_resp()` skip it: it asked nobody, so nothing it could be
 paired with is coming. `test_dmodex_job_wait` pins the cap, the timeout,
 and two requests for one proc both being answered once the job appears.
+
+**An answer finds its request by kind, not by room alone.** Every kind of
+request shares `local_reqs`, and a room is reused the moment its occupant
+retires, so a room number that came off the wire can name a live request of
+another kind - one that crossed a retirement, or one that is simply wrong. A
+request goes into `local_reqs` only through `prte_pmix_server_req_track()`,
+which files it under its `kind`, and the spawn, log, data-server and
+scheduler answers look it up with `prte_pmix_server_req_find()`, which
+returns it only under the kind they answer. (The dmodex, monitor, query and
+tool-connection answers already screened on a field only their own kind
+sets.) A request this process answers itself - the HNP's side of a relay,
+and the ones ras files for an allocation it makes - is filed `LOCAL`, which
+no answer from the wire may complete. If you add an operation, give it a kind
+and look it up by that kind. `test_request_kinds` sends each answer to a room
+holding another kind of request.
 
 **Two request arrays, two meanings.** `local_reqs` holds requests *we*
 originated and are waiting on; `remote_reqs` holds requests *a peer*

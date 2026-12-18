@@ -2849,6 +2849,125 @@ static int test_xcast_refused_over_limit(void)
     return failures;
 }
 
+/*
+ * A group signature that names no group.  A NULL group ID packs as an empty
+ * string and unpacks as NULL again, and the group release that carries it
+ * reaches every daemon - where a destruct compares it against every pset and
+ * then records the round under it (a strdup of NULL).  The signature unpack
+ * has to refuse it, so the release is dropped before anything reads the ID:
+ * here, before the round is recorded.
+ */
+static int test_group_release_empty_id(void)
+{
+    int failures = 0;
+#if PRTE_TEST_GRPCOMM_INTERNALS
+    pmix_data_buffer_t *buf;
+    int op = PMIX_GROUP_DESTRUCT;
+    char *id = NULL;
+    uint32_t gen = 0;
+    bool f = false;
+    size_t zero = 0;
+    pmix_status_t st = PMIX_SUCCESS;
+    pmix_proc_t me;
+    int save_delay = prte_grpcomm_globals.group_release_delay_ms;
+
+    PMIX_CONSTRUCT(&prte_grpcomm_globals.completed_group_ops, pmix_list_t);
+    prte_grpcomm_globals.group_release_delay_ms = 0;
+
+    PMIX_DATA_BUFFER_CREATE(buf);
+    (void) PMIx_Data_pack(NULL, buf, &op, 1, PMIX_INT);
+    (void) PMIx_Data_pack(NULL, buf, &id, 1, PMIX_STRING);
+    (void) PMIx_Data_pack(NULL, buf, &gen, 1, PMIX_UINT32);
+    (void) PMIx_Data_pack(NULL, buf, &f, 1, PMIX_BOOL);     // assignID
+    (void) PMIx_Data_pack(NULL, buf, &f, 1, PMIX_BOOL);     // ctxid_assigned
+    (void) PMIx_Data_pack(NULL, buf, &zero, 1, PMIX_SIZE);  // nmembers
+    (void) PMIx_Data_pack(NULL, buf, &zero, 1, PMIX_SIZE);  // bootstrap
+    (void) PMIx_Data_pack(NULL, buf, &f, 1, PMIX_BOOL);     // follower
+    (void) PMIx_Data_pack(NULL, buf, &zero, 1, PMIX_SIZE);  // naddmembers
+    (void) PMIx_Data_pack(NULL, buf, &f, 1, PMIX_BOOL);     // ft_collective
+    (void) PMIx_Data_pack(NULL, buf, &st, 1, PMIX_STATUS);
+
+    PMIX_LOAD_PROCID(&me, PRTE_PROC_MY_NAME->nspace, PRTE_PROC_MY_NAME->rank);
+    prte_grpcomm_grp_release(PRTE_SUCCESS, &me, buf, PRTE_RML_TAG_GROUP_RELEASE, NULL);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+
+    CHECK("grp release: a release naming no group records no round",
+          0 == pmix_list_get_size(&prte_grpcomm_globals.completed_group_ops));
+
+    prte_grpcomm_globals.group_release_delay_ms = save_delay;
+    PMIX_LIST_DESTRUCT(&prte_grpcomm_globals.completed_group_ops);
+    memset(&prte_grpcomm_globals.completed_group_ops, 0,
+           sizeof(prte_grpcomm_globals.completed_group_ops));
+#endif
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_group_release_empty_id\n");
+    }
+    return failures;
+}
+
+/*
+ * The participants entry a fence contribution carries upward is this daemon's
+ * own, and the controller merges every one it finds.  The caller's directives
+ * are forwarded with it, and "prte.coll.parts" is not a reserved pmix. key, so
+ * a client could pass one of its own and have the controller name whatever
+ * procs it liked as having taken part, or not.  The packer must drop it.
+ */
+static int test_fence_info_drops_callers_parts(void)
+{
+    int failures = 0;
+#if PRTE_TEST_GRPCOMM_INTERNALS
+    prte_pmix_fence_caddy_t *cd;
+    pmix_data_buffer_t relay;
+    pmix_byte_object_t bo;
+    size_t k = 0, n;
+    int32_t cnt;
+    pmix_info_t *got = NULL;
+    bool flag = true, ours = false;
+    pmix_status_t rc;
+
+    cd = PMIX_NEW(prte_pmix_fence_caddy_t);
+    cd->ninfo = 2;
+    PMIX_INFO_CREATE(cd->info, cd->ninfo);
+    PMIX_INFO_LOAD(&cd->info[0], PMIX_COLLECT_DATA, &flag, PMIX_BOOL);
+    bo.bytes = strdup("not-a-participant-list");
+    bo.size = strlen(bo.bytes) + 1;
+    PMIX_INFO_LOAD(&cd->info[1], PRTE_GRPCOMM_PARTICIPANTS, &bo, PMIX_BYTE_OBJECT);
+    free(bo.bytes);
+    /* this daemon knows its participants completely, so adds no entry */
+    cd->pknown = true;
+
+    PMIX_DATA_BUFFER_CONSTRUCT(&relay);
+    rc = prte_grpcomm_fence_pack_info(&relay, cd);
+    CHECK("fence info: packs", PMIX_SUCCESS == rc);
+    cnt = 1;
+    rc = PMIx_Data_unpack(NULL, &relay, &k, &cnt, PMIX_SIZE);
+    CHECK("fence info: carries a count", PMIX_SUCCESS == rc);
+    if (PMIX_SUCCESS == rc && 0 < k && 8 > k) {
+        PMIX_INFO_CREATE(got, k);
+        cnt = (int32_t) k;
+        rc = PMIx_Data_unpack(NULL, &relay, got, &cnt, PMIX_INFO);
+        CHECK("fence info: carries the directives", PMIX_SUCCESS == rc);
+        for (n = 0; PMIX_SUCCESS == rc && n < k; n++) {
+            if (PMIX_CHECK_KEY(&got[n], PRTE_GRPCOMM_PARTICIPANTS)) {
+                ours = true;
+            }
+        }
+        PMIX_INFO_FREE(got, k);
+    }
+    CHECK("fence info: the caller's own directive survives", 1 == k);
+    CHECK("fence info: a participants entry the caller brought is dropped", !ours);
+    PMIX_DATA_BUFFER_DESTRUCT(&relay);
+    PMIX_INFO_FREE(cd->info, cd->ninfo);
+    cd->info = NULL;
+    cd->ninfo = 0;
+    PMIX_RELEASE(cd);
+#endif
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_fence_info_drops_callers_parts\n");
+    }
+    return failures;
+}
+
 int main(void)
 {
     int rc, failures = 0;
@@ -2881,8 +3000,10 @@ int main(void)
     failures += test_group_participants();
     failures += test_group_directives();
     failures += test_fence_operation();
+    failures += test_fence_info_drops_callers_parts();
     failures += test_fence_generation();
     failures += test_group_generation();
+    failures += test_group_release_empty_id();
     failures += test_release_tree();
     failures += test_fence_tracker();
     failures += test_fence_fault_handler();

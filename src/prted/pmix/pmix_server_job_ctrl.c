@@ -405,7 +405,7 @@ static pmix_status_t assign_group_ctxid(prte_pmix_server_op_caddy_t *cd)
     PMIX_PROC_LOAD(&req->tproc, cd->proc.nspace, cd->proc.rank);
     req->infocbfunc = cd->infocbfunc;
     req->cbdata = cd->cbdata;
-    req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+    prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_SCHED);
     rc = prte_server_send_request(PRTE_PMIX_GROUP_CTXID, req);
     if (PRTE_SUCCESS != rc) {
         /* nothing will answer it, so take it back off the tracker and let the

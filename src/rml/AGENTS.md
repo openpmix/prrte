@@ -209,6 +209,14 @@ peer's honesty (our own lost socket, or the HNP's arbitrated broadcast) — so a
 unplaceable report going *up* is logged and dropped. Both directions also
 require the report to name us before any of this runs.
 
+Before that, every rank list a notice carries — the failed ranks, the upward
+report, the adoption notice's lineage — must pass `prte_rml_ranks_ok()`: a
+`PMIX_PROC_RANK` array with storage for its size, no longer than the DVM has
+daemons, every entry below `n_dmns` or the `PMIX_RANK_INVALID` padding. Every
+consumer indexes the array as `pmix_rank_t[]` and `update_ancestors` writes
+through it, so an array of another element type is refused before any of them
+sees it; a list that fails is handled as one that failed to unpack.
+
 Three things here are load-bearing, and two of them were bugs:
 
 - **Do not pad the report out to our own length.** `update_ancestors` fills an

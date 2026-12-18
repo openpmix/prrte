@@ -829,6 +829,14 @@ prte_grpcomm_fence_t *prte_grpcomm_fence_get_tracker(prte_grpcomm_fence_signatur
                                                             uint32_t step,
                                                             bool create);
 
+/* Pack the directives a fence contribution carries upward: the caller's own,
+ * less PMIX_LOCAL_PARTICIPANTS and any PRTE_GRPCOMM_PARTICIPANTS the caller
+ * brought, plus this daemon's own PRTE_GRPCOMM_PARTICIPANTS when what it knows
+ * of its participants is partial.  Exported so the unit test can drive it. */
+PRTE_EXPORT
+pmix_status_t prte_grpcomm_fence_pack_info(pmix_data_buffer_t *relay,
+                                           prte_pmix_fence_caddy_t *cd);
+
 /* Which operation this fence's directives ask for.  Only PMIX_COLLECT_DATA is
  * consulted: true is an allgather, false is a barrier, and so is its absence -
  * a caller that said nothing asked for synchronization and nothing else.
