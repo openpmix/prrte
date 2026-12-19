@@ -2,6 +2,7 @@
 /*
  * Copyright (c) 2026      Barcelona Supercomputing Center (BSC-CNS).
  *                         All rights reserved.
+ * Copyright (c) 2026      Nanook Consulting  All rights reserved.
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -12,6 +13,14 @@
 #include "prte_config.h"
 #include "constants.h"
 #include "types.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "src/util/name_fns.h"
+#include "src/util/proc_info.h"
 
 #include "ras_slurm.h"
 #include "src/mca/common/slurm/common_slurm.h"
@@ -41,8 +50,9 @@ static prte_session_stack_item_t *prte_ras_slurm_find_session_item_by_node(const
 static bool prte_ras_slurm_node_in_argv(char **nodes, const char *node_name);
 static int prte_ras_slurm_count_matching_session_nodes(prte_session_t *session, char **nodes);
 static int prte_ras_slurm_build_survivor_list(prte_session_t *session, char **nodes_to_remove, char ***survivors);
-static int prte_ras_slurm_shrink_job_to_survivors(const char *slurm_jobid, char **survivor_nodes, char *err_msg, size_t err_msg_size);
-static void prte_ras_slurm_cleanup_resize_scripts(const char *slurm_jobid);
+static int prte_ras_slurm_shrink_job_to_survivors(prte_ras_slurm_shrink_tracker_t *tracker,
+                                                  const char *slurm_jobid, char **survivor_nodes);
+static void prte_ras_slurm_cleanup_resize_scripts(const char *dir, const char *slurm_jobid);
 static void prte_ras_slurm_exclude_shrunk_nodes(prte_shrink_campaign_t *campaign);
 
 
@@ -475,23 +485,16 @@ static int prte_ras_slurm_complete_release_request(prte_pmix_server_req_t *req)
 void prte_ras_slurm_drain_session_stack(void)
 {
     prte_session_stack_item_t *item, *next;
-    char err_msg[PRTE_SLURM_ERR_STR_MAX_LEN + 1] = {0};
-    int err;
 
     PMIX_LIST_FOREACH_SAFE(item, next, prte_slurm_session_stack, prte_session_stack_item_t) {
         if (NULL == item->session || NULL == item->session->alloc_refid) {
             continue;
         }
 
+        /* waited for: this runs at finalize (prte_ras_slurm_finalizing),
+         * and reports its own failure */
         if (prte_ras_slurm_session_is_dynamic(item->session)) {
-            err = prte_ras_slurm_kill_job(item->session->alloc_refid, err_msg,
-                                          sizeof(err_msg));
-            if (PRTE_ERR_SLURM_CANCEL_FAILURE == err) {
-                pmix_output(0, "ras:slurm:drain_session_stack: failed to kill job %s: %s.",
-                            item->session->alloc_refid, err_msg);
-            } else if (PRTE_SUCCESS != err) {
-                PRTE_ERROR_LOG(err);
-            }
+            (void) prte_ras_slurm_kill_job(item->session->alloc_refid);
         }
 
         pmix_list_remove_item(prte_slurm_session_stack, &item->super);
@@ -518,7 +521,6 @@ void prte_ras_slurm_shrink_complete(prte_shrink_campaign_t *campaign)
 
     PMIX_LIST_FOREACH(action, &found->actions, prte_ras_slurm_release_action_t) {
         prte_session_stack_item_t *session_item;
-        char err_msg[PRTE_SLURM_ERR_STR_MAX_LEN + 1] = {0};
         int err;
 
         if (NULL == action->job_id) {
@@ -558,17 +560,11 @@ void prte_ras_slurm_shrink_complete(prte_shrink_campaign_t *campaign)
             PMIX_RELEASE(session_item);
 
             /* Killing the Slurm job is deliberately the final operation: a
-             * resulting daemon departure cannot race with session teardown. */
-            err = prte_ras_slurm_kill_job(job_id, err_msg, sizeof(err_msg));
-            if (PRTE_ERR_SLURM_CANCEL_FAILURE == err) {
-                pmix_output(0, "ras:slurm:shrink_complete: failed to kill job %s: %s.",
-                            job_id, err_msg);
-            } else if (PRTE_SUCCESS != err) {
-                PRTE_ERROR_LOG(err);
-            }
+             * resulting daemon departure cannot race with session teardown.
+             * scancel reports its own failure. */
+            (void) prte_ras_slurm_kill_job(job_id);
             free(job_id);
         } else if (PRTE_RAS_SLURM_RELEASE_PARTIAL_JOB == action->action) {
-            pmix_pointer_array_t nodes_in_removal;
             int old_count = session_item->nodes_in_session;
             int new_count = PMIx_Argv_count(action->survivor_nodes);
 
@@ -576,48 +572,25 @@ void prte_ras_slurm_shrink_complete(prte_shrink_campaign_t *campaign)
                 continue;
             }
 
-            err = prte_ras_slurm_shrink_job_to_survivors(action->job_id,
-                                                         action->survivor_nodes,
-                                                         err_msg, sizeof(err_msg));
-            if (PRTE_SUCCESS != err) {
-                if (PRTE_ERR_SLURM_SHRINK_FAILURE == err) {
-                    pmix_output(0, "ras:slurm:shrink_complete: failed to shrink job %s: %s.",
-                                action->job_id, err_msg);
-                } else {
-                    PRTE_ERROR_LOG(err);
-                }
-                continue;
-            }
-
-            PMIX_CONSTRUCT(&nodes_in_removal, pmix_pointer_array_t);
-            err = prte_ras_slurm_detach_nodes(action->job_id, session_item->session,
-                                              &nodes_in_removal);
-            /* detach_nodes hands back the nodes it dropped from
-             * session->nodes, each still carrying the reference the session
-             * took in assign_new_session. Destructing the array does not
-             * release them, so drop those references here or the node
-             * objects are never reclaimed. */
-            for (int k = 0; k < nodes_in_removal.size; k++) {
-                prte_node_t *gone = (prte_node_t *)
-                    pmix_pointer_array_get_item(&nodes_in_removal, k);
-                if (NULL != gone) {
-                    pmix_pointer_array_set_item(&nodes_in_removal, k, NULL);
-                    PMIX_RELEASE(gone);
-                }
-            }
-            PMIX_DESTRUCT(&nodes_in_removal);
+            err = prte_ras_slurm_shrink_job_to_survivors(found, action->job_id,
+                                                         action->survivor_nodes);
             if (PRTE_SUCCESS != err) {
                 PRTE_ERROR_LOG(err);
-                continue;
             }
-
-            session_item->nodes_in_session = new_count;
-            prte_num_allocated_nodes -= old_count - new_count;
         }
     }
 
-    prte_ras_slurm_untrack_shrink_campaign(found);
-    PMIX_RELEASE(found);
+    /* The campaign is done with; one with its address later is another */
+    found->campaign = NULL;
+
+    /* A partial release is finished once Slurm has shrunk the job and the
+     * session has caught up with it. Until then the tracker stays listed,
+     * which is what keeps another release of the same job out
+     * (prte_ras_slurm_jobid_has_active_shrink). */
+    if (0 == found->in_flight) {
+        prte_ras_slurm_untrack_shrink_campaign(found);
+        PMIX_RELEASE(found);
+    }
 }
 
 /**
@@ -1349,67 +1322,154 @@ cleanup:
     return err;
 }
 
-static void prte_ras_slurm_cleanup_resize_scripts(const char *slurm_jobid)
+/*
+ * scontrol writes slurm_job_<id>_resize.{sh,csh} into its working directory
+ * when it shrinks a job, for a batch script to source. Nothing here does,
+ * so they are removed - from the directory scontrol was run in, which is
+ * the DVM's session directory, so the DVM never writes into the directory
+ * it was started from.
+ */
+static void prte_ras_slurm_cleanup_resize_scripts(const char *dir, const char *slurm_jobid)
 {
-    char *resize_script_sh = NULL;
-    char *resize_script_csh = NULL;
-    static const char *resize_script_format = "slurm_job_%s_resize.%s";
+    static const char *const suffixes[] = {"sh", "csh", NULL};
+    char *name = NULL;
+    int dfd = AT_FDCWD;
 
     if (NULL == slurm_jobid) {
         return;
     }
 
-    if (0 <= asprintf(&resize_script_sh, resize_script_format, slurm_jobid, "sh")) {
-        if (0 != remove(resize_script_sh)) {
-            int saved_errno = errno;
-            if (ENOENT != saved_errno) {
-                pmix_output(0,
-                            "ras:slurm:shrink_job: failed to remove helper script %s: %s.",
-                            resize_script_sh, strerror(saved_errno));
-            }
+    if (NULL != dir) {
+        dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (0 > dfd) {
+            pmix_output(0, "ras:slurm:shrink_job: cannot open %s to remove the resize"
+                           " scripts of job %s: %s.",
+                        dir, slurm_jobid, strerror(errno));
+            return;
         }
     }
 
-    if (0 <= asprintf(&resize_script_csh, resize_script_format, slurm_jobid, "csh")) {
-        if (0 != remove(resize_script_csh)) {
-            int saved_errno = errno;
-            if (ENOENT != saved_errno) {
-                pmix_output(0,
-                            "ras:slurm:shrink_job: failed to remove helper script %s: %s.",
-                            resize_script_csh, strerror(saved_errno));
-            }
+    for (int i = 0; NULL != suffixes[i]; i++) {
+        if (0 > asprintf(&name, "slurm_job_%s_resize.%s", slurm_jobid, suffixes[i])) {
+            break;
+        }
+        if (0 != unlinkat(dfd, name, 0) && ENOENT != errno) {
+            pmix_output(0, "ras:slurm:shrink_job: failed to remove helper script %s: %s.",
+                        name, strerror(errno));
+        }
+        free(name);
+        name = NULL;
+    }
+
+    if (AT_FDCWD != dfd) {
+        close(dfd);
+    }
+}
+
+/* One partial release in flight: scontrol, then the session */
+typedef struct {
+    prte_ras_slurm_shrink_tracker_t *tracker;
+    char *job_id;
+    char *dir;
+    int new_count;
+} prte_ras_slurm_partial_t;
+
+static void prte_ras_slurm_partial_done(prte_ras_slurm_partial_t *p)
+{
+    prte_ras_slurm_shrink_tracker_t *tracker = p->tracker;
+
+    tracker->in_flight--;
+    if (0 == tracker->in_flight && NULL == tracker->campaign) {
+        prte_ras_slurm_untrack_shrink_campaign(tracker);
+        PMIX_RELEASE(tracker);
+    }
+    /* this one's own */
+    PMIX_RELEASE(tracker);
+    free(p->job_id);
+    free(p->dir);
+    free(p);
+}
+
+static void prte_ras_slurm_partial_detached(int err, pmix_pointer_array_t *removed, void *cbdata)
+{
+    prte_ras_slurm_partial_t *p = (prte_ras_slurm_partial_t *) cbdata;
+    prte_session_stack_item_t *session_item;
+
+    /* detach_nodes hands back the nodes it dropped from session->nodes,
+     * each still carrying the reference the session took in
+     * assign_new_session. Destructing the array does not release them, so
+     * drop those references here or the node objects are never
+     * reclaimed. */
+    for (int k = 0; k < removed->size; k++) {
+        prte_node_t *gone = (prte_node_t *) pmix_pointer_array_get_item(removed, k);
+        if (NULL != gone) {
+            pmix_pointer_array_set_item(removed, k, NULL);
+            PMIX_RELEASE(gone);
         }
     }
 
-    free(resize_script_sh);
-    free(resize_script_csh);
+    if (PRTE_SUCCESS != err) {
+        PRTE_ERROR_LOG(err);
+    } else if (NULL != (session_item = prte_ras_slurm_find_session_item_by_alloc_id(p->job_id))) {
+        prte_num_allocated_nodes -= session_item->nodes_in_session - p->new_count;
+        session_item->nodes_in_session = p->new_count;
+    }
+
+    prte_ras_slurm_partial_done(p);
+}
+
+static void prte_ras_slurm_partial_shrunk(prte_child_t *child, void *cbdata)
+{
+    prte_ras_slurm_partial_t *p = (prte_ras_slurm_partial_t *) cbdata;
+    prte_session_stack_item_t *session_item;
+    int err;
+
+    if (!prte_child_succeeded(child->status)) {
+        pmix_output(0, "ras:slurm:shrink_complete: failed to shrink job %s: %s.",
+                    p->job_id, prte_ras_slurm_cmd_said(child));
+        prte_ras_slurm_partial_done(p);
+        return;
+    }
+
+    prte_ras_slurm_cleanup_resize_scripts(p->dir, p->job_id);
+
+    session_item = prte_ras_slurm_find_session_item_by_alloc_id(p->job_id);
+    if (NULL == session_item || NULL == session_item->session) {
+        prte_ras_slurm_partial_done(p);
+        return;
+    }
+
+    err = prte_ras_slurm_detach_nodes(p->job_id, session_item->session,
+                                      prte_ras_slurm_partial_detached, p);
+    if (PRTE_SUCCESS != err) {
+        PRTE_ERROR_LOG(err);
+        prte_ras_slurm_partial_done(p);
+    }
 }
 
 /**
  * @brief Shrink a Slurm job to an exact survivor node list.
  *
+ * Started, not waited for: the tracker counts it in flight until the
+ * session has caught up with what Slurm did, and a failure is reported then.
+ *
+ * @param[in] tracker The release this shrink belongs to.
  * @param[in] slurm_jobid Slurm job ID to resize.
  * @param[in] survivor_nodes Nodes that must remain in the job.
- * @param[out] err_msg Optional buffer for Slurm error output.
- * @param[in] err_msg_size Size of err_msg buffer, if applicable.
  */
-static int prte_ras_slurm_shrink_job_to_survivors(const char *slurm_jobid, char **survivor_nodes,
-                                                  char *err_msg, size_t err_msg_size)
+static int prte_ras_slurm_shrink_job_to_survivors(prte_ras_slurm_shrink_tracker_t *tracker,
+                                                  const char *slurm_jobid, char **survivor_nodes)
 {
-    int err = PRTE_SUCCESS;
+    char *argv[] = {"scontrol", "update", "job", NULL, NULL, NULL};
+    prte_ras_slurm_partial_t *p = NULL;
     char *survivor_string = NULL;
     char *req_nodes_arg = NULL;
-    char *cmd = NULL;
-    FILE *fp = NULL;
-    static const char *cmd_format = "scontrol update job %s %s 2>&1";
+    prte_child_opts_t opts;
+    int err = PRTE_SUCCESS;
 
-    if (NULL == slurm_jobid || NULL == survivor_nodes ||
+    if (NULL == tracker || NULL == slurm_jobid || NULL == survivor_nodes ||
         0 == PMIx_Argv_count(survivor_nodes)) {
         return PRTE_ERR_BAD_PARAM;
-    }
-
-    if (NULL != err_msg) {
-        err_msg[0] = '\0';
     }
 
     err = prte_ras_slurm_validate_jobid(slurm_jobid);
@@ -1435,55 +1495,44 @@ static int prte_ras_slurm_shrink_job_to_survivors(const char *slurm_jobid, char 
         goto cleanup;
     }
 
-    if (0 > asprintf(&cmd, cmd_format, slurm_jobid, req_nodes_arg)) {
-        cmd = NULL;
+    p = (prte_ras_slurm_partial_t *) calloc(1, sizeof(*p));
+    if (NULL == p || NULL == (p->job_id = strdup(slurm_jobid)) ||
+        (NULL != prte_process_info.top_session_dir &&
+         NULL == (p->dir = strdup(prte_process_info.top_session_dir)))) {
         err = PRTE_ERR_OUT_OF_RESOURCE;
         goto cleanup;
     }
+    p->new_count = PMIx_Argv_count(survivor_nodes);
 
     PMIX_OUTPUT_VERBOSE((20, prte_ras_base_framework.framework_output,
-                        "%s ras:slurm:shrink_job: shrink command is:\n%s",
-                        PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), cmd));
+                        "%s ras:slurm:shrink_job: scontrol update job %s %s",
+                        PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), slurm_jobid, req_nodes_arg));
 
-    fp = popen(cmd, "r");
-    if (NULL == fp) {
-        err = PRTE_ERR_FILE_OPEN_FAILURE;
-        goto cleanup;
-    }
+    argv[3] = (char *) slurm_jobid;
+    argv[4] = req_nodes_arg;
+    prte_ras_slurm_cmd_opts(&opts, argv, prte_ras_slurm_partial_shrunk, p);
+    opts.cwd = p->dir;
 
-    err = prte_ras_slurm_drain_cmd_output(fp, err_msg, err_msg_size);
+    err = prte_ras_slurm_cmd_start(&opts, NULL, false);
     if (PRTE_SUCCESS != err) {
+        pmix_output(0, "ras:slurm:shrink_job: could not run scontrol for job %s: %s",
+                    slurm_jobid, prte_strerror(err));
         goto cleanup;
     }
 
-    int status = pclose(fp);
-    fp = NULL;
-
-    if (-1 == status) {
-        pmix_output(0, "ras:slurm:shrink_job: pclose failed: %s.", strerror(errno));
-        err = PRTE_ERR_IN_ERRNO;
-        goto cleanup;
-    }
-
-    if (!WIFEXITED(status) || 0 != WEXITSTATUS(status)) {
-        err = PRTE_ERR_SLURM_SHRINK_FAILURE;
-        goto cleanup;
-    }
-
-    prte_ras_slurm_cleanup_resize_scripts(slurm_jobid);
+    PMIX_RETAIN(tracker);
+    p->tracker = tracker;
+    tracker->in_flight++;
+    p = NULL;
 
 cleanup:
-    if (NULL != err_msg && PRTE_ERR_SLURM_SHRINK_FAILURE != err) {
-        err_msg[0] = '\0';
+    if (NULL != p) {
+        free(p->job_id);
+        free(p->dir);
+        free(p);
     }
-
-    if (NULL != fp) {
-        pclose(fp);
-    }
-
     free(survivor_string);
     free(req_nodes_arg);
-    free(cmd);
 
     return err;
 }

@@ -33,6 +33,9 @@ typedef struct {
     pmix_list_item_t super;
     prte_shrink_campaign_t *campaign;
     pmix_list_t actions;
+    /* partial releases whose scontrol, or the session update after it, is
+     * still running: the tracker stays listed until they are done */
+    int in_flight;
 } prte_ras_slurm_shrink_tracker_t;
 PMIX_CLASS_DECLARATION(prte_ras_slurm_shrink_tracker_t);
 

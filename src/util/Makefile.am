@@ -53,6 +53,7 @@ headers = \
         name_fns.h \
         nidmap.h \
         prte_bootstrap.h \
+        prte_child.h \
         prte_dvm_key.h \
         prte_hmac.h \
         prte_poly1305.h \
@@ -76,6 +77,7 @@ sources = \
         name_fns.c \
         nidmap.c \
         prte_bootstrap.c \
+        prte_child.c \
         prte_dvm_key.c \
         prte_hmac.c \
         prte_poly1305.c \

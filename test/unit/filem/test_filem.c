@@ -37,8 +37,7 @@
  *
  *   3. The naming rules that keep a preloaded file inside the directory it
  *      is meant to land in -- what gets stripped, what gets refused, and
- *      what a dot-file must survive -- plus the shell quoting the archive
- *      commands depend on.  These are the whole of filem's path-safety
+ *      what a dot-file must survive.  These are the whole of filem's path-safety
  *      property and they are pure functions, so nothing about them needs a
  *      DVM to check.
  */
@@ -50,6 +49,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "constants.h"
@@ -66,6 +66,8 @@
 #include "src/event/event-internal.h"
 #include "src/mca/filem/raw/filem_raw.h"
 #include "src/rml/rml.h"
+#include "src/runtime/prte_wait.h"
+#include "src/util/prte_child.h"
 #include "src/util/pmix_os_dirpath.h"
 #include "src/util/pmix_os_path.h"
 #endif
@@ -205,7 +207,6 @@ static int test_none_module(void)
 static int test_path_rules(void)
 {
     int failures = 0;
-    char *q;
 
     /* leading dot directories are what a user types and what the app does
      * NOT open the file by -- they come off */
@@ -235,23 +236,6 @@ static int test_path_rules(void)
     CHECK("no dotdot in dotfile", !prte_filem_base_has_dotdot(".bashrc"));
     CHECK("no dotdot in empty", !prte_filem_base_has_dotdot(""));
     CHECK("no dotdot in dot", !prte_filem_base_has_dotdot("."));
-
-    /* archive paths go through a shell, so an ordinary name with a space
-     * in it has to survive as one argument */
-    q = prte_filem_base_shell_quote("my data.tar.gz");
-    CHECK("quote plain", NULL != q && 0 == strcmp("'my data.tar.gz'", q));
-    free(q);
-    q = prte_filem_base_shell_quote("");
-    CHECK("quote empty", NULL != q && 0 == strcmp("''", q));
-    free(q);
-    /* an embedded single quote has to close, escape, and reopen */
-    q = prte_filem_base_shell_quote("it's");
-    CHECK("quote apostrophe", NULL != q && 0 == strcmp("'it'\\''s'", q));
-    free(q);
-    /* nothing inside the quotes can start a new command */
-    q = prte_filem_base_shell_quote("a;rm -rf /`x`$(y)");
-    CHECK("quote metachars", NULL != q && 0 == strcmp("'a;rm -rf /`x`$(y)'", q));
-    free(q);
 
     if (0 == failures) {
         fprintf(stdout, "PASSED test_path_rules\n");
@@ -585,14 +569,12 @@ static void raw_spin(void)
 }
 
 /* one chunk, packed as send_chunk() packs it */
-static void raw_chunk(const pmix_proc_t *from, const char *job, const char *file, int32_t nchunk,
-                      const char *bytes)
+static void raw_chunk_of(const pmix_proc_t *from, const char *job, const char *file,
+                         int32_t nchunk, const char *bytes, int32_t nbytes, int32_t type)
 {
     pmix_data_buffer_t buf;
     pmix_nspace_t ns;
     pmix_proc_t sender;
-    int32_t nbytes = (NULL == bytes) ? 0 : (int32_t) strlen(bytes);
-    int32_t type = PRTE_FILEM_TYPE_FILE;
     uint32_t mode = 0644;
     char *f = (char *) file;
 
@@ -613,6 +595,36 @@ static void raw_chunk(const pmix_proc_t *from, const char *job, const char *file
     prte_filem_raw_recv_files(PRTE_SUCCESS, &sender, &buf, PRTE_RML_TAG_FILEM_BASE, NULL);
     PMIX_DATA_BUFFER_DESTRUCT(&buf);
     raw_spin();
+}
+
+static void raw_chunk(const pmix_proc_t *from, const char *job, const char *file, int32_t nchunk,
+                      const char *bytes)
+{
+    raw_chunk_of(from, job, file, nchunk, bytes, (NULL == bytes) ? 0 : (int32_t) strlen(bytes),
+                 PRTE_FILEM_TYPE_FILE);
+}
+
+/* Run the event loop until the count of acks passes n, for up to secs
+ * seconds: an archive is acked once tar has finished with it */
+static bool raw_wait_acks_for(int n, int secs)
+{
+    struct timespec start, now, tp = {0, 1000000};
+
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    while (raw_nacks <= n) {
+        prte_event_loop(prte_event_base, PRTE_EVLOOP_NONBLOCK);
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (secs <= now.tv_sec - start.tv_sec) {
+            return false;
+        }
+        nanosleep(&tp, NULL);
+    }
+    return true;
+}
+
+static bool raw_wait_acks(int n)
+{
+    return raw_wait_acks_for(n, 10);
 }
 
 /* what is staged for a job's file, or NULL */
@@ -816,6 +828,110 @@ static int test_raw_restage(void)
     return failures;
 }
 
+/* The bytes of a tar archive holding name with content, made by tar */
+static char *raw_make_tar(const char *name, const char *content, int32_t *len)
+{
+    char dir[] = "/tmp/prte_filem_tar_XXXXXX";
+    char *path, *tarpath, *data = NULL;
+    char *argv[] = {"tar", "cf", NULL, NULL, NULL};
+    prte_child_opts_t opts;
+    prte_child_t *c = NULL;
+    struct stat st;
+    int fd;
+
+    if (NULL == mkdtemp(dir)) {
+        return NULL;
+    }
+    path = pmix_os_path(false, dir, name, NULL);
+    tarpath = pmix_os_path(false, dir, "out.tar", NULL);
+    fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (0 <= fd) {
+        (void) write(fd, content, strlen(content));
+        close(fd);
+    }
+    argv[2] = tarpath;
+    argv[3] = (char *) name;
+    memset(&opts, 0, sizeof(opts));
+    opts.argv = argv;
+    opts.cwd = dir;
+    if (PRTE_SUCCESS == prte_child_run(&opts, &c) && prte_child_succeeded(c->status) &&
+        0 == stat(tarpath, &st) && 0 < st.st_size &&
+        NULL != (data = malloc(st.st_size)) && 0 <= (fd = open(tarpath, O_RDONLY))) {
+        *len = (int32_t) read(fd, data, st.st_size);
+        close(fd);
+    }
+    if (NULL != c) {
+        PMIX_RELEASE(c);
+    }
+    (void) pmix_os_dirpath_destroy(dir, true, NULL);
+    free(path);
+    free(tarpath);
+    return data;
+}
+
+static int test_raw_archive(void)
+{
+    int failures = 0, before;
+    char cwd[PRTE_PATH_MAX], after[PRTE_PATH_MAX];
+    prte_filem_raw_incoming_t *in;
+    pmix_nspace_t ns;
+    int32_t len = 0;
+    char *tar;
+
+    PMIX_LOAD_NSPACE(ns, RAW_JOB_A);
+    tar = raw_make_tar("one.txt", "hello", &len);
+    CHECK("a test archive was made", NULL != tar && 0 < len);
+    if (NULL == tar) {
+        return failures;
+    }
+    if (NULL == getcwd(cwd, sizeof(cwd))) {
+        cwd[0] = '\0';
+    }
+
+    /* an archive is listed, then unpacked in the job's staging directory,
+     * by tar - its name one argument, spaces and all - and acked when tar
+     * is done */
+    before = raw_nacks;
+    raw_chunk_of(NULL, RAW_JOB_A, "my arc.tar", 0, tar, len, PRTE_FILEM_TYPE_TAR);
+    raw_chunk_of(NULL, RAW_JOB_A, "my arc.tar", 1, NULL, 0, PRTE_FILEM_TYPE_TAR);
+    CHECK("an archive is acked once unpacked", raw_wait_acks(before));
+    CHECK("successfully", PRTE_SUCCESS == raw_ack_status &&
+                              0 == strcmp("my arc.tar", raw_ack_file));
+    CHECK("its member is staged", raw_is(RAW_JOB_A, "one.txt", "hello"));
+    in = raw_find(RAW_JOB_A, "my arc.tar");
+    CHECK("and is the link point", NULL != in && NULL != in->link_pts &&
+                                       0 == strcmp("one.txt", in->link_pts[0]) &&
+                                       NULL == in->unpack);
+    CHECK("this daemon's own directory is not changed",
+          NULL != getcwd(after, sizeof(after)) && 0 == strcmp(cwd, after));
+
+    /* an archive tar cannot read is refused */
+    before = raw_nacks;
+    raw_chunk_of(NULL, RAW_JOB_A, "bad.tar", 0, "this is not a tar archive", 25,
+                 PRTE_FILEM_TYPE_TAR);
+    raw_chunk_of(NULL, RAW_JOB_A, "bad.tar", 1, NULL, 0, PRTE_FILEM_TYPE_TAR);
+    CHECK("an unreadable archive is answered", raw_wait_acks(before));
+    CHECK("with a refusal", PRTE_ERR_FILE_WRITE_FAILURE == raw_ack_status &&
+                                0 == strcmp("bad.tar", raw_ack_file));
+    prte_filem_raw_module.job_complete(ns);
+
+    /* a job that ends while its archive is being unpacked stops the tar,
+     * and nothing is acked for it after */
+    before = raw_nacks;
+    raw_chunk_of(NULL, RAW_JOB_A, "late.tar", 0, tar, len, PRTE_FILEM_TYPE_TAR);
+    raw_chunk_of(NULL, RAW_JOB_A, "late.tar", 1, NULL, 0, PRTE_FILEM_TYPE_TAR);
+    in = raw_find(RAW_JOB_A, "late.tar");
+    CHECK("tar is running for it", NULL != in && NULL != in->unpack);
+    prte_filem_raw_module.job_complete(ns);
+    CHECK("no ack once the job has ended", !raw_wait_acks_for(before, 2) && before == raw_nacks);
+
+    free(tar);
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_raw_archive\n");
+    }
+    return failures;
+}
+
 static int test_raw_acks(void)
 {
     int failures = 0;
@@ -896,15 +1012,19 @@ static int test_filem_raw(void)
     /* a daemon's module: the HNP's would take the acks for itself */
     saved_type = prte_process_info.proc_type;
     prte_process_info.proc_type = PRTE_PROC_DAEMON;
+    /* an archive is unpacked by tar, reaped as a daemon reaps */
+    (void) prte_wait_init();
     (void) prte_filem_raw_module.filem_init();
     raw_spin();
 
     failures += test_raw_per_job();
     failures += test_raw_stray_chunks();
     failures += test_raw_restage();
+    failures += test_raw_archive();
     failures += test_raw_acks();
 
     (void) prte_filem_raw_module.filem_finalize();
+    (void) prte_wait_finalize();
     prte_process_info.proc_type = saved_type;
     PRTE_RML_CANCEL(PRTE_NAME_WILDCARD, PRTE_RML_TAG_FILEM_BASE_RESP);
     raw_spin();

@@ -24,6 +24,7 @@
 #include "src/mca/mca.h"
 
 #include "src/mca/filem/filem.h"
+#include "src/util/prte_child.h"
 
 BEGIN_C_DECLS
 
@@ -140,6 +141,10 @@ PMIX_CLASS_DECLARATION(prte_filem_raw_xfer_t);
  * place on the list, so the rest of its chunks find it and are dropped
  * rather than starting a record of their own, until a first chunk restages
  * it. "ev" is set once, by the constructor, and only ever activated.
+ *
+ * An archive is listed and then unpacked by tar, run through prte_child:
+ * "unpack" is that tar while it runs, and "members" the listing. Resetting
+ * the record - a restage, the job's end - stops it.
  */
 typedef struct {
     pmix_list_item_t super;
@@ -158,6 +163,9 @@ typedef struct {
     pmix_nspace_t nspace;
     char **link_pts;
     pmix_list_t outputs;
+    prte_child_t *unpack;
+    char **members;
+    bool members_cut;
 } prte_filem_raw_incoming_t;
 PMIX_CLASS_DECLARATION(prte_filem_raw_incoming_t);
 
