@@ -595,6 +595,13 @@ The in-file comments are the real spec — read them. The load-bearing ideas:
   invalidates upward ack-ids, resets `nexpected`, starts new ack rounds,
   and holds replays (`replay_pending_parent`) after a promotion until the
   parent replays in order.
+- **What ends the DVM.** A forward or relay that cannot be read
+  (`forward_unreadable()`), and an undecodable payload or wireup in
+  `process_msg()`, activate `FORCED_EXIT`: the broadcast is lost to this
+  daemon's whole subtree and every later op retires behind it. An ack or a
+  poll that cannot be read is logged and dropped, as one lost with its
+  sender would be. The unpack helpers (`DIRECT_XCAST_UNPACK`) only report;
+  the caller decides.
 - **Who an ack counts from.** The round's id alone says nothing of who
   sent the ack, so each op also records the daemons its current round
   awaits (`awaited`): every one it forwarded the op to or polled since the
