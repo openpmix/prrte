@@ -1382,7 +1382,7 @@ void prte_grpcomm_fence_recv(int status, pmix_proc_t *sender,
     uint32_t stamp;
     struct timeval tv;
     size_t n, ninfo;
-    pmix_status_t st;
+    pmix_status_t st = PMIX_SUCCESS;
     pmix_info_t *info = NULL;
     prte_grpcomm_fence_signature_t *sig = NULL;
     prte_grpcomm_fence_t *coll;
