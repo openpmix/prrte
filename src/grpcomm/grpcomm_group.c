@@ -520,8 +520,8 @@ static void abort_group_op(prte_grpcomm_group_t *coll, pmix_status_t st)
  * Every subtree then completes, and the controller hears from every node
  * who had called by the time the order reached it.
  */
-#define PRTE_GRP_EXPIRE_REQUEST 0
-#define PRTE_GRP_EXPIRE_ORDER   1
+#define PRTE_GRP_EXPIRE_REQUEST PRTE_GRPCOMM_EXPIRE_REQUEST
+#define PRTE_GRP_EXPIRE_ORDER   PRTE_GRPCOMM_EXPIRE_ORDER
 
 static pmix_status_t send_expire(uint8_t kind, prte_grpcomm_group_t *coll)
 {
@@ -718,7 +718,7 @@ static void expire_cbfunc(pmix_status_t status, void *cbdata)
 }
 
 /* does a member of this operation run here? */
-static bool hosts_member(prte_grpcomm_group_signature_t *sig)
+static bool daemon_hosts_member(prte_grpcomm_group_signature_t *sig, pmix_rank_t daemon)
 {
     pmix_rank_t *dmns = NULL;
     size_t ndmns = 0, n;
@@ -728,13 +728,31 @@ static bool hosts_member(prte_grpcomm_group_signature_t *sig)
         return false;
     }
     for (n = 0; n < ndmns; n++) {
-        if (PRTE_PROC_MY_NAME->rank == dmns[n]) {
+        if (daemon == dmns[n]) {
             found = true;
             break;
         }
     }
     free(dmns);
     return found;
+}
+
+static bool hosts_member(prte_grpcomm_group_signature_t *sig)
+{
+    return daemon_hosts_member(sig, PRTE_PROC_MY_NAME->rank);
+}
+
+/* A bootstrap, a follower or an "add members" construct builds its
+ * membership up as calls arrive (membership_listed), so there the daemon is
+ * all there is to check. */
+bool prte_grpcomm_group_cancel_permitted(const pmix_proc_t *sender,
+                                         prte_grpcomm_group_signature_t *sig)
+{
+    if (!PMIX_CHECK_PROCID_STRICT(sender, PRTE_PROC_MY_NAME) &&
+        !prte_grpcomm_live_daemon(sender)) {
+        return false;
+    }
+    return !membership_listed(sig) || daemon_hosts_member(sig, sender->rank);
 }
 
 void prte_grpcomm_grp_expire(int status, pmix_proc_t *sender, pmix_data_buffer_t *buffer,
@@ -747,7 +765,7 @@ void prte_grpcomm_grp_expire(int status, pmix_proc_t *sender, pmix_data_buffer_t
     int timeout = 0, rrc;
     int32_t cnt;
     pmix_status_t rc;
-    PRTE_HIDE_UNUSED_PARAMS(status, sender, tag, cbdata);
+    PRTE_HIDE_UNUSED_PARAMS(status, tag, cbdata);
 
     cnt = 1;
     rc = PMIx_Data_unpack(NULL, buffer, &kind, &cnt, PMIX_UINT8);
@@ -757,6 +775,13 @@ void prte_grpcomm_grp_expire(int status, pmix_proc_t *sender, pmix_data_buffer_t
     }
     if (PMIX_SUCCESS != rc) {
         PMIX_ERROR_LOG(rc);
+        return;
+    }
+    if (!prte_grpcomm_expire_permitted(kind, sender)) {
+        pmix_output_verbose(1, prte_grpcomm_globals.output,
+                            "%s grpcomm:group expiry of kind %u from %s refused",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), (unsigned) kind,
+                            PRTE_NAME_PRINT(sender));
         return;
     }
     rrc = unpack_signature(buffer, &sig);
@@ -774,7 +799,7 @@ void prte_grpcomm_grp_expire(int status, pmix_proc_t *sender, pmix_data_buffer_t
          * yet - its subtrees are still waiting - so it may need the tracker
          * the rollup will land on, and the backstop the timer would have
          * armed */
-        if (!PRTE_PROC_IS_MASTER || prte_grpcomm_group_gen_is_stale(sig, sig->generation) ||
+        if (prte_grpcomm_group_gen_is_stale(sig, sig->generation) ||
             NULL == (coll = get_tracker(sig, true))) {
             PMIX_RELEASE(sig);
             return;
@@ -1223,39 +1248,58 @@ static pmix_status_t pack_own_participants(pmix_data_buffer_t *buf, bool known,
     return rc;
 }
 
-/* Is any proc this bootstrap leader's or follower's blob names one not yet
- * counted? Then note them, and count the contribution. A blob that names
- * nobody, or cannot be read, is counted as before: a server that sent no
- * list cannot have its calls told apart. */
-static bool solo_is_new(prte_grpcomm_group_t *coll, pmix_byte_object_t *bo)
+/* the key a counted proc is kept under: its namespace, zero-padded, and
+ * its rank - so two names that compare equal have equal keys whatever
+ * followed the namespace's terminator in the array it was unpacked to */
+typedef struct {
+    char nspace[PMIX_MAX_NSLEN + 1];
+    pmix_rank_t rank;
+} solo_key_t;
+
+static void solo_key(const pmix_proc_t *p, solo_key_t *key)
 {
-    pmix_proc_t *procs = NULL, *tmp;
-    size_t n = 0, i, k;
-    bool isnew = false, seen;
+    memset(key, 0, sizeof(*key));
+    pmix_strncpy(key->nspace, p->nspace, PMIX_MAX_NSLEN);
+    key->rank = p->rank;
+}
+
+/* Is the proc this bootstrap leader's or follower's blob names one not yet
+ * counted? Then note it, and count the contribution. A blob that names
+ * nobody, or cannot be read, is counted as before: a server that sent no
+ * list cannot have its calls told apart. A blob naming more than one is
+ * not counted at all: such a call is one proc's, and its server hands it up
+ * alone, so no server makes one. The procs counted are kept in a hash table,
+ * since a bootstrap of N leaders and followers counts N of them. */
+bool prte_grpcomm_solo_is_new(prte_grpcomm_group_t *coll, pmix_byte_object_t *bo)
+{
+    pmix_proc_t *procs = NULL;
+    size_t n = 0;
+    solo_key_t key;
+    void *val = NULL;
+    bool isnew = true;
 
     if (PMIX_SUCCESS != prte_grpcomm_blob_procs(bo, &procs, &n) || 0 == n) {
         return true;
     }
-    for (i = 0; i < n; i++) {
-        seen = false;
-        for (k = 0; k < coll->nsolo_seen; k++) {
-            if (PMIX_CHECK_PROCID(&procs[i], &coll->solo_seen[k])) {
-                seen = true;
-                break;
-            }
+    if (1 < n) {
+        PMIX_PROC_FREE(procs, n);
+        return false;
+    }
+    if (NULL == coll->solo_seen) {
+        coll->solo_seen = PMIX_NEW(pmix_hash_table_t);
+        if (NULL != coll->solo_seen) {
+            pmix_hash_table_init(coll->solo_seen, 64);
         }
-        if (seen) {
-            continue;
+    }
+    if (NULL != coll->solo_seen) {
+        solo_key(&procs[0], &key);
+        if (PMIX_SUCCESS == pmix_hash_table_get_value_ptr(coll->solo_seen, &key, sizeof(key),
+                                                          &val)) {
+            isnew = false;
+        } else {
+            /* the value is never read: being there is what counts */
+            (void) pmix_hash_table_set_value_ptr(coll->solo_seen, &key, sizeof(key), coll);
         }
-        tmp = (pmix_proc_t *) realloc(coll->solo_seen,
-                                      (coll->nsolo_seen + 1) * sizeof(pmix_proc_t));
-        if (NULL == tmp) {
-            isnew = true;
-            break;
-        }
-        coll->solo_seen = tmp;
-        memcpy(&coll->solo_seen[coll->nsolo_seen++], &procs[i], sizeof(pmix_proc_t));
-        isnew = true;
     }
     PMIX_PROC_FREE(procs, n);
     return isnew;
@@ -1265,7 +1309,7 @@ static bool solo_is_new(prte_grpcomm_group_t *coll, pmix_byte_object_t *bo)
  * - or one they cannot be read from - leaves who took part unknown, and
  * the operation goes on without the list. For a bootstrap leader's or a
  * follower's contribution, *counts says whether it names a proc not yet
- * counted (solo_is_new()). */
+ * counted (prte_grpcomm_solo_is_new()). */
 static void unpack_participants(pmix_data_buffer_t *buf, prte_grpcomm_group_t *coll,
                                 bool solo, bool *counts)
 {
@@ -1292,7 +1336,7 @@ static void unpack_participants(pmix_data_buffer_t *buf, prte_grpcomm_group_t *c
         }
         if (solo) {
             any = true;
-            if (solo_is_new(coll, &bo)) {
+            if (prte_grpcomm_solo_is_new(coll, &bo)) {
                 isnew = true;
             }
         }
@@ -1672,8 +1716,14 @@ void prte_grpcomm_grp_recv(int status, pmix_proc_t *sender,
     if (PMIX_GROUP_CANCEL == sig->op) {
         if (PRTE_PROC_IS_MASTER) {
             coll = find_construct_op(sig->groupID);
-            if (NULL != coll) {
+            if (NULL != coll && prte_grpcomm_group_cancel_permitted(sender, coll->sig)) {
                 abort_group_op(coll, PMIX_GROUP_CONSTRUCT_ABORT);
+            } else if (NULL != coll) {
+                pmix_output_verbose(1, prte_grpcomm_globals.output,
+                                    "%s grpcomm: cancel of group %s from %s refused: "
+                                    "not the daemon of a member",
+                                    PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), sig->groupID,
+                                    PRTE_NAME_PRINT(sender));
             }
         }
         PMIX_RELEASE(sig);
@@ -1876,7 +1926,7 @@ void prte_grpcomm_grp_recv(int status, pmix_proc_t *sender,
             PMIX_RELEASE(sig);
             return;
         }
-        if (!prte_pmix_count_fits(buffer, ngrpinfo)) {
+        if (!prte_pmix_count_fits_type(buffer, ngrpinfo, PMIX_INFO)) {
             rc = PMIX_ERR_BAD_PARAM;
             PMIX_ERROR_LOG(rc);
             PMIX_RELEASE(sig);
@@ -1912,7 +1962,7 @@ void prte_grpcomm_grp_recv(int status, pmix_proc_t *sender,
             PMIX_RELEASE(sig);
             return;
         }
-        if (!prte_pmix_count_fits(buffer, nendpts)) {
+        if (!prte_pmix_count_fits_type(buffer, nendpts, PMIX_INFO)) {
             rc = PMIX_ERR_BAD_PARAM;
             PMIX_ERROR_LOG(rc);
             if (NULL != grpinfo) {
@@ -2019,9 +2069,6 @@ static void check_complete(prte_grpcomm_group_t *coll)
     size_t m, ninfo, nfinal = 0, nnonpart = 0;
     pmix_proc_t *nonpart = NULL;
     pmix_proc_t *finalmembership = NULL;
-    bool found;
-    pmix_list_t nmlist;
-    prte_namelist_t *nm;
     pmix_data_array_t darray;
     pmix_info_t *info = NULL;
     pmix_data_buffer_t *reply, *framed;
@@ -2128,63 +2175,59 @@ static void check_complete(prte_grpcomm_group_t *coll)
                 }
             }
 
-            // construct the final membership
-            PMIX_CONSTRUCT(&nmlist, pmix_list_t);
-            // sadly, an exhaustive search
-            for (m=0; m < coll->sig->nmembers; m++) {
-                if (member_is_departed(coll, &coll->sig->members[m])) {
-                    continue;
-                }
-                found = false;
-                PMIX_LIST_FOREACH(nm, &nmlist, prte_namelist_t) {
-                    if (PMIX_CHECK_PROCID(&coll->sig->members[m], &nm->name)) {
-                        // if the new one is rank=WILDCARD, then ensure
-                        // we keep it as wildcard
-                        if (PMIX_RANK_WILDCARD == coll->sig->members[m].rank) {
-                            nm->name.rank = PMIX_RANK_WILDCARD;
-                        }
-                        found = true;
-                        break;
+            // construct the final membership: the members and then the
+            // added members, each proc once, a WILDCARD rank kept on the
+            // entry it matched - indexed, as a bootstrap's membership is as
+            // long as its job
+            nfinal = 0;
+            finalmembership = NULL;
+            if (0 < coll->sig->nmembers + coll->sig->naddmembers) {
+                prte_grpcomm_procidx_t *fidx = PMIX_NEW(prte_grpcomm_procidx_t);
+                const pmix_proc_t *src;
+                size_t f, total = coll->sig->nmembers + coll->sig->naddmembers;
+
+                PMIX_PROC_CREATE(finalmembership, total);
+                if (NULL == fidx || NULL == finalmembership) {
+                    if (NULL != fidx) {
+                        PMIX_RELEASE(fidx);
                     }
-                }
-                if (!found) {
-                    nm = PMIX_NEW(prte_namelist_t);
-                    memcpy(&nm->name, &coll->sig->members[m], sizeof(pmix_proc_t));
-                    pmix_list_append(&nmlist, &nm->super);
-                }
-            }
-            // now check any added members
-            for (m=0; m < coll->sig->naddmembers; m++) {
-                if (member_is_departed(coll, &coll->sig->addmembers[m])) {
-                    continue;
-                }
-                found = false;
-                PMIX_LIST_FOREACH(nm, &nmlist, prte_namelist_t) {
-                    if (PMIX_CHECK_PROCID(&coll->sig->addmembers[m], &nm->name)) {
-                        // if the new one is rank=WILDCARD, then ensure
-                        // we keep it as wildcard
-                        if (PMIX_RANK_WILDCARD == coll->sig->addmembers[m].rank) {
-                            nm->name.rank = PMIX_RANK_WILDCARD;
-                        }
-                        found = true;
-                        break;
+                    if (NULL != finalmembership) {
+                        PMIX_PROC_FREE(finalmembership, total);
                     }
+                    coll->status = PMIX_ERR_NOMEM;
+                    goto answer;
                 }
-                if (!found) {
-                    nm = PMIX_NEW(prte_namelist_t);
-                    memcpy(&nm->name, &coll->sig->addmembers[m], sizeof(pmix_proc_t));
-                    pmix_list_append(&nmlist, &nm->super);
+                for (m = 0; m < total; m++) {
+                    src = (m < coll->sig->nmembers) ? &coll->sig->members[m]
+                                                     : &coll->sig->addmembers[m - coll->sig->nmembers];
+                    if (member_is_departed(coll, src)) {
+                        continue;
+                    }
+                    f = prte_grpcomm_procidx_find(fidx, src);
+                    if (0 < f) {
+                        if (PMIX_RANK_WILDCARD == src->rank) {
+                            finalmembership[f - 1].rank = PMIX_RANK_WILDCARD;
+                            prte_grpcomm_procidx_widen(fidx, &finalmembership[f - 1], f - 1);
+                        }
+                        continue;
+                    }
+                    memcpy(&finalmembership[nfinal], src, sizeof(pmix_proc_t));
+                    if (PMIX_SUCCESS != prte_grpcomm_procidx_add(fidx, src)) {
+                        PMIX_RELEASE(fidx);
+                        PMIX_PROC_FREE(finalmembership, total);
+                        coll->status = PMIX_ERR_NOMEM;
+                        goto answer;
+                    }
+                    ++nfinal;
                 }
+                PMIX_RELEASE(fidx);
+                if (0 == nfinal) {
+                    PMIX_PROC_FREE(finalmembership, total);
+                    finalmembership = NULL;
+                }
+                /* the array is larger than what it holds: PMIX_PROC_FREE
+                 * needs only the pointer, so nfinal is what is passed on */
             }
-            // create the full membership array
-            nfinal = pmix_list_get_size(&nmlist);
-            PMIX_PROC_CREATE(finalmembership, nfinal);
-            m = 0;
-            PMIX_LIST_FOREACH(nm, &nmlist, prte_namelist_t) {
-                memcpy(&finalmembership[m], &nm->name, sizeof(pmix_proc_t));
-                ++m;
-            }
-            PMIX_LIST_DESTRUCT(&nmlist);
 
             /* The membership stays in the order the participants gave it:
              * the union above keeps each proc where it was first seen, so
@@ -2821,7 +2864,14 @@ void prte_grpcomm_grp_release(int status, pmix_proc_t *sender,
                                      pmix_data_buffer_t *buffer,
                                      prte_rml_tag_t tag, void *cbdata)
 {
-    PRTE_HIDE_UNUSED_PARAMS(status, sender, tag, cbdata);
+    PRTE_HIDE_UNUSED_PARAMS(status, tag, cbdata);
+
+    if (!prte_grpcomm_from_broadcast(sender)) {
+        pmix_output_verbose(1, prte_grpcomm_globals.output,
+                            "%s grpcomm:group release sent by %s, not broadcast - ignored",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(sender));
+        return;
+    }
 
     if (group_release_should_delay()) {
         /* Hold our own processing back while our children get theirs on time
@@ -2959,7 +3009,7 @@ static void grp_release_process(pmix_data_buffer_t *buffer)
         cnt = 1;
         rc = PMIx_Data_unpack(NULL, buffer, &nnp, &cnt, PMIX_SIZE);
         if (PMIX_SUCCESS == rc && 0 < nnp) {
-            if (!prte_pmix_count_fits(buffer, nnp)) {
+            if (!prte_pmix_count_fits_type(buffer, nnp, PMIX_PROC)) {
                 rc = PMIX_ERR_BAD_PARAM;
             } else {
                 PMIX_PROC_CREATE(np, nnp);
@@ -3435,11 +3485,7 @@ static prte_grpcomm_group_t *get_tracker(prte_grpcomm_group_signature_t *sig,
 {
     prte_grpcomm_group_t *coll;
     int rc;
-    pmix_proc_t *p;
-    size_t n, nmb;
-    pmix_list_t plist;
-    prte_namelist_t *nm;
-    bool found;
+    size_t n;
 
     if (NULL == sig->groupID) {
         return NULL;
@@ -3477,53 +3523,14 @@ static prte_grpcomm_group_t *get_tracker(prte_grpcomm_group_signature_t *sig,
                     coll->nleaders = sig->bootstrap;
                 }
                 coll->bootstrap = true;
-                // add this proc to the list of members
-                PMIX_CONSTRUCT(&plist, pmix_list_t);
-                for (n=0; n < sig->nmembers; n++) {
-                    // see if we already have this proc
-                    found = false;
-                    for (nmb=0; nmb < coll->sig->nmembers; nmb++) {
-                        if (PMIX_CHECK_PROCID(&sig->members[n], &coll->sig->members[nmb])) {
-                            // yes, we do
-                            found = true;
-                            // check for wildcard as that needs to be retained.
-                            // note that "n" indexes the incoming signature while
-                            // "nmb" indexes the tracker's - the retention must be
-                            // applied to the entry we matched, not to whatever
-                            // happens to sit at the same offset over here
-                            if (PMIX_RANK_WILDCARD == sig->members[n].rank) {
-                                coll->sig->members[nmb].rank = PMIX_RANK_WILDCARD;
-                            }
-                            break;
-                        }
-                    }
-                    if (!found) {
-                        // cache the proc
-                        nm = PMIX_NEW(prte_namelist_t);
-                        memcpy(&nm->name, &sig->members[n], sizeof(pmix_proc_t));
-                        pmix_list_append(&plist, &nm->super);
-                    }
-                }
-                // add any missing procs to the addmembers
-                if (0 < pmix_list_get_size(&plist)) {
-                    n = coll->sig->nmembers + pmix_list_get_size(&plist);
-                    PMIX_PROC_CREATE(p, n);
-                    if (NULL != coll->sig->members) {
-                        memcpy(p, coll->sig->members, coll->sig->nmembers * sizeof(pmix_proc_t));
-                    }
-                    n = coll->sig->nmembers;
-                    PMIX_LIST_FOREACH(nm, &plist, prte_namelist_t) {
-                        memcpy(&p[n], &nm->name, sizeof(pmix_proc_t));
-                        ++n;
-                    }
-                    PMIX_LIST_DESTRUCT(&plist);
-                    if (NULL != coll->sig->members) {
-                        PMIX_PROC_FREE(coll->sig->members, coll->sig->nmembers);
-                    }
-                    coll->sig->members = p;
-                    coll->sig->nmembers = n;
-                } else {
-                    PMIX_LIST_DESTRUCT(&plist);
+                // add this proc to the list of members, keeping any
+                // WILDCARD rank it gives
+                if (PMIX_SUCCESS != prte_grpcomm_merge_procs(&coll->sig->members,
+                                                             &coll->sig->nmembers,
+                                                             &coll->members_idx, sig->members,
+                                                             sig->nmembers)) {
+                    PMIX_ERROR_LOG(PMIX_ERR_NOMEM);
+                    return NULL;
                 }
 
             } else if (sig->follower) {
@@ -3533,51 +3540,18 @@ static prte_grpcomm_group_t *get_tracker(prte_grpcomm_group_signature_t *sig,
 
             // if we are adding members, aggregate them
             if (0 < sig->naddmembers) {
-                PMIX_CONSTRUCT(&plist, pmix_list_t);
-                for (n=0; n < sig->naddmembers; n++) {
-                    // see if we already have this proc
-                    found = false;
-                    for (nmb=0; nmb < coll->sig->naddmembers; nmb++) {
-                        if (PMIX_CHECK_PROCID(&sig->addmembers[n], &coll->sig->addmembers[nmb])) {
-                            // yes, we do
-                            found = true;
-                            // check for wildcard as that needs to be retained -
-                            // see the note above on the members loop: "nmb" is
-                            // the index into the tracker's array
-                            if (PMIX_RANK_WILDCARD == sig->addmembers[n].rank) {
-                                coll->sig->addmembers[nmb].rank = PMIX_RANK_WILDCARD;
-                            }
-                            break;
-                        }
-                    }
-                    if (!found) {
-                        // cache the proc
-                        nm = PMIX_NEW(prte_namelist_t);
-                        memcpy(&nm->name, &sig->addmembers[n], sizeof(pmix_proc_t));
-                        pmix_list_append(&plist, &nm->super);
-                    }
+                size_t before = coll->sig->naddmembers;
+
+                if (PMIX_SUCCESS != prte_grpcomm_merge_procs(&coll->sig->addmembers,
+                                                             &coll->sig->naddmembers,
+                                                             &coll->addmembers_idx,
+                                                             sig->addmembers,
+                                                             sig->naddmembers)) {
+                    PMIX_ERROR_LOG(PMIX_ERR_NOMEM);
+                    return NULL;
                 }
-                // add any missing procs to the addmembers
-                if (0 < pmix_list_get_size(&plist)) {
-                    n = coll->sig->naddmembers + pmix_list_get_size(&plist);
-                    PMIX_PROC_CREATE(p, n);
-                    if (NULL != coll->sig->addmembers) {
-                        memcpy(p, coll->sig->addmembers, coll->sig->naddmembers * sizeof(pmix_proc_t));
-                    }
-                    n = coll->sig->naddmembers;
-                    PMIX_LIST_FOREACH(nm, &plist, prte_namelist_t) {
-                        memcpy(&p[n], &nm->name, sizeof(pmix_proc_t));
-                        ++n;
-                    }
-                    PMIX_LIST_DESTRUCT(&plist);
-                    if (NULL != coll->sig->addmembers) {
-                        PMIX_PROC_FREE(coll->sig->addmembers, coll->sig->naddmembers);
-                    }
-                    coll->sig->addmembers = p;
-                    coll->sig->naddmembers = n;
-                    coll->nfollowers = n;
-                } else {
-                    PMIX_LIST_DESTRUCT(&plist);
+                if (before != coll->sig->naddmembers) {
+                    coll->nfollowers = coll->sig->naddmembers;
                 }
             }
             if (!coll->sig->assignID && sig->assignID) {
@@ -3999,9 +3973,13 @@ static int unpack_signature(pmix_data_buffer_t *buffer,
         return prte_pmix_convert_status(rc);
     }
 
-    // unpack the groupID
+    // unpack the groupID.  Every consumer compares or copies it as a string,
+    // and an empty one - which unpacks as NULL - names no group
     cnt = 1;
     rc = PMIx_Data_unpack(NULL, buffer, &s->groupID, &cnt, PMIX_STRING);
+    if (PMIX_SUCCESS == rc && (NULL == s->groupID || '\0' == s->groupID[0])) {
+        rc = PMIX_ERR_BAD_PARAM;
+    }
     if (PMIX_SUCCESS != rc) {
         PMIX_ERROR_LOG(rc);
         PMIX_RELEASE(s);
@@ -4052,7 +4030,7 @@ static int unpack_signature(pmix_data_buffer_t *buffer,
         PMIX_RELEASE(s);
         return prte_pmix_convert_status(rc);
     }
-    if (!prte_pmix_count_fits(buffer, s->nmembers)) {
+    if (!prte_pmix_count_fits_type(buffer, s->nmembers, PMIX_PROC)) {
         rc = PMIX_ERR_BAD_PARAM;
         PMIX_ERROR_LOG(rc);
         PMIX_RELEASE(s);
@@ -4095,7 +4073,7 @@ static int unpack_signature(pmix_data_buffer_t *buffer,
         PMIX_RELEASE(s);
         return prte_pmix_convert_status(rc);
     }
-    if (!prte_pmix_count_fits(buffer, s->naddmembers)) {
+    if (!prte_pmix_count_fits_type(buffer, s->naddmembers, PMIX_PROC)) {
         rc = PMIX_ERR_BAD_PARAM;
         PMIX_ERROR_LOG(rc);
         PMIX_RELEASE(s);

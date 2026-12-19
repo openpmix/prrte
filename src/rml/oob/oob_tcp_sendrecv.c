@@ -732,6 +732,21 @@ void prte_oob_tcp_recv_handler(int sd, short flags, void *cbdata)
                     prte_oob_tcp_peer_close(peer);
                     return;
                 }
+                /* and every message is from one daemon to another: neither
+                 * rank may be a sentinel, which a receive posted for one
+                 * daemon would take as a match, and a wildcard destination
+                 * as addressed to us */
+                if (PMIX_RANK_VALID < peer->recv_msg->hdr.origin ||
+                    PMIX_RANK_VALID < peer->recv_msg->hdr.dst) {
+                    pmix_output(0, "%s a message from %s names rank %u to rank %u - "
+                                "closing the connection",
+                                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(&peer->name),
+                                (unsigned) peer->recv_msg->hdr.origin,
+                                (unsigned) peer->recv_msg->hdr.dst);
+                    peer->state = MCA_OOB_TCP_FAILED;
+                    prte_oob_tcp_peer_close(peer);
+                    return;
+                }
                 if (!frame_ok(peer)) {
                     pmix_output(0, "%s a message from %s is out of place (type %u, %lu bytes%s) - "
                                 "closing the connection",
@@ -897,7 +912,7 @@ void prte_oob_tcp_recv_handler(int sd, short flags, void *cbdata)
                 }
 
                 /* am I the intended recipient (header was already converted back to host order)? */
-                if (PMIX_CHECK_PROCID(&dest, PRTE_PROC_MY_NAME)) {
+                if (PMIX_CHECK_PROCID_STRICT(&dest, PRTE_PROC_MY_NAME)) {
                     /* yes - post it to the RML for delivery */
                     pmix_output_verbose(OOB_TCP_DEBUG_CONNECT,
                                         prte_oob_base.output,

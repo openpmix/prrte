@@ -70,6 +70,7 @@ static void raw_fault_handler(const prte_rml_recovery_status_t *status);
 static int raw_preposition_files(prte_job_t *jdata, prte_filem_completion_cbfunc_t cbfunc,
                                  void *cbdata);
 static int raw_link_local_files(prte_job_t *jdata, prte_app_context_t *app);
+static void raw_job_complete(const pmix_nspace_t job);
 
 prte_filem_base_module_t prte_filem_raw_module = {.filem_init = raw_init,
                                                   .filem_finalize = raw_finalize,
@@ -85,18 +86,14 @@ prte_filem_base_module_t prte_filem_raw_module = {.filem_init = raw_init,
                                                   .wait_all = prte_filem_base_none_wait_all,
                                                   /* now the APIs we *do* use */
                                                   .preposition_files = raw_preposition_files,
-                                                  .link_local_files = raw_link_local_files};
+                                                  .link_local_files = raw_link_local_files,
+                                                  .job_complete = raw_job_complete};
 
 static pmix_list_t outbound_files;
 static pmix_list_t incoming_files;
-static pmix_list_t positioned_files;
 
 static void send_chunk(int fd, short argc, void *cbdata);
 static void chunk_delivered(void *cbdata);
-static void recv_files(int status, pmix_proc_t *sender, pmix_data_buffer_t *buffer,
-                       prte_rml_tag_t tag, void *cbdata);
-static void recv_ack(int status, pmix_proc_t *sender, pmix_data_buffer_t *buffer,
-                     prte_rml_tag_t tag, void *cbdata);
 static void write_handler(int fd, short event, void *cbdata);
 static void xfer_check_complete(prte_filem_raw_xfer_t *xfer);
 
@@ -106,14 +103,13 @@ static int raw_init(void)
 
     /* start a recv to catch any files sent to me */
     PRTE_RML_RECV(PRTE_NAME_WILDCARD, PRTE_RML_TAG_FILEM_BASE,
-                  PRTE_RML_PERSISTENT, recv_files, NULL);
+                  PRTE_RML_PERSISTENT, prte_filem_raw_recv_files, NULL);
 
     /* if I'm the HNP, start a recv to catch acks sent to me */
     if (PRTE_PROC_IS_MASTER) {
         PMIX_CONSTRUCT(&outbound_files, pmix_list_t);
-        PMIX_CONSTRUCT(&positioned_files, pmix_list_t);
         PRTE_RML_RECV(PRTE_NAME_WILDCARD, PRTE_RML_TAG_FILEM_BASE_RESP,
-                      PRTE_RML_PERSISTENT, recv_ack, NULL);
+                      PRTE_RML_PERSISTENT, prte_filem_raw_recv_ack, NULL);
     }
 
     return PRTE_SUCCESS;
@@ -143,10 +139,6 @@ static int raw_finalize(void)
             PMIX_RELEASE(item);
         }
         PMIX_DESTRUCT(&outbound_files);
-        while (NULL != (item = pmix_list_remove_first(&positioned_files))) {
-            PMIX_RELEASE(item);
-        }
-        PMIX_DESTRUCT(&positioned_files);
     }
 
     return PRTE_SUCCESS;
@@ -157,9 +149,9 @@ static int raw_finalize(void)
  * A rank at or above the transfer's horizon joined after the broadcast began,
  * never saw its chunks and owes it nothing, so it is skipped.  Below the
  * horizon there are two cases and they need opposite adjustments: a daemon
- * that had already acked is dropped from nrecvd as well, because the file no
- * longer covers a daemon that is no longer here, while one that had not acked
- * simply stops being expected.
+ * that had already acked is dropped from nrecvd as well, because its ack no
+ * longer stands for a daemon of the DVM, while one that had not acked simply
+ * stops being expected.
  */
 static void credit_departures(prte_filem_raw_xfer_t *xfer,
                               const pmix_rank_t *failed, size_t nfailed)
@@ -211,11 +203,6 @@ static void credit_departures(prte_filem_raw_xfer_t *xfer,
  *    ranks from what is owed here, and let any transfer that is thereby
  *    finished retire.
  *
- * positioned_files is walked for the same reason, even though those transfers
- * are long over: their counts are what the already-positioned check in
- * raw_preposition_files reads to decide whether the file still covers the
- * whole DVM, and a daemon that took its copy with it must stop counting.
- *
  * This is deliberately master-only and deliberately silent on the daemons:
  * outbound_files exists only on the master (raw_init constructs it nowhere
  * else), and a daemon's own incoming transfers need no repair.
@@ -244,10 +231,6 @@ static void raw_fault_handler(const prte_rml_recovery_status_t *status){
         return;
     }
     failed = (pmix_rank_t *) status->failed_ranks.array;
-
-    PMIX_LIST_FOREACH_SAFE(xfer, nxt_x, &positioned_files, prte_filem_raw_xfer_t) {
-        credit_departures(xfer, failed, status->failed_ranks.size);
-    }
 
     item = pmix_list_get_first(&outbound_files);
     while (item != pmix_list_get_end(&outbound_files)) {
@@ -335,13 +318,12 @@ static const char *type_name(int32_t type)
 /* Retire a transfer from its outbound request, firing the request's
  * completion callback once the last of its transfers is gone.
  *
- * A transfer that actually reached every daemon is remembered in
- * positioned_files so a later job in this DVM does not broadcast the same
- * bytes again; one that failed on the way out is not - it was never
- * delivered, and recording it as positioned would make the next job skip
- * a file that is not there.
+ * Nothing is kept of it afterwards. Each job's files are broadcast for that
+ * job and staged for it alone: a later job naming the same file, even by
+ * the same path, may mean different contents, since a name can be reused
+ * and a file edited between jobs.
  */
-static void xfer_retire(int status, prte_filem_raw_xfer_t *xfer, bool positioned)
+static void xfer_retire(int status, prte_filem_raw_xfer_t *xfer)
 {
     prte_filem_raw_outbound_t *outbound = xfer->outbound;
 
@@ -358,12 +340,7 @@ static void xfer_retire(int status, prte_filem_raw_xfer_t *xfer, bool positioned
 
     /* this transfer is complete - remove it from list */
     pmix_list_remove_item(&outbound->xfers, &xfer->super);
-    if (positioned) {
-        /* add it to the list of files that have been positioned */
-        pmix_list_append(&positioned_files, &xfer->super);
-    } else {
-        PMIX_RELEASE(xfer);
-    }
+    PMIX_RELEASE(xfer);
 
     /* if the list is now empty, then the xfer is complete */
     if (0 == pmix_list_get_size(&outbound->xfers)) {
@@ -375,11 +352,6 @@ static void xfer_retire(int status, prte_filem_raw_xfer_t *xfer, bool positioned
         pmix_list_remove_item(&outbound_files, &outbound->super);
         PMIX_RELEASE(outbound);
     }
-}
-
-static void xfer_complete(int status, prte_filem_raw_xfer_t *xfer)
-{
-    xfer_retire(status, xfer, true);
 }
 
 /* Has every daemon this file was broadcast to answered for it?
@@ -412,15 +384,49 @@ static void xfer_check_complete(prte_filem_raw_xfer_t *xfer)
     PMIX_OUTPUT_VERBOSE((1, prte_filem_base_framework.framework_output,
                          "%s filem:raw: xfer complete for file %s status %d",
                          PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), xfer->file, xfer->status));
-    xfer_complete(xfer->status, xfer);
+    xfer_retire(xfer->status, xfer);
 }
 
-static void recv_ack(int status, pmix_proc_t *sender, pmix_data_buffer_t *buffer,
-                     prte_rml_tag_t tag, void *cbdata)
+int prte_filem_raw_take_ack(prte_filem_raw_xfer_t *xfer, const pmix_proc_t *sender,
+                            const pmix_nspace_t nspace, const char *file, int st)
+{
+    if (!PMIX_CHECK_NSPACE_STRICT(nspace, xfer->nspace) || 0 != strcmp(file, xfer->file)) {
+        return 0;
+    }
+    /* Only a daemon the file was broadcast to owes an ack for it: one of
+     * this DVM, below the horizon taken when the broadcast began. Its rank
+     * is its bit in "acked". A higher rank joined afterwards and never saw
+     * a chunk of it. */
+    if (!PMIX_CHECK_NSPACE_STRICT(sender->nspace, PRTE_PROC_MY_NAME->nspace) ||
+        sender->rank >= xfer->horizon) {
+        PMIX_OUTPUT_VERBOSE((1, prte_filem_base_framework.framework_output,
+                             "%s filem:raw: ack for %s from %s, which it was not sent to - ignored",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), file, PRTE_NAME_PRINT(sender)));
+        return -1;
+    }
+    /* if the status isn't success, record it */
+    if (0 != st) {
+        xfer->status = st;
+    }
+    /* record WHICH daemon answered, and count it only the first time it
+     * does: a repeated ack for the same file from the same daemon must not
+     * be read as another daemon reporting in, or the transfer completes
+     * while some daemon still has no copy of the file
+     */
+    if (!pmix_bitmap_is_set_bit(&xfer->acked, (int) sender->rank)) {
+        pmix_bitmap_set_bit(&xfer->acked, (int) sender->rank);
+        xfer->nrecvd++;
+    }
+    return 1;
+}
+
+void prte_filem_raw_recv_ack(int status, pmix_proc_t *sender, pmix_data_buffer_t *buffer,
+                             prte_rml_tag_t tag, void *cbdata)
 {
     pmix_list_item_t *item, *itm;
     prte_filem_raw_outbound_t *outbound;
     prte_filem_raw_xfer_t *xfer;
+    pmix_nspace_t nspace;
     char *file;
     int st, n, rc;
     PRTE_HIDE_UNUSED_PARAMS(status, tag, cbdata);
@@ -440,9 +446,13 @@ static void recv_ack(int status, pmix_proc_t *sender, pmix_data_buffer_t *buffer
         return;
     }
 
-    /* unpack the status */
+    /* the job it is for, and its status */
     n = 1;
-    rc = PMIx_Data_unpack(NULL, buffer, &st, &n, PMIX_INT32);
+    rc = PMIx_Data_unpack(NULL, buffer, &nspace, &n, PMIX_PROC_NSPACE);
+    if (PMIX_SUCCESS == rc) {
+        n = 1;
+        rc = PMIx_Data_unpack(NULL, buffer, &st, &n, PMIX_INT32);
+    }
     if (PMIX_SUCCESS != rc) {
         PMIX_ERROR_LOG(rc);
         free(file);
@@ -450,8 +460,9 @@ static void recv_ack(int status, pmix_proc_t *sender, pmix_data_buffer_t *buffer
     }
 
     PMIX_OUTPUT_VERBOSE((1, prte_filem_base_framework.framework_output,
-                         "%s filem:raw: recvd ack from %s for file %s status %d",
-                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(sender), file, st));
+                         "%s filem:raw: recvd ack from %s for file %s of job %s status %d",
+                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(sender), file,
+                         PRTE_JOBID_PRINT(nspace), st));
 
     /* find the corresponding outbound object */
     for (item = pmix_list_get_first(&outbound_files); item != pmix_list_get_end(&outbound_files);
@@ -460,29 +471,19 @@ static void recv_ack(int status, pmix_proc_t *sender, pmix_data_buffer_t *buffer
         for (itm = pmix_list_get_first(&outbound->xfers);
              itm != pmix_list_get_end(&outbound->xfers); itm = pmix_list_get_next(itm)) {
             xfer = (prte_filem_raw_xfer_t *) itm;
-            if (0 == strcmp(file, xfer->file)) {
-                /* if the status isn't success, record it */
-                if (0 != st) {
-                    xfer->status = st;
-                }
-                /* record WHICH daemon answered, and count it only the first
-                 * time it does: a repeated ack for the same file from the
-                 * same daemon must not be read as another daemon reporting
-                 * in, or the transfer completes while some daemon still has
-                 * no copy of the file
-                 */
-                if (!pmix_bitmap_is_set_bit(&xfer->acked, (int) sender->rank)) {
-                    pmix_bitmap_set_bit(&xfer->acked, (int) sender->rank);
-                    xfer->nrecvd++;
-                }
-                xfer_check_complete(xfer);
-                free(file);
-                return;
+            rc = prte_filem_raw_take_ack(xfer, sender, nspace, file, st);
+            if (0 == rc) {
+                continue;
             }
+            if (0 < rc) {
+                xfer_check_complete(xfer);
+            }
+            free(file);
+            return;
         }
     }
-    /* no matching xfer found (e.g. the file was already fully positioned
-     * and removed) - avoid leaking the unpacked filename
+    /* no matching xfer found (e.g. the transfer already completed and was
+     * retired) - avoid leaking the unpacked filename
      */
     free(file);
 }
@@ -510,8 +511,8 @@ static int raw_preposition_files(prte_job_t *jdata,
                          PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_JOBID_PRINT(jdata->nspace)));
 
     /* only the master ever calls this - and only the master has the
-     * bookkeeping it needs, since raw_init builds outbound_files and
-     * positioned_files nowhere else. Appending to a list that was never
+     * bookkeeping it needs, since raw_init builds outbound_files nowhere
+     * else. Appending to a list that was never
      * constructed is not a failure that would announce itself.
      */
     if (!PRTE_PROC_IS_MASTER) {
@@ -720,42 +721,11 @@ static int raw_preposition_files(prte_job_t *jdata,
                              "%s filem:raw: checking prepositioning of file %s",
                              PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), fs->local_target));
 
-        /* Have we already sent this file, under this name, to this many
-         * daemons? All three qualifiers earn their place.
-         *
-         * Under this name: the same source delivered under two different
-         * names is two deliveries, and dropping the second leaves the app
-         * looking for a file that was never placed.
-         *
-         * To this many daemons: a file broadcast before an elastic grow
-         * never reached the daemons that joined afterwards, and treating
-         * it as positioned would launch procs on those nodes with the file
-         * simply absent - no error anywhere, just an app that cannot open
-         * its input.
+        /* Is this file already being transferred for this job - named by
+         * two of its apps, or twice by one? Another job's transfer of it is
+         * no substitute: each job's files are staged for that job alone.
          */
         already_sent = false;
-        for (itm = pmix_list_get_first(&positioned_files);
-             !already_sent && itm != pmix_list_get_end(&positioned_files);
-             itm = pmix_list_get_next(itm)) {
-            xptr = (prte_filem_raw_xfer_t *) itm;
-            if (same_source(fs->local_target, xptr->src) &&
-                0 == strcmp(fs->remote_target, xptr->file) &&
-                xptr->nrecvd >= prte_process_info.num_daemons) {
-                already_sent = true;
-            }
-        }
-        if (already_sent) {
-            /* no need to send it again */
-            PMIX_OUTPUT_VERBOSE((3, prte_filem_base_framework.framework_output,
-                                 "%s filem:raw: file %s is already in position - ignoring",
-                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), fs->local_target));
-            PMIX_RELEASE(item);
-            continue;
-        }
-        /* also have to check if this file is already in the process
-         * of being transferred, or was included multiple times
-         * for transfer
-         */
         for (itm = pmix_list_get_first(&outbound_files);
              !already_sent && itm != pmix_list_get_end(&outbound_files);
              itm = pmix_list_get_next(itm)) {
@@ -763,7 +733,8 @@ static int raw_preposition_files(prte_job_t *jdata,
             for (itm2 = pmix_list_get_first(&optr->xfers); itm2 != pmix_list_get_end(&optr->xfers);
                  itm2 = pmix_list_get_next(itm2)) {
                 xptr = (prte_filem_raw_xfer_t *) itm2;
-                if (same_source(fs->local_target, xptr->src) &&
+                if (PMIX_CHECK_NSPACE_STRICT(jdata->nspace, xptr->nspace) &&
+                    same_source(fs->local_target, xptr->src) &&
                     0 == strcmp(fs->remote_target, xptr->file)) {
                     already_sent = true;
                 }
@@ -814,21 +785,6 @@ static int raw_preposition_files(prte_job_t *jdata,
         PMIX_OUTPUT_VERBOSE((1, prte_filem_base_framework.framework_output,
                              "%s filem:raw: setting up to position file %s",
                              PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), fs->local_target));
-        /* we are about to (re)send this file, so drop any stale record of
-         * an earlier delivery that no longer covers the DVM - otherwise
-         * positioned_files accumulates one dead entry per grow
-         */
-        itm = pmix_list_get_first(&positioned_files);
-        while (itm != pmix_list_get_end(&positioned_files)) {
-            xptr = (prte_filem_raw_xfer_t *) itm;
-            itm = pmix_list_get_next(itm);
-            if (same_source(fs->local_target, xptr->src) &&
-                0 == strcmp(fs->remote_target, xptr->file)) {
-                pmix_list_remove_item(&positioned_files, &xptr->super);
-                PMIX_RELEASE(xptr);
-            }
-        }
-
         xfer = PMIX_NEW(prte_filem_raw_xfer_t);
         PMIX_LOAD_NSPACE(xfer->nspace, jdata->nspace);
         /* every daemon in the DVM as it stands right now is a target of the
@@ -1243,8 +1199,9 @@ static int raw_link_local_files(prte_job_t *jdata, prte_app_context_t *app)
         PRTE_ERROR_LOG(rc);
         return rc;
     }
-    /* the staged bytes were written under this node's top session dir
-     * (see recv_files), so that is where every placement comes from
+    /* the staged bytes were written in this job's staging directory on
+     * this node (see prte_filem_raw_recv_files), so that is where every
+     * placement comes from
      */
     if (NULL == prte_process_info.top_session_dir) {
         rc = PRTE_ERR_BAD_PARAM;
@@ -1305,10 +1262,15 @@ static int raw_link_local_files(prte_job_t *jdata, prte_app_context_t *app)
                          PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_JOBID_PRINT(jdata->nspace),
                          wdir));
 
-    /* cycle thru the incoming files */
+    /* cycle thru the incoming files - this job's, and only those that
+     * were staged in full */
     for (item = pmix_list_get_first(&incoming_files);
          item != pmix_list_get_end(&incoming_files); item = pmix_list_get_next(item)) {
         inbnd = (prte_filem_raw_incoming_t *) item;
+        if (!PMIX_CHECK_NSPACE_STRICT(inbnd->nspace, jdata->nspace) || inbnd->failed ||
+            inbnd->receiving || NULL == inbnd->dir) {
+            continue;
+        }
         PMIX_OUTPUT_VERBOSE((1, prte_filem_base_framework.framework_output,
                              "%s filem:raw: checking file %s",
                              PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), inbnd->file));
@@ -1334,11 +1296,11 @@ static int raw_link_local_files(prte_job_t *jdata, prte_app_context_t *app)
                  * a second copy of an executable can cost a great deal.
                  */
                 if (PRTE_FILEM_TYPE_EXE == inbnd->type) {
-                    rc = create_link(prte_process_info.top_session_dir, wdir, inbnd->link_pts[k]);
+                    rc = create_link(inbnd->dir, wdir, inbnd->link_pts[k]);
                 } else {
                     /* a file sent on its own is placed with the mode it
                      * was sent with; an archive's members with their own */
-                    rc = place_file(jdata->nspace, prte_process_info.top_session_dir, wdir,
+                    rc = place_file(jdata->nspace, inbnd->dir, wdir,
                                     inbnd->link_pts[k],
                                     (PRTE_FILEM_TYPE_FILE == inbnd->type) ?
                                         (mode_t) inbnd->mode : 0);
@@ -1362,15 +1324,8 @@ static int raw_link_local_files(prte_job_t *jdata, prte_app_context_t *app)
      * symptom would be the app failing to open it. Say which one instead.
      */
     for (j = 0; NULL != files[j]; j++) {
-        staged = false;
-        for (item = pmix_list_get_first(&incoming_files);
-             !staged && item != pmix_list_get_end(&incoming_files);
-             item = pmix_list_get_next(item)) {
-            inbnd = (prte_filem_raw_incoming_t *) item;
-            if (0 == strcmp(inbnd->file, files[j])) {
-                staged = true;
-            }
-        }
+        inbnd = prte_filem_raw_find_incoming(jdata->nspace, files[j]);
+        staged = (NULL != inbnd && !inbnd->failed && !inbnd->receiving);
         if (!staged) {
             prte_show_help_job(jdata, "help-prte-filem-raw.txt", "preload-not-staged", true,
                                files[j], prte_process_info.nodename);
@@ -1433,7 +1388,7 @@ static void send_chunk(int xxx, short argc, void *cbdata)
             close(rev->fd);
             rev->fd = -1;
         }
-        xfer_retire(PRTE_ERR_JOB_CANCELLED, rev, false);
+        xfer_retire(PRTE_ERR_JOB_CANCELLED, rev);
         return;
     }
 
@@ -1452,6 +1407,11 @@ static void send_chunk(int xxx, short argc, void *cbdata)
      */
     PMIX_DATA_BUFFER_CONSTRUCT(&chunk);
     rc = PMIx_Data_pack(NULL, &chunk, &rev->file, 1, PMIX_STRING);
+    /* every chunk names the job as well as the file: a file is staged for
+     * one job, and two jobs may each be sending a file of the same name */
+    if (PMIX_SUCCESS == rc) {
+        rc = PMIx_Data_pack(NULL, &chunk, &rev->nspace, 1, PMIX_PROC_NSPACE);
+    }
     if (PMIX_SUCCESS == rc) {
         rc = PMIx_Data_pack(NULL, &chunk, &rev->nchunk, 1, PMIX_INT32);
     }
@@ -1464,15 +1424,12 @@ static void send_chunk(int xxx, short argc, void *cbdata)
     if (PMIX_SUCCESS == rc && 0 < numbytes) {
         rc = PMIx_Data_pack(NULL, &chunk, data, numbytes, PMIX_BYTE);
     }
-    /* if it is the first chunk, then add the file type, the permissions
-     * and the job whose transfer it is - recv_files() unpacks the same */
+    /* if it is the first chunk, then add the file type and the
+     * permissions - prte_filem_raw_recv_files() unpacks the same */
     if (PMIX_SUCCESS == rc && 0 == rev->nchunk) {
         rc = PMIx_Data_pack(NULL, &chunk, &rev->type, 1, PMIX_INT32);
         if (PMIX_SUCCESS == rc) {
             rc = PMIx_Data_pack(NULL, &chunk, &rev->mode, 1, PMIX_UINT32);
-        }
-        if (PMIX_SUCCESS == rc) {
-            rc = PMIx_Data_pack(NULL, &chunk, &rev->nspace, 1, PMIX_PROC_NSPACE);
         }
     }
     if (PMIX_SUCCESS != rc) {
@@ -1480,7 +1437,7 @@ static void send_chunk(int xxx, short argc, void *cbdata)
         close(fd);
         rev->fd = -1;
         PMIX_DATA_BUFFER_DESTRUCT(&chunk);
-        xfer_retire(prte_pmix_convert_status(rc), rev, false);
+        xfer_retire(prte_pmix_convert_status(rc), rev);
         return;
     }
 
@@ -1500,7 +1457,7 @@ static void send_chunk(int xxx, short argc, void *cbdata)
         PMIX_DATA_BUFFER_DESTRUCT(&chunk);
         close(fd);
         rev->fd = -1;
-        xfer_retire(rc, rev, false);
+        xfer_retire(rc, rev);
         return;
     }
     PMIX_DATA_BUFFER_DESTRUCT(&chunk);
@@ -1559,13 +1516,18 @@ static void chunk_delivered(void *cbdata)
     PMIX_RELEASE(rev);
 }
 
-static void send_complete(char *file, int status)
+static void send_complete(char *file, const pmix_nspace_t nspace, int status)
 {
     pmix_data_buffer_t *buf;
+    pmix_nspace_t job;
     int rc;
 
+    PMIX_LOAD_NSPACE(job, nspace);
     PMIX_DATA_BUFFER_CREATE(buf);
     rc = PMIx_Data_pack(NULL, buf, &file, 1, PMIX_STRING);
+    if (PMIX_SUCCESS == rc) {
+        rc = PMIx_Data_pack(NULL, buf, &job, 1, PMIX_PROC_NSPACE);
+    }
     if (PMIX_SUCCESS != rc) {
         PMIX_ERROR_LOG(rc);
         PMIX_DATA_BUFFER_RELEASE(buf);
@@ -1679,25 +1641,91 @@ static void link_archive(prte_filem_raw_incoming_t *inbnd, char **members)
     }
 }
 
-static void recv_files(int status, pmix_proc_t *sender, pmix_data_buffer_t *buffer,
-                       prte_rml_tag_t tag, void *cbdata)
+/* Drop whatever this record holds of a transfer: its descriptor, the
+ * chunks queued for it and the link points of what it last staged. The
+ * event is left alone - it is set once, by the constructor, and a pending
+ * one just finds nothing to write. */
+static void incoming_reset(prte_filem_raw_incoming_t *in)
 {
-    char *file, *session_dir;
+    pmix_list_item_t *item;
+
+    if (0 <= in->fd) {
+        close(in->fd);
+        in->fd = -1;
+    }
+    while (NULL != (item = pmix_list_remove_first(&in->outputs))) {
+        PMIX_RELEASE(item);
+    }
+    PMIx_Argv_free(in->link_pts);
+    in->link_pts = NULL;
+    in->receiving = false;
+}
+
+/* This daemon could not stage the file. The record stays, marked, so the
+ * rest of the file's chunks are dropped against it, and the master hears
+ * why. */
+static void incoming_failed(prte_filem_raw_incoming_t *in, int status)
+{
+    incoming_reset(in);
+    in->failed = true;
+    send_complete(in->file, in->nspace, status);
+}
+
+prte_filem_raw_incoming_t *prte_filem_raw_find_incoming(const pmix_nspace_t nspace,
+                                                        const char *file)
+{
+    prte_filem_raw_incoming_t *ptr;
+
+    PMIX_LIST_FOREACH(ptr, &incoming_files, prte_filem_raw_incoming_t) {
+        if (PMIX_CHECK_NSPACE_STRICT(nspace, ptr->nspace) && 0 == strcmp(file, ptr->file)) {
+            return ptr;
+        }
+    }
+    return NULL;
+}
+
+char *prte_filem_raw_stage_dir(const pmix_nspace_t nspace)
+{
+    const char *name;
+    char *dir;
+
+    if (NULL == prte_process_info.top_session_dir) {
+        return NULL;
+    }
+    name = PRTE_LOCAL_JOBID_PRINT(nspace);
+    if (NULL == name || '\0' == name[0] || NULL != strchr(name, '/') ||
+        0 == strcmp(name, ".") || 0 == strcmp(name, "..")) {
+        return NULL;
+    }
+    dir = pmix_os_path(false, prte_process_info.top_session_dir, "preload", name, NULL);
+    return dir;
+}
+
+void prte_filem_raw_recv_files(int status, pmix_proc_t *sender, pmix_data_buffer_t *buffer,
+                               prte_rml_tag_t tag, void *cbdata)
+{
+    char *file, *tail, *tmp;
     int32_t nchunk, n, nbytes;
     unsigned char data[PRTE_FILEM_RAW_CHUNK_MAX];
     int rc;
     prte_filem_raw_output_t *output;
-    prte_filem_raw_incoming_t *ptr, *incoming;
-    pmix_list_item_t *item;
+    prte_filem_raw_incoming_t *incoming;
     int32_t type = PRTE_FILEM_TYPE_UNKNOWN;
     uint32_t mode = 0;
     mode_t staged;
     pmix_nspace_t nspace;
-    PRTE_HIDE_UNUSED_PARAMS(status, sender, tag, cbdata);
+    PRTE_HIDE_UNUSED_PARAMS(status, tag, cbdata);
 
-    PMIX_LOAD_NSPACE(nspace, NULL);
+    /* A file's chunks are broadcast, and grpcomm hands a broadcast to its
+     * tag as a message from this daemon itself - nothing else sends here. */
+    if (!PMIX_CHECK_PROCID_STRICT(sender, PRTE_PROC_MY_NAME)) {
+        PMIX_OUTPUT_VERBOSE((1, prte_filem_base_framework.framework_output,
+                             "%s filem:raw: file chunk sent directly by %s - ignored",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(sender)));
+        return;
+    }
 
-    /* unpack the data */
+    /* unpack the data - see send_chunk() for the order */
     n = 1;
     rc = PMIx_Data_unpack(NULL, buffer, &file, &n, PMIX_STRING);
     if (PMIX_SUCCESS != rc || NULL == file) {
@@ -1707,154 +1735,154 @@ static void recv_files(int status, pmix_proc_t *sender, pmix_data_buffer_t *buff
         PMIX_ERROR_LOG(PMIX_SUCCESS == rc ? PMIX_ERR_BAD_PARAM : rc);
         return;
     }
+    n = 1;
+    rc = PMIx_Data_unpack(NULL, buffer, &nspace, &n, PMIX_PROC_NSPACE);
+    if (PMIX_SUCCESS != rc) {
+        /* nor can we say whose it is, and the HNP keys its acks by job */
+        PMIX_ERROR_LOG(rc);
+        free(file);
+        return;
+    }
     /* the sender is supposed to have forced this name relative to the
-     * session directory - refuse it if it steps above, rather than
-     * truncating whatever sits at the resulting path
+     * staging directory - refuse it if it is empty, absolute or steps
+     * above, rather than truncating whatever sits at the resulting path
      */
-    if (prte_filem_base_has_dotdot(file)) {
+    if ('\0' == file[0] || '/' == file[0] || prte_filem_base_has_dotdot(file)) {
         PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
-        send_complete(file, PRTE_ERR_BAD_PARAM);
+        send_complete(file, nspace, PRTE_ERR_BAD_PARAM);
         free(file);
         return;
     }
     n = 1;
     rc = PMIx_Data_unpack(NULL, buffer, &nchunk, &n, PMIX_INT32);
-    if (PMIX_SUCCESS != rc) {
-        PMIX_ERROR_LOG(rc);
-        send_complete(file, prte_pmix_convert_status(rc));
-        free(file);
-        return;
-    }
-    /* if the chunk number is < 0, then this is an EOF message */
-    if (nchunk < 0) {
-        /* just set nbytes to zero so we close the fd */
-        nbytes = 0;
-    } else {
+    if (PMIX_SUCCESS == rc) {
         /* send_chunk() states the count ahead of the bytes - an unpack
-         * must ask for exactly what was packed */
+         * must ask for exactly what was packed. A count of zero is the end
+         * of the file. */
         n = 1;
         rc = PMIx_Data_unpack(NULL, buffer, &nbytes, &n, PMIX_INT32);
-        if (PMIX_SUCCESS == rc &&
-            (0 > nbytes || PRTE_FILEM_RAW_CHUNK_MAX < nbytes)) {
-            rc = PMIX_ERR_BAD_PARAM;
-        }
-        if (PMIX_SUCCESS == rc && 0 < nbytes) {
-            rc = PMIx_Data_unpack(NULL, buffer, data, &nbytes, PMIX_BYTE);
-        }
-        if (PMIX_SUCCESS != rc) {
-            PMIX_ERROR_LOG(rc);
-            send_complete(file, prte_pmix_convert_status(rc));
-            free(file);
-            return;
-        }
     }
-    /* if the chunk is 0, then additional info should be present - see
-     * send_chunk() for the order */
-    if (0 == nchunk) {
+    if (PMIX_SUCCESS == rc &&
+        (0 > nchunk || 0 > nbytes || PRTE_FILEM_RAW_CHUNK_MAX < nbytes)) {
+        rc = PMIX_ERR_BAD_PARAM;
+    }
+    if (PMIX_SUCCESS == rc && 0 < nbytes) {
+        rc = PMIx_Data_unpack(NULL, buffer, data, &nbytes, PMIX_BYTE);
+    }
+    /* the first chunk also says what the file is and its permissions */
+    if (PMIX_SUCCESS == rc && 0 == nchunk) {
         n = 1;
         rc = PMIx_Data_unpack(NULL, buffer, &type, &n, PMIX_INT32);
         if (PMIX_SUCCESS == rc) {
             n = 1;
             rc = PMIx_Data_unpack(NULL, buffer, &mode, &n, PMIX_UINT32);
         }
-        if (PMIX_SUCCESS == rc) {
-            n = 1;
-            rc = PMIx_Data_unpack(NULL, buffer, &nspace, &n, PMIX_PROC_NSPACE);
-        }
-        if (PMIX_SUCCESS != rc) {
-            PMIX_ERROR_LOG(rc);
-            send_complete(file, prte_pmix_convert_status(rc));
-            free(file);
-            return;
-        }
+    }
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+        send_complete(file, nspace, prte_pmix_convert_status(rc));
+        free(file);
+        return;
     }
 
     PMIX_OUTPUT_VERBOSE((1, prte_filem_base_framework.framework_output,
-                         "%s filem:raw: received chunk %d for file %s containing %d bytes",
-                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), nchunk, file, nbytes));
+                         "%s filem:raw: received chunk %d for file %s of job %s containing %d bytes",
+                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), nchunk, file,
+                         PRTE_JOBID_PRINT(nspace), nbytes));
 
-    /* do we already have this file on our list of incoming? */
-    incoming = NULL;
-    for (item = pmix_list_get_first(&incoming_files); item != pmix_list_get_end(&incoming_files);
-         item = pmix_list_get_next(item)) {
-        ptr = (prte_filem_raw_incoming_t *) item;
-        if (0 == strcmp(file, ptr->file)) {
-            incoming = ptr;
-            break;
+    incoming = prte_filem_raw_find_incoming(nspace, file);
+
+    if (0 != nchunk) {
+        /* A later chunk belongs to the transfer its first chunk started,
+         * and to nothing else: with no such transfer under way - none ever
+         * began here, it was refused, or its end was already queued -
+         * there is nothing to add it to. */
+        if (NULL == incoming || !incoming->receiving) {
+            PMIX_OUTPUT_VERBOSE((1, prte_filem_base_framework.framework_output,
+                                 "%s filem:raw: chunk %d of %s for job %s is not part of a"
+                                 " transfer under way - dropped",
+                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), nchunk, file,
+                                 PRTE_JOBID_PRINT(nspace)));
+            free(file);
+            return;
         }
-    }
-    if (NULL == incoming) {
-        /* nope - add it */
-        PMIX_OUTPUT_VERBOSE((1, prte_filem_base_framework.framework_output,
-                             "%s filem:raw: adding file %s to incoming list",
-                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), file));
-        incoming = PMIX_NEW(prte_filem_raw_incoming_t);
-        incoming->file = strdup(file);
-        incoming->type = type;
-        pmix_list_append(&incoming_files, &incoming->super);
-    }
-
-    /* if this is the first chunk, we need to open the file descriptor */
-    if (0 == nchunk) {
-        char *tmp;
-        /* define the full path to where we will put it */
-        session_dir = prte_process_info.top_session_dir;
-
-        /* a file may be staged more than once in the life of a DVM, so
-         * this may be a second chunk 0 for an entry we already have
-         */
-        free(incoming->fullpath);
-        incoming->fullpath = pmix_os_path(false, session_dir, file, NULL);
+    } else {
+        /* the first chunk starts the transfer afresh: whatever an earlier
+         * one left - a descriptor, chunks not yet written, a refusal - is
+         * dropped, and the file is staged again from the beginning */
+        if (NULL == incoming) {
+            PMIX_OUTPUT_VERBOSE((1, prte_filem_base_framework.framework_output,
+                                 "%s filem:raw: adding file %s of job %s to incoming list",
+                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), file,
+                                 PRTE_JOBID_PRINT(nspace)));
+            incoming = PMIX_NEW(prte_filem_raw_incoming_t);
+            incoming->file = strdup(file);
+            PMIX_LOAD_NSPACE(incoming->nspace, nspace);
+            pmix_list_append(&incoming_files, &incoming->super);
+        } else {
+            incoming_reset(incoming);
+        }
+        incoming->failed = false;
         incoming->type = type;
         /* the sender's permissions, less anything that would stop us
          * writing the file we are about to write - which is what the copy
          * placed in the working directory is given
          */
         incoming->mode = (mode & 0777) | S_IRUSR | S_IWUSR;
-        PMIX_LOAD_NSPACE(incoming->nspace, nspace);
+
+        /* Each job's files are staged in a directory of that job's own,
+         * below the top session directory. The session dir is ours;
+         * everything under it is composed from the job's name and the
+         * file's, so walk it without following a symlink. */
+        free(incoming->dir);
+        incoming->dir = prte_filem_raw_stage_dir(nspace);
+        if (NULL == incoming->dir) {
+            PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
+            incoming_failed(incoming, PRTE_ERR_BAD_PARAM);
+            free(file);
+            return;
+        }
+        free(incoming->fullpath);
+        incoming->fullpath = pmix_os_path(false, incoming->dir, file, NULL);
 
         PMIX_OUTPUT_VERBOSE((1, prte_filem_base_framework.framework_output,
                              "%s filem:raw: opening target file %s",
                              PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), incoming->fullpath));
-        /* create the path to the target, if not already existing. The
-         * session dir is ours; everything under it is composed from the
-         * name we were sent, so walk it without following a symlink */
+        /* create the path to the target, if not already existing */
         tmp = pmix_dirname(file);
-        if (NULL != tmp && 0 != strcmp(tmp, ".") && 0 != strcmp(tmp, "/")) {
-            rc = pmix_os_dirpath_create_under(session_dir, tmp, S_IRWXU);
+        tail = NULL;
+        if (NULL == tmp || 0 == strcmp(tmp, ".") || 0 == strcmp(tmp, "/")) {
+            rc = pmix_asprintf(&tail, "preload/%s", PRTE_LOCAL_JOBID_PRINT(nspace));
         } else {
-            rc = PMIX_SUCCESS;
+            rc = pmix_asprintf(&tail, "preload/%s/%s", PRTE_LOCAL_JOBID_PRINT(nspace), tmp);
         }
+        free(tmp);
+        if (0 > rc) {
+            tail = NULL;
+        }
+        rc = (NULL == tail) ? PMIX_ERR_NOMEM
+                            : pmix_os_dirpath_create_under(prte_process_info.top_session_dir,
+                                                           tail, S_IRWXU);
+        free(tail);
         if (PMIX_SUCCESS != rc && PMIX_ERR_EXISTS != rc) {
             PMIX_ERROR_LOG(rc);
-            send_complete(file, PRTE_ERR_FILE_WRITE_FAILURE);
+            incoming_failed(incoming, PRTE_ERR_FILE_WRITE_FAILURE);
             free(file);
-            free(tmp);
-            /* drop this file from the incoming list before releasing it,
-             * else a later chunk would walk a dangling pointer
-             */
-            pmix_list_remove_item(&incoming_files, &incoming->super);
-            PMIX_RELEASE(incoming);
             return;
         }
-        /* The staged copy itself is given the owner's bits alone. It is
-         * written directly in the top session directory, which a DVM that
-         * accepts other users' tools makes searchable by others; only our
+        /* The staged copy itself is given the owner's bits alone; only our
          * own user's jobs may preload, and they run as our own user, so
          * the owner's bits are all the staged copy needs.
          */
         staged = (mode_t) (incoming->mode & S_IRWXU);
         /* open the file descriptor for writing */
-        incoming->fd = pmix_os_dirpath_open_file_under(session_dir, file,
+        incoming->fd = pmix_os_dirpath_open_file_under(incoming->dir, file,
                                                        O_RDWR | O_CREAT | O_TRUNC, staged);
         if (0 > incoming->fd) {
             pmix_output(0, "%s CANNOT CREATE FILE %s", PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
                         incoming->fullpath);
-            send_complete(file, PRTE_ERR_FILE_WRITE_FAILURE);
+            incoming_failed(incoming, PRTE_ERR_FILE_WRITE_FAILURE);
             free(file);
-            free(tmp);
-            pmix_list_remove_item(&incoming_files, &incoming->super);
-            PMIX_RELEASE(incoming);
             return;
         }
         /* open() only applies the mode when it creates the file, and it
@@ -1865,10 +1893,9 @@ static void recv_files(int status, pmix_proc_t *sender, pmix_data_buffer_t *buff
                                  "%s filem:raw: could not set mode on %s",
                                  PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), incoming->fullpath));
         }
-        free(tmp);
-        incoming->pending = true;
-        PRTE_PMIX_THREADSHIFT(incoming, prte_event_base, write_handler);
+        incoming->receiving = true;
     }
+
     /* create an output object for this data */
     output = PMIX_NEW(prte_filem_raw_output_t);
     if (0 < nbytes) {
@@ -1877,6 +1904,9 @@ static void recv_files(int status, pmix_proc_t *sender, pmix_data_buffer_t *buff
          * after it writes everything out
          */
         memcpy(output->data, data, nbytes);
+    } else {
+        /* the end of the file: nothing after it belongs to this transfer */
+        incoming->receiving = false;
     }
     output->numbytes = nbytes;
 
@@ -1886,6 +1916,7 @@ static void recv_files(int status, pmix_proc_t *sender, pmix_data_buffer_t *buff
     if (!incoming->pending) {
         /* add the event */
         incoming->pending = true;
+        PMIX_POST_OBJECT(incoming);
         prte_event_active(&incoming->ev, PRTE_EV_WRITE, 1);
     }
 
@@ -1921,8 +1952,10 @@ static void write_handler(int fd, short event, void *cbdata)
                                  "%s write:handler zero bytes - reporting complete for file %s",
                                  PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), sink->file));
             /* close the file descriptor */
-            close(sink->fd);
-            sink->fd = -1;
+            if (0 <= sink->fd) {
+                close(sink->fd);
+                sink->fd = -1;
+            }
             /* we are done with this EOF marker - release it so it isn't
              * leaked on the finalize paths below
              */
@@ -1932,11 +1965,11 @@ static void write_handler(int fd, short event, void *cbdata)
                  * the relative name the app will open it by
                  */
                 PMIx_Argv_append_nosize(&sink->link_pts, sink->file);
-                send_complete(sink->file, PRTE_SUCCESS);
+                send_complete(sink->file, sink->nspace, PRTE_SUCCESS);
             } else {
                 /* Unarchive the file. It is unpacked at the root of the
-                 * session dir - the same point every link point is relative
-                 * to - rather than beside the archive itself: preloading an
+                 * job's staging directory - the same point every link point
+                 * is relative to - rather than beside the archive itself: preloading an
                  * archive means "unpack this in my working directory", so
                  * "sub/bundle.tar" must still deliver its contents at the
                  * paths the archive names them by, not under "sub/". The
@@ -1948,7 +1981,7 @@ static void write_handler(int fd, short event, void *cbdata)
                  * the system's tar refuses such a member is up to that tar.
                  */
                 if (PRTE_SUCCESS != list_archive(sink->fullpath, &members)) {
-                    send_complete(sink->file, PRTE_ERR_FILE_WRITE_FAILURE);
+                    incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE);
                     return;
                 }
                 if (!prte_filem_base_archive_members_ok(members, &bad)) {
@@ -1958,14 +1991,14 @@ static void write_handler(int fd, short event, void *cbdata)
                                    "preload-archive-refused", true, sink->file, bad,
                                    prte_process_info.nodename);
                     PMIx_Argv_free(members);
-                    send_complete(sink->file, PRTE_ERR_FILE_WRITE_FAILURE);
+                    incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE);
                     return;
                 }
                 quoted = prte_filem_base_shell_quote(sink->fullpath);
                 if (NULL == quoted) {
                     PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
                     PMIx_Argv_free(members);
-                    send_complete(sink->file, PRTE_ERR_OUT_OF_RESOURCE);
+                    incoming_failed(sink, PRTE_ERR_OUT_OF_RESOURCE);
                     return;
                 }
                 if (PRTE_FILEM_TYPE_TAR == sink->type) {
@@ -1976,7 +2009,7 @@ static void write_handler(int fd, short event, void *cbdata)
                     pmix_asprintf(&cmd, "tar xzf %s", quoted);
                 } else {
                     PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
-                    send_complete(sink->file, PRTE_ERR_FILE_WRITE_FAILURE);
+                    incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE);
                     free(quoted);
                     PMIx_Argv_free(members);
                     return;
@@ -1984,15 +2017,15 @@ static void write_handler(int fd, short event, void *cbdata)
                 free(quoted);
                 if (NULL == getcwd(homedir, sizeof(homedir))) {
                     PRTE_ERROR_LOG(PRTE_ERROR);
-                    send_complete(sink->file, PRTE_ERR_FILE_WRITE_FAILURE);
+                    incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE);
                     free(cmd);
                     PMIx_Argv_free(members);
                     return;
                 }
-                dirname = strdup(prte_process_info.top_session_dir);
+                dirname = strdup(sink->dir);
                 if (0 != chdir(dirname)) {
                     PRTE_ERROR_LOG(PRTE_ERROR);
-                    send_complete(sink->file, PRTE_ERR_FILE_WRITE_FAILURE);
+                    incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE);
                     free(cmd);
                     free(dirname);
                     PMIx_Argv_free(members);
@@ -2003,7 +2036,7 @@ static void write_handler(int fd, short event, void *cbdata)
                                      PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), sink->file, cmd));
                 if (0 != system(cmd)) {
                     PRTE_ERROR_LOG(PRTE_ERROR);
-                    send_complete(sink->file, PRTE_ERR_FILE_WRITE_FAILURE);
+                    incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE);
                     /* best-effort restore of our working directory before
                      * bailing; log but don't mask the original failure
                      */
@@ -2017,7 +2050,7 @@ static void write_handler(int fd, short event, void *cbdata)
                 }
                 if (0 != chdir(homedir)) {
                     PRTE_ERROR_LOG(PRTE_ERROR);
-                    send_complete(sink->file, PRTE_ERR_FILE_WRITE_FAILURE);
+                    incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE);
                     free(cmd);
                     free(dirname);
                     PMIx_Argv_free(members);
@@ -2028,7 +2061,7 @@ static void write_handler(int fd, short event, void *cbdata)
                 /* setup the link points */
                 link_archive(sink, members);
                 PMIx_Argv_free(members);
-                send_complete(sink->file, PRTE_SUCCESS);
+                send_complete(sink->file, sink->nspace, PRTE_SUCCESS);
             }
             return;
         }
@@ -2055,9 +2088,7 @@ static void write_handler(int fd, short event, void *cbdata)
                                  "%s write:handler error on write for file %s: %s",
                                  PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), sink->file, strerror(errno)));
             PMIX_RELEASE(output);
-            pmix_list_remove_item(&incoming_files, &sink->super);
-            send_complete(sink->file, PRTE_ERR_FILE_WRITE_FAILURE);
-            PMIX_RELEASE(sink);
+            incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE);
             return;
         } else if (num_written < output->numbytes) {
             /* incomplete write - adjust data to avoid duplicate output */
@@ -2073,6 +2104,41 @@ static void write_handler(int fd, short event, void *cbdata)
             return;
         }
         PMIX_RELEASE(output);
+    }
+}
+
+/* A job has ended: drop the records of its files, and the directory they
+ * were staged in. Every daemon runs this for every job, the master too,
+ * whether or not the job had a proc here - its files were staged on every
+ * node before its launch said where the procs would go. */
+static void raw_job_complete(const pmix_nspace_t job)
+{
+    prte_filem_raw_incoming_t *ptr, *nxt;
+    char *dir, *top;
+    int rc;
+
+    PMIX_LIST_FOREACH_SAFE(ptr, nxt, &incoming_files, prte_filem_raw_incoming_t) {
+        if (PMIX_CHECK_NSPACE_STRICT(job, ptr->nspace)) {
+            pmix_list_remove_item(&incoming_files, &ptr->super);
+            PMIX_RELEASE(ptr);
+        }
+    }
+    dir = prte_filem_raw_stage_dir(job);
+    if (NULL == dir) {
+        return;
+    }
+    rc = pmix_os_dirpath_destroy(dir, true, NULL);
+    if (PMIX_SUCCESS != rc && PMIX_ERR_NOT_FOUND != rc) {
+        PMIX_OUTPUT_VERBOSE((1, prte_filem_base_framework.framework_output,
+                             "%s filem:raw: could not remove %s: %s",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), dir, PMIx_Error_string(rc)));
+    }
+    free(dir);
+    /* and the directory above, once no other job is using it */
+    top = pmix_os_path(false, prte_process_info.top_session_dir, "preload", NULL);
+    if (NULL != top) {
+        (void) rmdir(top);
+        free(top);
     }
 }
 
@@ -2130,9 +2196,16 @@ PMIX_CLASS_INSTANCE(prte_filem_raw_outbound_t,
 
 static void in_construct(prte_filem_raw_incoming_t *ptr)
 {
+    /* set once, here, and only ever activated after: the first chunk of a
+     * restaged file may find the event still pending, and an event cannot
+     * be set again while it is */
+    prte_event_set(prte_event_base, &ptr->ev, -1, PRTE_EV_WRITE, write_handler, ptr);
     ptr->pending = false;
+    ptr->receiving = false;
+    ptr->failed = false;
     ptr->fd = -1;
     ptr->file = NULL;
+    ptr->dir = NULL;
     ptr->fullpath = NULL;
     ptr->mode = S_IRUSR | S_IWUSR;
     PMIX_LOAD_NSPACE(ptr->nspace, NULL);
@@ -2153,6 +2226,7 @@ static void in_destruct(prte_filem_raw_incoming_t *ptr)
     if (NULL != ptr->fullpath) {
         free(ptr->fullpath);
     }
+    free(ptr->dir);
     PMIx_Argv_free(ptr->link_pts);
     PMIX_LIST_DESTRUCT(&ptr->outputs);
 }

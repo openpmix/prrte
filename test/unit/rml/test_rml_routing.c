@@ -1923,6 +1923,99 @@ static int test_shrink_ranks(void)
     return failures;
 }
 
+/*
+ * A rank list a peer sent us.  The failure and adoption notices carry one, and
+ * every consumer indexes it as pmix_rank_t[] - update_ancestors writes through
+ * it - so an array of another element type must be refused before any of them
+ * sees it, not after: a PMIX_UINT8 array of N entries is N bytes, and read as
+ * ranks it is 4N.  So must a rank past the DVM's daemons, which the routing
+ * code would otherwise record as a departed daemon and grow its bitmaps to.
+ */
+static int test_ranks_ok(void)
+{
+    int failures = 0;
+    pmix_data_array_t arr;
+    uint8_t bytes[4] = {1, 2, 3, 4};
+    char *strs[2] = {"a", "b"};
+
+    bitmaps_reset();
+    build_dvm(2, 7, 0);
+
+    CHECK("NULL is refused", !prte_rml_ranks_ok(NULL));
+
+    arr = (pmix_data_array_t) PMIX_DATA_ARRAY_STATIC_INIT;
+    CHECK("an empty array is a rank list", prte_rml_ranks_ok(&arr));
+
+    prte_rml_resize_ranks(&arr, 3);
+    ((pmix_rank_t *) arr.array)[0] = 0;
+    ((pmix_rank_t *) arr.array)[2] = 6;
+    CHECK("ranks below n_dmns, with INVALID padding, are accepted",
+          prte_rml_ranks_ok(&arr));
+    ((pmix_rank_t *) arr.array)[2] = 7;
+    CHECK("a rank at n_dmns is refused", !prte_rml_ranks_ok(&arr));
+    ((pmix_rank_t *) arr.array)[2] = PMIX_RANK_WILDCARD;
+    CHECK("a sentinel other than INVALID is refused", !prte_rml_ranks_ok(&arr));
+    PMIx_Data_array_destruct(&arr);
+
+    prte_rml_resize_ranks(&arr, 8);
+    for (size_t i = 0; i < arr.size; i++) {
+        ((pmix_rank_t *) arr.array)[i] = (pmix_rank_t) (i % 7);
+    }
+    CHECK("a list longer than the DVM has daemons is refused",
+          !prte_rml_ranks_ok(&arr));
+    PMIx_Data_array_destruct(&arr);
+
+    arr = (pmix_data_array_t) PMIX_DATA_ARRAY_STATIC_INIT;
+    arr.type = PMIX_UINT8;
+    arr.size = 4;
+    arr.array = bytes;
+    CHECK("an array of bytes is not a rank list", !prte_rml_ranks_ok(&arr));
+
+    arr.type = PMIX_STRING;
+    arr.size = 2;
+    arr.array = strs;
+    CHECK("an array of strings is not a rank list", !prte_rml_ranks_ok(&arr));
+
+    arr.type = PMIX_PROC_RANK;
+    arr.size = 2;
+    arr.array = NULL;
+    CHECK("a sized array with no storage is refused", !prte_rml_ranks_ok(&arr));
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_ranks_ok\n");
+    }
+    return failures;
+}
+
+/*
+ * A direct send is not held to the routing tree's size - a daemon a grow has
+ * just started is reachable before the tree counts it - but a sentinel rank
+ * is no daemon at all, and a rank taken from a message's header can be one.
+ */
+static int test_send_refused_sentinels(void)
+{
+    int failures = 0;
+
+    bitmaps_reset();
+    build_dvm(2, 4, 0);
+
+    CHECK("a direct send past the tree's size is not refused",
+          !prte_rml_send_refused(9, true));
+    CHECK("a routed one is", prte_rml_send_refused(9, false));
+    CHECK("a direct send to WILDCARD is refused", prte_rml_send_refused(PMIX_RANK_WILDCARD, true));
+    CHECK("a direct send to INVALID is refused", prte_rml_send_refused(PMIX_RANK_INVALID, true));
+    CHECK("a direct send to LOCAL_NODE is refused",
+          prte_rml_send_refused(PMIX_RANK_LOCAL_NODE, true));
+    CHECK("a direct send to the last valid rank is not",
+          !prte_rml_send_refused(PMIX_RANK_VALID, true));
+    CHECK("a routed send to WILDCARD is refused", prte_rml_send_refused(PMIX_RANK_WILDCARD, false));
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_send_refused_sentinels\n");
+    }
+    return failures;
+}
+
 int main(void)
 {
     int rc, failures = 0;
@@ -1946,6 +2039,8 @@ int main(void)
     failures += test_global_failures_survive_recompute();
     failures += test_reconcile_ancestry();
     failures += test_shrink_ranks();
+    failures += test_ranks_ok();
+    failures += test_send_refused_sentinels();
     failures += test_dead_dmns_round_trip();
     failures += test_num_contributors();
     failures += test_lateral_links();

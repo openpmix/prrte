@@ -15,7 +15,7 @@
  * Copyright (c) 2014-2019 Intel, Inc.  All rights reserved.
  * Copyright (c) 2019      Research Organization for Information Science
  *                         and Technology (RIST).  All rights reserved.
- * Copyright (c) 2021-2022 Nanook Consulting.  All rights reserved.
+ * Copyright (c) 2021-2026 Nanook Consulting.  All rights reserved.
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -226,7 +226,21 @@ void prte_iof_prted_recv(int status, pmix_proc_t *sender, pmix_data_buffer_t *bu
     pmix_proc_t target;
     prte_iof_proc_t *proct;
     int rc;
-    PRTE_HIDE_UNUSED_PARAMS(status, sender, tag, cbdata);
+    PRTE_HIDE_UNUSED_PARAMS(status, tag, cbdata);
+
+    /* Only the HNP sends on this tag: stdin to one proc directly, or to a
+     * whole job by broadcast, which grpcomm hands to this tag as a message
+     * from this daemon itself; and a job's output for a tool attached to
+     * us, which the HNP relays (prte_iof_hnp_relay_to_tool). A tool's
+     * stdin pushed to some other daemon is relayed through the HNP, never
+     * sent here. */
+    if (!PMIX_CHECK_PROCID_STRICT(sender, PRTE_PROC_MY_HNP) &&
+        !PMIX_CHECK_PROCID_STRICT(sender, PRTE_PROC_MY_NAME)) {
+        PMIX_OUTPUT_VERBOSE((1, prte_iof_base_framework.framework_output,
+                             "%s stdin or output from %s, not the HNP - ignored",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(sender)));
+        return;
+    }
 
     /* see what stream generated this data */
     count = 1;
@@ -299,8 +313,9 @@ void prte_iof_prted_recv(int status, pmix_proc_t *sender, pmix_data_buffer_t *bu
     /* cycle through our list of procs */
     PMIX_LIST_FOREACH(proct, &prte_mca_iof_prted_component.procs, prte_iof_proc_t)
     {
-        /* is this intended for this jobid? */
-        if (PMIX_CHECK_NSPACE(target.nspace, proct->name.nspace)) {
+        /* is this intended for this jobid? An empty namespace names no
+         * job, and the plain check would take it as a match for every one */
+        if (PMIX_CHECK_NSPACE_STRICT(target.nspace, proct->name.nspace)) {
             /* yes - is this intended for all vpids or this vpid? */
             if (PMIX_CHECK_RANK(target.rank, proct->name.rank)) {
                 PMIX_OUTPUT_VERBOSE((1, prte_iof_base_framework.framework_output,

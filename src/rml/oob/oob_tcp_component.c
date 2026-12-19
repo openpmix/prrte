@@ -173,6 +173,7 @@ static void peer_cons(prte_oob_tcp_peer_t *peer)
     PMIX_CONSTRUCT(&peer->addrs, pmix_list_t);
     peer->active_addr = NULL;
     peer->state = MCA_OOB_TCP_UNCONNECTED;
+    peer->epoch = 0;
     peer->established = false;
     peer->ever_connected = false;
     peer->num_retries = 0;

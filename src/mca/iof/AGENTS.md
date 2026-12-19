@@ -515,12 +515,11 @@ permanently wedged and fires `PRTE_JOB_STATE_FORCED_EXIT`. With flow
 control working, reaching it means the producer ignored the suspension,
 not merely that the reader is slow.
 
-**Against a PMIx that predates the capability** (`PRTE_PMIX_IOF_FLOW_CONTROL`
-is 0, from `PRTE_CHECK_PMIX_CAP([IOF_FLOW_CONTROL])` in
-`config/prte_setup_pmix.m4`) every one of these paths compiles away and
-the old behavior returns: the message is consumed quietly, the sink
-queues, and `iof_base_output_limit` is the only bound. What is **not**
-conditional is that the HNP screen the tag first — a flow-control message
+None of this is conditional: every PMIx PRRTE accepts has
+`PMIx_server_IOF_flow_control`, so there is no build in which the HNP
+consumes the message without acting on it. Keep it so — do not reintroduce
+a capability guard and a queue-only fallback. Equally unconditional is
+that the HNP screen the tag first — a flow-control message
 carries no proc and no payload, so falling through to the output unpack
 reports the daemon's XOFF to the user as a corrupted message, which is
 what used to happen every time a process read its stdin slowly.

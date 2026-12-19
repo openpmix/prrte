@@ -16,7 +16,7 @@
  * Copyright (c) 2017      Mellanox Technologies. All rights reserved.
  * Copyright (c) 2019      Research Organization for Information Science
  *                         and Technology (RIST).  All rights reserved.
- * Copyright (c) 2021-2022 Nanook Consulting.  All rights reserved.
+ * Copyright (c) 2021-2026 Nanook Consulting.  All rights reserved.
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -112,12 +112,6 @@ void prte_iof_hnp_recv(int status, pmix_proc_t *sender, pmix_data_buffer_t *buff
      * message says only that this daemon is behind - so the request is made
      * wildcard, against every process feeding us stdin. That is the correct
      * conservative reading: any of them may be the one filling that sink.
-     *
-     * Against a PMIx too old to have the API we do what we always did -
-     * consume the message quietly. The daemon's sink then queues, bounded
-     * only by iof_base_output_limit, which is the pre-existing behavior and
-     * is still better than logging an unpack failure at the user every time
-     * a proc reads its stdin slowly.
      */
     if ((PRTE_IOF_XON | PRTE_IOF_XOFF) & stream) {
         PMIX_OUTPUT_VERBOSE((1, prte_iof_base_framework.framework_output,
@@ -125,14 +119,12 @@ void prte_iof_hnp_recv(int status, pmix_proc_t *sender, pmix_data_buffer_t *buff
                              PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
                              (PRTE_IOF_XON & stream) ? "xon" : "xoff",
                              PRTE_NAME_PRINT(sender)));
-#if PRTE_PMIX_IOF_FLOW_CONTROL
         prc = PMIx_server_IOF_flow_control(NULL, PMIX_FWD_STDIN_CHANNEL,
                                            (PRTE_IOF_XOFF & stream) ? true : false,
                                            NULL, 0, NULL, NULL);
         if (PMIX_SUCCESS != prc && PMIX_OPERATION_SUCCEEDED != prc) {
             PMIX_ERROR_LOG(prc);
         }
-#endif
         goto CLEAN_RETURN;
     }
 
@@ -157,6 +149,16 @@ void prte_iof_hnp_recv(int status, pmix_proc_t *sender, pmix_data_buffer_t *buff
      * src/prted/pmix/pmix_server_gen.c, on PRTE_RML_TAG_IOF_HNP - the
      * upstream tag this handler is registered on. */
     if (PRTE_IOF_PULL & stream) {
+        /* the sender's rank is its bit in the job's interested set, and
+         * relay_to_tool() sends to each rank set there - so it has to be a
+         * daemon of this DVM */
+        if (!PMIX_CHECK_NSPACE_STRICT(sender->nspace, PRTE_PROC_MY_NAME->nspace) ||
+            NULL == prte_get_proc_object(sender)) {
+            PMIX_OUTPUT_VERBOSE((1, prte_iof_base_framework.framework_output,
+                                 "%s iof:hnp interest from %s, not a daemon - ignored",
+                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(sender)));
+            goto CLEAN_RETURN;
+        }
         jdata = prte_get_job_data_object(origin.nspace);
         if (NULL == jdata) {
             /* a job we have never heard of, or one already gone */
@@ -325,7 +327,16 @@ void prte_iof_hnp_stdin_recv(int status, pmix_proc_t *sender, pmix_data_buffer_t
     pmix_proc_t target;
     prte_iof_proc_t *proct;
     int rc;
-    PRTE_HIDE_UNUSED_PARAMS(status, sender, tag, cbdata);
+    PRTE_HIDE_UNUSED_PARAMS(status, tag, cbdata);
+
+    /* Stdin is ours to send: this is our own broadcast of it, which grpcomm
+     * hands to its tag as a message from us. */
+    if (!PMIX_CHECK_PROCID_STRICT(sender, PRTE_PROC_MY_NAME)) {
+        PMIX_OUTPUT_VERBOSE((1, prte_iof_base_framework.framework_output,
+                             "%s stdin from %s, not the HNP - ignored",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(sender)));
+        return;
+    }
 
     /* see what stream generated this data */
     count = 1;
@@ -382,11 +393,13 @@ void prte_iof_hnp_stdin_recv(int status, pmix_proc_t *sender, pmix_data_buffer_t
                          PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), numbytes, PRTE_NAME_PRINT(&target)));
 
     /* deliver to every proc we host that matches the target - PMIX_CHECK_RANK
-     * honors the wildcard, which is the case that brought us here
+     * honors the wildcard, which is the case that brought us here. The
+     * namespace has to be the proc's own: an empty one names no job, and
+     * the plain check would take it as a match for every job.
      */
     PMIX_LIST_FOREACH(proct, &prte_mca_iof_hnp_component.procs, prte_iof_proc_t)
     {
-        if (!PMIX_CHECK_NSPACE(target.nspace, proct->name.nspace) ||
+        if (!PMIX_CHECK_NSPACE_STRICT(target.nspace, proct->name.nspace) ||
             !PMIX_CHECK_RANK(target.rank, proct->name.rank)) {
             continue;
         }

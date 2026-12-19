@@ -780,7 +780,7 @@ static pmix_status_t add_blob(pmix_byte_object_t *bo, prte_grpcomm_parts_t *part
         rc = PMIx_Data_unpack(NULL, &buf, &n, &cnt, PMIX_SIZE);
     }
     if (PMIX_SUCCESS == rc && 0 < n) {
-        if (!prte_pmix_count_fits(&buf, n)) {
+        if (!prte_pmix_count_fits_type(&buf, n, PMIX_PROC)) {
             rc = PMIX_ERR_BAD_PARAM;
         } else {
             PMIX_PROC_CREATE(procs, n);
@@ -821,6 +821,215 @@ static pmix_status_t add_blob(pmix_byte_object_t *bo, prte_grpcomm_parts_t *part
     return rc;
 }
 
+/* prte_grpcomm_procidx_t: see grpcomm_internal.h */
+typedef struct {
+    char nspace[PMIX_MAX_NSLEN + 1];
+    pmix_rank_t rank;
+} procidx_key_t;
+
+/* zero-padded, so names PMIX_CHECK_NSPACE calls equal - it compares no more
+ * than PMIX_MAX_NSLEN characters - have equal keys */
+static void procidx_key(procidx_key_t *k, const char *nspace, pmix_rank_t rank)
+{
+    memset(k, 0, sizeof(*k));
+    if (NULL != nspace) {
+        pmix_strncpy(k->nspace, nspace, PMIX_MAX_NSLEN);
+    }
+    k->rank = rank;
+}
+
+static size_t procidx_get(pmix_hash_table_t *t, const char *nspace, pmix_rank_t rank)
+{
+    procidx_key_t k;
+    void *v = NULL;
+
+    procidx_key(&k, nspace, rank);
+    if (PMIX_SUCCESS != pmix_hash_table_get_value_ptr(t, &k, sizeof(k), &v)) {
+        return 0;
+    }
+    return (size_t) (uintptr_t) v;
+}
+
+/* record 1 + i under the key unless an earlier entry holds it */
+static pmix_status_t procidx_put(pmix_hash_table_t *t, const char *nspace, pmix_rank_t rank,
+                                 size_t i)
+{
+    procidx_key_t k;
+    size_t have = procidx_get(t, nspace, rank);
+
+    if (0 != have && have <= i + 1) {
+        return PMIX_SUCCESS;
+    }
+    procidx_key(&k, nspace, rank);
+    return pmix_hash_table_set_value_ptr(t, &k, sizeof(k), (void *) (uintptr_t) (i + 1));
+}
+
+/* the smaller of two 1-based indices, 0 being none */
+static size_t procidx_min(size_t a, size_t b)
+{
+    if (0 == a) {
+        return b;
+    }
+    return (0 == b || a < b) ? a : b;
+}
+
+static void procidx_con(prte_grpcomm_procidx_t *p)
+{
+    PMIX_CONSTRUCT(&p->exact, pmix_hash_table_t);
+    pmix_hash_table_init(&p->exact, 64);
+    PMIX_CONSTRUCT(&p->byns, pmix_hash_table_t);
+    pmix_hash_table_init(&p->byns, 8);
+    PMIX_CONSTRUCT(&p->byrank, pmix_hash_table_t);
+    pmix_hash_table_init(&p->byrank, 64);
+    p->firstwild = 0;
+    p->n = 0;
+}
+static void procidx_des(prte_grpcomm_procidx_t *p)
+{
+    PMIX_DESTRUCT(&p->exact);
+    PMIX_DESTRUCT(&p->byns);
+    PMIX_DESTRUCT(&p->byrank);
+}
+PMIX_CLASS_INSTANCE(prte_grpcomm_procidx_t, pmix_object_t, procidx_con, procidx_des);
+
+pmix_status_t prte_grpcomm_procidx_add(prte_grpcomm_procidx_t *idx, const pmix_proc_t *p)
+{
+    size_t i = idx->n;
+    void *v = NULL;
+    pmix_status_t rc;
+
+    rc = procidx_put(&idx->exact, p->nspace, p->rank, i);
+    if (PMIX_SUCCESS == rc) {
+        rc = procidx_put(&idx->byns, p->nspace, 0, i);
+    }
+    if (PMIX_SUCCESS == rc &&
+        PMIX_SUCCESS != pmix_hash_table_get_value_uint32(&idx->byrank, p->rank, &v)) {
+        rc = pmix_hash_table_set_value_uint32(&idx->byrank, p->rank, (void *) (uintptr_t) (i + 1));
+    }
+    if (PMIX_SUCCESS != rc) {
+        return rc;
+    }
+    if (PMIX_RANK_WILDCARD == p->rank && 0 == idx->firstwild) {
+        idx->firstwild = i + 1;
+    }
+    idx->n++;
+    return PMIX_SUCCESS;
+}
+
+/* The entries PMIX_CHECK_PROCID(e, p) holds for are those whose namespace
+ * is p's or empty - or any, if p's is empty - and whose rank is p's or
+ * WILDCARD - or any, if p's is WILDCARD. Each combination is one lookup,
+ * and each lookup gives the first entry of its kind, so the least of them
+ * is the first entry matched.
+ *
+ * An entry widened to WILDCARD stays indexed under its old rank too. That
+ * cannot mislead: it was the first entry with that rank, so every lookup
+ * that finds it also finds the WILDCARD lookup at or before it. */
+size_t prte_grpcomm_procidx_find(prte_grpcomm_procidx_t *idx, const pmix_proc_t *p)
+{
+    bool anyns = (0 == pmix_nslen(p->nspace));
+    bool anyrank = (PMIX_RANK_WILDCARD == p->rank);
+    size_t best = 0;
+    void *v = NULL;
+
+    if (0 == idx->n) {
+        return 0;
+    }
+    if (anyns && anyrank) {
+        return 1;
+    }
+    if (anyns) {
+        if (PMIX_SUCCESS == pmix_hash_table_get_value_uint32(&idx->byrank, p->rank, &v)) {
+            best = (size_t) (uintptr_t) v;
+        }
+        return procidx_min(best, idx->firstwild);
+    }
+    if (anyrank) {
+        return procidx_min(procidx_get(&idx->byns, p->nspace, 0),
+                           procidx_get(&idx->byns, "", 0));
+    }
+    best = procidx_get(&idx->exact, p->nspace, p->rank);
+    best = procidx_min(best, procidx_get(&idx->exact, p->nspace, PMIX_RANK_WILDCARD));
+    best = procidx_min(best, procidx_get(&idx->exact, "", p->rank));
+    return procidx_min(best, procidx_get(&idx->exact, "", PMIX_RANK_WILDCARD));
+}
+
+void prte_grpcomm_procidx_widen(prte_grpcomm_procidx_t *idx, const pmix_proc_t *e, size_t i)
+{
+    (void) procidx_put(&idx->exact, e->nspace, PMIX_RANK_WILDCARD, i);
+    idx->firstwild = procidx_min(idx->firstwild, i + 1);
+}
+
+pmix_status_t prte_grpcomm_merge_procs(pmix_proc_t **have, size_t *nhave,
+                                       prte_grpcomm_procidx_t **idxp,
+                                       const pmix_proc_t *in, size_t nin)
+{
+    prte_grpcomm_procidx_t *idx = *idxp;
+    pmix_proc_t *add = NULL, *p;
+    size_t nadd = 0, n, f;
+    pmix_status_t rc = PMIX_SUCCESS;
+
+    if (NULL == idx) {
+        idx = PMIX_NEW(prte_grpcomm_procidx_t);
+        if (NULL == idx) {
+            return PMIX_ERR_NOMEM;
+        }
+        for (n = 0; PMIX_SUCCESS == rc && n < *nhave; n++) {
+            rc = prte_grpcomm_procidx_add(idx, &(*have)[n]);
+        }
+        if (PMIX_SUCCESS != rc) {
+            PMIX_RELEASE(idx);
+            return rc;
+        }
+        *idxp = idx;
+    }
+    if (0 == nin) {
+        return PMIX_SUCCESS;
+    }
+    add = (pmix_proc_t *) malloc(nin * sizeof(pmix_proc_t));
+    if (NULL == add) {
+        return PMIX_ERR_NOMEM;
+    }
+    for (n = 0; n < nin; n++) {
+        f = prte_grpcomm_procidx_find(idx, &in[n]);
+        if (0 == f) {
+            memcpy(&add[nadd++], &in[n], sizeof(pmix_proc_t));
+        } else if (PMIX_RANK_WILDCARD == in[n].rank) {
+            /* a WILDCARD has to be retained, on the entry it matched */
+            (*have)[f - 1].rank = PMIX_RANK_WILDCARD;
+            prte_grpcomm_procidx_widen(idx, &(*have)[f - 1], f - 1);
+        }
+    }
+    if (0 < nadd) {
+        PMIX_PROC_CREATE(p, *nhave + nadd);
+        if (NULL == p) {
+            free(add);
+            return PMIX_ERR_NOMEM;
+        }
+        if (0 < *nhave) {
+            memcpy(p, *have, *nhave * sizeof(pmix_proc_t));
+        }
+        memcpy(&p[*nhave], add, nadd * sizeof(pmix_proc_t));
+        if (NULL != *have) {
+            PMIX_PROC_FREE(*have, *nhave);
+        }
+        *have = p;
+        for (n = 0; PMIX_SUCCESS == rc && n < nadd; n++) {
+            rc = prte_grpcomm_procidx_add(idx, &add[n]);
+        }
+        *nhave += nadd;
+        if (PMIX_SUCCESS != rc) {
+            /* the array is right; the index is not - drop it, to be made
+             * again from the array next time */
+            PMIX_RELEASE(idx);
+            *idxp = NULL;
+            rc = PMIX_SUCCESS;
+        }
+    }
+    free(add);
+    return rc;
+}
+
 pmix_status_t prte_grpcomm_blob_procs(const pmix_byte_object_t *bo, pmix_proc_t **procs,
                                       size_t *nprocs)
 {
@@ -853,7 +1062,7 @@ pmix_status_t prte_grpcomm_blob_procs(const pmix_byte_object_t *bo, pmix_proc_t 
         rc = PMIx_Data_unpack(NULL, &buf, &n, &cnt, PMIX_SIZE);
     }
     if (PMIX_SUCCESS == rc && 0 < n) {
-        if (!prte_pmix_count_fits(&buf, n)) {
+        if (!prte_pmix_count_fits_type(&buf, n, PMIX_PROC)) {
             rc = PMIX_ERR_BAD_PARAM;
         } else {
             PMIX_PROC_CREATE(*procs, n);
@@ -1155,4 +1364,20 @@ void prte_grpcomm_fault_handler(const prte_rml_recovery_status_t* status)
          * carries one, which is what lets a joining daemon be told it. */
         prte_grpcomm_advance_epoch(status->epoch);
     }
+}
+
+bool prte_grpcomm_live_daemon(const pmix_proc_t *proc)
+{
+    return PMIX_CHECK_NSPACE_STRICT(proc->nspace, PRTE_PROC_MY_NAME->nspace) &&
+           PMIX_RANK_VALID >= proc->rank && NULL != prte_get_proc_object(proc) &&
+           !pmix_bitmap_is_set_bit(&prte_rml_base.failed_dmns, (int) proc->rank);
+}
+
+bool prte_grpcomm_expire_permitted(uint8_t kind, const pmix_proc_t *sender)
+{
+    if (PRTE_GRPCOMM_EXPIRE_REQUEST == kind) {
+        return PRTE_PROC_IS_MASTER && (PMIX_CHECK_PROCID_STRICT(sender, PRTE_PROC_MY_NAME) ||
+                                       prte_grpcomm_live_daemon(sender));
+    }
+    return PRTE_GRPCOMM_EXPIRE_ORDER == kind && prte_grpcomm_from_broadcast(sender);
 }

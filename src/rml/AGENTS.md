@@ -59,7 +59,7 @@ The transport lives in [`oob/`](oob/AGENTS.md), which has its own editing map.
 | File | Responsibility |
 |------|----------------|
 | `oob/oob.h` | `prte_oob_base` global + the `PRTE_OOB_SEND` entry macro. |
-| `oob/oob_base_stubs.c` | `prte_oob_base_send_nb` — resolve the next hop, find/create its TCP peer, queue the message (connecting first if needed). Plus URI build (`get_addr`) and parse (`process_uri`/`set_addr`). |
+| `oob/oob_base_stubs.c` | `prte_oob_base_send_nb` — resolve the next hop, find/create its TCP peer, queue the message (connecting first if needed). Plus URI build (`get_addr`) and parse (`prte_oob_base_process_uri`/`set_addr`). |
 | `oob/oob_tcp.c` | OOB open/close/register: MCA params, interface discovery, listener startup; `recv_handler` (connection handshake); `simulate_node_failure` (test hook). |
 | `oob/oob_tcp_component.c` | Class instances; the `lost_connection` / `failed_to_connect` event handlers. |
 | `oob/oob_tcp_listener.c` | Listening sockets and the accept path. |
@@ -208,6 +208,14 @@ everything it can tell us also arrives by a path that does not depend on a
 peer's honesty (our own lost socket, or the HNP's arbitrated broadcast) — so an
 unplaceable report going *up* is logged and dropped. Both directions also
 require the report to name us before any of this runs.
+
+Before that, every rank list a notice carries — the failed ranks, the upward
+report, the adoption notice's lineage — must pass `prte_rml_ranks_ok()`: a
+`PMIX_PROC_RANK` array with storage for its size, no longer than the DVM has
+daemons, every entry below `n_dmns` or the `PMIX_RANK_INVALID` padding. Every
+consumer indexes the array as `pmix_rank_t[]` and `update_ancestors` writes
+through it, so an array of another element type is refused before any of them
+sees it; a list that fails is handled as one that failed to unpack.
 
 Three things here are load-bearing, and two of them were bugs:
 
@@ -359,6 +367,10 @@ Three things about this are load-bearing:
   WIREUP brings it into the tree (the HNP's `n_dmns` moves only then), and
   `grow_rollback` must be able to tell such a daemon to leave. Held to the
   bound, every such message was refused and the daemon stayed up.
+  A sentinel rank - anything above `PMIX_RANK_VALID` - is refused either
+  way: it names no daemon, a rank read from a message's header can be one,
+  and a non-strict peer lookup would match WILDCARD to whichever peer it
+  found first.
 
 ### Losing a lateral link is not a routing-tree fault
 

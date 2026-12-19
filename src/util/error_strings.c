@@ -13,7 +13,7 @@
  * Copyright (c) 2011-2013 Los Alamos National Security, LLC.
  *                         All rights reserved.
  * Copyright (c) 2014-2020 Intel, Inc.  All rights reserved.
- * Copyright (c) 2021      Nanook Consulting.  All rights reserved.
+ * Copyright (c) 2021-2026 Nanook Consulting.  All rights reserved.
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -169,6 +169,8 @@ const char *prte_app_ctx_state_to_str(prte_app_state_t state)
     }
 }
 
+static const char unknown_proc_state[] = "UNKNOWN STATE!";
+
 const char *prte_proc_state_to_str(prte_proc_state_t state)
 {
     switch (state) {
@@ -239,8 +241,14 @@ const char *prte_proc_state_to_str(prte_proc_state_t state)
     case PRTE_PROC_STATE_ANY:
         return "ANY";
     default:
-        return "UNKNOWN STATE!";
+        return unknown_proc_state;
     }
+}
+
+bool prte_proc_state_reportable(prte_proc_state_t state)
+{
+    return PRTE_PROC_STATE_UNDEF != state && PRTE_PROC_STATE_ERROR != state &&
+           PRTE_PROC_STATE_ANY != state && unknown_proc_state != prte_proc_state_to_str(state);
 }
 
 const char *prte_node_state_to_str(prte_node_state_t state)

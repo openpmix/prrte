@@ -94,6 +94,12 @@
 #include "src/mca/iof/base/iof_base_setup.h"
 #include "src/mca/iof/iof.h"
 #include "src/mca/iof/iof_types.h"
+#if PRTE_TEST_IOF_COMPONENTS
+#include "src/mca/iof/hnp/iof_hnp.h"
+#include "src/mca/iof/prted/iof_prted.h"
+#include "src/rml/rml_types.h"
+#include "src/runtime/prte_globals.h"
+#endif
 
 /* Deliberately NOT the components' headers.  A test links against
  * libprrte, and a component is only inside libprrte in the default build:
@@ -912,6 +918,245 @@ static int test_prefork_fd_recovery(void)
     return failures;
 }
 
+#if PRTE_TEST_IOF_COMPONENTS
+/*
+ * The receive handlers of the daemon and HNP components, called as the RML
+ * would call them.
+ */
+static void iof_spin(void)
+{
+    int i;
+
+    for (i = 0; i < 50; i++) {
+        prte_event_loop(prte_event_base, PRTE_EVLOOP_NONBLOCK);
+    }
+}
+
+/* a stdin message as the HNP sends it: stream, target, count, bytes */
+static void iof_stdin_msg(pmix_data_buffer_t *buf, const char *nspace, pmix_rank_t rank,
+                          const char *bytes)
+{
+    prte_iof_tag_t stream = PRTE_IOF_STDIN;
+    pmix_proc_t target;
+    int32_t n = (int32_t) strlen(bytes);
+
+    PMIX_LOAD_PROCID(&target, nspace, rank);
+    PMIX_DATA_BUFFER_CONSTRUCT(buf);
+    (void) PMIx_Data_pack(NULL, buf, &stream, 1, PMIX_UINT16);
+    (void) PMIx_Data_pack(NULL, buf, &target, 1, PMIX_PROC);
+    (void) PMIx_Data_pack(NULL, buf, &n, 1, PMIX_INT32);
+    (void) PMIx_Data_pack(NULL, buf, (void *) bytes, n, PMIX_BYTE);
+}
+
+/* a local proc that has pulled stdin, writing it into a pipe */
+static prte_iof_proc_t *iof_stdin_proc(const char *nspace, int *rfd)
+{
+    prte_iof_proc_t *proct = PMIX_NEW(prte_iof_proc_t);
+    int pfd[2];
+
+    PMIX_LOAD_PROCID(&proct->name, nspace, 0);
+    if (0 != pipe(pfd)) {
+        PMIX_RELEASE(proct);
+        return NULL;
+    }
+    (void) fcntl(pfd[0], F_SETFL, O_NONBLOCK);
+    PRTE_IOF_SINK_DEFINE(&proct->stdinev, &proct->name, pfd[1], PRTE_IOF_STDIN,
+                         prte_iof_base_write_handler);
+    *rfd = pfd[0];
+    return proct;
+}
+
+/* what reached the proc's stdin */
+static bool iof_got(int rfd, const char *want)
+{
+    char data[64];
+    ssize_t n;
+
+    iof_spin();
+    n = read(rfd, data, sizeof(data) - 1);
+    if (NULL == want) {
+        return 0 >= n;
+    }
+    if (0 > n) {
+        return false;
+    }
+    data[n] = '\0';
+    return 0 == strcmp(data, want);
+}
+
+static int test_prted_stdin_sender(void)
+{
+    int failures = 0, rfd = -1;
+    prte_iof_proc_t *proct;
+    pmix_data_buffer_t buf;
+    pmix_proc_t peer;
+
+    PMIX_CONSTRUCT(&prte_mca_iof_prted_component.procs, pmix_list_t);
+    proct = iof_stdin_proc("iof-job@1", &rfd);
+    if (NULL == proct) {
+        fprintf(stderr, "FAIL [prted_stdin]: no proc\n");
+        return 1;
+    }
+    pmix_list_append(&prte_mca_iof_prted_component.procs, &proct->super);
+
+    /* from another daemon: not the HNP, so not delivered */
+    PMIX_LOAD_PROCID(&peer, PRTE_PROC_MY_NAME->nspace, 3);
+    iof_stdin_msg(&buf, "iof-job@1", PMIX_RANK_WILDCARD, "peer");
+    prte_iof_prted_recv(PRTE_SUCCESS, &peer, &buf, PRTE_RML_TAG_IOF_PROXY, NULL);
+    PMIX_DATA_BUFFER_DESTRUCT(&buf);
+    CHECK("stdin from a daemon other than the HNP is dropped", iof_got(rfd, NULL));
+
+    /* from the HNP directly, and by its broadcast (delivered as from us) */
+    iof_stdin_msg(&buf, "iof-job@1", 0, "direct");
+    prte_iof_prted_recv(PRTE_SUCCESS, PRTE_PROC_MY_HNP, &buf, PRTE_RML_TAG_IOF_PROXY, NULL);
+    PMIX_DATA_BUFFER_DESTRUCT(&buf);
+    CHECK("stdin sent by the HNP is delivered", iof_got(rfd, "direct"));
+    iof_stdin_msg(&buf, "iof-job@1", PMIX_RANK_WILDCARD, "bcast");
+    prte_iof_prted_recv(PRTE_SUCCESS, PRTE_PROC_MY_NAME, &buf, PRTE_RML_TAG_IOF_PROXY, NULL);
+    PMIX_DATA_BUFFER_DESTRUCT(&buf);
+    CHECK("and stdin the HNP broadcast", iof_got(rfd, "bcast"));
+
+    /* an empty namespace names no job */
+    iof_stdin_msg(&buf, "", PMIX_RANK_WILDCARD, "nobody");
+    prte_iof_prted_recv(PRTE_SUCCESS, PRTE_PROC_MY_HNP, &buf, PRTE_RML_TAG_IOF_PROXY, NULL);
+    PMIX_DATA_BUFFER_DESTRUCT(&buf);
+    CHECK("stdin for an empty namespace reaches no proc", iof_got(rfd, NULL));
+
+    /* relayed output, which only the HNP sends too: what is refused is
+     * left unread */
+    {
+        prte_iof_tag_t stream = PRTE_IOF_STDOUT;
+        pmix_proc_t src;
+        int32_t none = 0;
+
+        PMIX_LOAD_PROCID(&src, "iof-job@1", 0);
+        PMIX_DATA_BUFFER_CONSTRUCT(&buf);
+        (void) PMIx_Data_pack(NULL, &buf, &stream, 1, PMIX_UINT16);
+        (void) PMIx_Data_pack(NULL, &buf, &src, 1, PMIX_PROC);
+        (void) PMIx_Data_pack(NULL, &buf, &none, 1, PMIX_INT32);
+        prte_iof_prted_recv(PRTE_SUCCESS, &peer, &buf, PRTE_RML_TAG_IOF_PROXY, NULL);
+        CHECK("output relayed by a daemon other than the HNP is not read",
+              buf.unpack_ptr == buf.base_ptr);
+        prte_iof_prted_recv(PRTE_SUCCESS, PRTE_PROC_MY_HNP, &buf, PRTE_RML_TAG_IOF_PROXY, NULL);
+        CHECK("output relayed by the HNP is", buf.unpack_ptr > buf.base_ptr);
+        PMIX_DATA_BUFFER_DESTRUCT(&buf);
+    }
+
+    PMIX_LIST_DESTRUCT(&prte_mca_iof_prted_component.procs);
+    close(rfd);
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_prted_stdin_sender\n");
+    }
+    return failures;
+}
+
+static int test_hnp_stdin_target(void)
+{
+    int failures = 0, rfd = -1;
+    prte_iof_proc_t *proct;
+    pmix_data_buffer_t buf;
+    pmix_proc_t peer;
+
+    PMIX_CONSTRUCT(&prte_mca_iof_hnp_component.procs, pmix_list_t);
+    proct = iof_stdin_proc("iof-job@1", &rfd);
+    if (NULL == proct) {
+        fprintf(stderr, "FAIL [hnp_stdin]: no proc\n");
+        return 1;
+    }
+    pmix_list_append(&prte_mca_iof_hnp_component.procs, &proct->super);
+
+    iof_stdin_msg(&buf, "", PMIX_RANK_WILDCARD, "nobody");
+    prte_iof_hnp_stdin_recv(PRTE_SUCCESS, PRTE_PROC_MY_NAME, &buf, PRTE_RML_TAG_IOF_PROXY, NULL);
+    PMIX_DATA_BUFFER_DESTRUCT(&buf);
+    CHECK("the HNP delivers no stdin for an empty namespace", iof_got(rfd, NULL));
+
+    PMIX_LOAD_PROCID(&peer, PRTE_PROC_MY_NAME->nspace, 3);
+    iof_stdin_msg(&buf, "iof-job@1", PMIX_RANK_WILDCARD, "peer");
+    prte_iof_hnp_stdin_recv(PRTE_SUCCESS, &peer, &buf, PRTE_RML_TAG_IOF_PROXY, NULL);
+    PMIX_DATA_BUFFER_DESTRUCT(&buf);
+    CHECK("nor stdin from a daemon", iof_got(rfd, NULL));
+
+    iof_stdin_msg(&buf, "iof-job@1", PMIX_RANK_WILDCARD, "mine");
+    prte_iof_hnp_stdin_recv(PRTE_SUCCESS, PRTE_PROC_MY_NAME, &buf, PRTE_RML_TAG_IOF_PROXY, NULL);
+    PMIX_DATA_BUFFER_DESTRUCT(&buf);
+    CHECK("its own broadcast for the job is delivered", iof_got(rfd, "mine"));
+
+    PMIX_LIST_DESTRUCT(&prte_mca_iof_hnp_component.procs);
+    close(rfd);
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_hnp_stdin_target\n");
+    }
+    return failures;
+}
+
+/* a PULL - a daemon saying a tool attached to it wants a job's output */
+static void iof_pull(const pmix_proc_t *from, const char *job)
+{
+    pmix_data_buffer_t buf;
+    prte_iof_tag_t stream = PRTE_IOF_PULL;
+    pmix_proc_t origin, sender;
+
+    PMIX_LOAD_PROCID(&origin, job, PMIX_RANK_WILDCARD);
+    PMIX_XFER_PROCID(&sender, from);
+    PMIX_DATA_BUFFER_CONSTRUCT(&buf);
+    (void) PMIx_Data_pack(NULL, &buf, &stream, 1, PMIX_UINT16);
+    (void) PMIx_Data_pack(NULL, &buf, &origin, 1, PMIX_PROC);
+    prte_iof_hnp_recv(PRTE_SUCCESS, &sender, &buf, PRTE_RML_TAG_IOF_HNP, NULL);
+    PMIX_DATA_BUFFER_DESTRUCT(&buf);
+}
+
+static int test_hnp_pull_sender(void)
+{
+    int failures = 0;
+    prte_job_t *dmns, *app;
+    prte_proc_t *d2, *a2;
+    pmix_proc_t from;
+
+    if (NULL == prte_job_data) {
+        prte_job_data = PMIX_NEW(pmix_pointer_array_t);
+        pmix_pointer_array_init(prte_job_data, 8, INT_MAX, 8);
+    }
+    dmns = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(dmns->nspace, PRTE_PROC_MY_NAME->nspace);
+    d2 = PMIX_NEW(prte_proc_t);
+    PMIX_LOAD_PROCID(&d2->name, PRTE_PROC_MY_NAME->nspace, 2);
+    pmix_pointer_array_set_item(dmns->procs, 2, d2);
+    prte_set_job_data_object(dmns);
+    app = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(app->nspace, "iof-job@1");
+    /* a proc of the job at the rank a daemon has, so a sender of the job's
+     * namespace is refused for its namespace and nothing else */
+    a2 = PMIX_NEW(prte_proc_t);
+    PMIX_LOAD_PROCID(&a2->name, "iof-job@1", 2);
+    pmix_pointer_array_set_item(app->procs, 2, a2);
+    prte_set_job_data_object(app);
+
+    PMIX_LOAD_PROCID(&from, PRTE_PROC_MY_NAME->nspace, 0x7ffff000);
+    iof_pull(&from, "iof-job@1");
+    CHECK("interest from a rank no daemon has is not recorded",
+          pmix_bitmap_size(&app->iof_daemons) < 4096 &&
+              !pmix_bitmap_is_set_bit(&app->iof_daemons, 0x7ffff000));
+    PMIX_LOAD_PROCID(&from, "iof-job@1", 2);
+    iof_pull(&from, "iof-job@1");
+    CHECK("nor from outside the DVM", !pmix_bitmap_is_set_bit(&app->iof_daemons, 2));
+    PMIX_LOAD_PROCID(&from, PRTE_PROC_MY_NAME->nspace, 2);
+    iof_pull(&from, "iof-job@1");
+    CHECK("a daemon's interest is recorded", pmix_bitmap_is_set_bit(&app->iof_daemons, 2));
+
+    pmix_pointer_array_set_item(prte_job_data, app->index, NULL);
+    pmix_pointer_array_set_item(prte_job_data, dmns->index, NULL);
+    PMIX_RELEASE(app);
+    PMIX_RELEASE(dmns);
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_hnp_pull_sender\n");
+    }
+    return failures;
+}
+#endif
+
 int main(void)
 {
     int rc, failures = 0;
@@ -960,6 +1205,13 @@ int main(void)
     failures += test_proc_read_event_cycle();
     failures += test_flow_control_message();
     failures += test_fd_always_ready();
+#if PRTE_TEST_IOF_COMPONENTS
+    PMIX_LOAD_PROCID(PRTE_PROC_MY_NAME, "iof-test@0", 1);
+    PMIX_LOAD_PROCID(PRTE_PROC_MY_HNP, "iof-test@0", 0);
+    failures += test_prted_stdin_sender();
+    failures += test_hnp_stdin_target();
+    failures += test_hnp_pull_sender();
+#endif
     /* runs last: it lowers RLIMIT_NOFILE for the duration */
     failures += test_prefork_fd_recovery();
 

@@ -217,7 +217,8 @@ The most intricate file. `prte_grpcomm_xcast()` is just
 
 ### Message flow
 
-1. **Originate (`xcast_nb`).** Any daemon can originate. Builds an `op_t`,
+1. **Originate (`xcast_nb`).** Any daemon can originate, though the master
+   broadcasts only some tags for another daemon (step 3). Builds an `op_t`,
    stashes the (possibly compressed) message and tag, records the optional
    completion callback, thread-shifts to `begin_xcast`.
 2. **`begin_xcast`.** Packs the op and reliably sends it **to the HNP**.
@@ -227,6 +228,24 @@ The most intricate file. `prte_grpcomm_xcast()` is just
    `++op_id_inited` for the tree the broadcast travels — unique and
    monotonic **within that tree**, not across trees. A non-zero op-id
    arriving at the HNP is a bug (`PRTE_ERR_DUPLICATE_MSG`).
+   **Before** numbering it, the HNP decides whether to broadcast it at all
+   (`relay_permitted()`), because step 5 delivers every broadcast as a
+   message from the receiving daemon itself, so this is the one place who
+   asked for it can be told apart. Its own relays go out to any tag.
+   Another daemon's go out only if that daemon is a live one of this DVM (strict
+   namespace, a proc in the daemon job, not in `failed_dmns`), and only to
+   the three tags a daemon originates: `DAEMON` (a job-control command a
+   local tool asked for, `pmix_server_job_ctrl.c`), `MONITOR_REQUEST`
+   (`pmix_server_monitor.c`) and `NOTIFICATION` (`pmix_server_notify.c`,
+   `pmix_server_connect.c`). Every other tag - `WIREUP`, the fault and
+   revival notices, launch, file staging, IOF, the collective releases -
+   only the master broadcasts. **A daemon that starts broadcasting a new
+   tag must add it there.** A refused relay is logged at verbosity 1 and
+   dropped; nothing waits on it, since the originator discarded its op in
+   step 2. It must not be numbered first: a tree retires its ids strictly
+   in order, so an id that never completes holds up every later broadcast.
+   The tag is read with `peek_relay_tag()`, which puts the read pointer
+   back rather than copying a payload that can be a whole modex.
 4. **Forward down the tree** to each routing-tree child, then process
    locally.
 5. **Process locally (`process_msg`).** Decompresses and delivers to
@@ -353,10 +372,18 @@ is the payload itself, as before.
   no list is made: the payload goes whole and uncompressed.
 - **The window makes the pieces free.** deflate's window is 32 KB (see the
   next section), so cutting at 64 MiB loses nothing a single pass would find.
-- **The receiver allocates the length once** and decompresses each piece into
-  place, refusing a list whose pieces do not make up the length it records,
-  and one whose length more pieces than it holds could not make up. A refusal
-  is the `failed-to-uncompress` path, as a failed decompress was.
+- **The receiver grows the payload as pieces arrive**, doubling up to the
+  length it records rather than allocating that length first: the length
+  is what the list says, and nothing has yet shown the pieces will make it
+  up. It refuses a list whose pieces do not make up its length, an empty
+  piece, a piece over `PIECE_MAX` once decompressed, a count of more pieces
+  than a third of the list's bytes (a packed piece is at least its flag, a
+  one-byte length and a byte), a length more pieces than it holds could not
+  make up, and a length over the message limit (`prte_oob_tcp_msg_limit()`,
+  so `prte_msg_size_ceiling` at the least). The list is a fraction of the
+  payload, so having passed the limit as a message says nothing about the
+  payload. A refusal is the `failed-to-uncompress` path, as a failed
+  decompress was.
 - **Over 2 GiB the byte object needs PMIx v7.** The piece list - or a payload
   that went uncompressed - is packed as one `PMIX_BYTE_OBJECT`, and PMIx packs
   one of 2 GiB or more only from v7 on, which PRRTE requires.
@@ -542,7 +569,12 @@ list. Anything that looks an op up or places it must compare **both**:
   ordinary broadcast takes, so keep that case free of the walk.
 
 `test_xcast_tree_identity` (`test/unit/grpcomm`) drives the controller's
-receive and ack paths with one op of each tree held in flight.
+receive and ack paths with one op of each tree held in flight. `test_xcast_relay_origin` drives
+the controller's relay check: what each sender may have broadcast, and that
+a refused relay leaves no gap in the numbering. `test_xcast_ack_awaited`
+drives a relay daemon's ack count: repeated, stranger's and other-namespace
+acks, and the round a repair opens on the routing tree and on the release
+tree.
 
 ### Ordering and fault tolerance
 
@@ -563,6 +595,25 @@ The in-file comments are the real spec — read them. The load-bearing ideas:
   invalidates upward ack-ids, resets `nexpected`, starts new ack rounds,
   and holds replays (`replay_pending_parent`) after a promotion until the
   parent replays in order.
+- **What ends the DVM.** A forward or relay that cannot be read
+  (`forward_unreadable()`), and an undecodable payload or wireup in
+  `process_msg()`, activate `FORCED_EXIT`: the broadcast is lost to this
+  daemon's whole subtree and every later op retires behind it. An ack or a
+  poll that cannot be read is logged and dropped, as one lost with its
+  sender would be. The unpack helpers (`DIRECT_XCAST_UNPACK`) only report;
+  the caller decides.
+- **Who an ack counts from.** The round's id alone says nothing of who
+  sent the ack, so each op also records the daemons its current round
+  awaits (`awaited`): every one it forwarded the op to or polled since the
+  round began (`awaited_add()`, in `forward_payload_to()` and in the fault
+  handler's walk of the children), less every one that has acked
+  (`awaited_take()`). An ack counts only from a daemon of this DVM that the
+  round awaits, and only once; a forward that fails late takes a place off
+  the count only for a daemon still awaited. The record restarts wherever
+  the count does (`forward_op()`, `release_tree_fault()`, the routing
+  repair). It is deliberately **not** "our children now": a grow can move a
+  child under a new daemon without opening a round, and the ack of the
+  forward we sent it before the grow is still owed to us.
 - **`op_id_completed_at_promotion`** stops a promoted daemon wrongly
   assuming its *newly-acquired* subtree finished ops it completed before
   promotion.
@@ -1096,7 +1147,12 @@ and payload.
 
 - **Cancel short-circuit** (`#if PRTE_PMIX_HAVE_GROUP_FT`): a
   `PMIX_GROUP_CANCEL` op is not a rollup collective — it routes straight
-  to the HNP via `request_group_cancel()` and returns.
+  to the HNP via `request_group_cancel()` and returns. The HNP acts on it
+  only for `prte_grpcomm_group_cancel_permitted()`: from a live daemon (or
+  itself), and where the construct lists its members, from one hosting a
+  member. A bootstrap, follower or add-members construct builds its
+  membership up as calls arrive, so there the daemon is all there is to
+  check.
 - Otherwise it builds the signature from `grpid` + `procs` (a NULL `procs`
   marks a bootstrap **follower**), scans the directives
   (`prte_grpcomm_group_parse_directives()`), gets-or-creates the tracker,
@@ -1125,6 +1181,22 @@ ID, not by membership. It used to be sorted, and
 `PMIX_GROUP_FINAL_MEMBERSHIP_ORDER` existed only to undo that; both are
 gone.
 
+**The union is indexed, not searched.** Contributions are merged into the
+tracker's `members`/`addmembers` (`prte_grpcomm_merge_procs()`, from
+`get_tracker`), and the release builds the final list from those. Both
+dedupe under `PMIX_CHECK_PROCID`: an empty namespace and a WILDCARD rank
+each match anything, and an entry an incoming WILDCARD matches is widened to
+WILDCARD. The procs come off the wire, and a bootstrap merges once per
+leader, so both used to search the list end to end for every proc. Now a
+`prte_grpcomm_procidx_t` answers "the first entry matched" from four hash
+lookups: `{nspace, rank}`, `{nspace}`, rank, and the first WILDCARD. The
+tracker keeps one per array (`members_idx`, `addmembers_idx`), made at the
+first merge. **Anything that changes those arrays other than through
+`prte_grpcomm_merge_procs()` must drop the index**, or later merges will
+answer from a list that no longer exists. `test_member_merge_matches` runs
+the old loops against the index over random lists drawn from few enough
+names that every kind of match occurs.
+
 **Completion** is `nleaders_reported >= nleaders && nfollowers_reported >=
 nfollowers` for bootstrap, else `nreported >= nexpected` — `>=` rather
 than `==` because a fault can lower `nexpected` under a tracker that has
@@ -1133,6 +1205,18 @@ from answering twice. A bootstrap additionally requires `0 < nleaders`:
 both counts are zero until the first *leader* arrives to supply them, so
 without that guard a tracker created by a follower would satisfy `>= 0` on
 its own and converge on one contribution with an empty membership.
+
+**A leader or follower counts once per proc.** Its contribution carries the
+participant blob its server reported, and `prte_grpcomm_solo_is_new()`
+counts it only if the proc it names has not been counted yet, so a call
+repeated by the same proc does not count twice. A solo call goes up from
+its server alone, so its blob names exactly one proc. A blob naming more
+counts for nothing and notes nobody: no server makes one. A blob naming
+nobody, or one that cannot be read, still counts, because without a list
+its calls cannot be told apart. The procs counted are kept in a hash table
+(`solo_seen`, made on first use, keyed by zero-padded namespace and rank).
+A bootstrap of N leaders and followers counts N of them on the HNP's
+progress thread, and a list searched end to end cost N²/2 comparisons.
 
 **`grp_release` is a continuation, not a wait.** The
 `PMIx_server_register_resources` call used to be waited on with
@@ -1302,6 +1386,15 @@ Bootstrap and follower operations are not expired: their calls go to the
 host one at a time, so no server holds anything collecting, and they time
 out by abort as before.
 
+Who an expiry is taken from (`prte_grpcomm_expire_permitted()`, for the
+fence's as well): a request only on the master, from the master itself or a
+live daemon (`prte_grpcomm_live_daemon()`: the DVM's namespace exactly, a
+proc in the daemon job, not in `failed_dmns`); an order only as a broadcast,
+which reaches the tag as a message from the receiving daemon itself; and
+nothing of any kind but those two. The releases are taken the same way as
+the order - only as a broadcast (`prte_grpcomm_from_broadcast()`) - since
+only the master's `release_bcast` sends one.
+
 **Fence, connect and disconnect follow the same protocol**, on
 `PRTE_RML_TAG_FENCE_EXPIRE` (`expire_fence_op()`, `note_fence_timed_out()`,
 `prte_grpcomm_fence_expire()`), with two differences. A fence's payload is
@@ -1309,9 +1402,12 @@ the rest of its message, so the participant blobs cannot follow it: they
 travel in the contribution's directives under `PRTE_GRPCOMM_PARTICIPANTS`,
 one byte object of `[known][count][blobs]` (`prte_grpcomm_parts_to_bo()`,
 `prte_grpcomm_parts_merge()`), which `tree_gather_answer()` puts back when
-it rebuilds the directives for its rollup; `pack_fence_info()` leaves the
-server's own `PMIX_LOCAL_PARTICIPANTS` out of the directives it forwards,
-with a shallow copy of the array so an ordinary fence pays no deep copy.
+it rebuilds the directives for its rollup; `prte_grpcomm_fence_pack_info()`
+leaves the server's own `PMIX_LOCAL_PARTICIPANTS` out of the directives it
+forwards, with a shallow copy of the array so an ordinary fence pays no deep
+copy. It also drops any `PRTE_GRPCOMM_PARTICIPANTS` the caller's directives
+brought: the key is not a reserved `pmix.` one, so a client may pass it, and
+the only entry the controller may merge is the one this daemon adds.
 And the order carries the operation, purpose and round, so a daemon whose
 server held nothing (`fence_contribute_nothing()`) contributes to the right
 tracker. These operations return nothing to their callers, so the
@@ -1356,7 +1452,11 @@ application) hung every survivor in `MPI_Finalize`.
 - **Each daemon reports its own terminations up the routing tree**
   (`prte_grpcomm_proc_terminated()`, called from the state machine's
   termination accounting, `PRTE_RML_TAG_FENCE_DEPARTED`), and passes up
-  whatever its children report. The master hears of everything.
+  whatever its children report. The master hears of everything. A notice is
+  taken only from a daemon of this DVM, for a survivable job this daemon
+  holds (every daemon holds each job, its launch message having reached
+  them all), and only for ranks that job has - a rank is a bit, so one
+  past the job would size the bitmap to it.
   `prte_grpcomm_globals.departed` holds one rank bitmap per job.
 - **A rollup short of its count asks who it is still waiting for**
   (`departed_only()` in `grpcomm_fence.c`): a participant is awaited unless it

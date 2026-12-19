@@ -57,7 +57,9 @@ nothing else, and every send entry point takes a rank that is resolved in the
 sender's own namespace, so the receiver rebuilds both identifiers with its
 own.  The connection handshake is the exception, and the reason the rest can
 be silent: it does carry a namespace, and a peer presenting any namespace but
-ours is refused rather than adopted.
+ours is refused rather than adopted.  Neither rank may be a sentinel such as
+``PMIX_RANK_WILDCARD``: a message naming one at either end closes the
+connection.
 
 The header is exchanged **only** among daemons of the same DVM, all running the
 same build, so it is **not** a stable ABI.  Its layout may change freely, but
@@ -90,10 +92,15 @@ collective's restart - as for any other message.
 A message, fragmented or not, is bounded by PMIx's
 ``bfrops_base_max_unpack_size``, the one size limit PMIx holds its own
 messages and unpacks to, and is checked by the sender before it sends and
-by the receiver before it allocates.  It is 0 by default: no limit.  A
-broadcast is checked once more at its origin, whose own copy never crosses
-the transport, so that an oversize one fails the operation that sent it
-instead of being refused after it arrived.  ``prte_max_msg_size`` (MBytes)
+by the receiver before it allocates.  It is 0 by default: no limit of
+its own.  Whatever it allows, a message is no larger than
+``prte_msg_size_ceiling`` - 4 GiB by default, settable with an M or G
+suffix, and 0 for no ceiling - so a fragmented message cannot announce a
+length the receiver would then grow toward without end.  A broadcast is
+checked once more at its origin, whose own copy never crosses the
+transport, so that an oversize one fails the operation that sent it
+instead of being refused after it arrived, and its payload is checked
+again when it is decompressed.  ``prte_max_msg_size`` (MBytes)
 is deprecated, and still applied when set; a daemon whose
 ``prte_max_msg_size`` is set larger than PMIx's limit refuses to start.
 
@@ -144,7 +151,9 @@ progress thread, where ``prte_oob_base_send_nb`` (``oob_base_stubs.c``) runs:
 #. **Find or build the peer.**  If a ``prte_oob_tcp_peer_t`` for that hop already
    exists, use it.  Otherwise obtain the hop's contact URI — directly for the
    HNP, from the PMIx store otherwise, or (in a bootstrapped DVM) synthesized
-   from configuration — and build the peer with ``process_uri`` / ``set_addr``.
+   from configuration — and build the peer with ``prte_oob_base_process_uri`` /
+   ``set_addr``.  A URI that names any process but the hop it was fetched for
+   is refused.
 
 #. **Queue.**  If the peer is connected, the message is queued for immediate
    transmission (``MCA_OOB_TCP_QUEUE_SEND``).  Otherwise it is queued as pending
@@ -196,7 +205,11 @@ acceptor (``recv_handler`` in ``oob_tcp.c``, plus ``oob_tcp_listener.c`` for
 the accept socket) checks the identity and either acks or nacks.  Because two
 daemons can try to connect to each other simultaneously, the handshake resolves
 which socket survives so a pair of peers does not end up with two half-open
-connections.
+connections.  A daemon that already has a working connection to this one and
+dials again is refused, and the working connection kept, unless the old
+socket has already failed or the dial comes from a newly started instance of
+that daemon; a connection left half-open is retired by keepalive.  A daemon
+of another version is refused before any of that.
 
 The handshake runs on the progress thread, and the listening port answers
 anything that connects to it, so the handshake is read as its bytes arrive

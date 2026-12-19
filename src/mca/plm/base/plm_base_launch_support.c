@@ -2037,28 +2037,18 @@ void prte_plm_base_daemon_callback(int status, pmix_proc_t *sender, pmix_data_bu
             prted_failed_launch = true;
             goto CLEANUP;
         }
-        /* A returning daemon (the bootstrap unheal path): its node rebooted and
-         * it is reporting in again after we recorded it COMM_FAILED and
-         * decremented num_daemons on its death. Restore the count so the nidmap
-         * span [0, num_daemons) and every daemon-count-derived computation are
-         * correct again -- otherwise the launch nidmap encodes a shorter span
-         * than the live daemon set and re-poisons the returned daemon (it decodes
-         * its own rank, or a peer beyond the truncated span, as a dead hole).
-         * Only a daemon that had actually failed reaches this: a first launch or
-         * a grow target is not COMM_FAILED here, so formation and grow are
-         * unaffected, and once set RUNNING below a duplicate report cannot
-         * double-count. Gated on bootstrap, the only mode a daemon can return in. */
-        if (prte_bootstrap_setup && PRTE_PROC_STATE_COMM_FAILED == daemon->state) {
-            ++prte_process_info.num_daemons;
-        }
-        daemon->state = PRTE_PROC_STATE_RUNNING;
-        /* record that this daemon is alive */
-        PRTE_FLAG_SET(daemon, PRTE_PROC_FLAG_ALIVE);
-        /* unload its contact info */
+        /* unload its contact info.  A daemon with none - an empty string,
+         * which may unpack as NULL - is not one we can talk to */
         PMIX_VALUE_CONSTRUCT(&cnctinfo);
         cnctinfo.type = PMIX_STRING;
         idx = 1;
         ret = PMIx_Data_unpack(NULL, buffer, &cnctinfo.data.string, &idx, PMIX_STRING);
+        if (PMIX_SUCCESS == ret &&
+            (NULL == cnctinfo.data.string || '\0' == cnctinfo.data.string[0])) {
+            free(cnctinfo.data.string);
+            cnctinfo.data.string = NULL;
+            ret = PMIX_ERR_BAD_PARAM;
+        }
         if (PMIX_SUCCESS != ret) {
             PMIX_ERROR_LOG(ret);
             prted_failed_launch = true;
@@ -2083,6 +2073,11 @@ void prte_plm_base_daemon_callback(int status, pmix_proc_t *sender, pmix_data_bu
         /* unpack the node name */
         idx = 1;
         ret = PMIx_Data_unpack(NULL, buffer, &nodename, &idx, PMIX_STRING);
+        if (PMIX_SUCCESS == ret && (NULL == nodename || '\0' == nodename[0])) {
+            /* the node is renamed to this below, and an empty name - which
+             * may unpack as NULL - names nothing */
+            ret = PMIX_ERR_BAD_PARAM;
+        }
         if (PMIX_SUCCESS != ret) {
             PMIX_ERROR_LOG(ret);
             prted_failed_launch = true;
@@ -2202,7 +2197,11 @@ void prte_plm_base_daemon_callback(int status, pmix_proc_t *sender, pmix_data_bu
                 goto CLEANUP;
             }
             if (compressed) {
-                /* decompress the data */
+                /* decompress the data.  A refusal need not write bo at all -
+                 * PMIx returns false untouched on an empty or truncated
+                 * input - so it must be constructed before it can be
+                 * destructed */
+                PMIX_BYTE_OBJECT_CONSTRUCT(&bo);
                 if (PMIx_Data_decompress((uint8_t *) pbo.bytes, pbo.size,
                                          (uint8_t **) &bo.bytes, &bo.size)) {
                     /* the data has been uncompressed */
@@ -2237,6 +2236,14 @@ void prte_plm_base_daemon_callback(int status, pmix_proc_t *sender, pmix_data_bu
             /* unpack the topology information */
             idx = 1;
             ret = PMIx_Data_unpack(NULL, data, &ptopo, &idx, PMIX_TOPO);
+            if (PMIX_SUCCESS == ret && NULL == ptopo.topology) {
+                /* PMIx unpacks an empty topology string as success with no
+                 * topology, and everything below hands it to hwloc */
+                if (NULL != ptopo.source) {
+                    free(ptopo.source);
+                }
+                ret = PMIX_ERR_BAD_PARAM;
+            }
             if (PMIX_SUCCESS != ret) {
                 PMIX_ERROR_LOG(ret);
                 prted_failed_launch = true;
@@ -2387,6 +2394,28 @@ void prte_plm_base_daemon_callback(int status, pmix_proc_t *sender, pmix_data_bu
                 prte_hwloc_base_setup_summary(t->topo);
             }
         }
+
+        /* The whole report has been read, so the daemon is up.  Only now:
+         * a report that fails part way through must not leave a daemon marked
+         * alive - nor, below, restored to the daemon count.
+         *
+         * A returning daemon (the bootstrap unheal path): its node rebooted and
+         * it is reporting in again after we recorded it COMM_FAILED and
+         * decremented num_daemons on its death. Restore the count so the nidmap
+         * span [0, num_daemons) and every daemon-count-derived computation are
+         * correct again -- otherwise the launch nidmap encodes a shorter span
+         * than the live daemon set and re-poisons the returned daemon (it decodes
+         * its own rank, or a peer beyond the truncated span, as a dead hole).
+         * Only a daemon that had actually failed reaches this: a first launch or
+         * a grow target is not COMM_FAILED here, so formation and grow are
+         * unaffected, and once set RUNNING a duplicate report cannot
+         * double-count. Gated on bootstrap, the only mode a daemon can return in. */
+        if (prte_bootstrap_setup && PRTE_PROC_STATE_COMM_FAILED == daemon->state) {
+            ++prte_process_info.num_daemons;
+        }
+        daemon->state = PRTE_PROC_STATE_RUNNING;
+        /* record that this daemon is alive */
+        PRTE_FLAG_SET(daemon, PRTE_PROC_FLAG_ALIVE);
 
         // mark as completed
         jdatorted->num_reported++;

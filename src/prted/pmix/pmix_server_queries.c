@@ -211,7 +211,7 @@ static pmix_status_t relay_query(prte_pmix_server_op_caddy_t *cd, void *results,
     req->qcaddy = cd;
     req->qresults = results;
     req->nkeys = nkeys;
-    req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+    prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_QUERY);
 
     PMIX_DATA_BUFFER_CREATE(buf);
     /* our tracking room number, which the master echoes back */
@@ -2228,7 +2228,7 @@ void pmix_server_query_request(int status, pmix_proc_t *sender,
     pmix_asprintf(&req->operation, "QUERY");
     req->remote_index = refid;
     PMIX_PROC_LOAD(&req->proxy, sender->nspace, sender->rank);
-    req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+    prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_LOCAL);
 
     cd = PMIX_NEW(prte_pmix_server_op_caddy_t);
     /* answer about the job of the client that originally asked, not ours */
@@ -2327,7 +2327,7 @@ void pmix_server_query_resp(int status, pmix_proc_t *sender,
         ninfo = 0;
         goto complete;
     }
-    if (!prte_pmix_count_fits(buffer, ninfo)) {
+    if (!prte_pmix_count_fits_type(buffer, ninfo, PMIX_INFO)) {
         rc = PMIX_ERR_BAD_PARAM;
         PMIX_ERROR_LOG(rc);
         ret = rc;

@@ -63,6 +63,7 @@
 #include "src/util/session_dir.h"
 
 #include "src/mca/errmgr/errmgr.h"
+#include "src/mca/filem/filem.h"
 #include "src/mca/ess/ess.h"
 #include "src/grpcomm/grpcomm.h"
 #include "src/mca/iof/base/base.h"
@@ -316,7 +317,18 @@ void prte_daemon_recv(int status, pmix_proc_t *sender,
     char *tmp;
     pmix_rank_t *ranks;
     prte_daemon_caddy_t *cd;
-    PRTE_HIDE_UNUSED_PARAMS(status, sender, tag, cbdata);
+    PRTE_HIDE_UNUSED_PARAMS(status, tag, cbdata);
+
+    /* Only the master commands a daemon: directly, or by a broadcast, which
+     * grpcomm hands to this tag as a message from this daemon itself. No
+     * other process sends on this tag. */
+    if (!PMIX_CHECK_PROCID_STRICT(sender, PRTE_PROC_MY_NAME) &&
+        !PMIX_CHECK_PROCID_STRICT(sender, PRTE_PROC_MY_HNP)) {
+        pmix_output_verbose(1, prte_debug_output,
+                            "%s daemon command from %s, not the master - ignored",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(sender));
+        return;
+    }
 
     /* unpack the command */
     n = 1;
@@ -402,7 +414,7 @@ void prte_daemon_recv(int status, pmix_proc_t *sender,
             PMIX_ERROR_LOG(ret);
             goto CLEANUP;
         }
-        if (0 > ntgts || !prte_pmix_count_fits(buffer, (size_t) ntgts)) {
+        if (0 > ntgts || !prte_pmix_count_fits_type(buffer, (size_t) ntgts, PMIX_PROC)) {
             PMIX_ERROR_LOG(PMIX_ERR_BAD_PARAM);
             goto CLEANUP;
         }
@@ -699,6 +711,12 @@ void prte_daemon_recv(int status, pmix_proc_t *sender,
          * this comes before the job lookup */
         if (!PRTE_PROC_IS_MASTER) {
             prte_odls_base_discard_slices(job);
+        }
+        /* and so are any files staged here for it - which this node holds
+         * whether or not the job ever had a proc here, so this too comes
+         * before the job lookup */
+        if (NULL != prte_filem.job_complete) {
+            prte_filem.job_complete(job);
         }
 
         /* look up job data object */

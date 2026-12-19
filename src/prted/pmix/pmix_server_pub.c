@@ -312,7 +312,7 @@ static void execute(int sd, short args, void *cbdata)
     }
 
     /* add this request to our tracker array */
-    req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+    prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_DATA);
     stored = true;
 
     /* setup the xfer */
@@ -747,7 +747,7 @@ void pmix_server_keyval_client(int status, pmix_proc_t *sender,
         ret = rc;
         goto release;
     }
-    if (!prte_pmix_count_fits(&pbkt, npdata)) {
+    if (!prte_pmix_count_fits_type(&pbkt, npdata, PMIX_PDATA)) {
         rc = PMIX_ERR_BAD_PARAM;
         PMIX_ERROR_LOG(rc);
         PMIX_DATA_BUFFER_DESTRUCT(&pbkt);
@@ -795,8 +795,11 @@ void pmix_server_keyval_client(int status, pmix_proc_t *sender,
     PMIX_DATA_BUFFER_DESTRUCT(&pbkt);
 
 release:
-    if (0 <= room_num) {
-        req = (prte_pmix_server_req_t*)pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs, room_num);
+    /* only a publish, lookup or unpublish: the room came off the wire, and
+     * the table holds every kind of request - a room holding another kind
+     * is not ours to empty */
+    req = prte_pmix_server_req_find(room_num, PRTE_PMIX_SERVER_REQ_DATA);
+    if (NULL != req) {
         pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, room_num, NULL);
     }
 

@@ -19,6 +19,7 @@
 #include "prte_config.h"
 
 #include "src/class/pmix_bitmap.h"
+#include "src/class/pmix_hash_table.h"
 
 #include "src/grpcomm/grpcomm.h"
 
@@ -406,6 +407,46 @@ PRTE_EXPORT pmix_status_t prte_grpcomm_participant_blob(const pmix_info_t *dirs,
                                                         bool solo, pmix_byte_object_t *bo,
                                                         bool *known);
 
+/* An index of a proc array, for asking which entry PMIX_CHECK_PROCID
+ * matches first without comparing against every one.
+ *
+ * Membership lists are merged and deduplicated under PMIX_CHECK_PROCID's
+ * rules - an empty namespace matches any namespace, and a WILDCARD rank any
+ * rank - and an entry matched by a WILDCARD is widened to one. Searching the
+ * array end to end for each proc made a merge quadratic in the members,
+ * which a bootstrap of N leaders pays N times over. The index answers the
+ * same question - the lowest index matched - from four lookups: see
+ * prte_grpcomm_procidx_find(). It indexes entries in array order, as they
+ * are added, and must be told of every entry widened to WILDCARD. */
+typedef struct {
+    pmix_object_t super;
+    pmix_hash_table_t exact;   // {nspace, rank}: 1 + the first entry with both
+    pmix_hash_table_t byns;    // {nspace}: 1 + the first entry with it
+    pmix_hash_table_t byrank;  // rank: 1 + the first entry with it
+    size_t firstwild;          // 1 + the first entry ranked WILDCARD, or 0
+    size_t n;                  // entries indexed
+} prte_grpcomm_procidx_t;
+PRTE_EXPORT PMIX_CLASS_DECLARATION(prte_grpcomm_procidx_t);
+
+/* index p as entry idx->n of the array */
+PRTE_EXPORT pmix_status_t prte_grpcomm_procidx_add(prte_grpcomm_procidx_t *idx,
+                                                   const pmix_proc_t *p);
+/* 1 + the lowest index of an entry PMIX_CHECK_PROCID(entry, p) holds for,
+ * or 0 if none */
+PRTE_EXPORT size_t prte_grpcomm_procidx_find(prte_grpcomm_procidx_t *idx, const pmix_proc_t *p);
+/* entry i, whose name is e, has just been ranked WILDCARD */
+PRTE_EXPORT void prte_grpcomm_procidx_widen(prte_grpcomm_procidx_t *idx, const pmix_proc_t *e,
+                                            size_t i);
+/* Merge in[] into the array *have of *nhave procs, as a group's membership
+ * is merged: a proc already matched is not added again, an entry an
+ * incoming WILDCARD matches is widened to WILDCARD, and the rest are
+ * appended in order. *idxp indexes *have, and is made from it if NULL. The
+ * procs of in[] are matched against *have as it stood, not against one
+ * another. */
+PRTE_EXPORT pmix_status_t prte_grpcomm_merge_procs(pmix_proc_t **have, size_t *nhave,
+                                                   prte_grpcomm_procidx_t **idxp,
+                                                   const pmix_proc_t *in, size_t nin);
+
 /* the procs a blob names, as given - the caller frees *procs */
 PRTE_EXPORT pmix_status_t prte_grpcomm_blob_procs(const pmix_byte_object_t *bo,
                                                   pmix_proc_t **procs, size_t *nprocs);
@@ -488,6 +529,32 @@ int prte_grpcomm_xcast_topo(prte_rml_tag_t tag, pmix_data_buffer_t *msg,
 typedef int (*prte_grpcomm_release_bcast_fn_t)(prte_rml_tag_t tag, pmix_data_buffer_t *msg);
 PRTE_EXPORT extern prte_grpcomm_release_bcast_fn_t prte_grpcomm_release_bcast;
 
+/* Whether a message reached its tag as a broadcast: xcast delivers each one
+ * to the tag as a message from the receiving daemon itself, and only the
+ * master's broadcast reaches the tags that take nothing else - the
+ * collective releases and the expiry orders (see relay_permitted() in
+ * grpcomm_xcast.c).  No daemon sends to those tags directly. */
+static inline bool prte_grpcomm_from_broadcast(const pmix_proc_t *sender)
+{
+    return PMIX_CHECK_PROCID_STRICT(sender, PRTE_PROC_MY_NAME);
+}
+
+/* Whether `proc` is a daemon of this DVM that has not failed: of the DVM's
+ * namespace exactly, holding a proc in the daemon job, and not in
+ * failed_dmns.  Asked on the master of what a daemon asks of it. */
+PRTE_EXPORT bool prte_grpcomm_live_daemon(const pmix_proc_t *proc);
+
+/* The two kinds of expiry message, for a fence and a group alike: a daemon
+ * whose participant's deadline passed asks the master, and the master orders
+ * every daemon by broadcast. */
+#define PRTE_GRPCOMM_EXPIRE_REQUEST 0
+#define PRTE_GRPCOMM_EXPIRE_ORDER   1
+
+/* Whether this daemon acts on an expiry of this kind from `sender`: a
+ * request only on the master, from the master itself or a live daemon; an
+ * order only by broadcast; nothing of any other kind. */
+PRTE_EXPORT bool prte_grpcomm_expire_permitted(uint8_t kind, const pmix_proc_t *sender);
+
 /* Told by the RML that a lateral link died - see the definition for why a
  * derived tree needs this and the routing tree does not. */
 PRTE_EXPORT void prte_grpcomm_xcast_lateral_lost(pmix_rank_t rank);
@@ -551,6 +618,13 @@ typedef struct {
     uint32_t generation;
 } prte_grpcomm_group_signature_t;
 PRTE_EXPORT PMIX_CLASS_DECLARATION(prte_grpcomm_group_signature_t);
+
+/* Whether the master cancels the group construct `sig` for `sender`: a
+ * cancel comes from the daemon of a participant - so from a live daemon (or
+ * the master itself), and where the construct lists its members, from one
+ * hosting a member. */
+PRTE_EXPORT bool prte_grpcomm_group_cancel_permitted(const pmix_proc_t *sender,
+                                                     prte_grpcomm_group_signature_t *sig);
 
 /* Which of the two operations a fence is running.
  *
@@ -697,9 +771,13 @@ typedef struct {
     // ordered; elsewhere, the controller has been asked for it - each once
     bool expired;
     // the bootstrap leaders and followers counted so far, by who they are,
-    // so a repeated call does not count twice
-    pmix_proc_t *solo_seen;
-    size_t nsolo_seen;
+    // so a repeated call does not count twice - keyed by solo_key(), and
+    // made when the first is counted
+    pmix_hash_table_t *solo_seen;
+    // indexes of sig->members and sig->addmembers, kept as contributions
+    // are merged into them - made at the first merge
+    prte_grpcomm_procidx_t *members_idx;
+    prte_grpcomm_procidx_t *addmembers_idx;
 
     /*** BOOTSTRAP TRACKERS ***/
     // "leaders" are group members reporting as
@@ -743,6 +821,10 @@ typedef struct {
     pmix_list_t pending;
 } prte_grpcomm_group_t;
 PMIX_CLASS_DECLARATION(prte_grpcomm_group_t);
+
+/* Whether a bootstrap leader's or follower's participant blob names a
+ * proc not yet counted by coll - noting it if so. See grpcomm_group.c. */
+PRTE_EXPORT bool prte_grpcomm_solo_is_new(prte_grpcomm_group_t *coll, pmix_byte_object_t *bo);
 
 /* One completion owed to the PMIx server library.
  *
@@ -828,6 +910,14 @@ prte_grpcomm_fence_t *prte_grpcomm_fence_get_tracker(prte_grpcomm_fence_signatur
                                                             uint32_t generation,
                                                             uint32_t step,
                                                             bool create);
+
+/* Pack the directives a fence contribution carries upward: the caller's own,
+ * less PMIX_LOCAL_PARTICIPANTS and any PRTE_GRPCOMM_PARTICIPANTS the caller
+ * brought, plus this daemon's own PRTE_GRPCOMM_PARTICIPANTS when what it knows
+ * of its participants is partial.  Exported so the unit test can drive it. */
+PRTE_EXPORT
+pmix_status_t prte_grpcomm_fence_pack_info(pmix_data_buffer_t *relay,
+                                           prte_pmix_fence_caddy_t *cd);
 
 /* Which operation this fence's directives ask for.  Only PMIX_COLLECT_DATA is
  * consulted: true is an allgather, false is a barrier, and so is its absence -

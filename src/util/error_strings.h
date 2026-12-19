@@ -13,7 +13,7 @@
  * Copyright (c) 2010-2020 Cisco Systems, Inc.  All rights reserved
  * Copyright (c) 2012      Los Alamos National Security, LLC. All rights reserved
  * Copyright (c) 2014-2019 Intel, Inc.  All rights reserved.
- * Copyright (c) 2021      Nanook Consulting.  All rights reserved.
+ * Copyright (c) 2021-2026 Nanook Consulting.  All rights reserved.
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -40,6 +40,11 @@ PRTE_EXPORT const char *prte_job_state_to_str(prte_job_state_t state);
 PRTE_EXPORT const char *prte_app_ctx_state_to_str(prte_app_state_t state);
 
 PRTE_EXPORT const char *prte_proc_state_to_str(prte_proc_state_t state);
+
+/* Whether `state` is one a proc can be in, and so one a daemon may report:
+ * a state named above, other than UNDEF, the ERROR boundary and the ANY
+ * wildcard the state machine matches against. */
+PRTE_EXPORT bool prte_proc_state_reportable(prte_proc_state_t state);
 
 PRTE_EXPORT const char *prte_node_state_to_str(prte_node_state_t state);
 

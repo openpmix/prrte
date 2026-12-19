@@ -569,9 +569,16 @@ bool prte_rml_is_node_up(pmix_rank_t node){
  * the tree; held to the tree's bound, every direct message to it was refused,
  * so a grow that was rolled back (grow_rollback in plm/base) could not tell
  * its started daemons to leave, and they stayed up.  Both the send and the
- * OOB ask this, so the two cannot disagree. */
+ * OOB ask this, so the two cannot disagree.  A sentinel - WILDCARD, INVALID
+ * and the rest above PMIX_RANK_VALID - names no daemon at all, and as a
+ * destination would match whichever peer a non-strict lookup found first, so
+ * it is refused direct or not: a rank taken from a message's header can be
+ * one. */
 bool prte_rml_send_refused(pmix_rank_t node, bool direct)
 {
+    if (PMIX_RANK_VALID < node) {
+        return true;
+    }
     if (direct) {
         return pmix_bitmap_is_set_bit(&prte_rml_base.failed_dmns, (int) node);
     }

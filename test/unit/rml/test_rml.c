@@ -1951,6 +1951,275 @@ static bool tcp_pair(int sv[2])
     return (0 <= sv[0]);
 }
 
+/* an ident from `origin`, giving boot epoch `epoch` and version `version` */
+static size_t ident_from(char *out, pmix_rank_t origin, uint64_t epoch, const char *version)
+{
+    prte_oob_tcp_hdr_t hdr;
+    uint16_t ack = htons(1);
+    size_t vlen = strlen(version) + 1, hlen, len;
+
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.origin = origin;
+    hdr.dst = PRTE_PROC_MY_NAME->rank;
+    hdr.type = MCA_OOB_TCP_IDENT;
+    hdr.epoch = epoch;
+    PRTE_OOB_TCP_HDR_LOAD_NSPACE(&hdr, PRTE_PROC_MY_NAME->nspace);
+    hdr.nbytes = (uint32_t) (sizeof(ack) + vlen);
+    hlen = PRTE_OOB_TCP_HDR_LEN(&hdr);
+    MCA_OOB_TCP_HDR_HTON(&hdr);
+    memcpy(out, &hdr, hlen);
+    len = hlen;
+    memcpy(out + len, &ack, sizeof(ack));
+    len += sizeof(ack);
+    memcpy(out + len, version, vlen);
+    return len + vlen;
+}
+
+/* Dial us on a fresh connection as `rank`, prove it, and send an ident
+ * giving `epoch` and `version`.  Returns what the listener made of the
+ * ident; sv[0] is the socket it read, sv[1] ours. */
+static int dial_as(int sv[2], pmix_rank_t rank, uint64_t epoch, const char *version)
+{
+    char wire[PMIX_MAX_NSLEN + 512];
+    prte_oob_tcp_handshake_t hs;
+    prte_oob_tcp_hdr_t hdr;
+    bool proved;
+    size_t len;
+    int rc;
+
+    memset(&hs, 0, sizeof(hs));
+    if (!make_pair(sv)) {
+        return PRTE_ERROR;
+    }
+    rc = authenticate(sv, &hs, rank, ANSWER_HONEST, &proved);
+    if (PRTE_ERR_WOULD_BLOCK != rc || !proved) {
+        prte_oob_tcp_handshake_clear(&hs);
+        return PRTE_ERROR;
+    }
+    len = ident_from(wire, rank, epoch, version);
+    if ((ssize_t) len != write(sv[1], wire, len)) {
+        prte_oob_tcp_handshake_clear(&hs);
+        return PRTE_ERROR;
+    }
+    rc = prte_oob_tcp_peer_recv_connect_ack(NULL, sv[0], &hs, &hdr);
+    prte_oob_tcp_handshake_clear(&hs);
+    return rc;
+}
+
+/* A rank we hold a working connection to that dials us again is refused,
+ * and the working connection is left as it was.  The new connection is
+ * taken only from a later instance of the daemon - a later boot epoch than
+ * the one the working connection was made with - or once the working
+ * connection's socket has failed.  A version mismatch is refused before any
+ * of that is decided, so it neither disturbs the connection a rank has nor
+ * leaves a peer behind for a rank that had none. */
+static int test_live_connection_kept(void)
+{
+    int failures = 0, old[2], sv[2], rc;
+    prte_event_base_t *save_base = prte_event_base;
+    prte_oob_tcp_peer_t *peer;
+    size_t npeers;
+
+    /* a refusal that closes a peer posts to prte_event_base: give it one of
+     * its own that nothing runs */
+    prte_event_base = prte_event_base_create();
+    CHECK("event base", NULL != prte_event_base);
+    PMIX_LOAD_NSPACE(PRTE_PROC_MY_NAME->nspace, "prte-test-dvm");
+    PRTE_PROC_MY_NAME->rank = 0;
+
+    /* rank 3, which outranks us, is connected, made with epoch 50 */
+    CHECK("socketpair", make_pair(old));
+    peer = PMIX_NEW(prte_oob_tcp_peer_t);
+    PMIX_LOAD_PROCID(&peer->name, PRTE_PROC_MY_NAME->nspace, 3);
+    peer->sd = old[0];
+    peer->state = MCA_OOB_TCP_CONNECTED;
+    peer->established = true;
+    peer->epoch = 50;
+    pmix_list_append(&prte_oob_base.peers, &peer->super);
+
+    rc = dial_as(sv, 3, 50, prte_version_string);
+    CHECK("the same instance dialing again is refused",
+          PRTE_ERR_CONNECTION_REFUSED == rc && !fd_is_open(sv[0]));
+    CHECK("and its working connection kept",
+          old[0] == peer->sd && MCA_OOB_TCP_CONNECTED == peer->state && fd_is_open(old[0])
+              && 50 == peer->epoch);
+    close(sv[1]);
+
+    rc = dial_as(sv, 3, 49, prte_version_string);
+    CHECK("so is an earlier instance", PRTE_ERR_CONNECTION_REFUSED == rc && !fd_is_open(sv[0]));
+    CHECK("and the connection kept again",
+          old[0] == peer->sd && MCA_OOB_TCP_CONNECTED == peer->state && fd_is_open(old[0]));
+    close(sv[1]);
+
+    rc = dial_as(sv, 3, 51, "0.0.0-not-this-build");
+    CHECK("a later instance of another version is refused",
+          PRTE_ERR_CONNECTION_REFUSED == rc && !fd_is_open(sv[0]));
+    CHECK("before the connection is touched",
+          old[0] == peer->sd && MCA_OOB_TCP_CONNECTED == peer->state && fd_is_open(old[0]));
+    close(sv[1]);
+
+    rc = dial_as(sv, 3, 51, prte_version_string);
+    CHECK("a later instance replaces the connection",
+          PRTE_SUCCESS == rc && sv[0] == peer->sd && 51 == peer->epoch);
+    CHECK("whose socket is closed", !fd_is_open(old[0]));
+    close(old[1]);
+
+    /* the replacement is working, and then its far end goes away */
+    peer->state = MCA_OOB_TCP_CONNECTED;
+    old[0] = sv[0];
+    old[1] = sv[1];
+    close(old[1]);
+    rc = dial_as(sv, 3, 51, prte_version_string);
+    CHECK("a connection whose far end has closed is replaced",
+          PRTE_SUCCESS == rc && sv[0] == peer->sd && !fd_is_open(old[0]));
+
+    /* a rank we have no peer for, of another version */
+    npeers = pmix_list_get_size(&prte_oob_base.peers);
+    rc = dial_as(old, 5, 1, "0.0.0-not-this-build");
+    CHECK("a new rank of another version is refused",
+          PRTE_ERR_CONNECTION_REFUSED == rc && !fd_is_open(old[0]));
+    CHECK("and leaves no peer behind",
+          !peer_recorded(5) && npeers == pmix_list_get_size(&prte_oob_base.peers));
+    close(old[1]);
+
+    pmix_list_remove_item(&prte_oob_base.peers, &peer->super);
+    peer->sd = -1;
+    PMIX_RELEASE(peer);
+    close(sv[0]);
+    close(sv[1]);
+    prte_event_base_free(prte_event_base);
+    prte_event_base = save_base;
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_live_connection_kept\n");
+    }
+    return failures;
+}
+
+/* A daemon's peer is found by its exact name - a wildcard rank names no
+ * peer - and is made from the contact URI fetched for it only if the URI
+ * names it: the peer is made under the URI's name, so one naming another
+ * rank, or a wildcard, would file this rank's messages under that one. */
+static int test_peer_names_strict(void)
+{
+    int failures = 0;
+    prte_oob_tcp_peer_t *two, *pr;
+    pmix_proc_t name;
+    size_t npeers;
+    char other[] = "prte-test-dvm.2;tcp://10.0.0.1:1024";
+    char wild[] = "prte-test-dvm.4294967294;tcp://10.0.0.1:1024";
+    char mine[] = "prte-test-dvm.4;tcp://10.0.0.1:1024";
+
+    PMIX_LOAD_NSPACE(PRTE_PROC_MY_NAME->nspace, "prte-test-dvm");
+    PRTE_PROC_MY_NAME->rank = 0;
+    two = PMIX_NEW(prte_oob_tcp_peer_t);
+    PMIX_LOAD_PROCID(&two->name, PRTE_PROC_MY_NAME->nspace, 2);
+    pmix_list_append(&prte_oob_base.peers, &two->super);
+
+    PMIX_LOAD_PROCID(&name, PRTE_PROC_MY_NAME->nspace, PMIX_RANK_WILDCARD);
+    CHECK("a wildcard rank finds no peer", NULL == prte_oob_tcp_peer_lookup(&name));
+    name.rank = 2;
+    CHECK("an exact one finds its peer", two == prte_oob_tcp_peer_lookup(&name));
+
+    npeers = pmix_list_get_size(&prte_oob_base.peers);
+    name.rank = 4;
+    CHECK("a URI for rank 4 naming rank 2 is refused",
+          NULL == prte_oob_base_process_uri(other, &name));
+    CHECK("and gives rank 2 no address", 0 == pmix_list_get_size(&two->addrs));
+    CHECK("a URI for rank 4 naming a wildcard is refused",
+          NULL == prte_oob_base_process_uri(wild, &name));
+    CHECK("and neither makes a peer", npeers == pmix_list_get_size(&prte_oob_base.peers));
+    pr = prte_oob_base_process_uri(mine, &name);
+    CHECK("a URI naming rank 4 makes its peer",
+          NULL != pr && PMIX_CHECK_PROCID_STRICT(&pr->name, &name));
+    if (NULL != pr) {
+        pmix_list_remove_item(&prte_oob_base.peers, &pr->super);
+        PMIX_RELEASE(pr);
+    }
+    pmix_list_remove_item(&prte_oob_base.peers, &two->super);
+    PMIX_RELEASE(two);
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_peer_names_strict\n");
+    }
+    return failures;
+}
+
+/* A data message from `origin` to `dst`, untagged, with a few bytes */
+static size_t ranked_message(uint8_t *out, pmix_rank_t origin, pmix_rank_t dst)
+{
+    prte_oob_tcp_hdr_t hdr;
+    size_t n = PRTE_OOB_TCP_HDR_FIXED;
+
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.origin = origin;
+    hdr.dst = dst;
+    hdr.type = MCA_OOB_TCP_USER;
+    hdr.tag = 7;
+    hdr.nbytes = 8;
+    MCA_OOB_TCP_HDR_HTON(&hdr);
+    memcpy(out, &hdr, n);
+    memset(out + n, 0x11, 8);
+    return n + 8;
+}
+
+/* Every message is from one daemon to another, so a header naming a
+ * sentinel rank at either end closes the connection: a wildcard origin
+ * would match a receive posted for any one daemon, and a wildcard
+ * destination would be taken as addressed to us. */
+static int test_recv_refuses_sentinel_ranks(void)
+{
+    int failures = 0, sv[2], i;
+    uint8_t wire[PRTE_OOB_TCP_HDR_FIXED + 8];
+    prte_event_base_t *save_base = prte_event_base;
+    bool save_boot = prte_bootstrap_setup;
+    prte_oob_tcp_peer_t *peer;
+    pmix_rank_t ranks[3][2] = {{PMIX_RANK_WILDCARD, 0}, {6, PMIX_RANK_WILDCARD},
+                               {PMIX_RANK_INVALID, 0}};
+    size_t len;
+
+    prte_event_base = prte_event_base_create();
+    CHECK("event base", NULL != prte_event_base);
+    PMIX_LOAD_NSPACE(PRTE_PROC_MY_NAME->nspace, "prte-test-dvm");
+    PRTE_PROC_MY_NAME->rank = 0;
+    prte_bootstrap_setup = false;
+
+    for (i = 0; i < 3; i++) {
+        CHECK("socketpair", make_pair(sv));
+        peer = connected_peer(sv[0], false);
+        peer->established = true;
+        len = ranked_message(wire, ranks[i][0], ranks[i][1]);
+        CHECK("wrote it", (ssize_t) len == write(sv[1], wire, len));
+        prte_oob_tcp_recv_handler(sv[0], 0, peer);
+        CHECK(0 == i ? "a wildcard origin closes the connection"
+                     : (1 == i ? "a wildcard destination closes the connection"
+                               : "an invalid origin closes the connection"),
+              closed_it(peer, sv[0]));
+        PMIX_RELEASE(peer);
+        close(sv[1]);
+    }
+    /* and an ordinary one is taken */
+    CHECK("socketpair", make_pair(sv));
+    peer = connected_peer(sv[0], false);
+    peer->established = true;
+    len = ranked_message(wire, 6, 0);
+    CHECK("wrote it", (ssize_t) len == write(sv[1], wire, len));
+    prte_oob_tcp_recv_handler(sv[0], 0, peer);
+    CHECK("a message between two daemons is taken", took_message(peer, sv[0]));
+    peer->sd = -1;
+    PMIX_RELEASE(peer);
+    close(sv[0]);
+    close(sv[1]);
+
+    prte_bootstrap_setup = save_boot;
+    prte_event_base_free(prte_event_base);
+    prte_event_base = save_base;
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_recv_refuses_sentinel_ranks\n");
+    }
+    return failures;
+}
+
 static int test_pending_handshakes_bounded(void)
 {
     int failures = 0, sv[4][2], i;
@@ -2989,15 +3258,19 @@ static int test_fragments_allocated_as_they_arrive(void)
 }
 
 /* A message over prte_max_msg_size is refused by its sender, through the
- * send's callback, before anything is queued; and 0 is no limit. */
+ * send's callback, before anything is queued; and 0 is no limit.  The
+ * ceiling, which bounds even that, is set aside here: test_msg_ceiling
+ * covers it. */
 static int test_sender_refuses_over_limit(void)
 {
     int failures = 0;
     prte_oob_tcp_peer_t *peer;
     prte_oob_send_t *cd;
     prte_oob_tcp_send_t *snd;
+    size_t ceiling = prte_oob_base.msg_ceiling;
 
-    CHECK("no limit by default", 0 == prte_oob_tcp_msg_limit());
+    prte_oob_base.msg_ceiling = 0;
+    CHECK("no limit of its own by default", 0 == prte_oob_tcp_msg_limit());
     prte_oob_base.max_msg_size = SIZE_MAX;
     CHECK("and none for a limit too large to state in bytes", 0 == prte_oob_tcp_msg_limit());
     prte_oob_base.max_msg_size = 1;
@@ -3024,6 +3297,7 @@ static int test_sender_refuses_over_limit(void)
     PMIX_RELEASE(snd);
     PMIX_RELEASE(peer);
     prte_oob_base.max_msg_size = 0;
+    prte_oob_base.msg_ceiling = ceiling;
 
     if (0 == failures) {
         fprintf(stdout, "PASSED test_sender_refuses_over_limit\n");
@@ -3034,7 +3308,8 @@ static int test_sender_refuses_over_limit(void)
 /* The message limit agrees with PMIx's unpack ceiling: with no ceiling it
  * is prte_max_msg_size alone; with one and prte_max_msg_size unset, the
  * ceiling is the limit; set no larger than the ceiling, it stands; set
- * larger, the daemon refuses to start. */
+ * larger, the daemon refuses to start.  PRRTE's own ceiling, which bounds
+ * all of that, is set aside here: test_msg_ceiling covers it. */
 static int set_ceiling(size_t bytes)
 {
     int idx = pmix_mca_base_var_find("pmix", "bfrops", "base", "max_unpack_size");
@@ -3054,7 +3329,9 @@ static int test_limits_coordinate(void)
 {
     int failures = 0;
     const size_t mib = 1024 * 1024;
+    size_t ceiling = prte_oob_base.msg_ceiling;
 
+    prte_oob_base.msg_ceiling = 0;
     CHECK("PMIx's ceiling can be found and set", PMIX_SUCCESS == set_ceiling(0));
     prte_oob_base.max_msg_size = 0;
     CHECK("with no ceiling, there is nothing to agree with",
@@ -3084,9 +3361,66 @@ static int test_limits_coordinate(void)
     prte_oob_base.max_msg_size = 0;
     CHECK("and with the ceiling gone again, no limit",
           PRTE_SUCCESS == prte_oob_tcp_coordinate_limits() && 0 == prte_oob_tcp_msg_limit());
+    prte_oob_base.msg_ceiling = ceiling;
 
     if (0 == failures) {
         fprintf(stdout, "PASSED test_limits_coordinate\n");
+    }
+    return failures;
+}
+
+/* Whatever else bounds a message - PMIx's unpack ceiling, the deprecated
+ * prte_max_msg_size, or nothing, by default - prte_msg_size_ceiling bounds it
+ * too: as registered, it is 4 GiB, so a FRAG_START announcing more than that
+ * is refused on a DVM nobody configured. */
+static int test_msg_ceiling(void)
+{
+    int failures = 0;
+    const size_t mib = 1024 * 1024;
+    uint8_t wire[8 * FRAG_TEST];
+    size_t len, gib4 = ((uint64_t) 4 << 30 > (uint64_t) SIZE_MAX)
+                           ? SIZE_MAX : (size_t) ((uint64_t) 4 << 30);
+
+    /* registered by prte_init_util(), through prte_rml_register() */
+    CHECK("the ceiling defaults to 4 GiB", gib4 == prte_oob_base.msg_ceiling);
+    CHECK("and is registered as prte_msg_size_ceiling",
+          0 <= pmix_mca_base_var_find("prte", "prte", NULL, "msg_size_ceiling"));
+
+    set_ceiling(0);
+    prte_oob_base.max_msg_size = 0;
+    CHECK("with nothing else set, the ceiling is the limit",
+          PRTE_SUCCESS == prte_oob_tcp_coordinate_limits() && gib4 == prte_oob_tcp_msg_limit());
+    prte_oob_base.max_msg_size = SIZE_MAX;
+    CHECK("and with prte_max_msg_size too large to state",
+          PRTE_SUCCESS == prte_oob_tcp_coordinate_limits() && gib4 == prte_oob_tcp_msg_limit());
+    prte_oob_base.max_msg_size = 3;
+    CHECK("a smaller prte_max_msg_size stands",
+          PRTE_SUCCESS == prte_oob_tcp_coordinate_limits() && 3 * mib == prte_oob_tcp_msg_limit());
+    prte_oob_base.max_msg_size = 0;
+    set_ceiling(2 * mib);
+    CHECK("and so does a smaller PMIx unpack ceiling",
+          PRTE_SUCCESS == prte_oob_tcp_coordinate_limits() && 2 * mib == prte_oob_tcp_msg_limit());
+    prte_oob_base.msg_ceiling = mib;
+    CHECK("a ceiling below PMIx's is the limit",
+          PRTE_SUCCESS == prte_oob_tcp_coordinate_limits() && mib == prte_oob_tcp_msg_limit());
+    set_ceiling(0);
+    (void) prte_oob_tcp_coordinate_limits();
+
+    /* held at the FRAG_START, before anything is allocated */
+    frag_setup();
+    len = raw_start(wire, mib + 1);
+    CHECK("a message one byte over the ceiling is refused", frag_refused(wire, len));
+    prte_oob_base.msg_ceiling = gib4;
+    len = raw_start(wire, (uint64_t) 1 << 62);
+    CHECK("and one far over the default", frag_refused(wire, len));
+    frag_teardown();
+
+    prte_oob_base.msg_ceiling = 0;
+    CHECK("set to 0, there is no ceiling",
+          PRTE_SUCCESS == prte_oob_tcp_coordinate_limits() && 0 == prte_oob_tcp_msg_limit());
+    prte_oob_base.msg_ceiling = gib4;
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_msg_ceiling\n");
     }
     return failures;
 }
@@ -3112,6 +3446,7 @@ static int test_large_messages(void)
     failures += test_fragments_allocated_as_they_arrive();
     failures += test_sender_refuses_over_limit();
     failures += test_limits_coordinate();
+    failures += test_msg_ceiling();
     PMIx_server_finalize();
     return failures;
 }
@@ -3150,6 +3485,11 @@ int main(void)
     fprintf(stdout, "-- the next test closes connections over messages whose tags do not "
                     "check out; the messages it prints are expected --\n");
     failures += test_recv_checks_tags();
+    fprintf(stdout, "-- the next tests refuse connections, contact information and messages "
+                    "naming the wrong daemon; the messages they print are expected --\n");
+    failures += test_live_connection_kept();
+    failures += test_peer_names_strict();
+    failures += test_recv_refuses_sentinel_ranks();
     /* deliver messages, so they have to run before PMIx's utility layer
      * goes down below, and bring PMIx up around themselves */
     failures += test_large_messages();

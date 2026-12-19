@@ -190,6 +190,15 @@ the proc *has* a node before it starts. `setup_vm` links the two when it
 creates a daemon, so a report naming a rank with no node is a report from
 something we did not launch — a diagnostic, not a segfault in the HNP.
 
+A report that cannot be used fails the launch rather than being used: an
+empty URI or node name (either may unpack as NULL), a compressed topology
+PMIx will not decompress (it can return false without writing the output
+byte object, which is therefore constructed first), and a topology string
+that unpacks as success with no topology. The daemon is marked `RUNNING`
+and alive — and a returning one restored to the daemon count — only after
+its whole report has been read, so a report that fails part way leaves the
+daemon as it was. `test_malformed_daemon_report` sends one of each.
+
 ---
 
 ## `plm_base_receive.c` — the command processor
@@ -273,6 +282,17 @@ shrunk away), while vpids go only to nodes that get a daemon. And not
 knowing where a tool sits is no reason to make the DVM exit, which is
 what the old `NOT_FOUND` did by falling into the master's `CLEANUP`
 (→ `FORCED_EXIT`).
+
+### What ends the DVM from here, and what does not
+
+The master's `CLEANUP` still activates `FORCED_EXIT` for a message it cannot
+read: a report cut short leaves the rest of its buffer meaningless. A report
+that can be read but names a proc or job the master does not hold
+(`report_unknown()`), and a command with no handler, are logged at verbosity
+1 and dropped, and a message's other entries are still taken: there is no
+state for them to change, and a job can end before its last report arrives.
+`LOCAL_LAUNCH_COMP` reads an entry's pid, state and exit code before it
+looks at the proc, so a dropped entry does not leave the buffer mid-entry.
 
 ### Two handlers that used to live here
 
@@ -399,7 +419,7 @@ reads it.
 
 | Layer | What it reaches |
 |-------|-----------------|
-| [`test/unit/plm`](../../../../test/unit/plm/) | `plm_types.h` code uniqueness, the module vtable, `wrap_args`, `setup_prted_cmd`, the full `prted_append_basic_args` command line, `set_hnp_name`/`create_jobid`, the `UPDATE_PROC_STATE` round trip, and `setup_virtual_machine`'s per-launch accounting (`test_setup_vm`, which builds the global job/node pools by hand as `test/unit/ras` does) |
+| [`test/unit/plm`](../../../../test/unit/plm/) | `plm_types.h` code uniqueness, the module vtable, `wrap_args`, `setup_prted_cmd`, the full `prted_append_basic_args` command line, `set_hnp_name`/`create_jobid`, the `UPDATE_PROC_STATE` round trip, the sender checks on the proc reports (`test_reports_from_host_daemon`), and `setup_virtual_machine`'s per-launch accounting (`test_setup_vm`, which builds the global job/node pools by hand as `test/unit/ras` does) |
 | [`test/offline`](../../../../test/offline/) | `setup_virtual_machine` on the `DO_NOT_LAUNCH` path, across the mapper matrix |
 | [`contrib/dockerswarm`](../../../../contrib/dockerswarm/) | everything that needs daemons to actually come up: tree-spawn, throttling, the `=`-bearing MCA value, alias reconciliation, and a second launch adding a daemon to a running DVM |
 

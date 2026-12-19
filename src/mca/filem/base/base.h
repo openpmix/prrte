@@ -68,6 +68,7 @@ PRTE_EXPORT int prte_filem_base_none_wait_all(pmix_list_t *request_list);
 int prte_filem_base_none_preposition_files(prte_job_t *jdata, prte_filem_completion_cbfunc_t cbfunc,
                                            void *cbdata);
 int prte_filem_base_none_link_local_files(prte_job_t *jdata, prte_app_context_t *app);
+void prte_filem_base_none_job_complete(const pmix_nspace_t job);
 
 /**
  * Path safety helpers - see filem_base_fns.c

@@ -83,6 +83,7 @@
 #include "src/runtime/prte_globals.h"
 #include "src/runtime/runtime.h"
 #include "src/util/proc_info.h"
+#include "src/util/nidmap.h"
 #include "src/util/pmix_environ.h"
 
 #include "src/mca/plm/plm.h"
@@ -91,6 +92,8 @@
 #include "src/mca/schizo/base/base.h"
 #include "src/mca/state/base/base.h"
 #include "src/prted/prted.h"
+#include "src/mca/filem/filem.h"
+#include "src/mca/odls/odls_types.h"
 #include "src/util/prte_cmd_line.h"
 #include "src/hwloc/hwloc-internal.h"
 #include "src/grpcomm/grpcomm.h"
@@ -106,6 +109,9 @@
             failures++;                                       \
         }                                                     \
     } while (0)
+
+/* the identity PMIx came up with in test_access(), which brings it up */
+static pmix_proc_t pmix_me;
 
 /*
  * --prefix normalization.
@@ -2404,7 +2410,7 @@ static prte_pmix_server_req_t *mon_req(pmix_info_t *monitor, pmix_rank_t nexpect
         pmix_bitmap_set_bit(&req->expected_dmns, (int) r);
     }
     req->ndaemons = nexpect;
-    req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+    prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_MONITOR);
     return req;
 }
 
@@ -4467,6 +4473,305 @@ static void dep_drop_job(prte_job_t *jdata)
     }
 }
 
+/*
+ * An answer finds its request by the room number it echoes back, and that
+ * number comes off the wire into a table every kind of request shares.  A
+ * room is reused as soon as its occupant retires, so an answer that crossed a
+ * retirement - or a wrong one - can name a live request of another kind, and
+ * completing it calls a callback that request never set up and empties a room
+ * somebody else is waiting on.  Each answer must find only its own kind.
+ *
+ * The foreign request below has every callback these answers could call; it is filed
+ * as a monitor request, which none of them answers.  Each answer is then sent
+ * once more to a request of its own kind, so the test cannot pass by finding
+ * nothing at all.
+ */
+static int kind_calls;
+static void kind_opcb(pmix_status_t status, void *cbdata)
+{
+    PRTE_HIDE_UNUSED_PARAMS(status, cbdata);
+    ++kind_calls;
+}
+static void kind_spcb(pmix_status_t status, char nspace[], void *cbdata)
+{
+    PRTE_HIDE_UNUSED_PARAMS(status, nspace, cbdata);
+    ++kind_calls;
+}
+static void kind_infocb(pmix_status_t status, pmix_info_t *info, size_t ninfo, void *cbdata,
+                        pmix_release_cbfunc_t release_fn, void *release_cbdata)
+{
+    PRTE_HIDE_UNUSED_PARAMS(status, info, ninfo, cbdata, release_fn, release_cbdata);
+    ++kind_calls;
+}
+static void kind_lkcb(pmix_status_t status, pmix_pdata_t data[], size_t ndata, void *cbdata)
+{
+    PRTE_HIDE_UNUSED_PARAMS(status, data, ndata, cbdata);
+    ++kind_calls;
+}
+
+static prte_pmix_server_req_t *kind_req(prte_pmix_server_req_kind_t kind)
+{
+    prte_pmix_server_req_t *req = PMIX_NEW(prte_pmix_server_req_t);
+
+    req->opcbfunc = kind_opcb;
+    req->spcbfunc = kind_spcb;
+    req->infocbfunc = kind_infocb;
+    req->lkcbfunc = kind_lkcb;
+    prte_pmix_server_req_track(req, kind);
+    return req;
+}
+
+/* send each of the four answers to a room */
+static void answer_log(pmix_proc_t *hnp, int room)
+{
+    pmix_data_buffer_t *buf;
+    pmix_status_t st = PMIX_ERROR;
+
+    PMIX_DATA_BUFFER_CREATE(buf);
+    (void) PMIx_Data_pack(NULL, buf, &room, 1, PMIX_INT);
+    (void) PMIx_Data_pack(NULL, buf, &st, 1, PMIX_STATUS);
+    pmix_server_logging_resp(PRTE_SUCCESS, hnp, buf, PRTE_RML_TAG_LOGGING_RESP, NULL);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+}
+static void answer_data(pmix_proc_t *hnp, int room)
+{
+    pmix_data_buffer_t *buf;
+
+    /* the room alone: the command cannot be read, which is answered as a
+     * failure to whoever is in the room */
+    PMIX_DATA_BUFFER_CREATE(buf);
+    (void) PMIx_Data_pack(NULL, buf, &room, 1, PMIX_INT);
+    pmix_server_keyval_client(PRTE_SUCCESS, hnp, buf, PRTE_RML_TAG_DATA_CLIENT, NULL);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+}
+static void answer_sched(pmix_proc_t *hnp, int room)
+{
+    pmix_data_buffer_t *buf;
+    pmix_status_t st = PMIX_ERROR;
+
+    PMIX_DATA_BUFFER_CREATE(buf);
+    (void) PMIx_Data_pack(NULL, buf, &st, 1, PMIX_STATUS);
+    (void) PMIx_Data_pack(NULL, buf, &room, 1, PMIX_INT);
+    pmix_server_alloc_request_resp(PRTE_SUCCESS, hnp, buf, PRTE_RML_TAG_SCHED_RESP, NULL);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+}
+static void answer_spawn(pmix_proc_t *hnp, int room)
+{
+    pmix_nspace_t none;
+
+    PRTE_HIDE_UNUSED_PARAMS(hnp);
+    PMIX_LOAD_NSPACE(none, NULL);
+    pmix_server_notify_spawn(none, room, PMIX_ERROR);
+}
+
+static int test_request_kinds(void)
+{
+    int failures = 0;
+    prte_pmix_server_req_t *foreign, *own;
+    pmix_proc_t hnp;
+    struct {
+        const char *what;
+        prte_pmix_server_req_kind_t kind;
+        void (*answer)(pmix_proc_t *, int);
+    } a[] = {
+        {"a log answer", PRTE_PMIX_SERVER_REQ_LOG, answer_log},
+        {"a data-server answer", PRTE_PMIX_SERVER_REQ_DATA, answer_data},
+        {"a scheduler answer", PRTE_PMIX_SERVER_REQ_SCHED, answer_sched},
+        {"a spawn answer", PRTE_PMIX_SERVER_REQ_SPAWN, answer_spawn},
+    };
+    char label[160];
+    int room;
+
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.local_reqs, pmix_pointer_array_t);
+    pmix_pointer_array_init(&prte_pmix_server_globals.local_reqs, 8, INT32_MAX, 8);
+    PMIX_LOAD_PROCID(&hnp, PRTE_PROC_MY_NAME->nspace, 0);
+
+    CHECK("an unfiled request has no kind",
+          NULL == prte_pmix_server_req_find(-1, PRTE_PMIX_SERVER_REQ_LOG));
+
+    foreign = kind_req(PRTE_PMIX_SERVER_REQ_MONITOR);
+    room = foreign->local_index;
+    CHECK("the foreign request is filed", 0 <= room);
+    CHECK("...and found under its own kind",
+          foreign == prte_pmix_server_req_find(room, PRTE_PMIX_SERVER_REQ_MONITOR));
+
+    for (size_t n = 0; n < sizeof(a) / sizeof(a[0]); n++) {
+        kind_calls = 0;
+        a[n].answer(&hnp, room);
+        snprintf(label, sizeof(label), "%s does not complete another kind of request", a[n].what);
+        CHECK(label, 0 == kind_calls);
+        snprintf(label, sizeof(label), "%s leaves another kind's room occupied", a[n].what);
+        CHECK(label, foreign == pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs,
+                                                           room));
+
+        own = kind_req(a[n].kind);
+        PMIX_RETAIN(own);   // so it can be inspected after an answer releases it
+        kind_calls = 0;
+        a[n].answer(&hnp, own->local_index);
+        snprintf(label, sizeof(label), "%s completes its own kind of request", a[n].what);
+        CHECK(label, 1 == kind_calls);
+        /* an answer that empties the room has released the request with it;
+         * the scheduler's leaves both to the release callback it passes on */
+        if (own == pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs,
+                                               own->local_index)) {
+            pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs,
+                                        own->local_index, NULL);
+            PMIX_RELEASE(own);
+        }
+        PMIX_RELEASE(own);
+    }
+
+    pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, room, NULL);
+    PMIX_RELEASE(foreign);
+    PMIX_DESTRUCT(&prte_pmix_server_globals.local_reqs);
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_request_kinds\n");
+    }
+    return failures;
+}
+
+/*
+ * A daemon's map of the DVM arrives from its parent as a nidmap: node names,
+ * aliases, a daemon vpid per node, and each node's slot in the node pool.
+ * The vpids size the daemon job's proc table, the slots size the node pool,
+ * and the vpid span sizes the failure bitmaps - and the message says nothing
+ * else that bounds them.  A slot the pool could not grow to was written past
+ * the end of the "seen" array anyway; an uncompressed name list that was not
+ * NUL-terminated was split past its end; and a list of names was split into a
+ * string per entry before anything checked it against the number of nodes.
+ */
+static void nidmap_bo(pmix_data_buffer_t *buf, const void *data, size_t len)
+{
+    pmix_byte_object_t bo;
+    bool compressed = false;
+
+    bo.bytes = (char *) data;
+    bo.size = len;
+    (void) PMIx_Data_pack(NULL, buf, &compressed, 1, PMIX_BOOL);
+    (void) PMIx_Data_pack(NULL, buf, &bo, 1, PMIX_BYTE_OBJECT);
+}
+
+static pmix_data_buffer_t *nidmap_msg(pmix_rank_t ndmns, const char *names, size_t nameslen,
+                                      const char *aliases, const pmix_rank_t *vpids,
+                                      const int32_t *ndidx, size_t nnodes)
+{
+    pmix_data_buffer_t *buf;
+    uint8_t u8 = 0;
+
+    PMIX_DATA_BUFFER_CREATE(buf);
+    (void) PMIx_Data_pack(NULL, buf, &u8, 1, PMIX_UINT8);
+    (void) PMIx_Data_pack(NULL, buf, &ndmns, 1, PMIX_PROC_RANK);
+    nidmap_bo(buf, names, nameslen);
+    nidmap_bo(buf, aliases, strlen(aliases) + 1);
+    nidmap_bo(buf, vpids, nnodes * sizeof(pmix_rank_t));
+    nidmap_bo(buf, ndidx, nnodes * sizeof(int32_t));
+    return buf;
+}
+
+static int test_nidmap_decode(void)
+{
+    int failures = 0, rc, poolsize;
+    prte_proc_type_t save_type = prte_process_info.proc_type;
+    pmix_rank_t save_ndmns = prte_process_info.num_daemons;
+    pmix_pointer_array_t *save_pool = prte_node_pool, *save_topos = prte_node_topologies;
+    pmix_pointer_array_t *save_jobs = prte_job_data;
+    prte_job_t *daemons;
+    prte_topology_t *t;
+    pmix_data_buffer_t *buf;
+    const char names[] = "nid-a,nid-b";
+    const char aliases[] = "PRTENONE;PRTENONE";
+    pmix_rank_t vp[2] = {0, 1};
+    int32_t ix[2] = {0, 1};
+    char *many;
+    pmix_proc_t save_name = *PRTE_PROC_MY_NAME;
+
+    /* the decoder unpacks as this process, which PMIx finds by nspace */
+    PMIX_LOAD_PROCID(PRTE_PROC_MY_NAME, pmix_me.nspace, 1);
+    prte_job_data = PMIX_NEW(pmix_pointer_array_t);
+    pmix_pointer_array_init(prte_job_data, 2, INT_MAX, 2);
+    prte_node_pool = PMIX_NEW(pmix_pointer_array_t);
+    pmix_pointer_array_init(prte_node_pool, 2, INT_MAX, 2);
+    prte_node_topologies = PMIX_NEW(pmix_pointer_array_t);
+    pmix_pointer_array_init(prte_node_topologies, 2, INT_MAX, 2);
+    t = PMIX_NEW(prte_topology_t);
+    pmix_pointer_array_set_item(prte_node_topologies, 0, t);
+    daemons = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(daemons->nspace, PRTE_PROC_MY_NAME->nspace);
+    prte_set_job_data_object(daemons);
+    /* decode as a daemon, one that already knows the span - so a good map
+     * changes nothing the routing tree would be rebuilt for */
+    prte_process_info.proc_type = PRTE_PROC_DAEMON;
+    prte_process_info.num_daemons = 2;
+
+    /* a map that is fine, so the refusals below are refusals */
+    buf = nidmap_msg(2, names, sizeof(names), aliases, vp, ix, 2);
+    rc = prte_util_decode_nidmap(buf);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+    CHECK("nidmap: a well-formed map decodes", PRTE_SUCCESS == rc);
+    CHECK("...and places both nodes",
+          NULL != pmix_pointer_array_get_item(prte_node_pool, 0) &&
+          NULL != pmix_pointer_array_get_item(prte_node_pool, 1));
+    poolsize = prte_node_pool->size;
+
+    /* an uncompressed name list without its terminator */
+    buf = nidmap_msg(2, names, sizeof(names) - 1, aliases, vp, ix, 2);
+    rc = prte_util_decode_nidmap(buf);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+    CHECK("nidmap: an unterminated name list is refused", PRTE_SUCCESS != rc);
+
+    /* a pool slot no DVM has */
+    ix[1] = (1 << 22) + 8;
+    buf = nidmap_msg(2, names, sizeof(names), aliases, vp, ix, 2);
+    rc = prte_util_decode_nidmap(buf);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+    ix[1] = 1;
+    CHECK("nidmap: a pool slot past any DVM is refused", PRTE_SUCCESS != rc);
+    CHECK("...without growing the pool to it", poolsize == prte_node_pool->size);
+
+    /* a vpid outside the span the message itself declares */
+    vp[1] = 7;
+    buf = nidmap_msg(2, names, sizeof(names), aliases, vp, ix, 2);
+    rc = prte_util_decode_nidmap(buf);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+    vp[1] = 1;
+    CHECK("nidmap: a vpid outside the span is refused", PRTE_SUCCESS != rc);
+    CHECK("...and adds no daemon", NULL == pmix_pointer_array_get_item(daemons->procs, 7));
+
+    /* a vpid span no DVM has */
+    buf = nidmap_msg((pmix_rank_t) (1 << 22) + 8, names, sizeof(names), aliases, vp, ix, 2);
+    rc = prte_util_decode_nidmap(buf);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+    CHECK("nidmap: a vpid span past any DVM is refused", PRTE_SUCCESS != rc);
+    CHECK("...and leaves the daemon count alone", 2 == prte_process_info.num_daemons);
+
+    /* far more names than nodes */
+    many = (char *) malloc(2 * 4096);
+    for (int i = 0; i < 4096; i++) {
+        many[2 * i] = 'a';
+        many[2 * i + 1] = ',';
+    }
+    many[2 * 4096 - 1] = '\0';
+    buf = nidmap_msg(2, many, 2 * 4096, aliases, vp, ix, 2);
+    rc = prte_util_decode_nidmap(buf);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+    free(many);
+    CHECK("nidmap: a name list longer than the vpid list is refused", PRTE_SUCCESS != rc);
+
+    prte_process_info.proc_type = save_type;
+    prte_process_info.num_daemons = save_ndmns;
+    *PRTE_PROC_MY_NAME = save_name;
+    PMIX_RELEASE(prte_job_data);
+    PMIX_RELEASE(prte_node_pool);
+    PMIX_RELEASE(prte_node_topologies);
+    prte_job_data = save_jobs;
+    prte_node_pool = save_pool;
+    prte_node_topologies = save_topos;
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_nidmap_decode\n");
+    }
+    return failures;
+}
+
 static int test_connection_departures(void)
 {
     int failures = 0;
@@ -5109,6 +5414,8 @@ static int test_access(void)
         fprintf(stderr, "FAIL [access]: PMIx_tool_init: %s\n", PMIx_Error_string(prc));
         return 1;
     }
+    /* later tests unpack as this process, which PMIx resolves by nspace */
+    PMIX_XFER_PROCID(&pmix_me, &me);
     /* the users we judge, as the server's initialization would set up */
     PMIX_CONSTRUCT(&prte_pmix_server_globals.users, pmix_list_t);
 
@@ -5686,6 +5993,67 @@ static int test_access(void)
     return failures;
 }
 
+/* what the daemon command handler handed filem's job_complete, if anything */
+static pmix_nspace_t completed_job;
+static void record_job_complete(const pmix_nspace_t job)
+{
+    PMIX_LOAD_NSPACE(completed_job, job);
+}
+
+/* a job-cleanup command for `job`, from `from` */
+static void cleanup_cmd(const pmix_proc_t *from, const char *job)
+{
+    prte_daemon_cmd_flag_t cmd = PRTE_DAEMON_DVM_CLEANUP_JOB_CMD;
+    pmix_data_buffer_t *buf;
+    pmix_proc_t sender = *from;
+    pmix_nspace_t ns;
+
+    PMIX_LOAD_NSPACE(ns, job);
+    PMIX_DATA_BUFFER_CREATE(buf);
+    (void) PMIx_Data_pack(NULL, buf, &cmd, 1, PMIX_UINT8);
+    (void) PMIx_Data_pack(NULL, buf, &ns, 1, PMIX_PROC_NSPACE);
+    prte_daemon_recv(PRTE_SUCCESS, &sender, buf, PRTE_RML_TAG_DAEMON, NULL);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+}
+
+/*
+ * Only the master commands a daemon: directly, or by a broadcast, which
+ * grpcomm hands to the command tag as a message from the daemon itself.  A
+ * command from any other daemon is ignored.  The job-cleanup command shows
+ * it: before anything else, it has filem release what was staged for the
+ * job, whether or not this daemon knows the job.
+ */
+static int test_daemon_commands_from_master(void)
+{
+    int failures = 0;
+    pmix_proc_t save_me = *PRTE_PROC_MY_NAME, save_hnp = *PRTE_PROC_MY_HNP, peer;
+    prte_filem_base_job_complete_fn_t save_fn = prte_filem.job_complete;
+
+    PMIX_LOAD_PROCID(PRTE_PROC_MY_NAME, "prted-test-dvm", 3);
+    PMIX_LOAD_PROCID(PRTE_PROC_MY_HNP, "prted-test-dvm", 0);
+    PMIX_LOAD_PROCID(&peer, "prted-test-dvm", 5);
+    prte_filem.job_complete = record_job_complete;
+
+    memset(completed_job, 0, sizeof(completed_job));
+    cleanup_cmd(&peer, "prted-test-gone");
+    CHECK("a command from another daemon is ignored", '\0' == completed_job[0]);
+    cleanup_cmd(PRTE_PROC_MY_HNP, "prted-test-gone");
+    CHECK("one from the master is carried out",
+          PMIX_CHECK_NSPACE_STRICT(completed_job, "prted-test-gone"));
+    memset(completed_job, 0, sizeof(completed_job));
+    cleanup_cmd(PRTE_PROC_MY_NAME, "prted-test-gone");
+    CHECK("and so is one broadcast to us",
+          PMIX_CHECK_NSPACE_STRICT(completed_job, "prted-test-gone"));
+
+    prte_filem.job_complete = save_fn;
+    *PRTE_PROC_MY_NAME = save_me;
+    *PRTE_PROC_MY_HNP = save_hnp;
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_daemon_commands_from_master\n");
+    }
+    return failures;
+}
+
 int main(void)
 {
     int rc, failures = 0, skipped = 0;
@@ -5786,6 +6154,10 @@ int main(void)
     /* it packs what it would broadcast, which needs the PMIx that
      * test_access() leaves up */
     failures += test_connection_departures();
+    /* the answers are unpacked from buffers, which needs PMIx up too */
+    failures += test_request_kinds();
+    failures += test_nidmap_decode();
+    failures += test_daemon_commands_from_master();
 
     (void) pmix_mca_base_framework_close(&prte_schizo_base_framework);
     (void) pmix_mca_base_framework_close(&prte_state_base_framework);

@@ -340,6 +340,13 @@ typedef int (*prte_filem_base_preposition_files_fn_t)(prte_job_t *jdata,
 /* link local files */
 typedef int (*prte_filem_base_link_local_files_fn_t)(prte_job_t *jdata, prte_app_context_t *app);
 
+/* A job is over: drop whatever was staged for it on this node. Called from
+ * the daemon's job-cleanup command, which every daemon - the master
+ * included - runs once per job, whether or not the job ever had a proc
+ * here: files are staged on every node before the launch says where the
+ * procs go. */
+typedef void (*prte_filem_base_job_complete_fn_t)(const pmix_nspace_t job);
+
 /**
  * Structure for FILEM components.
  */
@@ -376,6 +383,8 @@ struct prte_filem_base_module_1_0_0_t {
     prte_filem_base_preposition_files_fn_t preposition_files;
     /* create local links for all shared files */
     prte_filem_base_link_local_files_fn_t link_local_files;
+    /* release what was staged for a job that has ended */
+    prte_filem_base_job_complete_fn_t job_complete;
 };
 typedef struct prte_filem_base_module_1_0_0_t prte_filem_base_module_1_0_0_t;
 typedef struct prte_filem_base_module_1_0_0_t prte_filem_base_module_t;
@@ -389,7 +398,7 @@ PRTE_EXPORT extern prte_filem_base_module_t prte_filem;
  * Bump it on any change to the module interface that a component built
  * against the previous one would not survive. */
 #define PRTE_MCA_filem_MAJOR_VERSION   2
-#define PRTE_MCA_filem_MINOR_VERSION   0
+#define PRTE_MCA_filem_MINOR_VERSION   1
 #define PRTE_MCA_filem_RELEASE_VERSION 0
 
 END_C_DECLS

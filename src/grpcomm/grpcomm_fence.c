@@ -525,8 +525,8 @@ static void abort_fence_op(prte_grpcomm_fence_t *coll, pmix_status_t st)
  * also carries the operation, its purpose and its round, so that a daemon
  * whose PMIx server held nothing can contribute to the right tracker.
  */
-#define PRTE_FENCE_EXPIRE_REQUEST 0
-#define PRTE_FENCE_EXPIRE_ORDER   1
+#define PRTE_FENCE_EXPIRE_REQUEST PRTE_GRPCOMM_EXPIRE_REQUEST
+#define PRTE_FENCE_EXPIRE_ORDER   PRTE_GRPCOMM_EXPIRE_ORDER
 
 static pmix_status_t send_fence_expire(uint8_t kind, prte_grpcomm_fence_t *coll)
 {
@@ -802,7 +802,7 @@ void prte_grpcomm_fence_expire(int status, pmix_proc_t *sender, pmix_data_buffer
     int timeout = 0, rrc;
     int32_t cnt;
     pmix_status_t rc;
-    PRTE_HIDE_UNUSED_PARAMS(status, sender, tag, cbdata);
+    PRTE_HIDE_UNUSED_PARAMS(status, tag, cbdata);
 
     cnt = 1;
     rc = PMIx_Data_unpack(NULL, buffer, &kind, &cnt, PMIX_UINT8);
@@ -812,6 +812,13 @@ void prte_grpcomm_fence_expire(int status, pmix_proc_t *sender, pmix_data_buffer
     }
     if (PMIX_SUCCESS != rc) {
         PMIX_ERROR_LOG(rc);
+        return;
+    }
+    if (!prte_grpcomm_expire_permitted(kind, sender)) {
+        pmix_output_verbose(1, prte_grpcomm_globals.output,
+                            "%s grpcomm:fence expiry of kind %u from %s refused",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), (unsigned) kind,
+                            PRTE_NAME_PRINT(sender));
         return;
     }
     rrc = fence_sig_unpack(buffer, &sig);
@@ -830,7 +837,7 @@ void prte_grpcomm_fence_expire(int status, pmix_proc_t *sender, pmix_data_buffer
     }
 
     if (PRTE_FENCE_EXPIRE_REQUEST == kind) {
-        if (!PRTE_PROC_IS_MASTER || prte_grpcomm_fence_gen_is_stale(sig, gen) ||
+        if (prte_grpcomm_fence_gen_is_stale(sig, gen) ||
             NULL == (coll = get_tracker(sig, gen, PRTE_GRPCOMM_FENCE_STEP_ROLLUP, true))) {
             PMIX_RELEASE(sig);
             return;
@@ -1091,7 +1098,8 @@ static bool fence_should_delay(void)
  * server ran out of time, our blob goes in under PRTE_GRPCOMM_PARTICIPANTS.
  * The array is a shallow copy, so the ordinary fence pays for one small
  * allocation of pointers' worth and no deep copy. */
-static pmix_status_t pack_fence_info(pmix_data_buffer_t *relay, prte_pmix_fence_caddy_t *cd)
+pmix_status_t prte_grpcomm_fence_pack_info(pmix_data_buffer_t *relay,
+                                           prte_pmix_fence_caddy_t *cd)
 {
     pmix_info_t *arr = NULL;
     pmix_byte_object_t bo;
@@ -1105,8 +1113,13 @@ static pmix_status_t pack_fence_info(pmix_data_buffer_t *relay, prte_pmix_fence_
     if (NULL == arr) {
         return PMIX_ERR_NOMEM;
     }
+    /* The participants entry is ours alone: the one this daemon adds below
+     * is the only one the controller may merge.  A caller's directives are
+     * forwarded here as they came, and nothing reserves this key against a
+     * client passing one of its own, so drop any it brought. */
     for (n = 0; NULL != cd->info && n < cd->ninfo; n++) {
-        if (!PMIX_CHECK_KEY(&cd->info[n], PMIX_LOCAL_PARTICIPANTS)) {
+        if (!PMIX_CHECK_KEY(&cd->info[n], PMIX_LOCAL_PARTICIPANTS) &&
+            !PMIX_CHECK_KEY(&cd->info[n], PRTE_GRPCOMM_PARTICIPANTS)) {
             memcpy(&arr[k++], &cd->info[n], sizeof(pmix_info_t));
         }
     }
@@ -1223,7 +1236,7 @@ static void fence(int sd, short args, void *cbdata)
     }
 
     // pack the info structs
-    rc = pack_fence_info(relay, cd);
+    rc = prte_grpcomm_fence_pack_info(relay, cd);
     if (PMIX_SUCCESS != rc) {
         PMIX_ERROR_LOG(rc);
         PMIX_DATA_BUFFER_RELEASE(relay);
@@ -1369,7 +1382,7 @@ void prte_grpcomm_fence_recv(int status, pmix_proc_t *sender,
     uint32_t stamp;
     struct timeval tv;
     size_t n, ninfo;
-    pmix_status_t st;
+    pmix_status_t st = PMIX_SUCCESS;
     pmix_info_t *info = NULL;
     prte_grpcomm_fence_signature_t *sig = NULL;
     prte_grpcomm_fence_t *coll;
@@ -1533,7 +1546,7 @@ void prte_grpcomm_fence_recv(int status, pmix_proc_t *sender,
         PMIX_ERROR_LOG(rc);
         return;
     }
-    if (!prte_pmix_count_fits(buffer, ninfo)) {
+    if (!prte_pmix_count_fits_type(buffer, ninfo, PMIX_INFO)) {
         rc = PMIX_ERR_BAD_PARAM;
         PMIX_ERROR_LOG(rc);
         return;
@@ -2058,7 +2071,14 @@ void prte_grpcomm_fence_release(int status, pmix_proc_t *sender,
                                        pmix_data_buffer_t *buffer,
                                        prte_rml_tag_t tag, void *cbdata)
 {
-    PRTE_HIDE_UNUSED_PARAMS(status, sender, tag, cbdata);
+    PRTE_HIDE_UNUSED_PARAMS(status, tag, cbdata);
+
+    if (!prte_grpcomm_from_broadcast(sender)) {
+        pmix_output_verbose(1, prte_grpcomm_globals.output,
+                            "%s grpcomm:fence release sent by %s, not broadcast - ignored",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(sender));
+        return;
+    }
 
     if (release_should_delay()) {
         /* Hold our own processing back while our children get theirs on time
@@ -2587,7 +2607,7 @@ static int fence_sig_unpack(pmix_data_buffer_t *buffer,
     }
     /* a size the unpack's int32_t count cannot hold, or one larger than the
      * message could carry, is a corrupt message rather than a signature */
-    if (!prte_pmix_count_fits(buffer, s->sz)) {
+    if (!prte_pmix_count_fits_type(buffer, s->sz, PMIX_PROC)) {
         PMIX_RELEASE(s);
         return PRTE_ERR_BAD_PARAM;
     }

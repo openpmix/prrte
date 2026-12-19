@@ -251,7 +251,7 @@ static void mfn(int sd, short args, void *cbdata)
     }
 
     // cache the request
-    req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+    prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_MONITOR);
 
     // create the request
     PMIX_DATA_BUFFER_CONSTRUCT(&msg);
@@ -558,7 +558,7 @@ void pmix_server_monitor_request(int status, pmix_proc_t *sender,
         PMIx_Info_free(monitor, 1);
         goto errorout;
     }
-    if (!prte_pmix_count_fits(buffer, ndirs)) {
+    if (!prte_pmix_count_fits_type(buffer, ndirs, PMIX_INFO)) {
         rc = PMIX_ERR_BAD_PARAM;
         PMIX_ERROR_LOG(rc);
         PMIx_Info_free(monitor, 1);
@@ -724,7 +724,7 @@ void pmix_server_monitor_resp(int status, pmix_proc_t *sender,
             RECORD_ERROR(req, rc);
             goto complete;
         }
-        if (!prte_pmix_count_fits(buffer, ninfo)) {
+        if (!prte_pmix_count_fits_type(buffer, ninfo, PMIX_INFO)) {
             rc = PMIX_ERR_BAD_PARAM;
             PMIX_ERROR_LOG(rc);
             RECORD_ERROR(req, rc);

@@ -1203,7 +1203,7 @@ int prte_odls_base_default_construct_child_list(pmix_data_buffer_t *buffer, pmix
             rc = PRTE_ERROR;
             goto REPORT_ERROR;
         }
-        if (!prte_pmix_count_fits(&pbuf, ninfo)) {
+        if (!prte_pmix_count_fits_type(&pbuf, ninfo, PMIX_INFO)) {
             ret = PMIX_ERR_BAD_PARAM;
             PMIX_ERROR_LOG(ret);
             PMIX_DATA_BUFFER_DESTRUCT(&pbuf);
@@ -3797,4 +3797,9 @@ CLEANUP:
     }
 
     return rc;
+}
+
+bool prte_odls_base_child_pid_ok(pid_t pid)
+{
+    return 1 < pid && getpid() != pid && getpgrp() != pid;
 }

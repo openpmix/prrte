@@ -317,6 +317,14 @@ a string in `get_prted_comm_cmd_str()`.
 | `DVM_CLEANUP_JOB_CMD` | A job finished; deregister its nspace and clear pending server ops. |
 | `GET_STACK_TRACES` | Run `gstack` on each local proc of a job and ship the output to the HNP. |
 
+**Only the master commands a daemon.** `prte_daemon_recv()` takes a
+command from the master directly, or by a broadcast, which grpcomm hands to
+this tag as a message from the daemon itself; it ignores a command from any
+other daemon before it reads the command byte. A daemon that needs a
+command carried out across the DVM - `pmix_server_job_ctrl.c` forwarding a
+kill or signal a local tool asked for - sends it to the master, and the
+master broadcasts it.
+
 Rules that this switch has broken before and will break again:
 
 - **Every `case` owns its allocations.** The `switch` has one shared

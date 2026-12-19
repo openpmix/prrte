@@ -59,7 +59,9 @@ void pmix_server_alloc_request_resp(int status, pmix_proc_t *sender,
                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), req_index,
                         PMIx_Error_string(ret));
 
-    req = pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs, req_index);
+    /* only a request we relayed to the scheduler: the table holds every
+     * kind of request */
+    req = prte_pmix_server_req_find(req_index, PRTE_PMIX_SERVER_REQ_SCHED);
     if (NULL == req) {
         /* The index arrived on the wire, so it is unchecked - but it is also
          * OUR index, echoed back, so a miss means the request was retired
@@ -84,7 +86,7 @@ void pmix_server_alloc_request_resp(int status, pmix_proc_t *sender,
         req->ninfo = 0;
         goto ANSWER;
     }
-    if (!prte_pmix_count_fits(buffer, req->ninfo)) {
+    if (!prte_pmix_count_fits_type(buffer, req->ninfo, PMIX_INFO)) {
         rc = PMIX_ERR_BAD_PARAM;
         PMIX_ERROR_LOG(rc);
         ret = rc;
@@ -357,7 +359,7 @@ static void _alloc_request(int sd, short args, void *cbdata)
     PMIX_ACQUIRE_OBJECT(req);
 
     /* add this request to our local request tracker array */
-    req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+    prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_SCHED);
 
     if (!PRTE_PROC_IS_MASTER) {
         /* if we are not the DVM master, then we have to send
@@ -612,7 +614,7 @@ static void _resblk_request(int sd, short args, void *cbdata)
 
     PMIX_ACQUIRE_OBJECT(req);
 
-    req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
+    prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_SCHED);
 
     if (!PRTE_PROC_IS_MASTER) {
         /* the scheduler is the master's to reach */
