@@ -1562,6 +1562,78 @@ static int test_reports_from_host_daemon(void)
         CHECK("a daemon of the DVM is", PRTE_PROC_STATE_TERMINATED == recorded_proc_state);
     }
 
+    /* On the master, a report naming a proc or job it does not hold, and a
+     * command it has no handler for, are dropped; the rest of a message is
+     * still read.  A message that cannot be read still ends the DVM. */
+    {
+        prte_proc_type_t save_type = prte_process_info.proc_type;
+        pmix_data_buffer_t *buf;
+        pmix_nspace_t ns;
+        pmix_rank_t r, end = PMIX_RANK_INVALID;
+        pid_t pid = 4242;
+        prte_proc_state_t st = PRTE_PROC_STATE_ABORTED_BY_SIG;
+        prte_exit_code_t ec = 9;
+        prte_plm_cmd_flag_t unknown = 99;
+
+        prte_process_info.proc_type = PRTE_PROC_MASTER | PRTE_PROC_DAEMON;
+        PMIX_LOAD_NSPACE(ns, "plm-test-app");
+
+        recorded_job_state = -1;
+        recorded_proc_state = -1;
+        buf = plm_cmd(PRTE_PLM_UPDATE_PROC_STATE);
+        (void) PMIx_Data_pack(NULL, buf, &ns, 1, PMIX_PROC_NSPACE);
+        r = 1;
+        (void) PMIx_Data_pack(NULL, buf, &r, 1, PMIX_PROC_RANK);
+        (void) PMIx_Data_pack(NULL, buf, &pid, 1, PMIX_PID);
+        (void) PMIx_Data_pack(NULL, buf, &st, 1, PMIX_UINT32);
+        (void) PMIx_Data_pack(NULL, buf, &ec, 1, PMIX_INT32);
+        r = 0;
+        (void) PMIx_Data_pack(NULL, buf, &r, 1, PMIX_PROC_RANK);
+        (void) PMIx_Data_pack(NULL, buf, &pid, 1, PMIX_PID);
+        (void) PMIx_Data_pack(NULL, buf, &st, 1, PMIX_UINT32);
+        (void) PMIx_Data_pack(NULL, buf, &ec, 1, PMIX_INT32);
+        (void) PMIx_Data_pack(NULL, buf, &end, 1, PMIX_PROC_RANK);
+        deliver(&d1, buf);
+        CHECK("a state update for a rank the job does not have does not end the DVM",
+              PRTE_JOB_STATE_FORCED_EXIT != recorded_job_state);
+        CHECK("and the update after it is still taken",
+              PRTE_PROC_STATE_ABORTED_BY_SIG == recorded_proc_state && 9 == p->exit_code);
+
+        buf = plm_cmd(PRTE_PLM_READY_FOR_DEBUG_CMD);
+        (void) PMIx_Data_pack(NULL, buf, &ns, 1, PMIX_PROC_NSPACE);
+        r = 1;
+        (void) PMIx_Data_pack(NULL, buf, &r, 1, PMIX_PROC_RANK);
+        (void) PMIx_Data_pack(NULL, buf, &pid, 1, PMIX_PID);
+        (void) PMIx_Data_pack(NULL, buf, &end, 1, PMIX_PROC_RANK);
+        deliver(&d1, buf);
+        CHECK("nor does a ready-for-debug for one",
+              PRTE_JOB_STATE_FORCED_EXIT != recorded_job_state);
+        deliver(&d1, registration("plm-test-app", 1));
+        CHECK("nor a registration", PRTE_JOB_STATE_FORCED_EXIT != recorded_job_state &&
+                                        1 == app->num_reported);
+        deliver(&d1, launch_report("plm-test-app", 1, 4242, PRTE_PROC_STATE_RUNNING));
+        CHECK("nor a launch report", PRTE_JOB_STATE_FORCED_EXIT != recorded_job_state &&
+                                         1 == app->num_launched);
+        deliver(&d1, registration("plm-test-gone", 0));
+        CHECK("nor a registration for a job the DVM does not hold",
+              PRTE_JOB_STATE_FORCED_EXIT != recorded_job_state);
+        deliver(&d1, launch_report("plm-test-gone", 0, 4242, PRTE_PROC_STATE_RUNNING));
+        CHECK("nor a launch report for one",
+              PRTE_JOB_STATE_FORCED_EXIT != recorded_job_state);
+        deliver(&d1, plm_cmd(unknown));
+        CHECK("nor a command with no handler",
+              PRTE_JOB_STATE_FORCED_EXIT != recorded_job_state);
+
+        buf = plm_cmd(PRTE_PLM_UPDATE_PROC_STATE);
+        (void) PMIx_Data_pack(NULL, buf, &ns, 1, PMIX_PROC_NSPACE);
+        r = 0;
+        (void) PMIx_Data_pack(NULL, buf, &r, 1, PMIX_PROC_RANK);
+        deliver(&d1, buf);
+        CHECK("a state update cut short still does",
+              PRTE_JOB_STATE_FORCED_EXIT == recorded_job_state);
+        prte_process_info.proc_type = save_type;
+    }
+
     prte_state.activate_job_state = save_job;
     prte_state.activate_proc_state = save_proc;
     fresh_array(&prte_job_data);
