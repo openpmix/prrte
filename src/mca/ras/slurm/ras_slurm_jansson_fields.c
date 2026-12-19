@@ -2,6 +2,7 @@
 /*
  * Copyright (c) 2026      Barcelona Supercomputing Center (BSC-CNS).
  *                         All rights reserved.
+ * Copyright (c) 2026      Nanook Consulting  All rights reserved.
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -260,55 +261,10 @@ static int prte_ras_slurm_get_json_str_field(json_t *job, const char *key, pmix_
 
  * Note: On failure, values_table may be partially populated.
  */
-int prte_ras_slurm_extract_job_fields(pmix_hash_table_t *values_table, time_t *start_time,
-                                      time_t *end_time)
+static int prte_ras_slurm_job_fields_to_table(json_t *job, pmix_hash_table_t *values_table,
+                                              time_t *start_time, time_t *end_time)
 {
-    if(NULL == values_table) {
-        PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
-        return PRTE_ERR_BAD_PARAM;
-    }
-
     int err = PRTE_SUCCESS;
-
-    json_t *job = NULL;
-
-    char *slurm_jobid;
-    if (NULL == (slurm_jobid = prte_common_slurm_jobid())) {
-        PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
-        return PRTE_ERR_NOT_FOUND;
-    }
-
-    /* Built from the tables the loops below walk, so the two cannot drift. */
-    const char **keys = (const char **) calloc(STR_FIELD_COUNT + NUM_OBJ_FIELD_COUNT
-                                               + prte_ras_slurm_num_extra_fields + 3,
-                                               sizeof(*keys));
-    size_t nkeys = 0;
-
-    if (NULL == keys) {
-        return PRTE_ERR_OUT_OF_RESOURCE;
-    }
-
-    for(size_t i = 0; i < NUM_OBJ_FIELD_COUNT; i++) {
-        keys[nkeys++] = num_obj_fields[i];
-    }
-
-    for(size_t i = 0; i < STR_FIELD_COUNT; i++) {
-        keys[nkeys++] = str_fields[i];
-    }
-
-    for(size_t i = 0; i < prte_ras_slurm_num_extra_fields; i++) {
-        keys[nkeys++] = prte_ras_slurm_extra_fields[i].key;
-    }
-
-    keys[nkeys++] = "start_time";
-    keys[nkeys++] = "end_time";
-    keys[nkeys] = NULL;
-
-    err = prte_ras_slurm_read_job_fields(slurm_jobid, keys, &job);
-
-    if(PRTE_SUCCESS != err) {
-        goto cleanup;
-    }
 
     /* We've extracted a valid "jobs" section. now extract the complex numeric
     * fields that have "set", "infinite", and "number" subfields */
@@ -388,48 +344,103 @@ int prte_ras_slurm_extract_job_fields(pmix_hash_table_t *values_table, time_t *s
 
     cleanup:
 
-    free(keys);
+    return err;
+}
 
-    if(NULL != job) {
+typedef struct {
+    const char **keys;
+    pmix_hash_table_t *values_table;
+    prte_ras_slurm_times_fn_t done;
+    void *cbdata;
+} prte_ras_slurm_extract_t;
+
+static void prte_ras_slurm_extract_read(int err, json_t *job, void *cbdata)
+{
+    prte_ras_slurm_extract_t *x = (prte_ras_slurm_extract_t *) cbdata;
+    time_t start = 0, end = 0;
+
+    if (PRTE_SUCCESS == err) {
+        err = prte_ras_slurm_job_fields_to_table(job, x->values_table, &start, &end);
         json_decref(job);
+    }
+    x->done(err, start, end, x->cbdata);
+    free(x->keys);
+    free(x);
+}
+
+int prte_ras_slurm_extract_job_fields(pmix_hash_table_t *values_table,
+                                      prte_ras_slurm_times_fn_t done, void *cbdata)
+{
+    prte_ras_slurm_extract_t *x;
+
+    if(NULL == values_table || NULL == done) {
+        PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
+        return PRTE_ERR_BAD_PARAM;
+    }
+
+    int err = PRTE_SUCCESS;
+
+    char *slurm_jobid;
+    if (NULL == (slurm_jobid = prte_common_slurm_jobid())) {
+        PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
+        return PRTE_ERR_NOT_FOUND;
+    }
+
+    /* Built from the tables the loops below walk, so the two cannot drift. */
+    const char **keys = (const char **) calloc(STR_FIELD_COUNT + NUM_OBJ_FIELD_COUNT
+                                               + prte_ras_slurm_num_extra_fields + 3,
+                                               sizeof(*keys));
+    size_t nkeys = 0;
+
+    if (NULL == keys) {
+        return PRTE_ERR_OUT_OF_RESOURCE;
+    }
+
+    for(size_t i = 0; i < NUM_OBJ_FIELD_COUNT; i++) {
+        keys[nkeys++] = num_obj_fields[i];
+    }
+
+    for(size_t i = 0; i < STR_FIELD_COUNT; i++) {
+        keys[nkeys++] = str_fields[i];
+    }
+
+    for(size_t i = 0; i < prte_ras_slurm_num_extra_fields; i++) {
+        keys[nkeys++] = prte_ras_slurm_extra_fields[i].key;
+    }
+
+    keys[nkeys++] = "start_time";
+    keys[nkeys++] = "end_time";
+    keys[nkeys] = NULL;
+
+    x = (prte_ras_slurm_extract_t *) calloc(1, sizeof(*x));
+    if (NULL == x) {
+        free(keys);
+        return PRTE_ERR_OUT_OF_RESOURCE;
+    }
+    x->keys = keys;
+    x->values_table = values_table;
+    x->done = done;
+    x->cbdata = cbdata;
+
+    err = prte_ras_slurm_read_job_fields(slurm_jobid, keys, prte_ras_slurm_extract_read, x);
+    if (PRTE_SUCCESS != err) {
+        free(keys);
+        free(x);
     }
 
     return err;
 }
 
 /*
- * Check the state of a Slurm job against RUNNING and PENDING.
- *
- * Polls Slurm job information and inspects the "job_state" JSON
- * field for PENDING and RUNNING. The function returns PRTE_SUCCESS
- * if the job reaches RUNNING.
- *
- * @param[in] slurm_jobid SLURM job ID to monitor.
+ * Judge a job's state, and read its times, from its record. Consumes
+ * job_info.
  */
-int prte_ras_slurm_check_resources(const char *slurm_jobid, time_t *start_time,
-                                   time_t *end_time)
+static int prte_ras_slurm_job_state_of(json_t *job_info, time_t *start_time, time_t *end_time)
 {
     int err = PRTE_SUCCESS;
-
-    err = prte_ras_slurm_validate_jobid(slurm_jobid);
-
-    if(PRTE_SUCCESS != err) {
-        return PRTE_ERR_BAD_PARAM;
-    }
-
-    json_t *job_info = NULL;
-
     bool running = false;
     bool pending = false;
     bool cancelled = false;
-
-    static const char *const keys[] = {"job_state", "start_time", "end_time", "time_limit", NULL};
-
-    err = prte_ras_slurm_read_job_fields(slurm_jobid, keys, &job_info);
-
-    if(PRTE_SUCCESS != err) {
-        goto cleanup;
-    }
 
     json_t *job_states = json_object_get(job_info, "job_state");
 
@@ -502,37 +513,104 @@ int prte_ras_slurm_check_resources(const char *slurm_jobid, time_t *start_time,
     return err;
 }
 
-/*
- * Read a job's start and end times, in seconds since the epoch.
- *
- * @param[in]  slurm_jobid Slurm job ID to query.
- * @param[out] start_time  Job start time, or 0.
- * @param[out] end_time    Job end time, or 0 if it has none.
- */
-int prte_ras_slurm_get_job_times(const char *slurm_jobid, time_t *start_time, time_t *end_time)
-{
-    static const char *const keys[] = {"start_time", "end_time", "time_limit", NULL};
+typedef struct {
+    prte_ras_slurm_times_fn_t done;
+    void *cbdata;
+} prte_ras_slurm_times_req_t;
 
-    json_t *job_info = NULL;
+static void prte_ras_slurm_state_read(int err, json_t *job, void *cbdata)
+{
+    prte_ras_slurm_times_req_t *t = (prte_ras_slurm_times_req_t *) cbdata;
+    time_t start = 0, end = 0;
+
+    if (PRTE_SUCCESS == err) {
+        err = prte_ras_slurm_job_state_of(job, &start, &end);
+    }
+    t->done(err, start, end, t->cbdata);
+    free(t);
+}
+
+/*
+ * Check the state of a Slurm job against RUNNING and PENDING.
+ *
+ * Reads the job's record and inspects its "job_state" member for PENDING
+ * and RUNNING. done is told PRTE_SUCCESS if the job is RUNNING,
+ * PRTE_ERR_RESOURCE_BUSY if it is PENDING, PRTE_ERR_JOB_CANCELLED if it was
+ * cancelled, and the job's times with any of them.
+ *
+ * @param[in] slurm_jobid SLURM job ID to check.
+ */
+int prte_ras_slurm_check_resources(const char *slurm_jobid, prte_ras_slurm_times_fn_t done,
+                                   void *cbdata)
+{
+    static const char *const keys[] = {"job_state", "start_time", "end_time", "time_limit", NULL};
+    prte_ras_slurm_times_req_t *t;
     int err;
 
-    if (NULL == slurm_jobid) {
+    err = prte_ras_slurm_validate_jobid(slurm_jobid);
+
+    if(PRTE_SUCCESS != err || NULL == done) {
+        return PRTE_ERR_BAD_PARAM;
+    }
+
+    t = (prte_ras_slurm_times_req_t *) malloc(sizeof(*t));
+    if (NULL == t) {
+        return PRTE_ERR_OUT_OF_RESOURCE;
+    }
+    t->done = done;
+    t->cbdata = cbdata;
+
+    err = prte_ras_slurm_read_job_fields(slurm_jobid, keys, prte_ras_slurm_state_read, t);
+    if (PRTE_SUCCESS != err) {
+        free(t);
+    }
+    return err;
+}
+
+/*
+ * Read a job's start and end times, in seconds since the epoch: the start,
+ * or 0, and the end, or 0 if it has none.
+ *
+ * @param[in]  slurm_jobid Slurm job ID to query.
+ */
+static void prte_ras_slurm_times_read(int err, json_t *job, void *cbdata)
+{
+    prte_ras_slurm_times_req_t *t = (prte_ras_slurm_times_req_t *) cbdata;
+    time_t start = 0, end = 0;
+
+    if (PRTE_SUCCESS == err) {
+        err = prte_ras_slurm_read_job_times(job, &start, &end);
+        json_decref(job);
+        if (PRTE_SUCCESS != err) {
+            PRTE_ERROR_LOG(err);
+        }
+    }
+    t->done(err, start, end, t->cbdata);
+    free(t);
+}
+
+int prte_ras_slurm_get_job_times(const char *slurm_jobid, prte_ras_slurm_times_fn_t done,
+                                 void *cbdata)
+{
+    static const char *const keys[] = {"start_time", "end_time", "time_limit", NULL};
+    prte_ras_slurm_times_req_t *t;
+    int err;
+
+    if (NULL == slurm_jobid || NULL == done) {
         PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
         return PRTE_ERR_BAD_PARAM;
     }
 
-    err = prte_ras_slurm_read_job_fields(slurm_jobid, keys, &job_info);
-
-    if (PRTE_SUCCESS != err) {
-        return err;
+    t = (prte_ras_slurm_times_req_t *) malloc(sizeof(*t));
+    if (NULL == t) {
+        return PRTE_ERR_OUT_OF_RESOURCE;
     }
+    t->done = done;
+    t->cbdata = cbdata;
 
-    err = prte_ras_slurm_read_job_times(job_info, start_time, end_time);
-    json_decref(job_info);
-
+    err = prte_ras_slurm_read_job_fields(slurm_jobid, keys, prte_ras_slurm_times_read, t);
     if (PRTE_SUCCESS != err) {
-        PRTE_ERROR_LOG(err);
+        free(t);
     }
-
     return err;
 }

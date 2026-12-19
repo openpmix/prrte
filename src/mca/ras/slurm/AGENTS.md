@@ -67,8 +67,9 @@ Files:
 
 Node names and jobids are validated (`validate_hostname`,
 `validate_jobid`, `convert_jobid`) against length and character
-allowlists before use in shell commands — this component shells out, so
-taint control matters.
+allowlists before they reach a command line. No shell ever sees them —
+every command goes through `prte_child` as an argv, see below — but each
+one is still an argument to a Slurm command, so taint control matters.
 
 ---
 
@@ -263,8 +264,8 @@ a requester, or a process it passes the id to, cancel a request Slurm has
 queued, and it means a client's wait for phase two includes the time the job
 spends queued. So the session records the grant (`session->granted`), and
 the grow's `PMIX_DVM_IS_READY` and the allocation properties carry it as
-`PMIX_ALLOC_GRANT_TIME`. It is when `salloc_wait_cb` reaped salloc, which
-exits as the job leaves `PENDING`; `extend_wait_complete` copies it to the
+`PMIX_ALLOC_GRANT_TIME`. It is when `salloc_exited` saw salloc end, which
+it does as the job leaves `PENDING`; `extend_add_resources` copies it to the
 session, which only exists after several more Slurm queries. Beside it goes
 `PMIX_ALLOC_SUBMIT_TIME` (`session->submitted`), when the master received
 the request (`req->submitted`, stamped by `prte_ras_base_modify()`). Both are
@@ -285,7 +286,7 @@ the job, so Slurm's submission latency counts as time waited.
   callback has given back the request's `local_reqs` slot, so the completion
   does not clear it either. The tracker's own reference keeps the request
   alive until the completion is done.
-- **The campaign finds its requester through the nodes.** `extend_wait_complete`
+- **The campaign finds its requester through the nodes.** `extend_add_resources`
   records `session->requestor` on the per-jobid tracking session, and
   `setup_virtual_machine` resolves it from the node's `PRTE_NODE_ALLOC_ID`
   because `node->session` is NULL by design. Keeping the association on the node
@@ -327,7 +328,49 @@ reports it, with `PMIX_ALLOC_STATUS` = `PMIX_OPERATION_IN_PROGRESS` and
   cancels make finds nothing - which is why it looks the session up rather
   than holding a reference of its own.
 
-### The salloc child outlives the call that forked it
+### Every Slurm command is run by event, never waited on
+
+`salloc`, `scancel` and every `scontrol` — the job record reads and the
+`scontrol update`s that trim and shrink a job — go through
+[`src/util/prte_child.c`](../../../util/prte_child.c): forked and exec'd
+from an argv with no shell, its output read by an event on the progress
+thread, its end delivered by the SIGCHLD reaper. Nothing on the progress
+thread waits for slurmctld, so a slow scheduler holds up the request that
+asked it and nothing else.
+
+That makes extend, release and cancel chains of callbacks, each step
+started by the one before it; the extend's chain is laid out at the top of
+`ras_slurm_modify_extend.c`. What follows from that:
+
+- **A call that reads a record is started, not answered.** The readers in
+  `ras_slurm.h` return `PRTE_SUCCESS` once `scontrol` is running and then
+  call their callback once, from the event loop; any other return means the
+  callback will never come. Whatever a call is given to fill in must last
+  until then, so it lives on the tracker, not the stack.
+- **An extend can be answered while a step is in flight.** A cancel answers
+  it as soon as its job is named (`prte_ras_slurm_extend_abort_request`), so
+  every step holds its own reference to the tracker and checks, when its
+  command ends, that the extend is still live before it does anything.
+- **A release is finished when the session has caught up.** A partial
+  release runs `scontrol update` and then re-reads the record; its tracker
+  stays listed until both are done (`in_flight`), because being listed is
+  what keeps a second release of the same job out.
+- **`detach_nodes` matches at the end.** It collects the names the record
+  lists and matches them against the session only once the record is in, so
+  nothing of the session is held across the wait; a session whose node count
+  changed meanwhile is refused.
+- **The resize scripts land in the session directory.** `scontrol update
+  ... ReqNodeList=` writes `slurm_job_<id>_resize.{sh,csh}` into its working
+  directory, so it is run in `prte_process_info.top_session_dir` and they
+  are removed from there, never from the directory the DVM was started in.
+- **The trim is not waited for.** Nothing after a grant depends on it, so
+  the extend goes on while it runs and a failure is reported when it
+  happens.
+
+`ras_slurm_modify_common.c` records each command until it ends
+(`prte_ras_slurm_cmd_start`), for finalize — see below.
+
+### The salloc child outlives the step that started it
 
 `--no-shell` is what makes the expander job shrinkable. Allocating with
 `sbatch` meant a batch script, and **a batch script is the job** — the job
@@ -339,25 +382,26 @@ node anchors the job and any of them can go.
 
 The price is that `salloc` is the process holding the handshake with
 slurmctld, and it does not exit until the allocation is granted. Three
-consequences, all in `prte_ras_slurm_exec_salloc`:
+consequences, in `launch_expander_job` and the two callbacks it starts
+salloc with:
 
-- **It is not waited on.** The job ID is read off the child's output — salloc
-  names the job as soon as slurmctld has it, pending or not — and the child is
-  then handed to `prte_wait_cb` and left running. Waiting inline would block
-  the progress thread for the whole queue wait, and PRRTE's own SIGCHLD
-  handler reaps every child anyway.
+- **It is not waited on.** The job ID is read off the child's output a line
+  at a time (`salloc_said`) — salloc names the job as soon as slurmctld has
+  it, pending or not — and the child is left running until it exits
+  (`salloc_exited`). It runs in its own process group with `SIGHUP` ignored,
+  so that a `^C` or a hangup in the shell the DVM was started from cannot
+  revoke an allocation the DVM is waiting on.
 - **Killing it while the job is pending revokes the allocation.** That is the
   intended way out of a failed submit, and the reason nothing else may kill it.
-- **Its pipe stays open until it exits.** Closing the read end early would hand
-  salloc an `EPIPE` part way through the grant, so the descriptor belongs to
-  the reap callback. Nothing reads it in between, which is only safe because
-  salloc's remaining output is a few hundred bytes — do not add a verbosity
-  flag to the command line.
+- **Its output is read until it exits.** The line naming the job is the one
+  that matters; the rest is kept, to a bound, for the diagnostic when it
+  fails. The pipe stays open throughout, so salloc never sees an `EPIPE`
+  part way through the grant.
 
 ### The child's exit drives the extend
 
 `salloc --no-shell` exits when the job leaves `PENDING` — the same transition
-`prte_ras_slurm_check_resources` tests for. So `salloc_wait_cb` triggers the
+`prte_ras_slurm_check_resources` tests for. So `salloc_exited` triggers the
 check, and **nothing polls a queued job**.
 
 - **The exit status is diagnostic, never the answer.** Slurm's job state decides
@@ -365,8 +409,9 @@ check, and **nothing polls a queued job**.
 - **`slurm_grant_check_cb` retries, boundedly.** It closes a gap of
   milliseconds before slurmctld reports the outcome, not a queue wait.
   Exhausting the budget fails the request and `scancel`s the job.
-- **Child and extend are linked by an index and a job ID, never a reference.**
-  Either can outlive the other.
+- **The child holds a reference to the extend, and the extend to the
+  child**, until the child exits; the extend may be answered first, and then
+  only checks, when salloc exits, that there is nothing left to do.
 - **A cancelled extend is answered by whoever cancelled it.** `serve_cancel_req`
   calls `prte_ras_slurm_extend_abort_request` after `cancel_pending_req`, in
   that order so the completion finds no record and does not `scancel` twice.
@@ -377,22 +422,26 @@ check, and **nothing polls a queued job**.
 
 An incomplete extend owns a pending-request record, a wait tracker and a live
 `salloc`. Nothing cleans those up after `finalize` returns: the event base is
-stopped, so neither a retry timer nor the SIGCHLD reaper fires again. So
-each half keeps a registry and empties it inline — cancel `scancel`s every
-job still listed, then extend deletes the timers and kills and reaps the
-children. Cancel goes first: `scancel` is what gives the resources back, and
-killing a child is not.
+stopped, so neither a retry timer nor the SIGCHLD reaper fires again, and no
+command's end is delivered. So each half keeps a registry and empties it
+inline — cancel `scancel`s every job still listed, extend deletes the
+timers, the session drain `scancel`s the dynamic sessions, and only then are
+the commands still running dealt with (`prte_ras_slurm_cmds_finalize`):
+salloc killed and reaped, everything else disowned. Cancel goes first:
+`scancel` is what gives the resources back, and killing a child is not.
 
 Four rules for that teardown:
 
 - **Do not answer the requester.** `pmix_server_finalize()` has already run,
   so the tracker holds the last reference to its request.
-- **Blocking is fine here, and only here.** `kill_job` uses `popen`; with the
-  loop stopped nothing can race `pclose`'s `waitpid`.
+- **Blocking is fine here, and only here.** `prte_ras_slurm_finalize` sets
+  `prte_ras_slurm_finalizing` first, and from then on `kill_job` waits for
+  its `scancel` (`prte_child_run`): there is no event loop left to hear of
+  its end.
 - **Kill outright.** Nothing is left to ask for: the allocation is handled
   elsewhere — by the cancel half, or by the session drain — and a submission
-  that failed was already signalled by `exec_salloc`. `salloc` does not
-  reliably act on a `SIGTERM` anyway.
+  that failed was already signalled. `salloc` does not reliably act on a
+  `SIGTERM` anyway.
 - **Reap.** PID 1 is not always something that reaps — under the `slurmd`
   that is PID 1 in the test containers, an unreaped child is a zombie for the
   life of the machine.
@@ -449,7 +498,7 @@ coverage follows that seam.
 | Half | Covered by |
 |------|------------|
 | `query` + `allocate` (nodelist expansion, taint refusal, `PRTE_EXISTS` on re-discovery) | `test/unit/ras/test_ras.c` — no scheduler needed, since both read only the environment |
-| `modify` (extend/release/cancel, the JSON parser, `validate_hostname`, `drain_cmd_output`) | [`contrib/dockerswarm`](../../../../contrib/dockerswarm/) — it shells out and is inherently multi-node, and it is one of the two automated builds that configure `--with-jansson`, so the `ras_slurm_jansson*.c` files are compiled nowhere else |
+| `modify` (extend/release/cancel, the JSON parser, `validate_hostname`, the commands it runs) | [`contrib/dockerswarm`](../../../../contrib/dockerswarm/) — it runs Slurm's commands and is inherently multi-node, and it is one of the two automated builds that configure `--with-jansson`, so the `ras_slurm_jansson*.c` files are compiled nowhere else |
 | the same surface against a scheduler that can refuse it | [`contrib/slurmswarm`](../../../../contrib/slurmswarm/) — ten containers running a real SLURM, so `salloc` really allocates, `scontrol update ... ReqNodeList=` really has to be a resize SLURM accepts on a RUNNING job, and the JSON is SLURM's own |
 
 ### A job record is streamed, never held
@@ -458,7 +507,7 @@ Slurm prints every socket and every core of every allocated node, so a
 record grows with the total core count of the job's nodes: on a 10k-node DVM
 it is hundreds of megabytes, and several times that again as a jansson DOM.
 
-`prte_ras_slurm_json_run` therefore walks the record with
+`prte_ras_slurm_json_start` therefore walks the record with
 `src/util/prte_json_window.c` through a fixed 1MB window
 (`PRTE_SLURM_JSON_WINDOW_SIZE`). The walker knows nothing about JSON beyond
 the punctuation between values: it hands this file the bytes of a member it

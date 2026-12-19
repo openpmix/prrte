@@ -38,6 +38,7 @@
 
 #include "src/mca/ras/base/base.h"
 #include "src/mca/ras/ras.h"
+#include "src/util/prte_child.h"
 
 #define PRTE_SLURM_ERR_STR_MAX_LEN 256
 #define PRTE_SLURM_JOB_ID_MAX_LEN 20
@@ -58,14 +59,36 @@ bool prte_ras_slurm_have_jansson(void);
  * set up bookkeeping at init time) pass quiet=true to suppress that. */
 bool prte_ras_slurm_have_extensions(bool quiet);
 
-/* Features requiring JSON parser */
-int prte_ras_slurm_extract_job_fields(pmix_hash_table_t *values_table, time_t *start_time,
-                                      time_t *end_time);
-int prte_ras_slurm_add_modified_resources(const char *slurm_jobid, pmix_list_t *node_list);
-int prte_ras_slurm_detach_nodes(const char *slurm_jobid, prte_session_t *session, pmix_pointer_array_t *removed_nodes);
-int prte_ras_slurm_check_resources(const char *slurm_jobid, time_t *start_time,
-                                   time_t *end_time);
-int prte_ras_slurm_get_job_times(const char *slurm_jobid, time_t *start_time, time_t *end_time);
+/* Features requiring JSON parser.
+ *
+ * Each reads a job's record with "scontrol show job --json", and so each is
+ * started rather than waited for: PRTE_SUCCESS means scontrol is running
+ * and the callback will be told the outcome, once, from the event loop; any
+ * other return means it will not be called. Whatever a call is handed to
+ * fill in must last until its callback. */
+typedef void (*prte_ras_slurm_done_fn_t)(int err, void *cbdata);
+/* start_time and end_time as the record states them, or 0 */
+typedef void (*prte_ras_slurm_times_fn_t)(int err, time_t start_time, time_t end_time,
+                                          void *cbdata);
+/* removed_nodes is the callback's only for the call; see detach_nodes */
+typedef void (*prte_ras_slurm_detach_fn_t)(int err, pmix_pointer_array_t *removed_nodes,
+                                           void *cbdata);
+
+/* The fields of the DVM's own job, for an expander to propagate */
+int prte_ras_slurm_extract_job_fields(pmix_hash_table_t *values_table,
+                                      prte_ras_slurm_times_fn_t done, void *cbdata);
+/* The nodes Slurm granted a job, appended to node_list */
+int prte_ras_slurm_add_modified_resources(const char *slurm_jobid, pmix_list_t *node_list,
+                                          prte_ras_slurm_done_fn_t done, void *cbdata);
+/* Drop from session the nodes Slurm no longer lists for its job */
+int prte_ras_slurm_detach_nodes(const char *slurm_jobid, prte_session_t *session,
+                                prte_ras_slurm_detach_fn_t done, void *cbdata);
+/* Whether a job is running (PRTE_SUCCESS), pending (PRTE_ERR_RESOURCE_BUSY)
+ * or cancelled (PRTE_ERR_JOB_CANCELLED) */
+int prte_ras_slurm_check_resources(const char *slurm_jobid, prte_ras_slurm_times_fn_t done,
+                                   void *cbdata);
+int prte_ras_slurm_get_job_times(const char *slurm_jobid, prte_ras_slurm_times_fn_t done,
+                                 void *cbdata);
 
 /* Features to serve cancel requests. A pending request is named by the
  * namespace that made it and its PMIX_ALLOC_REQ_ID: a req_id need not be
@@ -97,9 +120,19 @@ void prte_ras_slurm_shrink_complete(prte_shrink_campaign_t *campaign);
 void prte_ras_slurm_drain_session_stack(void);
 
 /* Common modify extend/release features */
-int prte_ras_slurm_kill_job(const char *slurm_jobid, char *err_msg, size_t err_msg_size);
+int prte_ras_slurm_kill_job(const char *slurm_jobid);
+
+/* Commands run through prte_child, recorded until they end so that
+ * finalize can disown what still runs (ras_slurm_modify_common.c) */
+extern bool prte_ras_slurm_finalizing;
+int prte_ras_slurm_cmd_start(const prte_child_opts_t *opts, prte_child_t **child,
+                             bool kill_at_finalize);
+void prte_ras_slurm_cmds_finalizing(void);
+void prte_ras_slurm_cmds_finalize(void);
+void prte_ras_slurm_cmd_opts(prte_child_opts_t *opts, char **argv, prte_child_exit_fn_t exit_fn,
+                             void *cbdata);
+const char *prte_ras_slurm_cmd_said(prte_child_t *child);
 int prte_ras_slurm_token_has_control_chars(const char *s, size_t len, bool *has_control_chars);
-int prte_ras_slurm_drain_cmd_output(FILE *fp, char *output, size_t output_size);
 
 /* Common features for the module */
 int prte_ras_slurm_validate_jobid(const char *slurm_jobid);

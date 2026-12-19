@@ -2,6 +2,7 @@
 /*
  * Copyright (c) 2026      Barcelona Supercomputing Center (BSC-CNS).
  *                         All rights reserved.
+ * Copyright (c) 2026      Nanook Consulting  All rights reserved.
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -49,23 +50,6 @@
  * that again as a jansson DOM. prte_json_window walks it instead, and jansson
  * only ever sees the bytes of a member this file asks for.
  */
-typedef struct {
-    FILE *fp;
-    bool io_error;
-} prte_ras_slurm_json_src_t;
-
-static size_t prte_ras_slurm_json_read(char *dest, size_t len, void *cbdata)
-{
-    prte_ras_slurm_json_src_t *src = (prte_ras_slurm_json_src_t *) cbdata;
-    size_t got = fread(dest, 1, len, src->fp);
-
-    if (got < len && 0 != ferror(src->fp)) {
-        src->io_error = true;
-    }
-
-    return got;
-}
-
 /*
  * Parse the value the window is at.
  *
@@ -228,28 +212,136 @@ static int prte_ras_slurm_json_walk_record(prte_json_window_t *win,
 }
 
 /*
- * Run "scontrol show job" and walk the record it prints.
+ * Run "scontrol show job <id> --json" and walk the record it prints.
  *
- * Owns the command and the pipe. What the record contains is
- * prte_ras_slurm_json_walk_record's business.
- *
+ * Started, not waited for: scontrol answers once slurmctld has, and that
+ * wait is an event on the progress thread like any other. Once it starts to
+ * print, the record is read through the window as it comes - scontrol makes
+ * one request and prints only once it holds the whole reply, so what is left
+ * to wait for then is scontrol writing out what it already has. The record
+ * is read to its end even when a member is refused, so scontrol is never
+ * left writing into a closed pipe and its status means what it says. Its
+ * status is checked ahead of the walk's own error, which a scontrol that
+ * failed would explain.
+ */
+typedef struct {
+    pmix_object_t super;
+    prte_json_window_member_fn_t job_handler;
+    void *job_cbdata;
+    prte_ras_slurm_json_done_fn_t done;
+    void *cbdata;
+    prte_child_t *child;
+    char *buf;
+    int walk_err;
+    bool walked;
+    bool io_error;
+} prte_ras_slurm_json_cmd_t;
+
+static void jcmd_con(prte_ras_slurm_json_cmd_t *j)
+{
+    j->job_handler = NULL;
+    j->job_cbdata = NULL;
+    j->done = NULL;
+    j->cbdata = NULL;
+    j->child = NULL;
+    j->buf = NULL;
+    j->walk_err = PRTE_SUCCESS;
+    j->walked = false;
+    j->io_error = false;
+}
+static void jcmd_des(prte_ras_slurm_json_cmd_t *j)
+{
+    free(j->buf);
+}
+static PMIX_CLASS_INSTANCE(prte_ras_slurm_json_cmd_t, pmix_object_t, jcmd_con, jcmd_des);
+
+/* The window's reader: what scontrol has printed, to len bytes or its end */
+static size_t prte_ras_slurm_json_read(char *dest, size_t len, void *cbdata)
+{
+    prte_ras_slurm_json_cmd_t *j = (prte_ras_slurm_json_cmd_t *) cbdata;
+    size_t got = 0;
+    ssize_t r;
+
+    while (got < len) {
+        r = prte_child_read(j->child, dest + got, len - got);
+        if (0 > r) {
+            j->io_error = true;
+            break;
+        }
+        if (0 == r) {
+            break;
+        }
+        got += (size_t) r;
+    }
+    return got;
+}
+
+static void prte_ras_slurm_json_stream(prte_child_t *child, void *cbdata)
+{
+    prte_ras_slurm_json_cmd_t *j = (prte_ras_slurm_json_cmd_t *) cbdata;
+    prte_json_window_t win;
+
+    j->child = child;
+    prte_json_window_init(&win, prte_ras_slurm_json_read, j, j->buf, PRTE_SLURM_JSON_WINDOW_SIZE);
+    j->walk_err = prte_ras_slurm_json_walk_record(&win, j->job_handler, j->job_cbdata);
+    prte_json_window_drain(&win);
+    j->walked = true;
+    j->child = NULL;
+}
+
+static void prte_ras_slurm_json_exited(prte_child_t *child, void *cbdata)
+{
+    prte_ras_slurm_json_cmd_t *j = (prte_ras_slurm_json_cmd_t *) cbdata;
+    int status = child->status;
+    int err;
+
+    if (j->io_error) {
+        err = PRTE_ERR_FILE_READ_FAILURE;
+        PMIX_OUTPUT_VERBOSE((1, prte_ras_base_framework.framework_output,
+            "%s ras:slurm:read_job: error reading from stream.",
+            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
+        PRTE_ERROR_LOG(err);
+    } else if (!WIFEXITED(status)) {
+        PMIX_OUTPUT_VERBOSE((1, prte_ras_base_framework.framework_output,
+            "%s ras:slurm:read_job: scontrol died on signal %d.",
+            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), WIFSIGNALED(status) ? WTERMSIG(status) : -1));
+        err = PRTE_ERR_SLURM_QUERY_FAILURE;
+        PRTE_ERROR_LOG(err);
+    } else if (0 != WEXITSTATUS(status)) {
+        PMIX_OUTPUT_VERBOSE((1, prte_ras_base_framework.framework_output,
+            "%s ras:slurm:read_job: non-zero exit code (%d) from scontrol command.",
+            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), WEXITSTATUS(status)));
+        err = PRTE_ERR_SLURM_QUERY_FAILURE;
+        PRTE_ERROR_LOG(err);
+    } else if (!j->walked) {
+        err = PRTE_ERR_JSON_PARSE_FAILURE;
+        PRTE_ERROR_LOG(err);
+    } else {
+        err = j->walk_err;
+        if (PRTE_SUCCESS != err) {
+            PRTE_ERROR_LOG(err);
+        }
+    }
+    j->done(err, j->cbdata);
+    PMIX_RELEASE(j);
+}
+
+/*
  * @param[in] slurm_jobid  Slurm job ID to query.
  * @param[in] job_handler  handler for each member of the job's record.
  * @param[in] job_cbdata   passed to job_handler.
+ * @param[in] done         called once, with the outcome, if this returns
+ *                         PRTE_SUCCESS; never otherwise.
  */
-int prte_ras_slurm_json_run(const char *slurm_jobid,
-                                   prte_json_window_member_fn_t job_handler, void *job_cbdata)
+int prte_ras_slurm_json_start(const char *slurm_jobid, prte_json_window_member_fn_t job_handler,
+                              void *job_cbdata, prte_ras_slurm_json_done_fn_t done, void *cbdata)
 {
-    static const char *cmd_format = "scontrol show job %s --json";
-
-    prte_ras_slurm_json_src_t src;
-    prte_json_window_t win;
-    char *buf = NULL;
-    char *cmd = NULL;
-    int status;
+    char *argv[] = {"scontrol", "show", "job", NULL, "--json", NULL};
+    prte_ras_slurm_json_cmd_t *j;
+    prte_child_opts_t opts;
     int err;
 
-    if (NULL == slurm_jobid || NULL == job_handler) {
+    if (NULL == slurm_jobid || NULL == job_handler || NULL == done) {
         PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
         return PRTE_ERR_BAD_PARAM;
     }
@@ -261,128 +353,103 @@ int prte_ras_slurm_json_run(const char *slurm_jobid,
         return err;
     }
 
-    if (0 > asprintf(&cmd, cmd_format, slurm_jobid)) {
+    j = PMIX_NEW(prte_ras_slurm_json_cmd_t);
+    if (NULL == j || NULL == (j->buf = malloc(PRTE_SLURM_JSON_WINDOW_SIZE))) {
+        if (NULL != j) {
+            PMIX_RELEASE(j);
+        }
         PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
         return PRTE_ERR_OUT_OF_RESOURCE;
     }
+    j->job_handler = job_handler;
+    j->job_cbdata = job_cbdata;
+    j->done = done;
+    j->cbdata = cbdata;
 
-    buf = malloc(PRTE_SLURM_JSON_WINDOW_SIZE);
+    argv[3] = (char *) slurm_jobid;
+    memset(&opts, 0, sizeof(opts));
+    opts.argv = argv;
+    opts.output = PRTE_CHILD_OUTPUT_STREAM;
+    opts.stderr_to = PRTE_CHILD_STDERR_INHERIT;
+    opts.stream_fn = prte_ras_slurm_json_stream;
+    opts.exit_fn = prte_ras_slurm_json_exited;
+    opts.cbdata = j;
 
-    if (NULL == buf) {
-        err = PRTE_ERR_OUT_OF_RESOURCE;
-        PRTE_ERROR_LOG(err);
-        goto cleanup;
-    }
-
-    src.io_error = false;
-    src.fp = popen(cmd, "r");
-
-    if (NULL == src.fp) {
-        err = PRTE_ERR_FILE_OPEN_FAILURE;
-        goto cleanup;
-    }
-
-    prte_json_window_init(&win, prte_ras_slurm_json_read, &src, buf,
-                          PRTE_SLURM_JSON_WINDOW_SIZE);
-    err = prte_ras_slurm_json_walk_record(&win, job_handler, job_cbdata);
-    prte_json_window_drain(&win);
-
-    status = pclose(src.fp);
-    src.fp = NULL;
-
-    if (-1 == status) {
-        pmix_output(0, "ras:slurm:read_job: pclose failed: %s.", strerror(errno));
-        err = PRTE_ERR_IN_ERRNO;
-        PRTE_ERROR_LOG(err);
-        goto cleanup;
-    }
-
-    /* The record is read to the end even when a member is refused, so scontrol
-     * is never left writing into a closed pipe and its status means what it
-     * says. Its status is checked ahead of the walk's own error, which a
-     * scontrol that failed would explain. */
-    if (src.io_error) {
-        err = PRTE_ERR_FILE_READ_FAILURE;
-        PMIX_OUTPUT_VERBOSE((1, prte_ras_base_framework.framework_output,
-            "%s ras:slurm:read_job: error reading from stream.",
-            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
-        PRTE_ERROR_LOG(err);
-        goto cleanup;
-    }
-
-    if (!WIFEXITED(status)) {
-        PMIX_OUTPUT_VERBOSE((1, prte_ras_base_framework.framework_output,
-            "%s ras:slurm:read_job: scontrol died on signal %d.",
-            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), WTERMSIG(status)));
-        err = PRTE_ERR_SLURM_QUERY_FAILURE;
-        PRTE_ERROR_LOG(err);
-        goto cleanup;
-    }
-
-    if (0 != WEXITSTATUS(status)) {
-        PMIX_OUTPUT_VERBOSE((1, prte_ras_base_framework.framework_output,
-            "%s ras:slurm:read_job: non-zero exit code (%d) from scontrol command.",
-            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), WEXITSTATUS(status)));
-        err = PRTE_ERR_SLURM_QUERY_FAILURE;
-        PRTE_ERROR_LOG(err);
-        goto cleanup;
-    }
-
+    err = prte_ras_slurm_cmd_start(&opts, NULL, false);
     if (PRTE_SUCCESS != err) {
-        PRTE_ERROR_LOG(err);
+        pmix_output(0, "ras:slurm:read_job: could not run scontrol: %s", prte_strerror(err));
+        PMIX_RELEASE(j);
     }
-
-    cleanup:
-
-    if (NULL != src.fp) {
-        pclose(src.fp);
-    }
-
-    free(buf);
-    free(cmd);
-
     return err;
 }
 
 /*
  * Read the named members of a job's record.
  *
- * What comes back is an object holding whichever of keys the record carried,
- * so the helpers that read a whole record work on it unchanged.
- *
+ * What the callback is handed is an object holding whichever of keys the
+ * record carried, so the helpers that read a whole record work on it
+ * unchanged; it is the callback's to decref.
+ */
+typedef struct {
+    pmix_object_t super;
+    prte_ras_slurm_json_keep_t keep;
+    prte_ras_slurm_fields_fn_t done;
+    void *cbdata;
+} prte_ras_slurm_fields_cmd_t;
+static PMIX_CLASS_INSTANCE(prte_ras_slurm_fields_cmd_t, pmix_object_t, NULL, NULL);
+
+static void prte_ras_slurm_fields_read(int err, void *cbdata)
+{
+    prte_ras_slurm_fields_cmd_t *f = (prte_ras_slurm_fields_cmd_t *) cbdata;
+
+    if (PRTE_SUCCESS != err) {
+        json_decref(f->keep.kept);
+        f->done(err, NULL, f->cbdata);
+    } else {
+        f->done(PRTE_SUCCESS, f->keep.kept, f->cbdata);
+    }
+    PMIX_RELEASE(f);
+}
+
+/*
  * @param[in]  slurm_jobid   Slurm job ID to query.
- * @param[in]  keys          NULL-terminated member names to keep.
- * @param[out] job_info_out  New reference the caller decrefs.
+ * @param[in]  keys          NULL-terminated member names to keep; must
+ *                           last until done is called.
  */
 int prte_ras_slurm_read_job_fields(const char *slurm_jobid, const char *const *keys,
-                                          json_t **job_info_out)
+                                   prte_ras_slurm_fields_fn_t done, void *cbdata)
 {
-    prte_ras_slurm_json_keep_t keep;
+    prte_ras_slurm_fields_cmd_t *f;
     int err;
 
-    if (NULL == keys || NULL == job_info_out) {
+    if (NULL == keys || NULL == done) {
         PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
         return PRTE_ERR_BAD_PARAM;
     }
 
-    *job_info_out = NULL;
-    keep.keys = keys;
-    keep.kept = json_object();
+    f = PMIX_NEW(prte_ras_slurm_fields_cmd_t);
+    if (NULL == f) {
+        PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
+        return PRTE_ERR_OUT_OF_RESOURCE;
+    }
+    f->keep.keys = keys;
+    f->keep.kept = json_object();
+    f->done = done;
+    f->cbdata = cbdata;
 
-    if (NULL == keep.kept) {
+    if (NULL == f->keep.kept) {
+        PMIX_RELEASE(f);
         PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
         return PRTE_ERR_OUT_OF_RESOURCE;
     }
 
-    err = prte_ras_slurm_json_run(slurm_jobid, prte_ras_slurm_json_keep_member, &keep);
-
+    err = prte_ras_slurm_json_start(slurm_jobid, prte_ras_slurm_json_keep_member, &f->keep,
+                                    prte_ras_slurm_fields_read, f);
     if (PRTE_SUCCESS != err) {
-        json_decref(keep.kept);
-        return err;
+        json_decref(f->keep.kept);
+        PMIX_RELEASE(f);
     }
-
-    *job_info_out = keep.kept;
-    return PRTE_SUCCESS;
+    return err;
 }
 
 /**

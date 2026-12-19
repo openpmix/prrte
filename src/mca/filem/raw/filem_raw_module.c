@@ -21,6 +21,7 @@
 #include "prte_config.h"
 #include "constants.h"
 
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -95,6 +96,7 @@ static pmix_list_t incoming_files;
 static void send_chunk(int fd, short argc, void *cbdata);
 static void chunk_delivered(void *cbdata);
 static void write_handler(int fd, short event, void *cbdata);
+static void archive_stop(prte_filem_raw_incoming_t *in);
 static void xfer_check_complete(prte_filem_raw_xfer_t *xfer);
 
 static int raw_init(void)
@@ -1544,56 +1546,6 @@ static void send_complete(char *file, const pmix_nspace_t nspace, int status)
     }
 }
 
-/* List an archive's members as "tar tf" prints them, a directory with a
- * trailing '/'. The listing is taken before the archive is extracted -
- * extraction is refused unless every member stays below the directory it
- * is unpacked in - and then supplies the link points as well.
- */
-static int list_archive(const char *fullpath, char ***members)
-{
-    FILE *fp;
-    char *cmd, *quoted;
-    char *path;
-    bool failed = false;
-
-    *members = NULL;
-    PMIX_OUTPUT_VERBOSE((1, prte_filem_base_framework.framework_output,
-                         "%s filem:raw: listing archive %s",
-                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), fullpath));
-
-    quoted = prte_filem_base_shell_quote(fullpath);
-    if (NULL == quoted) {
-        PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
-        return PRTE_ERR_OUT_OF_RESOURCE;
-    }
-    pmix_asprintf(&cmd, "tar tf %s", quoted);
-    free(quoted);
-    fp = popen(cmd, "r");
-    free(cmd);
-    if (NULL == fp) {
-        PRTE_ERROR_LOG(PRTE_ERR_FILE_OPEN_FAILURE);
-        return PRTE_ERR_FILE_OPEN_FAILURE;
-    }
-    /* each member on a line of its own, however long */
-    while (NULL != (path = pmix_getline(fp, &failed))) {
-        /* a bare newline names no member */
-        if ('\0' != path[0]) {
-            PMIx_Argv_append_nosize(members, path);
-        }
-        free(path);
-    }
-    /* a listing that failed tells us nothing about what extracting the
-     * archive would write, so it is not extracted
-     */
-    if (0 != pclose(fp) || failed) {
-        PMIx_Argv_free(*members);
-        *members = NULL;
-        PRTE_ERROR_LOG(PRTE_ERR_FILE_READ_FAILURE);
-        return PRTE_ERR_FILE_READ_FAILURE;
-    }
-    return PRTE_SUCCESS;
-}
-
 /* This is a little tricky as the name of the archive doesn't
  * necessarily have anything to do with the paths inside it -
  * so the link points come from the archive's listing
@@ -1651,6 +1603,7 @@ static void incoming_reset(prte_filem_raw_incoming_t *in)
     PMIx_Argv_free(in->link_pts);
     in->link_pts = NULL;
     in->receiving = false;
+    archive_stop(in);
 }
 
 /* This daemon could not stage the file. The record stays, marked, so the
@@ -1661,6 +1614,154 @@ static void incoming_failed(prte_filem_raw_incoming_t *in, int status)
     incoming_reset(in);
     in->failed = true;
     send_complete(in->file, in->nspace, status);
+}
+
+/* tar has finished with the record: drop our reference to it. Cleared by
+ * hand, since PMIX_RELEASE clears the pointer only when it frees the object,
+ * and prte_child holds its own until the exit callback returns. */
+static void archive_done(prte_filem_raw_incoming_t *sink)
+{
+    prte_child_t *c = sink->unpack;
+
+    sink->unpack = NULL;
+    if (NULL != c) {
+        PMIX_RELEASE(c);
+    }
+}
+
+/* An archive is handled by tar, run without a shell and read from events,
+ * so a large one does not hold up this daemon: first its listing, "tar
+ * tf", which says what extracting it would write and then supplies the
+ * link points; then, if every member stays below the directory it is
+ * unpacked in, "tar x" in that directory. */
+static void archive_extracted(prte_child_t *child, void *cbdata)
+{
+    prte_filem_raw_incoming_t *sink = (prte_filem_raw_incoming_t *) cbdata;
+
+    archive_done(sink);
+    if (!prte_child_succeeded(child->status)) {
+        PMIX_OUTPUT_VERBOSE((1, prte_filem_base_framework.framework_output,
+                             "%s filem:raw: unpacking %s failed: status %d",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), sink->file, child->status));
+        PRTE_ERROR_LOG(PRTE_ERROR);
+        incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE);
+        return;
+    }
+    /* setup the link points */
+    link_archive(sink, sink->members);
+    PMIx_Argv_free(sink->members);
+    sink->members = NULL;
+    send_complete(sink->file, sink->nspace, PRTE_SUCCESS);
+}
+
+static void archive_member(prte_child_t *child, const char *line, void *cbdata)
+{
+    prte_filem_raw_incoming_t *sink = (prte_filem_raw_incoming_t *) cbdata;
+
+    /* a member's name cut short is not the name tar would write */
+    if (child->line_was_cut) {
+        sink->members_cut = true;
+        return;
+    }
+    /* a bare newline names no member */
+    if ('\0' != line[0]) {
+        PMIx_Argv_append_nosize(&sink->members, line);
+    }
+}
+
+static void archive_listed(prte_child_t *child, void *cbdata)
+{
+    prte_filem_raw_incoming_t *sink = (prte_filem_raw_incoming_t *) cbdata;
+    char *argv[4];
+    prte_child_opts_t opts;
+    const char *bad;
+    int rc;
+
+    archive_done(sink);
+    /* a listing that failed tells us nothing about what extracting the
+     * archive would write, so it is not extracted */
+    if (!prte_child_succeeded(child->status) || sink->members_cut) {
+        PRTE_ERROR_LOG(PRTE_ERR_FILE_READ_FAILURE);
+        incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE);
+        return;
+    }
+    if (!prte_filem_base_archive_members_ok(sink->members, &bad)) {
+        /* about the job that sent it: the master tells whoever asked for
+         * that job */
+        prte_show_help(sink->nspace, "help-prte-filem-raw.txt", "preload-archive-refused", true,
+                       sink->file, bad, prte_process_info.nodename);
+        incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE);
+        return;
+    }
+
+    argv[0] = "tar";
+    if (PRTE_FILEM_TYPE_TAR == sink->type) {
+        argv[1] = "xf";
+    } else if (PRTE_FILEM_TYPE_BZIP == sink->type) {
+        argv[1] = "xjf";
+    } else if (PRTE_FILEM_TYPE_GZIP == sink->type) {
+        argv[1] = "xzf";
+    } else {
+        PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
+        incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE);
+        return;
+    }
+    /* by its full path: tar starts in the staging directory, not beside
+     * the archive */
+    argv[2] = sink->fullpath;
+    argv[3] = NULL;
+    PMIX_OUTPUT_VERBOSE((1, prte_filem_base_framework.framework_output,
+                         "%s filem:raw: unpacking %s in %s with tar %s",
+                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), sink->file, sink->dir, argv[1]));
+
+    memset(&opts, 0, sizeof(opts));
+    opts.argv = argv;
+    opts.cwd = sink->dir;
+    opts.output = PRTE_CHILD_OUTPUT_NONE;
+    opts.stderr_to = PRTE_CHILD_STDERR_INHERIT;
+    opts.exit_fn = archive_extracted;
+    opts.cbdata = sink;
+    if (PRTE_SUCCESS != (rc = prte_child_start(&opts, &sink->unpack))) {
+        PRTE_ERROR_LOG(rc);
+        incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE);
+    }
+}
+
+static int list_archive(prte_filem_raw_incoming_t *sink)
+{
+    char *argv[] = {"tar", "tf", sink->fullpath, NULL};
+    prte_child_opts_t opts;
+
+    PMIX_OUTPUT_VERBOSE((1, prte_filem_base_framework.framework_output,
+                         "%s filem:raw: listing archive %s",
+                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), sink->fullpath));
+    PMIx_Argv_free(sink->members);
+    sink->members = NULL;
+    sink->members_cut = false;
+
+    memset(&opts, 0, sizeof(opts));
+    opts.argv = argv;
+    opts.output = PRTE_CHILD_OUTPUT_LINES;
+    /* longer than any name the system can open */
+    opts.max_output = 4 * PRTE_PATH_MAX;
+    opts.stderr_to = PRTE_CHILD_STDERR_INHERIT;
+    opts.line_fn = archive_member;
+    opts.exit_fn = archive_listed;
+    opts.cbdata = sink;
+    return prte_child_start(&opts, &sink->unpack);
+}
+
+/* Stop the tar of a record being reset or released. It will not call back. */
+static void archive_stop(prte_filem_raw_incoming_t *in)
+{
+    if (NULL != in->unpack) {
+        prte_child_disown(in->unpack);
+        prte_child_signal(in->unpack, SIGTERM);
+        archive_done(in);
+    }
+    PMIx_Argv_free(in->members);
+    in->members = NULL;
+    in->members_cut = false;
 }
 
 prte_filem_raw_incoming_t *prte_filem_raw_find_incoming(const pmix_nspace_t nspace,
@@ -1917,9 +2018,6 @@ static void write_handler(int fd, short event, void *cbdata)
     pmix_list_item_t *item;
     prte_filem_raw_output_t *output;
     int num_written;
-    char *dirname, *cmd, *quoted, **members;
-    const char *bad;
-    char homedir[PRTE_PATH_MAX];
     PRTE_HIDE_UNUSED_PARAMS(fd, event);
 
     PMIX_ACQUIRE_OBJECT(sink);
@@ -1956,99 +2054,24 @@ static void write_handler(int fd, short event, void *cbdata)
             } else {
                 /* Unarchive the file. It is unpacked at the root of the
                  * job's staging directory - the same point every link point
-                 * is relative to - rather than beside the archive itself: preloading an
-                 * archive means "unpack this in my working directory", so
-                 * "sub/bundle.tar" must still deliver its contents at the
-                 * paths the archive names them by, not under "sub/". The
-                 * archive is therefore named by its full path, since we are
-                 * about to chdir away from it.
+                 * is relative to - rather than beside the archive itself:
+                 * preloading an archive means "unpack this in my working
+                 * directory", so "sub/bundle.tar" must still deliver its
+                 * contents at the paths the archive names them by, not under
+                 * "sub/".
                  *
                  * The archive is listed first, and is not extracted at all
                  * if any member would land outside that directory: whether
                  * the system's tar refuses such a member is up to that tar.
+                 * Both are done by tar, and finish in archive_listed and
+                 * archive_extracted; the master hears of the file then.
                  */
-                if (PRTE_SUCCESS != list_archive(sink->fullpath, &members)) {
+                int rc = list_archive(sink);
+
+                if (PRTE_SUCCESS != rc) {
+                    PRTE_ERROR_LOG(rc);
                     incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE);
-                    return;
                 }
-                if (!prte_filem_base_archive_members_ok(members, &bad)) {
-                    /* about the job that sent it: the master tells
-                     * whoever asked for that job */
-                    prte_show_help(sink->nspace, "help-prte-filem-raw.txt",
-                                   "preload-archive-refused", true, sink->file, bad,
-                                   prte_process_info.nodename);
-                    PMIx_Argv_free(members);
-                    incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE);
-                    return;
-                }
-                quoted = prte_filem_base_shell_quote(sink->fullpath);
-                if (NULL == quoted) {
-                    PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
-                    PMIx_Argv_free(members);
-                    incoming_failed(sink, PRTE_ERR_OUT_OF_RESOURCE);
-                    return;
-                }
-                if (PRTE_FILEM_TYPE_TAR == sink->type) {
-                    pmix_asprintf(&cmd, "tar xf %s", quoted);
-                } else if (PRTE_FILEM_TYPE_BZIP == sink->type) {
-                    pmix_asprintf(&cmd, "tar xjf %s", quoted);
-                } else if (PRTE_FILEM_TYPE_GZIP == sink->type) {
-                    pmix_asprintf(&cmd, "tar xzf %s", quoted);
-                } else {
-                    PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
-                    incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE);
-                    free(quoted);
-                    PMIx_Argv_free(members);
-                    return;
-                }
-                free(quoted);
-                if (NULL == getcwd(homedir, sizeof(homedir))) {
-                    PRTE_ERROR_LOG(PRTE_ERROR);
-                    incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE);
-                    free(cmd);
-                    PMIx_Argv_free(members);
-                    return;
-                }
-                dirname = strdup(sink->dir);
-                if (0 != chdir(dirname)) {
-                    PRTE_ERROR_LOG(PRTE_ERROR);
-                    incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE);
-                    free(cmd);
-                    free(dirname);
-                    PMIx_Argv_free(members);
-                    return;
-                }
-                PMIX_OUTPUT_VERBOSE((1, prte_filem_base_framework.framework_output,
-                                     "%s write:handler unarchiving file %s with cmd: %s",
-                                     PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), sink->file, cmd));
-                if (0 != system(cmd)) {
-                    PRTE_ERROR_LOG(PRTE_ERROR);
-                    incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE);
-                    /* best-effort restore of our working directory before
-                     * bailing; log but don't mask the original failure
-                     */
-                    if (0 != chdir(homedir)) {
-                        PRTE_ERROR_LOG(PRTE_ERROR);
-                    }
-                    free(cmd);
-                    free(dirname);
-                    PMIx_Argv_free(members);
-                    return;
-                }
-                if (0 != chdir(homedir)) {
-                    PRTE_ERROR_LOG(PRTE_ERROR);
-                    incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE);
-                    free(cmd);
-                    free(dirname);
-                    PMIx_Argv_free(members);
-                    return;
-                }
-                free(dirname);
-                free(cmd);
-                /* setup the link points */
-                link_archive(sink, members);
-                PMIx_Argv_free(members);
-                send_complete(sink->file, sink->nspace, PRTE_SUCCESS);
             }
             return;
         }
@@ -2198,9 +2221,13 @@ static void in_construct(prte_filem_raw_incoming_t *ptr)
     PMIX_LOAD_NSPACE(ptr->nspace, NULL);
     ptr->link_pts = NULL;
     PMIX_CONSTRUCT(&ptr->outputs, pmix_list_t);
+    ptr->unpack = NULL;
+    ptr->members = NULL;
+    ptr->members_cut = false;
 }
 static void in_destruct(prte_filem_raw_incoming_t *ptr)
 {
+    archive_stop(ptr);
     if (ptr->pending) {
         prte_event_del(&ptr->ev);
     }

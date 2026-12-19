@@ -84,11 +84,6 @@ PRTE_EXPORT const char *prte_filem_base_strip_leading_dots(const char *path);
  */
 PRTE_EXPORT bool prte_filem_base_has_dotdot(const char *path);
 
-/* Single-quote a path for use in a shell command line. Returns newly
- * allocated storage the caller must free, or NULL if out of memory.
- */
-PRTE_EXPORT char *prte_filem_base_shell_quote(const char *path);
-
 /* Whether an archive may be extracted, judged from its member names as
  * "tar tf" lists them (a directory with a trailing '/'). Extraction stays
  * below the directory it runs in only if no member is absolute, none has

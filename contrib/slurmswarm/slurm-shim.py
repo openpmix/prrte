@@ -56,11 +56,16 @@
 #   fat_nodes <n>  the real record, with its allocation array replicated to n
 #                  nodes.  The job stays one Slurm can act on; only the part
 #                  PRRTE streams grows
+#   scontrol_stall <secs>
+#                  `scontrol show job ... --json` waits that long before it
+#                  answers, the way it does behind a busy slurmctld.  The
+#                  answer itself is the real one
 
 import json
 import os
 import subprocess
 import sys
+import time
 
 STATE = os.environ.get("SLURM_SHIM_STATE", "/tmp/slurm-shim")
 WRAPPED = ("salloc", "scontrol", "scancel", "srun")
@@ -163,6 +168,11 @@ def main():
     record(name, [name] + argv)
     if "srun" == name:
         record_nodefile(argv)
+
+    stall = int(flag("scontrol_stall") or 0)
+    if "scontrol" == name and "--json" in argv and stall > 0:
+        # Before any other fault, which then applies to the late answer
+        time.sleep(stall)
 
     if "scontrol" == name and "--json" in argv and "1" == flag("bad_json"):
         # Exit 0 with unparsable output on purpose: a non-zero status would be

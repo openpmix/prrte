@@ -1521,9 +1521,10 @@ elastic_grant_group() {
         && ok "the available slots dropped with the released node ($avail -> $n)" \
         || bad "the available-slots query still counts the released node ($avail -> ${n:-none})"
     # SLURM writes slurm_job_<id>_resize.{sh,csh} into the caller's cwd on a
-    # successful shrink for the user to source; PRRTE deletes them.  Their
+    # successful shrink for the user to source; PRRTE runs scontrol in its
+    # session directory, under the temp tree, and deletes them there.  Their
     # absence only means anything because the resize above really happened.
-    [ -z "$(SA 'find / -maxdepth 2 -name "slurm_job_*_resize.*" 2>/dev/null')" ] \
+    [ -z "$(SA 'find / -maxdepth 2 -name "slurm_job_*_resize.*" 2>/dev/null; find /tmp /var/tmp -name "slurm_job_*_resize.*" 2>/dev/null')" ] \
         && ok "the resize helper scripts SLURM left behind were cleaned up" \
         || bad "slurm_job_*_resize.* left behind after a shrink"
 
@@ -2560,8 +2561,32 @@ elastic_fault_group() {
                                   || bad "HNP died parsing malformed JSON"
     drop_extra_jobs "$(ALLOC jobid --tag dvm | tr -d ' \r')"
 
+    banner "ras/slurm: a slow scontrol does not hold up the DVM"
+    # The HNP waits on each scontrol it runs by event, so other work goes on
+    # while one is slow.  Waited on inline, a launch submitted meanwhile sat
+    # behind it for as long as slurmctld took to answer.
+    SHIM set scontrol_stall 30 >/dev/null 2>&1
+    SA 'nohup timeout 240 elastic extend 1 >/tmp/stall.out 2>&1 & sleep 3' >/dev/null 2>&1
+    t0=$(date +%s)
+    out=$(SA 'timeout 25 prun -n 1 hostname' 2>&1); rc=$?
+    t1=$(date +%s)
+    SHIM set scontrol_stall 0 >/dev/null 2>&1
+    [ "$rc" -eq 0 ] && [ $((t1 - t0)) -lt 20 ] \
+        && ok "a launch went through while an extend waited on a stalled scontrol ($((t1 - t0))s)" \
+        || bad "a stalled scontrol held up a launch: rc=$rc after $((t1 - t0))s: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+    # the extend itself still completes, once scontrol answers
+    for _ in $(seq 1 60); do
+        SA 'grep -q "ALLOC_ID\|FAILURE\|REJECTED" /tmp/stall.out' && break
+        sleep 3
+    done
+    SA 'grep -q "^>>> ALLOC_ID" /tmp/stall.out' \
+        && ok "the extend behind the stalled scontrol completed" \
+        || bad "the extend behind a stalled scontrol did not complete: $(SA 'tail -3 /tmp/stall.out' | tr '\n' ' ')"
+    SA 'pkill -f "elastic extend" ; true' >/dev/null 2>&1
+    drop_extra_jobs "$(ALLOC jobid --tag dvm | tr -d ' \r')"
+
     banner "ras/slurm: a failing scancel is reported, truncated, and survived"
-    # prte_ras_slurm_drain_cmd_output() captures the scheduler's complaint
+    # kill_job collects the scheduler's complaint (prte_ras_slurm_cmd_said)
     # into a fixed buffer and marks it "..." when it does not fit.  The shim's
     # scancel fails with far more output than that buffer holds.
     out=$(SA 'timeout 180 elastic extend 1' 2>&1)

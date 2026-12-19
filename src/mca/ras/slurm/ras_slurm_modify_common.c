@@ -2,6 +2,7 @@
 /*
  * Copyright (c) 2026      Barcelona Supercomputing Center (BSC-CNS).
  *                         All rights reserved.
+ * Copyright (c) 2026      Nanook Consulting  All rights reserved.
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -12,6 +13,14 @@
 #include "prte_config.h"
 #include "constants.h"
 #include "types.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "src/util/name_fns.h"
+#include "src/util/pmix_output.h"
+#include "src/util/prte_child.h"
 
 #include "ras_slurm.h"
 #include "src/mca/common/slurm/common_slurm.h"
@@ -96,27 +105,211 @@ bool prte_ras_slurm_have_extensions(bool quiet)
 }
 
 /*
- * Cancel a Slurm job using scancel.
- *
- * If scancel returns an error, the stderr/stdout output is copied
- * into err_msg (truncated to buffer size). On success, err_msg is cleared.
- *
- * @param[in]  slurm_jobid   Null-terminated Slurm job ID string to cancel.
- * @param[out] err_msg       Buffer for error message, or NULL.
- * @param[in]  err_msg_size  Size of err_msg buffer, if applicable
+ * The commands ras/slurm runs - salloc, scancel, scontrol - each through
+ * prte_child, so none of them is run by a shell or holds up the progress
+ * thread while it waits on slurmctld. Each is recorded here while it runs,
+ * so that finalize can deal with the ones still running: the event loop
+ * that would deliver their ends does not run again. finalize first sets
+ * prte_ras_slurm_finalizing (cmds_finalizing), so that the scancels it
+ * runs are waited for, and once they are done disowns every command still
+ * running - and kills and reaps the ones started kill_at_finalize, which
+ * is salloc: it holds a request Slurm would otherwise go on granting.
  */
-int prte_ras_slurm_kill_job(const char *slurm_jobid, char *err_msg, size_t err_msg_size) {
+typedef struct {
+    pmix_list_item_t super;
+    prte_child_t *child;
+    prte_child_line_fn_t line_fn;
+    prte_child_stream_fn_t stream_fn;
+    prte_child_exit_fn_t exit_fn;
+    void *cbdata;
+    bool kill_at_finalize;
+} prte_ras_slurm_cmd_t;
 
-    if(NULL == slurm_jobid) {
-        PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
+static void cmd_con(prte_ras_slurm_cmd_t *c)
+{
+    c->child = NULL;
+    c->line_fn = NULL;
+    c->stream_fn = NULL;
+    c->exit_fn = NULL;
+    c->cbdata = NULL;
+    c->kill_at_finalize = false;
+}
+static void cmd_des(prte_ras_slurm_cmd_t *c)
+{
+    if (NULL != c->child) {
+        PMIX_RELEASE(c->child);
+    }
+}
+static PMIX_CLASS_INSTANCE(prte_ras_slurm_cmd_t, pmix_list_item_t, cmd_con, cmd_des);
+
+static pmix_list_t cmds;
+static bool cmds_ready = false;
+
+/* Set once ras/slurm starts to finalize: from then on a command is waited
+ * for, since nothing will deliver its end */
+bool prte_ras_slurm_finalizing = false;
+
+static void cmd_line(prte_child_t *child, const char *line, void *cbdata)
+{
+    prte_ras_slurm_cmd_t *c = (prte_ras_slurm_cmd_t *) cbdata;
+
+    c->line_fn(child, line, c->cbdata);
+}
+
+static void cmd_stream(prte_child_t *child, void *cbdata)
+{
+    prte_ras_slurm_cmd_t *c = (prte_ras_slurm_cmd_t *) cbdata;
+
+    c->stream_fn(child, c->cbdata);
+}
+
+static void cmd_exit(prte_child_t *child, void *cbdata)
+{
+    prte_ras_slurm_cmd_t *c = (prte_ras_slurm_cmd_t *) cbdata;
+
+    pmix_list_remove_item(&cmds, &c->super);
+    if (NULL != c->exit_fn) {
+        c->exit_fn(child, c->cbdata);
+    }
+    PMIX_RELEASE(c);
+}
+
+int prte_ras_slurm_cmd_start(const prte_child_opts_t *opts, prte_child_t **child,
+                             bool kill_at_finalize)
+{
+    prte_ras_slurm_cmd_t *c;
+    prte_child_opts_t o;
+    int rc;
+
+    if (NULL != child) {
+        *child = NULL;
+    }
+    if (NULL == opts) {
         return PRTE_ERR_BAD_PARAM;
     }
-
-    if(NULL != err_msg) {
-        err_msg[0] = '\0';
+    if (!cmds_ready) {
+        PMIX_CONSTRUCT(&cmds, pmix_list_t);
+        cmds_ready = true;
     }
+    c = PMIX_NEW(prte_ras_slurm_cmd_t);
+    if (NULL == c) {
+        return PRTE_ERR_OUT_OF_RESOURCE;
+    }
+    c->line_fn = opts->line_fn;
+    c->stream_fn = opts->stream_fn;
+    c->exit_fn = opts->exit_fn;
+    c->cbdata = opts->cbdata;
+    c->kill_at_finalize = kill_at_finalize;
 
-    int err = PRTE_SUCCESS;
+    o = *opts;
+    o.line_fn = (NULL == opts->line_fn) ? NULL : cmd_line;
+    o.stream_fn = (NULL == opts->stream_fn) ? NULL : cmd_stream;
+    o.exit_fn = cmd_exit;
+    o.cbdata = c;
+    rc = prte_child_start(&o, &c->child);
+    if (PRTE_SUCCESS != rc) {
+        PMIX_RELEASE(c);
+        return rc;
+    }
+    pmix_list_append(&cmds, &c->super);
+    if (NULL != child) {
+        PMIX_RETAIN(c->child);
+        *child = c->child;
+    }
+    return PRTE_SUCCESS;
+}
+
+void prte_ras_slurm_cmds_finalizing(void)
+{
+    prte_ras_slurm_finalizing = true;
+}
+
+void prte_ras_slurm_cmds_finalize(void)
+{
+    prte_ras_slurm_cmd_t *c;
+
+    prte_ras_slurm_finalizing = true;
+    if (!cmds_ready) {
+        return;
+    }
+    while (NULL != (c = (prte_ras_slurm_cmd_t *) pmix_list_remove_first(&cmds))) {
+        if (c->kill_at_finalize) {
+            prte_child_terminate(c->child);
+        } else {
+            prte_child_disown(c->child);
+        }
+        PMIX_RELEASE(c);
+    }
+    PMIX_DESTRUCT(&cmds);
+    cmds_ready = false;
+}
+
+/* What a Slurm command said, for a report: its output and error, as one
+ * line, ending in "..." where there was more than the report holds */
+const char *prte_ras_slurm_cmd_said(prte_child_t *child)
+{
+    size_t n;
+
+    if (NULL == child->output || 0 == child->output_len) {
+        return "(no output)";
+    }
+    for (n = 0; n < child->output_len; n++) {
+        if ('\n' == child->output[n] || '\r' == child->output[n]) {
+            child->output[n] = ' ';
+        }
+    }
+    while (0 < n && ' ' == child->output[n - 1]) {
+        child->output[--n] = '\0';
+    }
+    child->output_len = n;
+    if (child->truncated && 3 <= n) {
+        memcpy(child->output + n - 3, "...", 3);
+    }
+    return child->output;
+}
+
+/* Options for a short Slurm command whose output only matters as the
+ * reason it failed */
+void prte_ras_slurm_cmd_opts(prte_child_opts_t *opts, char **argv, prte_child_exit_fn_t exit_fn,
+                             void *cbdata)
+{
+    memset(opts, 0, sizeof(*opts));
+    opts->argv = argv;
+    opts->output = PRTE_CHILD_OUTPUT_COLLECT;
+    opts->stderr_to = PRTE_CHILD_STDERR_OUTPUT;
+    opts->max_output = PRTE_SLURM_ERR_STR_MAX_LEN;
+    opts->exit_fn = exit_fn;
+    opts->cbdata = cbdata;
+}
+
+/* The end of an scancel: only a failure has anything to say */
+static void kill_done(prte_child_t *child, void *cbdata)
+{
+    char *job_id = (char *) cbdata;
+
+    if (!prte_child_succeeded(child->status)) {
+        pmix_output(0, "ras:slurm:kill_job: failed to kill job %s: %s.", job_id,
+                    prte_ras_slurm_cmd_said(child));
+    }
+    free(job_id);
+}
+
+/*
+ * Cancel a Slurm job using scancel.
+ *
+ * Started, not waited for, unless ras/slurm is finalizing - then there is
+ * no event loop to hear of its end, and it is waited for. A failure is
+ * reported when scancel ends, with what it said.
+ *
+ * @param[in]  slurm_jobid   Null-terminated Slurm job ID string to cancel.
+ */
+int prte_ras_slurm_kill_job(const char *slurm_jobid)
+{
+    char *argv[] = {"scancel", NULL, NULL};
+    prte_child_opts_t opts;
+    prte_child_t *child = NULL;
+    char *job_id = NULL;
+    int err;
 
     /* Make sure the job ID given is something reasonable */
     err = prte_ras_slurm_validate_jobid(slurm_jobid);
@@ -130,61 +323,30 @@ int prte_ras_slurm_kill_job(const char *slurm_jobid, char *err_msg, size_t err_m
                         "%s ras:slurm:kill_job: killing job %s",
                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), slurm_jobid));
 
-    static const char *cmd_format = "scancel %s 2>&1";
-
-    char *cmd = NULL;
-
-    FILE *fp = NULL;
-
-    if(0 > asprintf(&cmd, cmd_format, slurm_jobid)) {
-        cmd = NULL;
-        err = PRTE_ERR_OUT_OF_RESOURCE;
-        PRTE_ERROR_LOG(err);
-        goto cleanup;
+    argv[1] = (char *) slurm_jobid;
+    job_id = strdup(slurm_jobid);
+    if (NULL == job_id) {
+        PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
+        return PRTE_ERR_OUT_OF_RESOURCE;
     }
+    prte_ras_slurm_cmd_opts(&opts, argv, kill_done, job_id);
 
-    fp = popen(cmd, "r");
-
-    if(NULL == fp) {
-        err = PRTE_ERR_FILE_OPEN_FAILURE;
-        PRTE_ERROR_LOG(err);
-        goto cleanup;
+    if (prte_ras_slurm_finalizing) {
+        err = prte_child_run(&opts, &child);
+        if (PRTE_SUCCESS == err) {
+            kill_done(child, job_id);
+            PMIX_RELEASE(child);
+            return PRTE_SUCCESS;
+        }
+    } else {
+        err = prte_ras_slurm_cmd_start(&opts, NULL, false);
+        if (PRTE_SUCCESS == err) {
+            return PRTE_SUCCESS;
+        }
     }
-
-    err = prte_ras_slurm_drain_cmd_output(fp, err_msg, err_msg_size);
-
-    if (PRTE_SUCCESS != err) {
-        PRTE_ERROR_LOG(err);
-        goto cleanup;
-    }
-
-    int status = pclose(fp);
-    fp = NULL;
-
-    if (-1 == status) {
-        pmix_output(0, "ras:slurm:kill_job: pclose failed: %s.", strerror(errno));
-        err = PRTE_ERR_IN_ERRNO;
-        PRTE_ERROR_LOG(err);
-        goto cleanup;
-    }
-
-    if (!WIFEXITED(status) || 0 != WEXITSTATUS(status)) {
-        err = PRTE_ERR_SLURM_CANCEL_FAILURE;
-        goto cleanup;
-    }
-
-    cleanup:
-
-    if(NULL != err_msg && PRTE_ERR_SLURM_CANCEL_FAILURE != err) {
-        err_msg[0] = '\0';
-    }
-
-    if(NULL != fp) {
-        pclose(fp);
-    }
-
-    free(cmd);
-
+    pmix_output(0, "ras:slurm:kill_job: could not run scancel for job %s: %s", slurm_jobid,
+                prte_strerror(err));
+    free(job_id);
     return err;
 }
 
@@ -209,73 +371,6 @@ int prte_ras_slurm_token_has_control_chars(const char *s, size_t len, bool *has_
             *has_control_chars = true;
             break;
         }
-    }
-
-    return PRTE_SUCCESS;
-}
-
-/**
- * @brief Drain command output and optionally capture it.
- *
- * Consumes all data from a popen() stream. When provided, output is
- * populated with command output, potentially truncated to fit the buffer.
- *
- * @param[in] fp Stream returned by popen().
- * @param[out] output Optional output buffer.
- * @param[in] output_size Size of output buffer.
- */
-int prte_ras_slurm_drain_cmd_output(FILE *fp, char *output, size_t output_size)
-{
-    if (NULL == fp) {
-        PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
-        return PRTE_ERR_BAD_PARAM;
-    }
-
-    if (NULL != output && 0 == output_size) {
-        PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
-        return PRTE_ERR_BAD_PARAM;
-    }
-
-    char buf[256];
-    size_t used = 0;
-    bool truncated = false;
-
-    if (NULL != output) {
-        output[0] = '\0';
-    }
-
-    while (NULL != fgets(buf, sizeof(buf), fp)) {
-        if (NULL == output || truncated) {
-            continue;
-        }
-
-        if (used >= output_size - 1) {
-            truncated = true;
-            continue;
-        }
-
-        size_t len = strlen(buf);
-        size_t avail = output_size - used - 1;
-
-        if (len > avail) {
-            memcpy(output + used, buf, avail);
-            used += avail;
-            output[used] = '\0';
-            truncated = true;
-        } else {
-            memcpy(output + used, buf, len);
-            used += len;
-            output[used] = '\0';
-        }
-    }
-
-    if (ferror(fp)) {
-        PRTE_ERROR_LOG(PRTE_ERR_FILE_READ_FAILURE);
-        return PRTE_ERR_FILE_READ_FAILURE;
-    }
-
-    if (NULL != output && truncated && output_size >= 4) {
-        strcpy(output + output_size - 4, "...");
     }
 
     return PRTE_SUCCESS;
