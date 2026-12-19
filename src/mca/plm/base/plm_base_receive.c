@@ -579,6 +579,16 @@ static void report_refused(const pmix_proc_t *sender, const pmix_proc_t *proc, c
                         "not from its daemon, or a pid or state no proc can have");
 }
 
+/* A report for a proc this DVM does not hold is dropped: nothing in the
+ * message that follows depends on it, so the rest is still read */
+static void report_unknown(const pmix_proc_t *sender, const pmix_proc_t *proc, const char *what)
+{
+    pmix_output_verbose(1, prte_plm_base_framework.framework_output,
+                        "%s %s for %s from %s dropped: no such proc",
+                        PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), what, PRTE_NAME_PRINT(proc),
+                        PRTE_NAME_PRINT(sender));
+}
+
 void prte_plm_base_recv(int status, pmix_proc_t *sender,
                         pmix_data_buffer_t *buffer,
                         prte_rml_tag_t tag, void *cbdata)
@@ -1339,11 +1349,8 @@ moveon:
                     /* get the proc data object */
                     proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, vpid);
                     if (NULL == proc) {
-                        PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
-                        PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_FORCED_EXIT);
-                        goto CLEANUP;
-                    }
-                    if (!from_host_daemon(sender, proc) || !pid_reportable(pid) ||
+                        report_unknown(sender, &name, "state update");
+                    } else if (!from_host_daemon(sender, proc) || !pid_reportable(pid) ||
                         !prte_proc_state_reportable(state)) {
                         report_refused(sender, &name, "state update");
                     } else {
@@ -1420,11 +1427,8 @@ moveon:
                 if (NULL != jdata) {
                     proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, vpid);
                     if (NULL == proc) {
-                        PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
-                        PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_FORCED_EXIT);
-                        goto CLEANUP;
-                    }
-                    if (!from_host_daemon(sender, proc) || !pid_reportable(pid)) {
+                        report_unknown(sender, &name, "ready-for-debug");
+                    } else if (!from_host_daemon(sender, proc) || !pid_reportable(pid)) {
                         report_refused(sender, &name, "ready-for-debug");
                     } else {
                         /* NEVER update the proc state before activating the state
@@ -1470,8 +1474,9 @@ moveon:
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_JOBID_PRINT(job)));
         /* get the job object */
         if (NULL == (jdata = prte_get_job_data_object(job))) {
-            PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
-            rc = PRTE_ERR_NOT_FOUND;
+            /* the job may be gone before its report arrives; nothing to record */
+            name.rank = PMIX_RANK_WILDCARD;
+            report_unknown(sender, &name, "report");
             goto CLEANUP;
         }
         count = 1;
@@ -1481,11 +1486,9 @@ moveon:
                                  PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), vpid));
             proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, vpid);
             if (NULL == proc) {
-                PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
-                PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_FORCED_EXIT);
-                goto CLEANUP;
-            }
-            if (!from_host_daemon(sender, proc)) {
+                name.rank = vpid;
+                report_unknown(sender, &name, "registration");
+            } else if (!from_host_daemon(sender, proc)) {
                 report_refused(sender, &proc->name, "registration");
             } else {
                 proc->state = PRTE_PROC_STATE_REGISTERED;
@@ -1540,8 +1543,9 @@ moveon:
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_JOBID_PRINT(job)));
         /* get the job object */
         if (NULL == (jdata = prte_get_job_data_object(job))) {
-            PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
-            rc = PRTE_ERR_NOT_FOUND;
+            /* the job may be gone before its report arrives; nothing to record */
+            name.rank = PMIX_RANK_WILDCARD;
+            report_unknown(sender, &name, "report");
             goto CLEANUP;
         }
         count = 1;
@@ -1550,11 +1554,6 @@ moveon:
                                  "%s plm:base:receive got local launch complete for vpid %s",
                                  PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_VPID_PRINT(vpid)));
             proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, vpid);
-            if (NULL == proc) {
-                PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
-                PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_FORCED_EXIT);
-                goto CLEANUP;
-            }
             /* unpack the pid */
             count = 1;
             rc = PMIx_Data_unpack(NULL, buffer, &pid, &count, PMIX_PID);
@@ -1584,6 +1583,11 @@ moveon:
                 }
             }
             count = 1;
+            if (NULL == proc) {
+                name.rank = vpid;
+                report_unknown(sender, &name, "launch report");
+                continue;
+            }
             if (!from_host_daemon(sender, proc) || !pid_reportable(pid) ||
                 !prte_proc_state_reportable(state)) {
                 report_refused(sender, &proc->name, "launch report");
@@ -1621,8 +1625,13 @@ moveon:
         break;
 
     default:
-        PRTE_ERROR_LOG(PRTE_ERR_VALUE_OUT_OF_BOUNDS);
-        rc = PRTE_ERR_VALUE_OUT_OF_BOUNDS;
+        /* a command this daemon has no handler for is dropped: it says
+         * nothing about any state the DVM holds */
+        pmix_output_verbose(1, prte_plm_base_framework.framework_output,
+                            "%s plm:base:receive unknown command %u from %s dropped",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), (unsigned) command,
+                            PRTE_NAME_PRINT(sender));
+        rc = PRTE_SUCCESS;
         break;
     }
 

@@ -653,6 +653,16 @@ static bool peek_relay_tag(pmix_data_buffer_t *buffer, prte_rml_tag_t *msg_tag)
     return ok;
 }
 
+/* A forward or relay that cannot be read ends the DVM.  The broadcast it
+ * carries is lost to this daemon's whole subtree, and nothing will send it
+ * again: every later op retires behind it, so the stream cannot be recovered.
+ * An ack or a poll that cannot be read is only logged and dropped, as one
+ * lost with its sender would be. */
+static void forward_unreadable(void)
+{
+    PRTE_ACTIVATE_JOB_STATE(NULL, PRTE_JOB_STATE_FORCED_EXIT);
+}
+
 void prte_grpcomm_xcast_recv(
     int status, pmix_proc_t *sender, pmix_data_buffer_t *buffer,
     prte_rml_tag_t tag, void *cbdata
@@ -666,7 +676,10 @@ void prte_grpcomm_xcast_recv(
     signature_t sig;
     uint32_t sender_version;
     pmix_rank_t sender_span;
-    if(PMIX_SUCCESS != unpack_sig(buffer, &sig)) return;
+    if(PMIX_SUCCESS != unpack_sig(buffer, &sig)) {
+        forward_unreadable();
+        return;
+    }
     {
         /* treated like every other field of the forward - a broadcast that
          * cannot be read is lost to this daemon's whole subtree, and dropping
@@ -676,11 +689,14 @@ void prte_grpcomm_xcast_recv(
                                   &cnt, PMIX_UINT32);
         if (PMIX_SUCCESS != rc) {
             PMIX_ERROR_LOG(rc);
-            PRTE_ACTIVATE_JOB_STATE(NULL, PRTE_JOB_STATE_FORCED_EXIT);
+            forward_unreadable();
             return;
         }
     }
-    if(PMIX_SUCCESS != unpack_span(buffer, &sender_span)) return;
+    if(PMIX_SUCCESS != unpack_span(buffer, &sender_span)) {
+        forward_unreadable();
+        return;
+    }
 
     /* Ignore messages from old parents - but "parent" is a question about the
      * tree this broadcast is travelling, which is why the signature has to be
@@ -815,7 +831,10 @@ void prte_grpcomm_xcast_recv(
         sig.op_id <= TREE_OF(sig).op_id_completed;
 
     pmix_rank_t ack_id;
-    if(PMIX_SUCCESS != unpack_ack_id(buffer, &ack_id)) return;
+    if(PMIX_SUCCESS != unpack_ack_id(buffer, &ack_id)) {
+        forward_unreadable();
+        return;
+    }
 
     if(complete) {
         send_ack_to(&sig, ack_id, sender->rank);
@@ -843,6 +862,7 @@ void prte_grpcomm_xcast_recv(
         if(PMIX_SUCCESS != unpack_msg(buffer, op)){
             pmix_list_remove_item(&XCAST.ops, &op->super);
             PMIX_RELEASE(op);
+            forward_unreadable();
             return;
         }
     }
@@ -1500,13 +1520,14 @@ static void finish_op(op_t* op) {
             return rc;                                                 \
         }                                                              \
     }
+/* Reports and returns; what an unreadable message means is the caller's
+ * call - see forward_unreadable() */
 #define DIRECT_XCAST_UNPACK(buf, ptr, type)                            \
     {                                                                  \
         int32_t _count = 1;                                            \
         int rc = PMIx_Data_unpack(NULL, buf, ptr, &_count, type);      \
         if (PMIX_SUCCESS != rc) {                                      \
             PMIX_ERROR_LOG(rc);                                        \
-            PRTE_ACTIVATE_JOB_STATE(NULL, PRTE_JOB_STATE_FORCED_EXIT); \
             return rc;                                                 \
         }                                                              \
     }

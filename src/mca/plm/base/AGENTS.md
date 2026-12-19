@@ -278,6 +278,17 @@ knowing where a tool sits is no reason to make the DVM exit, which is
 what the old `NOT_FOUND` did by falling into the master's `CLEANUP`
 (→ `FORCED_EXIT`).
 
+### What ends the DVM from here, and what does not
+
+The master's `CLEANUP` still activates `FORCED_EXIT` for a message it cannot
+read: a report cut short leaves the rest of its buffer meaningless. A report
+that can be read but names a proc or job the master does not hold
+(`report_unknown()`), and a command with no handler, are logged at verbosity
+1 and dropped, and a message's other entries are still taken: there is no
+state for them to change, and a job can end before its last report arrives.
+`LOCAL_LAUNCH_COMP` reads an entry's pid, state and exit code before it
+looks at the proc, so a dropped entry does not leave the buffer mid-entry.
+
 ### Two handlers that used to live here
 
 `prte_plm_base_vm_ready()` and `prte_plm_base_setup_job_complete()` are
