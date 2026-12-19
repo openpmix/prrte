@@ -813,7 +813,12 @@ slurm-shim audit                 # every wrapped command, in order
 slurm-shim nodefile              # lines and bytes of the last srun's node file
 slurm-shim set bad_json 1        # scontrol --json prints garbage, exits 0
 slurm-shim set scancel_fail 1    # scancel fails, verbosely
+slurm-shim set scontrol_stall 30 # scontrol --json answers 30s late
 ```
+
+`scontrol_stall` is what `elastic_fault_group` uses to check that the HNP
+does not wait on a command inline: a launch submitted while an extend's
+`scontrol` is stalled has to go through well before the stall ends.
 
 Three properties of it are deliberate:
 

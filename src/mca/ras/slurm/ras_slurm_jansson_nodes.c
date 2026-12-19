@@ -2,6 +2,7 @@
 /*
  * Copyright (c) 2026      Barcelona Supercomputing Center (BSC-CNS).
  *                         All rights reserved.
+ * Copyright (c) 2026      Nanook Consulting  All rights reserved.
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -205,67 +206,109 @@ static int prte_ras_slurm_json_job_nodes_member(prte_json_window_t *win, const c
  * hold exactly that many.
  *
  * threads_per_core is a member of the job rather than of a node, and Slurm
- * prints it after the array, so it is only settled once this returns. It
- * reads back as 1 where the record leaves it unset or infinite.
+ * prints it after the array, so it is only settled once the walk is done:
+ * done is handed it, reading 1 where the record leaves it unset or
+ * infinite. done is called once, with the outcome, if this returns
+ * PRTE_SUCCESS; the other two only before it.
  *
  * @param[in]  slurm_jobid       Slurm job ID to query.
  * @param[in]  count_cb          called once with nodes/count; may be NULL.
  * @param[in]  node_cb           called once per allocated node.
  * @param[in]  cbdata            passed to both callbacks.
- * @param[out] threads_per_core  the job's threads_per_core; may be NULL.
+ * @param[in]  done              called with the outcome.
+ * @param[in]  done_cbdata       passed to done.
  */
+typedef void (*prte_ras_slurm_walked_fn_t)(int err, int threads_per_core, void *cbdata);
+
+typedef struct {
+    prte_ras_slurm_alloc_walk_t walk;
+    char *jobid;
+    prte_ras_slurm_walked_fn_t done;
+    void *cbdata;
+} prte_ras_slurm_alloc_read_t;
+
+static void prte_ras_slurm_alloc_read_free(prte_ras_slurm_alloc_read_t *r)
+{
+    if (NULL != r->walk.keep.kept) {
+        json_decref(r->walk.keep.kept);
+    }
+    free(r->jobid);
+    free(r);
+}
+
+static void prte_ras_slurm_alloc_walked(int err, void *cbdata)
+{
+    prte_ras_slurm_alloc_read_t *r = (prte_ras_slurm_alloc_read_t *) cbdata;
+    prte_ras_slurm_alloc_walk_t *walk = &r->walk;
+    int64_t threads = 0;
+    int threads_per_core = 1;
+
+    if (PRTE_SUCCESS == err && !walk->seen_allocation) {
+        err = PRTE_ERR_JSON_PARSE_FAILURE;
+    }
+
+    if (PRTE_SUCCESS == err && walk->have_count && walk->seen != walk->stated) {
+        pmix_output(0, "ras:slurm:walk_alloc_nodes: job %s says it holds %lu nodes"
+                       " but listed %lu.",
+                    r->jobid, (unsigned long) walk->stated, (unsigned long) walk->seen);
+        err = PRTE_ERR_JSON_PARSE_FAILURE;
+    }
+
+    if (PRTE_SUCCESS == err) {
+        err = prte_ras_slurm_get_json_numobj_value(walk->keep.kept, "threads_per_core", &threads);
+
+        /* Unset, infinite and out of range all read back as one thread. */
+        if (PRTE_SUCCESS == err) {
+            threads_per_core = (0 < threads && PRTE_SLURM_MAX_THREADS_PER_CORE >= threads)
+                                   ? (int) threads
+                                   : 1;
+        }
+    }
+
+    r->done(err, threads_per_core, r->cbdata);
+    prte_ras_slurm_alloc_read_free(r);
+}
+
 static int prte_ras_slurm_walk_alloc_nodes(const char *slurm_jobid,
                                            prte_ras_slurm_alloc_count_fn_t count_cb,
                                            prte_ras_slurm_alloc_node_fn_t node_cb, void *cbdata,
-                                           int *threads_per_core)
+                                           prte_ras_slurm_walked_fn_t done, void *done_cbdata)
 {
     static const char *const keys[] = {"threads_per_core", NULL};
 
-    prte_ras_slurm_alloc_walk_t walk = {0};
-    int64_t threads = 0;
+    prte_ras_slurm_alloc_read_t *r;
     int err;
 
-    if (NULL == node_cb) {
+    if (NULL == node_cb || NULL == done || NULL == slurm_jobid) {
         PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
         return PRTE_ERR_BAD_PARAM;
     }
 
-    walk.count_cb = count_cb;
-    walk.node_cb = node_cb;
-    walk.cbdata = cbdata;
-    walk.keep.keys = keys;
-    walk.keep.kept = json_object();
+    r = (prte_ras_slurm_alloc_read_t *) calloc(1, sizeof(*r));
+    if (NULL == r) {
+        PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
+        return PRTE_ERR_OUT_OF_RESOURCE;
+    }
+    r->walk.count_cb = count_cb;
+    r->walk.node_cb = node_cb;
+    r->walk.cbdata = cbdata;
+    r->walk.keep.keys = keys;
+    r->walk.keep.kept = json_object();
+    r->jobid = strdup(slurm_jobid);
+    r->done = done;
+    r->cbdata = done_cbdata;
 
-    if (NULL == walk.keep.kept) {
+    if (NULL == r->walk.keep.kept || NULL == r->jobid) {
+        prte_ras_slurm_alloc_read_free(r);
         PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
         return PRTE_ERR_OUT_OF_RESOURCE;
     }
 
-    err = prte_ras_slurm_json_run(slurm_jobid, prte_ras_slurm_json_job_nodes_member, &walk);
-
-    if (PRTE_SUCCESS == err && !walk.seen_allocation) {
-        err = PRTE_ERR_JSON_PARSE_FAILURE;
+    err = prte_ras_slurm_json_start(slurm_jobid, prte_ras_slurm_json_job_nodes_member, &r->walk,
+                                    prte_ras_slurm_alloc_walked, r);
+    if (PRTE_SUCCESS != err) {
+        prte_ras_slurm_alloc_read_free(r);
     }
-
-    if (PRTE_SUCCESS == err && walk.have_count && walk.seen != walk.stated) {
-        pmix_output(0, "ras:slurm:walk_alloc_nodes: job %s says it holds %lu nodes"
-                       " but listed %lu.",
-                    slurm_jobid, (unsigned long) walk.stated, (unsigned long) walk.seen);
-        err = PRTE_ERR_JSON_PARSE_FAILURE;
-    }
-
-    if (PRTE_SUCCESS == err && NULL != threads_per_core) {
-        err = prte_ras_slurm_get_json_numobj_value(walk.keep.kept, "threads_per_core", &threads);
-
-        /* Unset, infinite and out of range all read back as one thread. */
-        if (PRTE_SUCCESS == err) {
-            *threads_per_core = (0 < threads && PRTE_SLURM_MAX_THREADS_PER_CORE >= threads)
-                                    ? (int) threads
-                                    : 1;
-        }
-    }
-
-    json_decref(walk.keep.kept);
     return err;
 }
 
@@ -554,14 +597,34 @@ static int prte_ras_slurm_collect_alloc_node(size_t index, json_t *node_obj, voi
                                         cpu_max_count);
 }
 
-int prte_ras_slurm_add_modified_resources(const char *slurm_jobid, pmix_list_t *node_list)
+typedef struct {
+    prte_ras_slurm_alloc_list_t collected;
+    pmix_list_t *node_list;
+    prte_ras_slurm_done_fn_t done;
+    void *cbdata;
+} prte_ras_slurm_add_read_t;
+
+static void prte_ras_slurm_added_walked(int err, int threads_per_core, void *cbdata)
 {
-    prte_ras_slurm_alloc_list_t collected = {NULL, 0, 0};
-    int threads_per_core = 1;
+    prte_ras_slurm_add_read_t *a = (prte_ras_slurm_add_read_t *) cbdata;
+
+    if(PRTE_SUCCESS == err) {
+        err = prte_ras_slurm_alloc_list_to_nodes(&a->collected, threads_per_core, a->node_list);
+    }
+
+    prte_ras_slurm_alloc_list_destruct(&a->collected);
+    a->done(err, a->cbdata);
+    free(a);
+}
+
+int prte_ras_slurm_add_modified_resources(const char *slurm_jobid, pmix_list_t *node_list,
+                                          prte_ras_slurm_done_fn_t done, void *cbdata)
+{
+    prte_ras_slurm_add_read_t *a;
     uint32_t jobid_val;
     int err;
 
-    if(NULL == slurm_jobid || NULL == node_list) {
+    if(NULL == slurm_jobid || NULL == node_list || NULL == done) {
         PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
         return PRTE_ERR_BAD_PARAM;
     }
@@ -573,14 +636,20 @@ int prte_ras_slurm_add_modified_resources(const char *slurm_jobid, pmix_list_t *
         return err;
     }
 
-    err = prte_ras_slurm_walk_alloc_nodes(slurm_jobid, NULL, prte_ras_slurm_collect_alloc_node,
-                                          &collected, &threads_per_core);
-
-    if(PRTE_SUCCESS == err) {
-        err = prte_ras_slurm_alloc_list_to_nodes(&collected, threads_per_core, node_list);
+    a = (prte_ras_slurm_add_read_t *) calloc(1, sizeof(*a));
+    if (NULL == a) {
+        PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
+        return PRTE_ERR_OUT_OF_RESOURCE;
     }
+    a->node_list = node_list;
+    a->done = done;
+    a->cbdata = cbdata;
 
-    prte_ras_slurm_alloc_list_destruct(&collected);
+    err = prte_ras_slurm_walk_alloc_nodes(slurm_jobid, NULL, prte_ras_slurm_collect_alloc_node,
+                                          &a->collected, prte_ras_slurm_added_walked, a);
+    if (PRTE_SUCCESS != err) {
+        free(a);
+    }
 
     return err;
 }
@@ -588,19 +657,41 @@ int prte_ras_slurm_add_modified_resources(const char *slurm_jobid, pmix_list_t *
 /**
  * Synchronize a session's node list with a reduced Slurm allocation.
  *
- * Nodes no longer present in the allocation are appended to
- * removed_nodes.
+ * The record is read first and the session's nodes matched against it only
+ * once the whole of it is in: the walk collects the names Slurm lists, and
+ * the session is consulted at the end, so nothing of the session is held
+ * across the wait for scontrol. Its node count is taken at the start, so
+ * that the count Slurm states can be judged as soon as it arrives, and taken
+ * again at the end - a session whose nodes changed in between is refused
+ * rather than matched against a record of what it was.
+ *
+ * Nodes no longer present in the allocation are handed to done in
+ * removed_nodes, each still carrying the session's reference to it, which
+ * done must drop. The array is the caller's only for the call.
  *
  * @param[in] slurm_jobid Slurm job identifier.
- * @param[in,out] session Session to update.
- * @param[out] removed_nodes Receives detached nodes; must be empty.
+ * @param[in] session     Session to update; retained until done.
  */
-/* The session's nodes, and which of them the record still lists. */
 typedef struct {
-    pmix_pointer_array_t *matched;
-    pmix_pointer_array_t *unmatched;
+    prte_session_t *session;
+    char *jobid;
+    char **names;
     size_t session_nodes;
+    prte_ras_slurm_detach_fn_t done;
+    void *cbdata;
 } prte_ras_slurm_detach_t;
+
+static size_t prte_ras_slurm_session_node_count(prte_session_t *session)
+{
+    size_t n = 0;
+
+    for (int i = 0; i < session->nodes->size; i++) {
+        if (NULL != pmix_pointer_array_get_item(session->nodes, i)) {
+            n++;
+        }
+    }
+    return n;
+}
 
 static int prte_ras_slurm_detach_count(size_t node_count, void *cbdata)
 {
@@ -621,9 +712,16 @@ static int prte_ras_slurm_detach_node(size_t index, json_t *node_obj, void *cbda
     prte_ras_slurm_detach_t *detach = (prte_ras_slurm_detach_t *) cbdata;
     const char *nodename_string;
     json_t *nodename;
-    int session_node_idx;
     int err;
-    int j;
+
+    /* the walk holds the array to the stated count, which the count check
+     * holds below the session's; this is the bound for a record that
+     * states none */
+    if (index >= detach->session_nodes) {
+        err = PRTE_ERR_NOT_FOUND;
+        PRTE_ERROR_LOG(err);
+        return err;
+    }
 
     if (!json_is_object(node_obj)) {
         err = PRTE_ERR_JSON_PARSE_FAILURE;
@@ -647,76 +745,71 @@ static int prte_ras_slurm_detach_node(size_t index, json_t *node_obj, void *cbda
         return err;
     }
 
-    session_node_idx = (int) index;
-
-    /* find the equivalent node in the list of unmatched nodes.
-     * We expect (but do not strictly require) the ordering here
-     * to be favorable; i.e. node at index i should be the
-     * one we are looking for */
-    for (j = 0; j < detach->unmatched->size; j++) {
-        prte_node_t *curr = (prte_node_t *) pmix_pointer_array_get_item(detach->unmatched,
-                                                                        session_node_idx);
-
-        if (NULL != curr && NULL != curr->name && 0 == strcmp(curr->name, nodename_string)) {
-            pmix_pointer_array_add(detach->matched, curr);
-            pmix_pointer_array_set_item(detach->unmatched, session_node_idx, NULL);
-            return PRTE_SUCCESS;
-        }
-
-        if (++session_node_idx >= detach->unmatched->size) {
-            session_node_idx = 0;
-        }
-    }
-
-    err = PRTE_ERR_NOT_FOUND;
-    PRTE_ERROR_LOG(err);
-    return err;
-}
-
-int prte_ras_slurm_detach_nodes(const char *slurm_jobid, prte_session_t *session, pmix_pointer_array_t *removed_nodes)
-{
-    pmix_pointer_array_t matched_nodes, unmatched_nodes;
-    prte_ras_slurm_detach_t detach;
-    int err;
-    int i;
-
-    if (NULL == slurm_jobid || NULL == removed_nodes ||
-        NULL == session || NULL == session->nodes ||
-        0 != removed_nodes->size) {
-        PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
-        return PRTE_ERR_BAD_PARAM;
-    }
-
-    err = prte_ras_slurm_validate_jobid(slurm_jobid);
-
-    if(PRTE_SUCCESS != err) {
+    if (PMIX_SUCCESS != PMIx_Argv_append_nosize(&detach->names, nodename_string)) {
+        err = PRTE_ERR_OUT_OF_RESOURCE;
         PRTE_ERROR_LOG(err);
         return err;
+    }
+
+    return PRTE_SUCCESS;
+}
+
+/* Match the names the record listed against the session's nodes */
+static int prte_ras_slurm_detach_match(prte_ras_slurm_detach_t *detach,
+                                       pmix_pointer_array_t *removed_nodes)
+{
+    prte_session_t *session = detach->session;
+    pmix_pointer_array_t matched_nodes, unmatched_nodes;
+    int err = PRTE_SUCCESS;
+    int i, j;
+
+    if (prte_ras_slurm_session_node_count(session) != detach->session_nodes) {
+        pmix_output(0, "ras:slurm:detach_nodes: the nodes of job %s changed while its"
+                       " record was read; not detaching any.", detach->jobid);
+        return PRTE_ERR_RESOURCE_BUSY;
     }
 
     PMIX_CONSTRUCT(&matched_nodes, pmix_pointer_array_t);
     PMIX_CONSTRUCT(&unmatched_nodes, pmix_pointer_array_t);
 
-    detach.matched = &matched_nodes;
-    detach.unmatched = &unmatched_nodes;
-    detach.session_nodes = 0;
-
-    /* Built before the record is read, so the count Slurm states can be
-     * judged the moment it arrives. */
     for (i = 0; i < session->nodes->size; i++) {
         prte_node_t *node_ptr = (prte_node_t *)pmix_pointer_array_get_item(session->nodes, i);
 
         if (NULL != node_ptr) {
             pmix_pointer_array_add(&unmatched_nodes, node_ptr);
-            detach.session_nodes++;
         }
     }
 
-    err = prte_ras_slurm_walk_alloc_nodes(slurm_jobid, prte_ras_slurm_detach_count,
-                                          prte_ras_slurm_detach_node, &detach, NULL);
+    for (size_t n = 0; NULL != detach->names && NULL != detach->names[n]; n++) {
+        const char *nodename_string = detach->names[n];
+        int session_node_idx = (int) n;
+        bool found = false;
 
-    if(PRTE_SUCCESS != err) {
-        goto cleanup;
+        /* find the equivalent node in the list of unmatched nodes.
+         * We expect (but do not strictly require) the ordering here
+         * to be favorable; i.e. node at index i should be the
+         * one we are looking for */
+        for (j = 0; j < unmatched_nodes.size; j++) {
+            prte_node_t *curr = (prte_node_t *) pmix_pointer_array_get_item(&unmatched_nodes,
+                                                                            session_node_idx);
+
+            if (NULL != curr && NULL != curr->name && 0 == strcmp(curr->name, nodename_string)) {
+                pmix_pointer_array_add(&matched_nodes, curr);
+                pmix_pointer_array_set_item(&unmatched_nodes, session_node_idx, NULL);
+                found = true;
+                break;
+            }
+
+            if (++session_node_idx >= unmatched_nodes.size) {
+                session_node_idx = 0;
+            }
+        }
+
+        if (!found) {
+            err = PRTE_ERR_NOT_FOUND;
+            PRTE_ERROR_LOG(err);
+            goto cleanup;
+        }
     }
 
     /* success, clear out old entries and reconstruct the node list*/
@@ -745,6 +838,70 @@ cleanup:
 
     PMIX_DESTRUCT(&matched_nodes);
     PMIX_DESTRUCT(&unmatched_nodes);
+
+    return err;
+}
+
+static void prte_ras_slurm_detach_free(prte_ras_slurm_detach_t *detach)
+{
+    PMIX_RELEASE(detach->session);
+    free(detach->jobid);
+    PMIx_Argv_free(detach->names);
+    free(detach);
+}
+
+static void prte_ras_slurm_detach_walked(int err, int threads_per_core, void *cbdata)
+{
+    prte_ras_slurm_detach_t *detach = (prte_ras_slurm_detach_t *) cbdata;
+    pmix_pointer_array_t removed_nodes;
+    PRTE_HIDE_UNUSED_PARAMS(threads_per_core);
+
+    PMIX_CONSTRUCT(&removed_nodes, pmix_pointer_array_t);
+    if (PRTE_SUCCESS == err) {
+        err = prte_ras_slurm_detach_match(detach, &removed_nodes);
+    }
+    detach->done(err, &removed_nodes, detach->cbdata);
+    PMIX_DESTRUCT(&removed_nodes);
+    prte_ras_slurm_detach_free(detach);
+}
+
+int prte_ras_slurm_detach_nodes(const char *slurm_jobid, prte_session_t *session,
+                                prte_ras_slurm_detach_fn_t done, void *cbdata)
+{
+    prte_ras_slurm_detach_t *detach;
+    int err;
+
+    if (NULL == slurm_jobid || NULL == done ||
+        NULL == session || NULL == session->nodes) {
+        PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
+        return PRTE_ERR_BAD_PARAM;
+    }
+
+    err = prte_ras_slurm_validate_jobid(slurm_jobid);
+
+    if(PRTE_SUCCESS != err) {
+        PRTE_ERROR_LOG(err);
+        return err;
+    }
+
+    detach = (prte_ras_slurm_detach_t *) calloc(1, sizeof(*detach));
+    if (NULL == detach || NULL == (detach->jobid = strdup(slurm_jobid))) {
+        free(detach);
+        PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
+        return PRTE_ERR_OUT_OF_RESOURCE;
+    }
+    PMIX_RETAIN(session);
+    detach->session = session;
+    detach->session_nodes = prte_ras_slurm_session_node_count(session);
+    detach->done = done;
+    detach->cbdata = cbdata;
+
+    err = prte_ras_slurm_walk_alloc_nodes(slurm_jobid, prte_ras_slurm_detach_count,
+                                          prte_ras_slurm_detach_node, detach,
+                                          prte_ras_slurm_detach_walked, detach);
+    if (PRTE_SUCCESS != err) {
+        prte_ras_slurm_detach_free(detach);
+    }
 
     return err;
 }

@@ -49,15 +49,21 @@ int prte_ras_slurm_json_load(prte_json_window_t *win, const char *what, json_t *
 /* Keep the members named in a prte_ras_slurm_json_keep_t and skip the rest. */
 int prte_ras_slurm_json_keep_member(prte_json_window_t *win, const char *key, void *cbdata);
 
-/* Run "scontrol show job" and hand each member of the job it names to
- * job_handler. */
-int prte_ras_slurm_json_run(const char *slurm_jobid,
-                            prte_json_window_member_fn_t job_handler, void *job_cbdata);
+/* Each read of a job's record below is started, not waited for: it returns
+ * PRTE_SUCCESS once scontrol is running, and the callback then hears the
+ * outcome, once; any other return means no callback will be made. */
+typedef void (*prte_ras_slurm_json_done_fn_t)(int err, void *cbdata);
+/* On PRTE_SUCCESS, job is a new reference for the callback to decref */
+typedef void (*prte_ras_slurm_fields_fn_t)(int err, json_t *job, void *cbdata);
 
-/* Read the named members of a job's record into an object the caller
- * decrefs. */
+/* Run "scontrol show job" and hand each member of the job it names to
+ * job_handler, then the outcome to done. */
+int prte_ras_slurm_json_start(const char *slurm_jobid, prte_json_window_member_fn_t job_handler,
+                              void *job_cbdata, prte_ras_slurm_json_done_fn_t done, void *cbdata);
+
+/* Read the named members of a job's record into an object handed to done. */
 int prte_ras_slurm_read_job_fields(const char *slurm_jobid, const char *const *keys,
-                                   json_t **job_info_out);
+                                   prte_ras_slurm_fields_fn_t done, void *cbdata);
 
 /* Read one Slurm numeric object out of a job record. Absent, unset and
  * infinite all read back as 0. */

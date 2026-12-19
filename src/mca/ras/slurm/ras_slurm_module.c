@@ -348,6 +348,8 @@ static pmix_status_t modify(prte_pmix_server_req_t *req)
 
 static int prte_ras_slurm_finalize(void)
 {
+    /* The event loop has stopped, so from here a command is waited for */
+    prte_ras_slurm_cmds_finalizing();
     /* Cancel first: scancel is what gives the resources back, and killing a
      * salloc child is not */
     prte_ras_slurm_modify_cancel_finalize();
@@ -358,6 +360,8 @@ static int prte_ras_slurm_finalize(void)
         PMIX_RELEASE(prte_slurm_session_stack);
         prte_slurm_session_stack = NULL;
     }
+    /* Last, after every scancel: the salloc children still running */
+    prte_ras_slurm_cmds_finalize();
     return PRTE_SUCCESS;
 }
 
