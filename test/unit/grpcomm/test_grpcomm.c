@@ -79,6 +79,7 @@
 #include "src/grpcomm/grpcomm.h"
 #include "src/grpcomm/grpcomm_internal.h"
 #include "src/prted/pmix/pmix_server_internal.h"
+#include "src/mca/state/state.h"
 
 #define CHECK(label, cond)                                              \
     do {                                                                \
@@ -2481,6 +2482,15 @@ static void xcast_ack_from(const char *nspace, pmix_rank_t rank, size_t op_id,
 }
 #endif
 
+#if PRTE_TEST_GRPCOMM_INTERNALS
+static int xcast_job_state = -1;
+static void xcast_record_job_state(prte_job_t *jdata, prte_job_state_t state)
+{
+    PRTE_HIDE_UNUSED_PARAMS(jdata);
+    xcast_job_state = (int) state;
+}
+#endif
+
 /*
  * A daemon holding a broadcast retires it once every daemon it sent it to has
  * acked.  An ack counted whenever it carried the round's id, so one child's
@@ -2576,6 +2586,53 @@ static int test_xcast_ack_awaited(void)
     xcast_ack_from("ack-test-dvm", a, 12, 1);
     CHECK("xcast ack: the child that acked the old round is awaited in the new",
           12 == routing->op_id_completed);
+
+    /* An ack or a poll that cannot be read is dropped; a forward that cannot
+     * be read still ends the DVM, its broadcast being lost to our subtree */
+    {
+        void (*save_job)(prte_job_t *, prte_job_state_t) = prte_state.activate_job_state;
+        pmix_data_buffer_t *buf;
+        pmix_proc_t from;
+        uint8_t t = (uint8_t) PRTE_GRPCOMM_TOPO_ROUTING;
+        size_t id = 13;
+
+        prte_state.activate_job_state = xcast_record_job_state;
+        xcast_job_state = -1;
+        PMIX_LOAD_PROCID(&from, PRTE_PROC_MY_NAME->nspace, a);
+        PMIX_DATA_BUFFER_CREATE(buf);
+        (void) PMIx_Data_pack(NULL, buf, &t, 1, PMIX_UINT8);
+        prte_grpcomm_xcast_ack(PRTE_SUCCESS, &from, buf, PRTE_RML_TAG_XCAST_ACK, NULL);
+        PMIX_DATA_BUFFER_RELEASE(buf);
+        CHECK("xcast ack: an ack cut short does not end the DVM",
+              PRTE_JOB_STATE_FORCED_EXIT != xcast_job_state);
+        PMIX_DATA_BUFFER_CREATE(buf);
+        t = (uint8_t) PRTE_GRPCOMM_TOPO_COUNT;
+        (void) PMIx_Data_pack(NULL, buf, &t, 1, PMIX_UINT8);
+        (void) PMIx_Data_pack(NULL, buf, &id, 1, PMIX_SIZE);
+        prte_grpcomm_xcast_ack(PRTE_SUCCESS, &from, buf, PRTE_RML_TAG_XCAST_ACK, NULL);
+        PMIX_DATA_BUFFER_RELEASE(buf);
+        CHECK("xcast ack: nor one naming no tree", PRTE_JOB_STATE_FORCED_EXIT != xcast_job_state);
+
+        PMIX_LOAD_PROCID(&from, PRTE_PROC_MY_NAME->nspace, PRTE_PROC_MY_PARENT->rank);
+        PMIX_DATA_BUFFER_CREATE(buf);
+        t = (uint8_t) PRTE_GRPCOMM_TOPO_ROUTING;
+        (void) PMIx_Data_pack(NULL, buf, &t, 1, PMIX_UINT8);
+        (void) PMIx_Data_pack(NULL, buf, &id, 1, PMIX_SIZE);
+        prte_grpcomm_xcast_recv(PRTE_SUCCESS, &from, buf, PRTE_RML_TAG_XCAST, NULL);
+        PMIX_DATA_BUFFER_RELEASE(buf);
+        CHECK("xcast ack: a forward cut short does",
+              PRTE_JOB_STATE_FORCED_EXIT == xcast_job_state);
+        xcast_job_state = -1;
+        PMIX_DATA_BUFFER_CREATE(buf);
+        t = (uint8_t) PRTE_GRPCOMM_TOPO_COUNT;
+        (void) PMIx_Data_pack(NULL, buf, &t, 1, PMIX_UINT8);
+        (void) PMIx_Data_pack(NULL, buf, &id, 1, PMIX_SIZE);
+        prte_grpcomm_xcast_recv(PRTE_SUCCESS, &from, buf, PRTE_RML_TAG_XCAST, NULL);
+        PMIX_DATA_BUFFER_RELEASE(buf);
+        CHECK("xcast ack: and so does one naming no tree",
+              PRTE_JOB_STATE_FORCED_EXIT == xcast_job_state);
+        prte_state.activate_job_state = save_job;
+    }
 
     /* The same on a derived tree, which no daemon is told has changed: the
      * fault handler re-derives it and re-forwards each op held on it.  Daemon
