@@ -1167,8 +1167,8 @@ prototype here compiles and then mismatches the real library.
 
 **`ras/slurm`'s `modify` surface is covered in `contrib/dockerswarm`, not
 in the unit test.
-** Extend, release and cancel shell out to
-`sbatch`/`scontrol` and only mean anything across several nodes, and each
+** Extend, release and cancel run
+`salloc`/`scontrol`/`scancel` and only mean anything across several nodes, and each
 of them returns `PRTE_ERR_NOT_AVAILABLE` outright unless the component's
 **extensions** were built — which needs jansson *and* SLURM 24.05 or later
 at configure time (`PRTE_HAVE_SLURM_EXTENSIONS`, see
@@ -1179,7 +1179,7 @@ harnesses pass `--with-jansson` deliberately and are the only automated
 builds anywhere that even compile the `ras_slurm_jansson*.c` files — but only
 [`contrib/slurmswarm`](../../../contrib/slurmswarm/) *runs* it, against ten
 containers holding a real `slurmctld`. `validate_hostname`,
-`prte_ras_slurm_drain_cmd_output` and the JSON parser live on that path only
+the commands it runs and the JSON parser live on that path only
 and are exercised there, as are the paths that exist purely to survive a
 misbehaving scheduler (a failing `scancel`, unparsable JSON, a request
 cancelled while its job is still `PENDING`) — the last of which a live

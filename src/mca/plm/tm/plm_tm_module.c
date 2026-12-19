@@ -82,7 +82,6 @@
 #include "src/util/pmix_argv.h"
 #include "src/util/pmix_basename.h"
 #include "src/util/pmix_environ.h"
-#include "src/util/pmix_fd.h"
 #include "src/util/pmix_output.h"
 #include "src/util/pmix_printf.h"
 
@@ -91,9 +90,9 @@
 #include "src/mca/state/state.h"
 #include "src/rml/rml.h"
 #include "src/runtime/prte_globals.h"
-#include "src/runtime/prte_wait.h"
 #include "src/util/name_fns.h"
 #include "src/util/proc_info.h"
+#include "src/util/prte_child.h"
 #include "src/util/prte_dvm_key.h"
 #include "src/util/prte_hmac.h"
 #include "src/util/prte_show_help.h"
@@ -120,35 +119,18 @@ prte_plm_base_module_t prte_plm_tm_module = {
     .finalize = plm_tm_finalize
 };
 
-/* One run of the helper: the daemons it was asked to start, and the two
- * pipes to it. On `launches` from the fork until the helper is reaped. */
+/* One run of the helper: the daemons it was asked to start, and the
+ * helper itself. On `launches` from the start until the helper is reaped. */
 typedef struct {
     pmix_list_item_t super;
-    /* what prte_wait_cb tracks: carries the helper's pid */
-    prte_proc_t *helper;
+    /* the helper, run by prte_child */
+    prte_child_t *helper;
     /* this launch's daemons, retained, and whether each has been settled -
      * reported as failed, or seen to need no report */
     prte_proc_t **daemons;
     bool *settled;
     int ndaemons;
-    /* the helper's stdin: what we still have to write to it */
-    int in_fd;
-    int in_rfd;
-    char *in_buf;
-    size_t in_len;
-    size_t in_sent;
-    prte_event_t in_ev;
-    bool in_ev_active;
-    /* the helper's stdout, and the part of a line read so far */
-    int out_fd;
-    prte_event_t out_ev;
-    bool out_ev_active;
-    char out_buf[256];
-    size_t out_len;
 } tm_launch_t;
-
-static void finish_input(tm_launch_t *l);
-static void stop_output(tm_launch_t *l);
 
 static void launch_con(tm_launch_t *l)
 {
@@ -156,27 +138,11 @@ static void launch_con(tm_launch_t *l)
     l->daemons = NULL;
     l->settled = NULL;
     l->ndaemons = 0;
-    l->in_fd = -1;
-    l->in_rfd = -1;
-    l->in_buf = NULL;
-    l->in_len = 0;
-    l->in_sent = 0;
-    /* each event is set when its descriptor is, and the active flags say
-     * when that has happened */
-    memset(&l->in_ev, 0, sizeof(l->in_ev));
-    l->in_ev_active = false;
-    l->out_fd = -1;
-    memset(&l->out_ev, 0, sizeof(l->out_ev));
-    l->out_ev_active = false;
-    memset(l->out_buf, 0, sizeof(l->out_buf));
-    l->out_len = 0;
 }
 static void launch_des(tm_launch_t *l)
 {
     int n;
 
-    finish_input(l);
-    stop_output(l);
     for (n = 0; n < l->ndaemons; n++) {
         if (NULL != l->daemons[n]) {
             PMIX_RELEASE(l->daemons[n]);
@@ -295,139 +261,22 @@ static void helper_line(tm_launch_t *l, const char *line)
     free(reason);
 }
 
-/* Read what the helper has written, handling each whole line. Returns
- * true once it has seen the end of the helper's output. */
-static bool drain_output(tm_launch_t *l)
+/* one line of the helper's output */
+static void helper_said(prte_child_t *child, const char *line, void *cbdata)
 {
-    char *nl;
-    ssize_t r;
-    size_t used;
-
-    if (0 > l->out_fd) {
-        return true;
-    }
-    for (;;) {
-        r = read(l->out_fd, l->out_buf + l->out_len, sizeof(l->out_buf) - 1 - l->out_len);
-        if (0 > r) {
-            if (EINTR == errno) {
-                continue;
-            }
-            if (EAGAIN == errno || EWOULDBLOCK == errno) {
-                return false;
-            }
-            break;
-        }
-        if (0 == r) {
-            break;
-        }
-        l->out_len += r;
-        l->out_buf[l->out_len] = '\0';
-        used = 0;
-        while (NULL != (nl = strchr(l->out_buf + used, '\n'))) {
-            *nl = '\0';
-            helper_line(l, l->out_buf + used);
-            used = nl - l->out_buf + 1;
-        }
-        memmove(l->out_buf, l->out_buf + used, l->out_len - used);
-        l->out_len -= used;
-        if (sizeof(l->out_buf) - 1 == l->out_len) {
-            /* no line of the helper's is this long */
-            l->out_len = 0;
-        }
-    }
-    stop_output(l);
-    return true;
+    PRTE_HIDE_UNUSED_PARAMS(child);
+    helper_line((tm_launch_t *) cbdata, line);
 }
 
-static void read_output(int fd, short args, void *cbdata)
-{
-    PRTE_HIDE_UNUSED_PARAMS(fd, args);
-    (void) drain_output((tm_launch_t *) cbdata);
-}
-
-static void stop_output(tm_launch_t *l)
-{
-    if (l->out_ev_active) {
-        prte_event_del(&l->out_ev);
-        l->out_ev_active = false;
-    }
-    if (0 <= l->out_fd) {
-        close(l->out_fd);
-        l->out_fd = -1;
-    }
-}
-
-/* Done with the helper's stdin, whether it was all written or not. The
- * buffer holds the DVM key. */
-static void finish_input(tm_launch_t *l)
-{
-    if (l->in_ev_active) {
-        prte_event_del(&l->in_ev);
-        l->in_ev_active = false;
-    }
-    if (0 <= l->in_fd) {
-        close(l->in_fd);
-        l->in_fd = -1;
-    }
-    if (0 <= l->in_rfd) {
-        close(l->in_rfd);
-        l->in_rfd = -1;
-    }
-    if (NULL != l->in_buf) {
-        prte_secure_zero(l->in_buf, l->in_len);
-        free(l->in_buf);
-        l->in_buf = NULL;
-    }
-}
-
-/* Write as much of the helper's input as its pipe takes, and come back
- * for the rest. We hold the pipe's read end open as well as the helper
- * does, so a write never meets a closed pipe - which would raise SIGPIPE,
- * and prte aborts on that - however soon the helper goes; if it goes
- * first, its reaping ends the write. */
-static void write_input(int fd, short args, void *cbdata)
+/* The helper has ended, and all it wrote has been read: any daemon it said
+ * nothing about is lost with it. */
+static void helper_exited(prte_child_t *child, void *cbdata)
 {
     tm_launch_t *l = (tm_launch_t *) cbdata;
-    ssize_t w;
-    PRTE_HIDE_UNUSED_PARAMS(fd, args);
-
-    while (l->in_sent < l->in_len) {
-        w = write(l->in_fd, l->in_buf + l->in_sent, l->in_len - l->in_sent);
-        if (0 > w) {
-            if (EINTR == errno) {
-                continue;
-            }
-            if (EAGAIN == errno || EWOULDBLOCK == errno) {
-                if (!l->in_ev_active) {
-                    prte_event_set(prte_event_base, &l->in_ev, l->in_fd,
-                                   PRTE_EV_WRITE | PRTE_EV_PERSIST, write_input, l);
-                    prte_event_add(&l->in_ev, 0);
-                    l->in_ev_active = true;
-                }
-                return;
-            }
-            /* the helper will report that its input ended early */
-            break;
-        }
-        l->in_sent += w;
-    }
-    finish_input(l);
-}
-
-/* The helper has ended. Anything it wrote is still to be read; then any
- * daemon it said nothing about is lost with it. */
-static void helper_exited(int sd, short flags, void *cbdata)
-{
-    prte_wait_tracker_t *t2 = (prte_wait_tracker_t *) cbdata;
-    tm_launch_t *l = (tm_launch_t *) t2->cbdata;
     char *reason = NULL;
     int status, n;
-    PRTE_HIDE_UNUSED_PARAMS(sd, flags);
 
-    finish_input(l);
-    (void) drain_output(l);
-
-    status = l->helper->exit_code;
+    status = child->status;
     if (WIFEXITED(status)) {
         pmix_asprintf(&reason, "%s exited with status %d without starting it",
                       prte_mca_plm_tm_component.helper, WEXITSTATUS(status));
@@ -443,54 +292,16 @@ static void helper_exited(int sd, short flags, void *cbdata)
 
     pmix_list_remove_item(&launches, &l->super);
     PMIX_RELEASE(l);
-    PMIX_RELEASE(t2);
 }
 
-static void helper_child(char **argv, char **env, int in, int out) __prte_attribute_noreturn__;
-static void helper_child(char **argv, char **env, int in, int out)
+/* Start the helper for `l`, whose daemons are filled in. Its input holds
+ * the DVM key; prte_child copies it, and zeroes its copy once written. */
+static int start_helper(tm_launch_t *l, char **dargv, int vpid_index, char **env,
+                        const char *input, size_t input_len)
 {
-    sigset_t sigs;
-
-#if HAVE_SETPGID
-    /* keep a Ctrl-C to us from reaching the helper: it has to report on
-     * the daemons while we bring them down - see plm/ssh */
-    (void) setpgid(0, 0);
-#endif
-    if (0 > dup2(in, 0) || 0 > dup2(out, 1)) {
-        _exit(127);
-    }
-    pmix_close_open_file_descriptors(-1);
-
-    signal(SIGTERM, SIG_DFL);
-    signal(SIGINT, SIG_DFL);
-    signal(SIGHUP, SIG_DFL);
-    signal(SIGPIPE, SIG_DFL);
-    signal(SIGCHLD, SIG_DFL);
-    sigprocmask(0, 0, &sigs);
-    sigprocmask(SIG_UNBLOCK, &sigs, 0);
-
-    execve(argv[0], argv, env);
-    fprintf(stderr, "plm:tm: execve of %s failed: %s\n", argv[0], strerror(errno));
-    _exit(127);
-}
-
-/* Fork the helper for `l`, whose daemons and input are filled in */
-static int start_helper(tm_launch_t *l, char **dargv, int vpid_index, char **env)
-{
-    int inpipe[2] = {-1, -1}, outpipe[2] = {-1, -1};
+    prte_child_opts_t opts;
     char **hargv = NULL, *tmp;
-    const char *step;
-    pid_t pid;
-    int n;
-
-    if (0 != pipe(inpipe)) {
-        step = "pipe";
-        goto fail;
-    }
-    if (0 != pipe(outpipe)) {
-        step = "pipe";
-        goto fail;
-    }
+    int n, rc;
 
     PMIx_Argv_append_nosize(&hargv, prte_mca_plm_tm_component.helper);
     pmix_asprintf(&tmp, "%d", vpid_index);
@@ -500,58 +311,33 @@ static int start_helper(tm_launch_t *l, char **dargv, int vpid_index, char **env
         PMIx_Argv_append_nosize(&hargv, dargv[n]);
     }
 
-    pid = fork();
-    if (0 > pid) {
-        step = "fork";
-        goto fail;
-    }
-    if (0 == pid) {
-        helper_child(hargv, env, inpipe[0], outpipe[1]);
-    }
-#if HAVE_SETPGID
-    (void) setpgid(pid, pid);
-#endif
+    memset(&opts, 0, sizeof(opts));
+    opts.argv = hargv;
+    opts.env = env;
+    opts.input = input;
+    opts.input_len = input_len;
+    opts.output = PRTE_CHILD_OUTPUT_LINES;
+    /* no line of the helper's is longer */
+    opts.max_output = 255;
+    opts.stderr_to = PRTE_CHILD_STDERR_INHERIT;
+    /* keep a Ctrl-C to us from reaching the helper: it has to report on
+     * the daemons while we bring them down - see plm/ssh */
+    opts.own_pgrp = true;
+    opts.line_fn = helper_said;
+    opts.exit_fn = helper_exited;
+    opts.cbdata = l;
+
+    rc = prte_child_start(&opts, &l->helper);
     PMIx_Argv_free(hargv);
-    close(outpipe[1]);
-
-    l->in_fd = inpipe[1];
-    l->in_rfd = inpipe[0];
-    l->out_fd = outpipe[0];
-    (void) pmix_fd_set_cloexec(l->in_fd);
-    (void) pmix_fd_set_cloexec(l->in_rfd);
-    (void) pmix_fd_set_cloexec(l->out_fd);
-    (void) fcntl(l->in_fd, F_SETFL, fcntl(l->in_fd, F_GETFL) | O_NONBLOCK);
-    (void) fcntl(l->out_fd, F_SETFL, fcntl(l->out_fd, F_GETFL) | O_NONBLOCK);
-
-    /* we fork on the progress thread, as the reaper runs, so the helper
-     * cannot be reaped before it is registered */
-    l->helper = PMIX_NEW(prte_proc_t);
-    l->helper->pid = pid;
-    PRTE_FLAG_SET(l->helper, PRTE_PROC_FLAG_ALIVE);
+    if (PRTE_SUCCESS != rc) {
+        prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-plm-tm.txt", "helper-failed", true,
+                       prte_mca_plm_tm_component.helper,
+                       (PRTE_ERR_NOT_FOUND == rc) ? "exec" : "fork",
+                       (PRTE_ERR_NOT_FOUND == rc) ? strerror(ENOENT) : strerror(errno));
+        return PRTE_ERR_SILENT;
+    }
     pmix_list_append(&launches, &l->super);
-    prte_wait_cb(l->helper, helper_exited, (void *) l);
-
-    prte_event_set(prte_event_base, &l->out_ev, l->out_fd, PRTE_EV_READ | PRTE_EV_PERSIST,
-                   read_output, l);
-    prte_event_add(&l->out_ev, 0);
-    l->out_ev_active = true;
-
-    write_input(l->in_fd, 0, l);
     return PRTE_SUCCESS;
-
-fail:
-    prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-plm-tm.txt", "helper-failed", true,
-                   prte_mca_plm_tm_component.helper, step, strerror(errno));
-    for (n = 0; n < 2; n++) {
-        if (0 <= inpipe[n]) {
-            close(inpipe[n]);
-        }
-        if (0 <= outpipe[n]) {
-            close(outpipe[n]);
-        }
-    }
-    PMIx_Argv_free(hargv);
-    return PRTE_ERR_SILENT;
 }
 
 /* prepend `dir` to the search path `name` in `env` */
@@ -628,7 +414,7 @@ static char **daemon_env(const char *prefix_dir, const char *pmix_prefix)
 }
 
 /* The helper's input: the key, then each daemon of this launch */
-static int helper_input(tm_launch_t *l, prte_job_map_t *map)
+static int helper_input(tm_launch_t *l, prte_job_map_t *map, char **input, size_t *input_len)
 {
     char keyhex[PRTE_DVM_KEY_HEXLEN + 1];
     prte_node_t *node;
@@ -679,8 +465,8 @@ static int helper_input(tm_launch_t *l, prte_job_map_t *map)
         len += snprintf(buf + len, cap - len, "%u %s\n", (unsigned) l->daemons[k]->name.rank,
                         host);
     }
-    l->in_buf = buf;
-    l->in_len = len;
+    *input = buf;
+    *input_len = len;
     return PRTE_SUCCESS;
 }
 
@@ -691,6 +477,8 @@ static void launch_daemons(int fd, short args, void *cbdata)
     prte_job_map_t *map;
     tm_launch_t *l = NULL;
     char **dargv = NULL, **env = NULL, *prefix_dir = NULL, *pmix_prefix = NULL;
+    char *input = NULL;
+    size_t input_len = 0;
     int argc = 0, idx, vpid_index, rc, n;
     PRTE_HIDE_UNUSED_PARAMS(fd, args);
 
@@ -752,11 +540,16 @@ static void launch_daemons(int fd, short args, void *cbdata)
     }
 
     l = PMIX_NEW(tm_launch_t);
-    if (PRTE_SUCCESS != (rc = helper_input(l, map))) {
+    if (PRTE_SUCCESS != (rc = helper_input(l, map, &input, &input_len))) {
         PRTE_ERROR_LOG(rc);
         goto cleanup;
     }
-    if (PRTE_SUCCESS != start_helper(l, dargv, vpid_index, env)) {
+    rc = start_helper(l, dargv, vpid_index, env, input, input_len);
+    /* it holds the DVM key */
+    prte_secure_zero(input, input_len);
+    free(input);
+    input = NULL;
+    if (PRTE_SUCCESS != rc) {
         goto cleanup;
     }
     for (n = 0; n < l->ndaemons; n++) {
@@ -774,6 +567,10 @@ static void launch_daemons(int fd, short args, void *cbdata)
     return;
 
 cleanup:
+    if (NULL != input) {
+        prte_secure_zero(input, input_len);
+        free(input);
+    }
     if (NULL != l) {
         PMIX_RELEASE(l);
     }
@@ -812,10 +609,8 @@ static int plm_tm_finalize(void)
      * never got the order to. Nothing is left to read its reports: let it
      * go. The daemons are PBS's tasks and do not depend on it. */
     while (NULL != (l = (tm_launch_t *) pmix_list_remove_first(&launches))) {
-        prte_wait_cb_cancel(l->helper);
-        if (0 < l->helper->pid) {
-            (void) kill(l->helper->pid, SIGTERM);
-        }
+        prte_child_disown(l->helper);
+        prte_child_signal(l->helper, SIGTERM);
         PMIX_RELEASE(l);
     }
     PMIX_DESTRUCT(&launches);

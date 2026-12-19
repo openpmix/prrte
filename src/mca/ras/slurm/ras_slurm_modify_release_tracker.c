@@ -52,6 +52,7 @@ static void shrink_tracker_con(prte_ras_slurm_shrink_tracker_t *p)
 {
     p->campaign = NULL;
     PMIX_CONSTRUCT(&p->actions, pmix_list_t);
+    p->in_flight = 0;
 }
 
 static void shrink_tracker_des(prte_ras_slurm_shrink_tracker_t *p)

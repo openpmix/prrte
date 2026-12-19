@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "src/util/pmix_string_copy.h"
+#include "src/util/prte_child.h"
 
 #include "common_slurm.h"
 
@@ -59,6 +60,9 @@ static bool at_least(int major, int minor, int want_major, int want_minor)
 
 /**
  * Run "<cmd> --version" and parse "<package> <major>.<minor>..." out of it.
+ * The command is run without a shell, its stderr dropped. This runs during
+ * component selection, before any event loop does, so it waits for the
+ * command.
  *
  * Returns true when a version was obtained.  Note that a Slurm client
  * establishes a configuration source BEFORE it will print its version, so on
@@ -69,19 +73,31 @@ static bool at_least(int major, int minor, int want_major, int want_minor)
  */
 static bool probe_command(const char *cmd)
 {
-    FILE *fp;
+    char *argv[] = {(char *) cmd, "--version", NULL};
     char line[1024], *ptr, *endptr, *verptr;
+    prte_child_opts_t opts;
+    prte_child_t *child = NULL;
     long major, minor;
 
-    fp = popen(cmd, "r");
-    if (NULL == fp) {
+    memset(&opts, 0, sizeof(opts));
+    opts.argv = argv;
+    opts.output = PRTE_CHILD_OUTPUT_COLLECT;
+    opts.max_output = sizeof(line) - 1;
+    opts.stderr_to = PRTE_CHILD_STDERR_NULL;
+    if (PRTE_SUCCESS != prte_child_run(&opts, &child)) {
         return false;
     }
-    if (NULL == fgets(line, sizeof(line), fp)) {
-        pclose(fp);
+    /* the first line is the answer */
+    if (NULL == child->output || '\0' == child->output[0]) {
+        PMIX_RELEASE(child);
         return false;
     }
-    pclose(fp);
+    pmix_string_copy(line, child->output, sizeof(line));
+    PMIX_RELEASE(child);
+    ptr = strchr(line, '\n');
+    if (NULL != ptr) {
+        *(ptr + 1) = '\0';
+    }
 
     /* The line has to BE a version report.  Slurm prefixes its diagnostics
      * with the tool name ("srun: fatal: ..."), so a line whose first word
@@ -106,7 +122,7 @@ static bool probe_command(const char *cmd)
 
     /* Parse on the dots.  Step over the separator only if there IS one:
      * "slurm 23" with no minor leaves ptr on the terminating NUL, and
-     * walking past that reads whatever the uninitialized tail of the fgets
+     * walking past that reads whatever the uninitialized tail of the line
      * buffer happens to hold. */
     ptr = verptr;
     major = strtol(ptr, &endptr, 10);
@@ -156,11 +172,7 @@ const prte_common_slurm_version_t *prte_common_slurm_version(void)
      * them reports the same installation's version.  If one is missing from
      * PATH -- a login node with the client tools split across packages, a
      * container with only part of the install -- the next one answers. */
-    static const char *const cmds[] = {"srun --version 2>/dev/null",
-                                       "scontrol --version 2>/dev/null",
-                                       "sbatch --version 2>/dev/null",
-                                       "sinfo --version 2>/dev/null",
-                                       NULL};
+    static const char *const cmds[] = {"srun", "scontrol", "sbatch", "sinfo", NULL};
     int i;
 
     if (probed) {

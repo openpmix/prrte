@@ -31,7 +31,6 @@
 #include "src/util/prte_show_help.h"
 
 #include "src/runtime/prte_globals.h"
-#include "src/runtime/prte_wait.h"
 #include "src/util/name_fns.h"
 
 #include "ras_slurm.h"
@@ -86,26 +85,47 @@ typedef struct {
      * so the outcome goes to the requester as the phase-two event and the
      * request is not answered again */
     bool answered;
+    /* What salloc is asked for: the parent job's fields, and the nodes */
+    pmix_hash_table_t fields;
+    bool have_fields;
+    uint64_t num_nodes;
+    char **node_names;
+    /* The salloc that submits the job, until it exits */
+    prte_child_t *salloc;
+    /* What else salloc said, for the diagnostic */
+    char said[PRTE_SLURM_ALLOC_TAIL_MAX + 1];
+    size_t said_len;
+    /* The job has a pending record, which a failure has to cancel */
+    bool pending_added;
+    /* extend_answer has run: nothing more is done for this extend */
+    bool finished;
+    /* The nodes Slurm granted, and how far adding them got */
+    pmix_list_t added_nodes;
+    bool resources_added;
+    bool requester_recorded;
 } prte_slurm_wait_tracker_t;
 
-/* Everything the reap callback needs, plus the index of the extend this child
- * belongs to. An index and not a reference, because either object can outlive
- * the other: a stale index reads back NULL, and the job ID catches a slot the
- * array has since reused. */
-typedef struct {
-    pmix_list_item_t super;
-    pid_t pid;
-    int outfd;
-    char *job_id;
-    int tracker_index;
-} prte_slurm_salloc_child_t;
+/*
+ * How an extend proceeds. Each step waits on a command, and each is started
+ * by the one before it, from the event loop:
+ *
+ *   serve_extend_req   reads the DVM's own job record (extract_job_fields)
+ *   parent_read        runs salloc (launch_expander_job)
+ *   salloc_said        sees the line naming the job: records it as pending
+ *                      and answers phase one (answer_when_queued)
+ *   salloc_exited      salloc has handed off the allocation: the grant check
+ *   grant_checked      asks again, briefly, while Slurm catches up
+ *   extend_granted     reads the nodes granted (add_modified_resources)
+ *   resources_read     adds them to the DVM
+ *   extend_answer      answers, whichever way it went
+ *
+ * Every step holds its own reference to the tracker while its command runs,
+ * and checks on its return that the extend has not been answered meanwhile:
+ * a cancel can answer it at any point after the job is named
+ * (prte_ras_slurm_extend_abort_request), and then sets completing.
+ */
 
-/* Bound on how long finalize waits for a killed salloc to become reapable */
-#define PRTE_SLURM_REAP_WAIT_USEC 1000000    /* 1 sec */
-#define PRTE_SLURM_REAP_POLL_USEC 10000      /* 10 ms */
-
-/* Extends still in flight, for finalize to clean up */
-static pmix_list_t prte_slurm_salloc_children;
+/* Extends in flight, for a cancel to find and finalize to clean up */
 static pmix_pointer_array_t prte_slurm_wait_trackers;
 static bool extend_initialized = false;
 
@@ -114,14 +134,10 @@ static bool extend_initialized = false;
  */
 static void swt_con(prte_slurm_wait_tracker_t *p);
 static void swt_des(prte_slurm_wait_tracker_t *p);
-static void ssc_con(prte_slurm_salloc_child_t *p);
-static void ssc_des(prte_slurm_salloc_child_t *p);
-static void salloc_wait_cb(int fd, short args, void *cbdata);
 static void answer_when_queued(prte_slurm_wait_tracker_t *trk, const char *job_id);
 static int prte_ras_slurm_make_salloc_arg(pmix_hash_table_t *fields, const char *field_name, const char *field_format, bool obj_num, char ***argv);
 static int prte_ras_slurm_make_count_envar_arg(const char *envar, const char *field_format, char ***argv);
-static int prte_ras_slurm_exec_salloc(char * const *argv, char *job_id);
-static int prte_ras_slurm_launch_expander_job(pmix_hash_table_t *fields);
+static int prte_ras_slurm_launch_expander_job(prte_slurm_wait_tracker_t *trk);
 static int prte_ras_slurm_parse_propagate_extra(void);
 static int prte_ras_slurm_reject_node_duplicates(pmix_list_t *node_list);
 static int prte_ras_slurm_extract_reused_nodes(const char *slurm_jobid,
@@ -133,12 +149,10 @@ static void prte_ras_slurm_rollback_session(const char *slurm_jobid);
 static int prte_ras_slurm_vet_node_list(char **names, uint64_t *count);
 static int prte_ras_slurm_limit_to_parent_remainder(pmix_hash_table_t *fields, time_t parent_end);
 static int prte_ras_slurm_trim_job_to_parent(const char *slurm_jobid, time_t start, time_t end);
-static void prte_ras_slurm_extend_wait_complete(int fd, short args, void *cbdata);
+static void prte_ras_slurm_extend_answer(int fd, short args, void *cbdata);
 static void slurm_grant_check_cb(int fd, short args, void *cbdata);
-static prte_slurm_wait_tracker_t *prte_ras_slurm_tracker_for_child(const prte_slurm_salloc_child_t *child);
 
 PMIX_CLASS_INSTANCE(prte_slurm_wait_tracker_t, pmix_object_t, swt_con, swt_des);
-PMIX_CLASS_INSTANCE(prte_slurm_salloc_child_t, pmix_list_item_t, ssc_con, ssc_des);
 
 /* String fields to read from "parent" Slurm job JSON */
 const char *const str_fields[STR_FIELD_COUNT] = {
@@ -254,6 +268,18 @@ static void swt_con(prte_slurm_wait_tracker_t *p)
     memset(&p->reaped, 0, sizeof(p->reaped));
     p->completing = false;
     p->answered = false;
+    PMIX_CONSTRUCT(&p->fields, pmix_hash_table_t);
+    p->have_fields = false;
+    p->num_nodes = 0;
+    p->node_names = NULL;
+    p->salloc = NULL;
+    p->said[0] = '\0';
+    p->said_len = 0;
+    p->pending_added = false;
+    p->finished = false;
+    PMIX_CONSTRUCT(&p->added_nodes, pmix_list_t);
+    p->resources_added = false;
+    p->requester_recorded = false;
 }
 
 /*
@@ -272,31 +298,23 @@ static void swt_des(prte_slurm_wait_tracker_t *p)
     if (NULL != p->req) {
         PMIX_RELEASE(p->req);
     }
-}
 
-/*
- * Constructor for prte_slurm_salloc_child_t
- */
-static void ssc_con(prte_slurm_salloc_child_t *p)
-{
-    p->pid = -1;
-    p->outfd = -1;
-    p->job_id = NULL;
-    p->tracker_index = -1;
-}
+    if (p->have_fields) {
+        void *key;
+        void *val;
 
-/*
- * Destructor for prte_slurm_salloc_child_t
- */
-static void ssc_des(prte_slurm_salloc_child_t *p)
-{
-    if (0 <= p->outfd) {
-        close(p->outfd);
+        PMIX_HASH_TABLE_FOREACH_PTR(key, val, &p->fields, {
+            free(val);
+        });
+    }
+    PMIX_DESTRUCT(&p->fields);
+    PMIx_Argv_free(p->node_names);
+
+    if (NULL != p->salloc) {
+        PMIX_RELEASE(p->salloc);
     }
 
-    if (NULL != p->job_id) {
-        free(p->job_id);
-    }
+    PMIX_LIST_DESTRUCT(&p->added_nodes);
 }
 
 /* Forget the entries of ras_slurm_propagate_extra parsed so far */
@@ -502,14 +520,12 @@ int prte_ras_slurm_modify_extend_init(void)
 
     int err;
 
-    PMIX_CONSTRUCT(&prte_slurm_salloc_children, pmix_list_t);
     PMIX_CONSTRUCT(&prte_slurm_wait_trackers, pmix_pointer_array_t);
 
     err = pmix_pointer_array_init(&prte_slurm_wait_trackers, 0, INT_MAX, 16);
 
     if (PMIX_SUCCESS != err) {
         PMIX_DESTRUCT(&prte_slurm_wait_trackers);
-        PMIX_DESTRUCT(&prte_slurm_salloc_children);
         return prte_pmix_convert_status(err);
     }
 
@@ -519,54 +535,14 @@ int prte_ras_slurm_modify_extend_init(void)
 }
 
 /*
- * Find the extend a finished salloc child belongs to, or NULL if it has none.
- */
-static prte_slurm_wait_tracker_t *prte_ras_slurm_tracker_for_child(const prte_slurm_salloc_child_t *child)
-{
-    prte_slurm_wait_tracker_t *trk;
-
-    if (0 > child->tracker_index || NULL == child->job_id) {
-        return NULL;
-    }
-
-    trk = (prte_slurm_wait_tracker_t *)
-              pmix_pointer_array_get_item(&prte_slurm_wait_trackers, child->tracker_index);
-
-    if (NULL == trk || NULL == trk->job_id || 0 != strcmp(trk->job_id, child->job_id)) {
-        return NULL;
-    }
-
-    if (trk->completing) {
-        return NULL;
-    }
-
-    return trk;
-}
-
-/*
- * Point the salloc child that created a job at the extend waiting on it. Not
- * done in exec_salloc: the tracker needs the job ID that call goes to get.
- */
-static void prte_ras_slurm_link_child_to_tracker(const char *job_id, int tracker_index)
-{
-    prte_slurm_salloc_child_t *child;
-
-    PMIX_LIST_FOREACH(child, &prte_slurm_salloc_children, prte_slurm_salloc_child_t)
-    {
-        if (NULL != child->job_id && 0 == strcmp(child->job_id, job_id)) {
-            child->tracker_index = tracker_index;
-            return;
-        }
-    }
-}
-
-/*
  * Clean up any extend still in flight.
  *
- * Only the trackers and the processes: the allocations behind them belong to
- * the cancel half, which prte_ras_slurm_finalize runs first. Done inline
- * because the event base has stopped - neither a retry timer nor the SIGCHLD
- * that reaps a child will fire again.
+ * Only the trackers: the allocations behind them belong to the cancel half,
+ * which prte_ras_slurm_finalize runs first, and a salloc still running is
+ * killed and reaped with the other commands, after it
+ * (prte_ras_slurm_cmds_finalize). Done inline because the event base has
+ * stopped - neither a retry timer nor a command's end will be delivered
+ * again.
  */
 int prte_ras_slurm_modify_extend_finalize(void)
 {
@@ -575,8 +551,6 @@ int prte_ras_slurm_modify_extend_finalize(void)
     }
 
     prte_ras_slurm_free_propagate_extra();
-
-    prte_slurm_salloc_child_t *child;
 
     for (int i = 0; i < prte_slurm_wait_trackers.size; i++) {
         prte_slurm_wait_tracker_t *trk = (prte_slurm_wait_tracker_t *)
@@ -593,44 +567,12 @@ int prte_ras_slurm_modify_extend_finalize(void)
          * The timer only runs between retries, but serve_extend_req always sets
          * it, so deleting it is safe either way. */
         prte_event_evtimer_del(&trk->ev);
+        trk->finished = true;
         pmix_pointer_array_set_item(&prte_slurm_wait_trackers, i, NULL);
         PMIX_RELEASE(trk);
     }
 
-    while (NULL != (child = (prte_slurm_salloc_child_t *)
-                                pmix_list_remove_first(&prte_slurm_salloc_children))) {
-        /* No SIGTERM first: nothing is left to ask for. Its allocation is
-         * somebody else's to give back - the cancel half, or the session
-         * drain - and a submission that failed was already signalled by
-         * exec_salloc. salloc does not reliably act on one anyway. */
-        kill(child->pid, SIGKILL);
-
-        /* Reap it. PID 1 is not always something that reaps, and an orphan
-         * nobody waits on is a zombie for the life of the machine. */
-        for (uint64_t waited = 0; PRTE_SLURM_REAP_WAIT_USEC > waited;
-             waited += PRTE_SLURM_REAP_POLL_USEC) {
-            struct timespec tp = {0, PRTE_SLURM_REAP_POLL_USEC * 1000};
-            pid_t reaped = waitpid(child->pid, NULL, WNOHANG);
-
-            if (0 > reaped && EINTR == errno) {
-                continue;
-            }
-
-            /* Reaped, or never ours to wait for */
-            if (0 != reaped) {
-                break;
-            }
-
-            nanosleep(&tp, NULL);
-        }
-
-        /* This child's prte_wait_tracker_t is left holding a dangling cbdata,
-         * which is what salloc_wait_cb's finalized check is for. */
-        PMIX_RELEASE(child);
-    }
-
     PMIX_DESTRUCT(&prte_slurm_wait_trackers);
-    PMIX_DESTRUCT(&prte_slurm_salloc_children);
     extend_initialized = false;
 
     return PRTE_SUCCESS;
@@ -746,98 +688,18 @@ static int prte_ras_slurm_make_count_envar_arg(const char *envar, const char *fi
     return prte_pmix_convert_status(pmix_rc);
 }
 
-/*
- * Reap a salloc child, and check on the extend it belongs to.
- *
- * "salloc --no-shell" exits when the job leaves PENDING, which is what the
- * extend is waiting for. The exit status is diagnostic only - it does not say
- * whether the job was granted or cancelled, so the check asks Slurm.
- *
- * @param[in] cbdata The prte_wait_tracker_t, NOT the data handed to
- *                   prte_wait_cb - that is at its cbdata member.
- */
-static void salloc_wait_cb(int fd, short args, void *cbdata)
+/* Answer an extend that has failed */
+static void prte_ras_slurm_extend_fail(prte_slurm_wait_tracker_t *trk, int err)
 {
-    prte_wait_tracker_t *t2 = (prte_wait_tracker_t *) cbdata;
-    prte_slurm_salloc_child_t *child;
-    prte_slurm_wait_tracker_t *trk;
-    char tail[PRTE_SLURM_ALLOC_TAIL_MAX + 1];
-    struct timeval reaped;
-    size_t n = 0;
-    int status;
-    PRTE_HIDE_UNUSED_PARAMS(fd, args);
+    trk->err = err;
+    prte_ras_slurm_extend_answer(-1, 0, trk);
+}
 
-    /* first, so nothing below delays the grant time */
-    gettimeofday(&reaped, NULL);
-
-    /* Past finalize, cbdata names a child this component has already killed,
-     * reaped and freed. Reaching here would mean the event base was dispatched
-     * after the module closed, which does not happen - but the alternative to
-     * checking is a use-after-free on a shutdown path. */
-    if (!extend_initialized) {
-        PMIX_RELEASE(t2);
-        return;
-    }
-
-    child = (prte_slurm_salloc_child_t *) t2->cbdata;
-
-    /* Collect whatever salloc had left to say. The child is gone and we hold
-     * the only remaining descriptor, so this reads to EOF without blocking -
-     * and the read end can finally be closed. Closing it any earlier would
-     * have risked handing salloc an EPIPE part way through the handshake that
-     * secures the allocation. */
-    while (PRTE_SLURM_ALLOC_TAIL_MAX > n) {
-        ssize_t r = read(child->outfd, tail + n, PRTE_SLURM_ALLOC_TAIL_MAX - n);
-
-        if (0 > r && EINTR == errno) {
-            continue;
-        }
-
-        if (0 >= r) {
-            break;
-        }
-
-        n += (size_t) r;
-    }
-
-    tail[n] = '\0';
-    close(child->outfd);
-    child->outfd = -1;
-
-    /* prte_wait.c records the raw waitpid status here */
-    status = t2->child->exit_code;
-
-    if (!WIFEXITED(status) || 0 != WEXITSTATUS(status)) {
-        PMIX_OUTPUT_VERBOSE((1, prte_ras_base_framework.framework_output,
-                             "%s ras:slurm:salloc_wait: salloc (pid %lu) for job %s "
-                             "exited with status %d: %s",
-                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
-                             (unsigned long) child->pid,
-                             NULL == child->job_id ? "<unknown>" : child->job_id,
-                             status, tail));
-    } else {
-        PMIX_OUTPUT_VERBOSE((10, prte_ras_base_framework.framework_output,
-                             "%s ras:slurm:salloc_wait: salloc (pid %lu) for job %s "
-                             "has handed off its allocation",
-                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
-                             (unsigned long) child->pid,
-                             NULL == child->job_id ? "<unknown>" : child->job_id));
-    }
-
-    /* Read before releasing the child */
-    trk = prte_ras_slurm_tracker_for_child(child);
-
-    pmix_list_remove_item(&prte_slurm_salloc_children, &child->super);
-    PMIX_RELEASE(child);
-
-    /* The tracker owns the dummy proc; nothing owns cbdata but us */
-    PMIX_RELEASE(t2);
-
-    /* No tracker: the extend was already answered, or never got one */
-    if (NULL != trk) {
-        trk->reaped = reaped;
-        slurm_grant_check_cb(-1, 0, trk);
-    }
+/* Whether an extend is still to be worked on: not answered, and not about
+ * to be */
+static bool prte_ras_slurm_extend_live(prte_slurm_wait_tracker_t *trk)
+{
+    return !trk->finished && !trk->completing;
 }
 
 /*
@@ -881,237 +743,176 @@ static bool prte_ras_slurm_line_job_id(const char *line, char *job_id)
 }
 
 /*
- * Run salloc and capture the Slurm job ID it announces.
- *
- * Executes the command specified by argv in a child process and reads that
- * child's output until it names the job it created. salloc announces the job
- * as soon as the request reaches slurmctld, whether or not it can be satisfied
- * immediately: "salloc: Pending job allocation <id>" when the request queues,
- * "salloc: Granted job allocation <id>" when it does not.
- *
- * The child is NOT waited on here. Under "--no-shell" salloc is the process
- * holding the handshake with Slurm, and it does not exit until the allocation
- * is granted; killing it while the job is pending revokes the allocation. So
- * it is left running and handed to the SIGCHLD machinery, which reaps it
- * whenever it finishes (see salloc_wait_cb). The caller gets the job ID
- * immediately and can proceed to poll Slurm for the allocation.
- *
- * @param[in] argv NULL-terminated argument vector for execvp().
- * @param[out] job_id Buffer of size PRTE_SLURM_JOB_ID_MAX_LEN+1 that receives
- *                    the null-terminated numeric job ID on success.
+ * The job salloc has named is the extend's from here: recorded as pending,
+ * so a cancel can find it, and the requester told its id.
  */
-static int prte_ras_slurm_exec_salloc(char * const *argv, char *job_id)
+static int prte_ras_slurm_extend_submitted(prte_slurm_wait_tracker_t *trk)
 {
-    if(NULL == argv || NULL == argv[0] || NULL == job_id) {
-        PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
-        return PRTE_ERR_BAD_PARAM;
+    prte_pmix_server_req_t *req = trk->req;
+    uid_t owner;
+    int err;
+
+    if (NULL == trk->request_id) {
+        trk->request_id = strdup(trk->job_id);
+        if (NULL == trk->request_id) {
+            PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
+            prte_ras_slurm_kill_job(trk->job_id);
+            return PRTE_ERR_OUT_OF_RESOURCE;
+        }
     }
 
-    int err = PRTE_SUCCESS;
+    /* the user the PMIx server named for the request, or - where it
+     * named none, a request we made ourselves - our own */
+    if (!prte_pmix_server_requester_uid(req->info, req->ninfo, &owner)) {
+        owner = prte_process_info.euid;
+    }
+    err = prte_ras_slurm_add_pending_req(req->tproc.nspace, trk->request_id, trk->job_id, owner);
 
-    job_id[0] = '\0';
-
-    char line[PRTE_SLURM_ALLOC_LINE_MAX + 1];
-    size_t n = 0;
-
-    bool found = false;
-    bool child_adopted = false;
-
-    pid_t pid;
-
-    prte_proc_t *dummy = NULL;
-    prte_slurm_salloc_child_t *child = NULL;
-
-    int pipefd[2] = {-1, -1};
-
-    /* Everything the reap needs is allocated up front: once the child exists
-     * there must be no failure path that cannot hand it over. */
-    child = PMIX_NEW(prte_slurm_salloc_child_t);
-
-    if(NULL == child) {
-        err = PRTE_ERR_OUT_OF_RESOURCE;
-        PRTE_ERROR_LOG(err);
-        goto cleanup;
+    if(PRTE_SUCCESS != err) {
+        prte_ras_slurm_kill_job(trk->job_id);
+        return err;
     }
 
-    dummy = PMIX_NEW(prte_proc_t);
+    trk->pending_added = true;
 
-    if(NULL == dummy) {
-        err = PRTE_ERR_OUT_OF_RESOURCE;
-        PRTE_ERROR_LOG(err);
-        goto cleanup;
+    /* From here on the request is an allocation of its own, named by the
+     * Slurm job id it will keep when granted: PMIX_QUERY_ALLOC_IDS lists it
+     * and a cancel may name it by that id. On a failure, the answer's
+     * cancel drops it with the pending record. */
+    err = prte_ras_slurm_register_pending_session(trk->job_id,
+                                                  trk->user_request_id_provided ?
+                                                      trk->request_id : NULL,
+                                                  &req->tproc);
+    if (PRTE_SUCCESS != err) {
+        return err;
     }
 
-    int pipe_err = pipe(pipefd);
+    /* Nothing is asked of Slurm here. salloc holds the handshake until the job
+     * leaves PENDING, so its exit is the notice that there is something to
+     * ask about. Until then, tell a client the allocation's id while Slurm
+     * has it queued, so it - or anyone it passes the id to - can cancel it */
+    answer_when_queued(trk, trk->job_id);
 
-    if(pipe_err < 0) {
-        err = PRTE_ERR_IN_ERRNO;
-        PRTE_ERROR_LOG(err);
-        char *strerr = strerror(errno);
+    return PRTE_SUCCESS;
+}
+
+/*
+ * One line of what salloc says.
+ *
+ * salloc announces the job as soon as the request reaches slurmctld, whether
+ * or not it can be satisfied immediately: "salloc: Pending job allocation
+ * <id>" when the request queues, "salloc: Granted job allocation <id>" when
+ * it does not. It says so on stderr, which is why both streams come here.
+ * The first line to name a job names the extend's; everything else it says
+ * is kept, up to a bound, for the diagnostic if it fails. A line too long
+ * to hold cannot be the one wanted.
+ */
+static void prte_ras_slurm_salloc_said(prte_child_t *child, const char *line, void *cbdata)
+{
+    prte_slurm_wait_tracker_t *trk = (prte_slurm_wait_tracker_t *) cbdata;
+    char job_id[PRTE_SLURM_JOB_ID_MAX_LEN + 1];
+    int err;
+
+    if (NULL != trk->job_id || child->line_was_cut ||
+        !prte_ras_slurm_line_job_id(line, job_id)) {
+        size_t len = strlen(line);
+        size_t room = PRTE_SLURM_ALLOC_TAIL_MAX - trk->said_len;
+
+        if (0 < trk->said_len && 0 < room) {
+            trk->said[trk->said_len++] = ' ';
+            room--;
+        }
+        if (len > room) {
+            len = room;
+        }
+        memcpy(trk->said + trk->said_len, line, len);
+        trk->said_len += len;
+        trk->said[trk->said_len] = '\0';
+        return;
+    }
+
+    if (!prte_ras_slurm_extend_live(trk)) {
+        /* nothing will cancel a job nobody knows of */
+        prte_ras_slurm_kill_job(job_id);
+        return;
+    }
+
+    PMIX_OUTPUT_VERBOSE((10, prte_ras_base_framework.framework_output,
+                "%s ras:slurm:launch_expander_job: got job ID %s",
+                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), job_id));
+
+    trk->job_id = strdup(job_id);
+    if (NULL == trk->job_id) {
+        PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
+        prte_ras_slurm_kill_job(job_id);
+        prte_ras_slurm_extend_fail(trk, PRTE_ERR_OUT_OF_RESOURCE);
+        return;
+    }
+
+    err = prte_ras_slurm_extend_submitted(trk);
+    if (PRTE_SUCCESS != err) {
+        prte_ras_slurm_extend_fail(trk, err);
+    }
+}
+
+/*
+ * salloc has exited.
+ *
+ * "salloc --no-shell" exits when the job leaves PENDING, which is what the
+ * extend is waiting for. The exit status is diagnostic only - it does not say
+ * whether the job was granted or cancelled, so the check asks Slurm. A
+ * salloc that exits without having named a job created none, as far as the
+ * DVM can tell, and the extend fails.
+ */
+static void prte_ras_slurm_salloc_exited(prte_child_t *child, void *cbdata)
+{
+    prte_slurm_wait_tracker_t *trk = (prte_slurm_wait_tracker_t *) cbdata;
+    struct timeval reaped;
+    int status = child->status;
+
+    /* first, so nothing below delays the grant time */
+    gettimeofday(&reaped, NULL);
+
+    if (!WIFEXITED(status) || 0 != WEXITSTATUS(status)) {
         PMIX_OUTPUT_VERBOSE((1, prte_ras_base_framework.framework_output,
-                        "%s ras:slurm:exec_salloc: pipe failed: %s",
-                        PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), strerr));
-        goto cleanup;
+                             "%s ras:slurm:salloc_wait: salloc (pid %lu) for job %s "
+                             "exited with status %d: %s",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                             (unsigned long) child->pid,
+                             NULL == trk->job_id ? "<unknown>" : trk->job_id,
+                             status, trk->said));
+    } else {
+        PMIX_OUTPUT_VERBOSE((10, prte_ras_base_framework.framework_output,
+                             "%s ras:slurm:salloc_wait: salloc (pid %lu) for job %s "
+                             "has handed off its allocation",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                             (unsigned long) child->pid,
+                             NULL == trk->job_id ? "<unknown>" : trk->job_id));
     }
 
-    pid = fork();
-
-    if(pid < 0) {
-        err = PRTE_ERR_IN_ERRNO;
-        PRTE_ERROR_LOG(err);
-        char *strerr = strerror(errno);
-        PMIX_OUTPUT_VERBOSE((1, prte_ras_base_framework.framework_output,
-                        "%s ras:slurm:exec_salloc: fork failed: %s",
-                        PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), strerr));
-        goto cleanup;
+    /* the tracker's own reference; the command holds its own until this
+     * returns */
+    if (NULL != trk->salloc) {
+        PMIX_RELEASE(trk->salloc);
+        trk->salloc = NULL;
     }
 
-    if (pid == 0) {
-        int devnull;
-
-        /* Child writes; close read end */
-        close(pipefd[0]);
-        pipefd[0] = -1;
-
-        /* salloc announces the job on stderr, so BOTH streams have to come
-         * back to us */
-        if (dup2(pipefd[1], STDOUT_FILENO) < 0 ||
-            dup2(pipefd[1], STDERR_FILENO) < 0) {
-            _exit(127);
-        }
-
-        /* No longer needed */
-        close(pipefd[1]);
-        pipefd[1] = -1;
-
-        devnull = open("/dev/null", O_RDONLY);
-
-        if (0 <= devnull) {
-            dup2(devnull, STDIN_FILENO);
-            if (STDIN_FILENO != devnull) {
-                close(devnull);
-            }
-        }
-
-        /* This child holds a pending allocation on the DVM's behalf, possibly
-         * for a long time. Take it out of the launching shell's process group
-         * and session so that a ^C or a hangup there cannot cancel an
-         * allocation the DVM is waiting on. */
-        signal(SIGHUP, SIG_IGN);
-        setpgid(0, 0);
-
-        execvp(argv[0], argv);
-
-        /* Something went wrong if we reached this point */
-        _exit(127);
-    }
-
-    /* Parent reads; close write end */
-    close(pipefd[1]);
-    pipefd[1] = -1;
-
-    /* Hand the child over before reading a byte of its output. PRRTE installs
-     * a process-wide SIGCHLD handler that reaps every child it has, so this is
-     * the only way to learn how salloc finished - and the child has to outlive
-     * this call regardless, so there is nothing here to wait for. */
-    child->pid = pid;
-    child->outfd = pipefd[0];
-    pipefd[0] = -1;
-    child_adopted = true;
-
-    /* The list owns our reference from here */
-    pmix_list_append(&prte_slurm_salloc_children, &child->super);
-
-    dummy->pid = pid;
-    /* be sure to mark it as alive so we don't instantly fire */
-    PRTE_FLAG_SET(dummy, PRTE_PROC_FLAG_ALIVE);
-    prte_wait_cb(dummy, salloc_wait_cb, child);
-    /* prte_wait_cb retains it; the tracker owns it from here */
-    PMIX_RELEASE(dummy);
-    dummy = NULL;
-
-    /* Read salloc's output a line at a time until one names the job */
-    while (!found) {
-        char c;
-        ssize_t r = read(child->outfd, &c, 1);
-
-        /* Tolerate interruptions */
-        if (0 > r && EINTR == errno) {
-            continue;
-        }
-
-        if (0 > r) {
-            char *strerr = strerror(errno);
-            err = PRTE_ERR_PIPE_READ_FAILURE;
-            PRTE_ERROR_LOG(err);
+    if (prte_ras_slurm_extend_live(trk)) {
+        if (NULL == trk->job_id) {
             PMIX_OUTPUT_VERBOSE((1, prte_ras_base_framework.framework_output,
-            "%s ras:slurm:exec_salloc: pipe read failed: %s",
-            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), strerr));
-            break;
+                "%s ras:slurm:salloc: salloc named no job before it stopped talking",
+                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
+            PRTE_ERROR_LOG(PRTE_ERR_SLURM_SUBMIT_FAILURE);
+            pmix_output(0, "ras:slurm:modify: error launching Slurm job with new resources.");
+            prte_ras_slurm_extend_fail(trk, PRTE_ERR_SLURM_SUBMIT_FAILURE);
+        } else {
+            trk->reaped = reaped;
+            slurm_grant_check_cb(-1, 0, trk);
         }
-
-        /* salloc is done talking. A final line without a newline - which is
-         * what a failure diagnostic can arrive as - still counts. */
-        if (0 == r) {
-            line[n] = '\0';
-            found = prte_ras_slurm_line_job_id(line, job_id);
-            break;
-        }
-
-        if ('\n' != c) {
-            /* Anything longer than this cannot be the line we want, so stop
-             * storing it rather than growing the buffer */
-            if (PRTE_SLURM_ALLOC_LINE_MAX > n) {
-                line[n++] = c;
-            }
-            continue;
-        }
-
-        line[n] = '\0';
-        n = 0;
-        found = prte_ras_slurm_line_job_id(line, job_id);
     }
 
-    if (!found) {
-        if (PRTE_SUCCESS == err) {
-            PMIX_OUTPUT_VERBOSE((1, prte_ras_base_framework.framework_output,
-            "%s ras:slurm:exec_salloc: salloc named no job before it stopped talking",
-            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
-            err = PRTE_ERR_SLURM_SUBMIT_FAILURE;
-            PRTE_ERROR_LOG(err);
-        }
-        goto cleanup;
-    }
-
-    /* Purely so the reap can name the job it belonged to */
-    child->job_id = strdup(job_id);
-
-    cleanup:
-
-    /* A child that named no job may still be about to create one, and only it
-     * can revoke a pending allocation, so ask it to. Its reap still runs and
-     * still gives the pipe back. */
-    if(PRTE_SUCCESS != err && child_adopted) {
-        kill(child->pid, SIGTERM);
-    }
-
-    if(!child_adopted && NULL != child) {
-        PMIX_RELEASE(child);
-    }
-
-    if(NULL != dummy) {
-        PMIX_RELEASE(dummy);
-    }
-
-    if(pipefd[0] >= 0) {
-        close(pipefd[0]);
-    }
-
-    if(pipefd[1] >= 0) {
-        close(pipefd[1]);
-    }
-
-    return err;
+    /* salloc's */
+    PMIX_RELEASE(trk);
 }
 
 /*
@@ -1129,20 +930,14 @@ static int prte_ras_slurm_exec_salloc(char * const *argv, char *job_id)
  * the one node that could never be handed back on its own. "--no-shell" runs
  * nothing at all, so no node anchors the job and any of them can go.
  *
- * On success, the resulting SLURM job ID is stored back into the hash table
- * under PRTE_JOB_DATA_JOB_ID.
+ * salloc is started here and its job ID read from what it says
+ * (prte_ras_slurm_salloc_said).
  *
- * @param[in,out] fields
- *     Hash table containing job configuration inputs and receiving the
- *     resulting job ID on success.
+ * @param[in] trk  The extend; its fields hold the job configuration inputs.
  */
-static int prte_ras_slurm_launch_expander_job(pmix_hash_table_t *fields)
+static int prte_ras_slurm_launch_expander_job(prte_slurm_wait_tracker_t *trk)
 {
-    if(NULL == fields) {
-        PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
-        return PRTE_ERR_BAD_PARAM;
-    }
-
+    pmix_hash_table_t *fields = &trk->fields;
     int err = PRTE_SUCCESS;
     int pmix_err = PMIX_SUCCESS;
 
@@ -1150,8 +945,7 @@ static int prte_ras_slurm_launch_expander_job(pmix_hash_table_t *fields)
 
     bool have_gres = false;
 
-    char job_id[PRTE_SLURM_JOB_ID_MAX_LEN+1] = {0};
-    char *job_id_dyn = NULL;
+    prte_child_opts_t opts;
 
     for (int i = 0; initial_args[i] != NULL; i++) {
         pmix_err = PMIx_Argv_append_nosize(&argv, initial_args[i]);
@@ -1341,46 +1135,32 @@ static int prte_ras_slurm_launch_expander_job(pmix_hash_table_t *fields)
         }
     }
 
-    err = prte_ras_slurm_exec_salloc(argv, job_id);
+    /* Not waited for. Under "--no-shell" salloc is the process holding the
+     * handshake with Slurm, and it does not exit until the allocation is
+     * granted; killing it while the job is pending revokes the allocation.
+     * So it is left running, out of the launching shell's process group and
+     * deaf to its hangup, so that neither a ^C nor a hangup there can cancel
+     * an allocation the DVM is waiting on; its stdin is /dev/null. */
+    memset(&opts, 0, sizeof(opts));
+    opts.argv = argv;
+    opts.output = PRTE_CHILD_OUTPUT_LINES;
+    opts.stderr_to = PRTE_CHILD_STDERR_OUTPUT;
+    opts.max_output = PRTE_SLURM_ALLOC_LINE_MAX;
+    opts.own_pgrp = true;
+    opts.ignore_hup = true;
+    opts.line_fn = prte_ras_slurm_salloc_said;
+    opts.exit_fn = prte_ras_slurm_salloc_exited;
+    opts.cbdata = trk;
 
-    if(PRTE_SUCCESS != err) {
+    err = prte_ras_slurm_cmd_start(&opts, &trk->salloc, true);
+    if (PRTE_SUCCESS != err) {
+        pmix_output(0, "ras:slurm:modify: could not run salloc: %s", prte_strerror(err));
         goto cleanup;
     }
-
-    PMIX_OUTPUT_VERBOSE((10, prte_ras_base_framework.framework_output,
-                "%s ras:slurm:launch_expander_job: got job ID %s",
-                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), job_id));
-
-    job_id_dyn = strdup(job_id);
-
-    if(NULL == job_id_dyn) {
-        err = PRTE_ERR_OUT_OF_RESOURCE;
-        PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
-        goto cleanup;
-    }
-
-    pmix_err = pmix_hash_table_set_value_ptr(fields, record_job_data_fields[PRTE_JOB_DATA_JOB_ID],
-                        strlen(record_job_data_fields[PRTE_JOB_DATA_JOB_ID]), (void*)job_id_dyn);
-
-    if(PMIX_SUCCESS != pmix_err) {
-        err = prte_pmix_convert_status(pmix_err);
-        PRTE_ERROR_LOG(err);
-        goto cleanup;
-    }
-
-    /* Now owned by the table */
-    job_id_dyn = NULL;
+    /* salloc's, until it exits */
+    PMIX_RETAIN(trk);
 
     cleanup:
-
-    if(PRTE_SUCCESS != err && job_id[0] != '\0') {
-        /* Prevent hanging resources if failed */
-        prte_ras_slurm_kill_job(job_id, NULL, 0);
-    }
-
-    if(NULL != job_id_dyn) {
-        free(job_id_dyn);
-    }
 
     PMIx_Argv_free(argv);
 
@@ -1669,18 +1449,120 @@ static int prte_ras_slurm_limit_to_parent_remainder(pmix_hash_table_t *fields, t
  * Only ever shortens. A parent with no end time, or an expander that already
  * ends first, is left alone.
  *
+ * Started, not waited for: nothing that follows the grant depends on it, so
+ * the extend goes on while it runs, and a failure past this call is
+ * reported when it happens.
+ *
  * @param[in] slurm_jobid Slurm job ID of the running expander job.
  */
+typedef struct {
+    char *job_id;
+    char *parent_jobid;
+    time_t start;
+    time_t end;
+    long minutes;
+} prte_ras_slurm_trim_t;
+
+static void prte_ras_slurm_trim_free(prte_ras_slurm_trim_t *t)
+{
+    free(t->job_id);
+    free(t->parent_jobid);
+    free(t);
+}
+
+/* A failed trim is not fatal: the nodes are granted and usable, and the job
+ * is scancelled with its session either way. */
+static void prte_ras_slurm_trim_failed(const char *job_id, int err)
+{
+    pmix_output(0, "ras:slurm:modify: could not align job %s with the end of"
+                   " the parent allocation: %s. It may outlive the DVM.",
+                job_id, prte_strerror(err));
+}
+
+static void prte_ras_slurm_trim_done(prte_child_t *child, void *cbdata)
+{
+    prte_ras_slurm_trim_t *t = (prte_ras_slurm_trim_t *) cbdata;
+
+    if (!prte_child_succeeded(child->status)) {
+        pmix_output(0, "ras:slurm:trim_job: could not set the time limit of job %s"
+                       " to %ld minute(s): %s",
+                    t->job_id, t->minutes, prte_ras_slurm_cmd_said(child));
+        prte_ras_slurm_trim_failed(t->job_id, PRTE_ERR_SLURM_UPDATE_FAILURE);
+    } else {
+        PMIX_OUTPUT_VERBOSE((1, prte_ras_base_framework.framework_output,
+                             "%s ras:slurm:trim_job: job %s now ends with parent job %s,"
+                             " %ld minute(s) from its start",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), t->job_id,
+                             t->parent_jobid, t->minutes));
+    }
+    prte_ras_slurm_trim_free(t);
+}
+
+static void prte_ras_slurm_trim_parent_read(int err, time_t parent_start, time_t parent_end,
+                                            void *cbdata)
+{
+    prte_ras_slurm_trim_t *t = (prte_ras_slurm_trim_t *) cbdata;
+    char *argv[] = {"scontrol", "update", "job", NULL, NULL, NULL};
+    char *limit = NULL;
+    prte_child_opts_t opts;
+    PRTE_HIDE_UNUSED_PARAMS(parent_start);
+
+    if (PRTE_SUCCESS != err) {
+        prte_ras_slurm_trim_failed(t->job_id, err);
+        goto done;
+    }
+
+    if (0 == parent_end) {
+        PMIX_OUTPUT_VERBOSE((10, prte_ras_base_framework.framework_output,
+                             "%s ras:slurm:trim_job: parent job %s has no end time;"
+                             " leaving job %s as submitted",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), t->parent_jobid,
+                             t->job_id));
+        goto done;
+    }
+
+    /* Never lengthen */
+    if (0 != t->end && t->end <= parent_end) {
+        goto done;
+    }
+
+    /* Truncate rather than round, so the trimmed job cannot end after the
+     * parent does. Slurm reads a limit of 0 as "no limit", the opposite of
+     * what is asked here, so a window under a minute becomes one minute. */
+    t->minutes = (long) ((parent_end - t->start) / PRTE_SLURM_SECS_PER_MINUTE);
+    if (1 > t->minutes) {
+        t->minutes = 1;
+    }
+
+    if (0 > asprintf(&limit, "TimeLimit=%ld", t->minutes)) {
+        PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
+        prte_ras_slurm_trim_failed(t->job_id, PRTE_ERR_OUT_OF_RESOURCE);
+        goto done;
+    }
+
+    PMIX_OUTPUT_VERBOSE((10, prte_ras_base_framework.framework_output,
+                         "%s ras:slurm:trim_job: scontrol update job %s %s",
+                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), t->job_id, limit));
+
+    argv[3] = t->job_id;
+    argv[4] = limit;
+    prte_ras_slurm_cmd_opts(&opts, argv, prte_ras_slurm_trim_done, t);
+    err = prte_ras_slurm_cmd_start(&opts, NULL, false);
+    free(limit);
+    if (PRTE_SUCCESS == err) {
+        return;
+    }
+    prte_ras_slurm_trim_failed(t->job_id, err);
+
+done:
+    prte_ras_slurm_trim_free(t);
+}
+
 static int prte_ras_slurm_trim_job_to_parent(const char *slurm_jobid, time_t start, time_t end)
 {
-    int err = PRTE_SUCCESS;
+    prte_ras_slurm_trim_t *t;
     char *parent_jobid = NULL;
-    char *cmd = NULL;
-    FILE *fp = NULL;
-    time_t parent_end = 0;
-    long minutes;
-    static const char *cmd_format = "scontrol update job %s TimeLimit=%ld 2>&1";
-    char err_msg[PRTE_SLURM_ERR_STR_MAX_LEN + 1];
+    int err;
 
     if (NULL == slurm_jobid) {
         PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
@@ -1707,182 +1589,68 @@ static int prte_ras_slurm_trim_job_to_parent(const char *slurm_jobid, time_t sta
         return PRTE_ERR_NOT_FOUND;
     }
 
+    t = (prte_ras_slurm_trim_t *) calloc(1, sizeof(*t));
+    if (NULL == t || NULL == (t->job_id = strdup(slurm_jobid)) ||
+        NULL == (t->parent_jobid = strdup(parent_jobid))) {
+        if (NULL != t) {
+            prte_ras_slurm_trim_free(t);
+        }
+        PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
+        return PRTE_ERR_OUT_OF_RESOURCE;
+    }
+    t->start = start;
+    t->end = end;
+
     /* Read the parent last: nothing re-trims afterwards, so a parent shortened
      * between the two queries must land on this side of the arithmetic. */
-    err = prte_ras_slurm_get_job_times(parent_jobid, NULL, &parent_end);
+    err = prte_ras_slurm_get_job_times(parent_jobid, prte_ras_slurm_trim_parent_read, t);
     if (PRTE_SUCCESS != err) {
-        return err;
+        prte_ras_slurm_trim_free(t);
     }
-
-    if (0 == parent_end) {
-        PMIX_OUTPUT_VERBOSE((10, prte_ras_base_framework.framework_output,
-                             "%s ras:slurm:trim_job: parent job %s has no end time;"
-                             " leaving job %s as submitted",
-                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), parent_jobid,
-                             slurm_jobid));
-        return PRTE_SUCCESS;
-    }
-
-    /* Never lengthen */
-    if (0 != end && end <= parent_end) {
-        return PRTE_SUCCESS;
-    }
-
-    /* Truncate rather than round, so the trimmed job cannot end after the
-     * parent does. Slurm reads a limit of 0 as "no limit", the opposite of
-     * what is asked here, so a window under a minute becomes one minute. */
-    minutes = (long) ((parent_end - start) / PRTE_SLURM_SECS_PER_MINUTE);
-    if (1 > minutes) {
-        minutes = 1;
-    }
-
-    if (0 > asprintf(&cmd, cmd_format, slurm_jobid, minutes)) {
-        cmd = NULL;
-        err = PRTE_ERR_OUT_OF_RESOURCE;
-        PRTE_ERROR_LOG(err);
-        goto cleanup;
-    }
-
-    PMIX_OUTPUT_VERBOSE((10, prte_ras_base_framework.framework_output,
-                         "%s ras:slurm:trim_job: trim command is:\n%s",
-                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), cmd));
-
-    fp = popen(cmd, "r");
-    if (NULL == fp) {
-        err = PRTE_ERR_FILE_OPEN_FAILURE;
-        PRTE_ERROR_LOG(err);
-        goto cleanup;
-    }
-
-    err = prte_ras_slurm_drain_cmd_output(fp, err_msg, sizeof(err_msg));
-    if (PRTE_SUCCESS != err) {
-        PRTE_ERROR_LOG(err);
-        goto cleanup;
-    }
-
-    int status = pclose(fp);
-    fp = NULL;
-
-    if (-1 == status) {
-        pmix_output(0, "ras:slurm:trim_job: pclose failed: %s.", strerror(errno));
-        err = PRTE_ERR_IN_ERRNO;
-        goto cleanup;
-    }
-
-    if (!WIFEXITED(status) || 0 != WEXITSTATUS(status)) {
-        pmix_output(0, "ras:slurm:trim_job: could not set the time limit of job %s"
-                       " to %ld minute(s): %s",
-                    slurm_jobid, minutes, err_msg);
-        err = PRTE_ERR_SLURM_UPDATE_FAILURE;
-        goto cleanup;
-    }
-
-    PMIX_OUTPUT_VERBOSE((1, prte_ras_base_framework.framework_output,
-                         "%s ras:slurm:trim_job: job %s now ends with parent job %s,"
-                         " %ld minute(s) from its start",
-                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), slurm_jobid,
-                         parent_jobid, minutes));
-
-    cleanup:
-
-    if (NULL != fp) {
-        pclose(fp);
-    }
-
-    free(cmd);
-
     return err;
 }
 
-/**
- * @brief Finalize a Slurm resource extension request.
- *
- * Processes newly allocated Slurm resources after the wait phase completes.
- * Newly added nodes are validated, assigned to a session, and inserted into
- * the global node pool. On success, daemon launch is triggered on the new
- * resources and the original request callback is completed.
+/*
+ * Add the nodes Slurm granted to the DVM: a session for them, and the node
+ * pool.
  */
-static void prte_ras_slurm_extend_wait_complete(int fd, short args, void *cbdata)
+static int prte_ras_slurm_extend_add_resources(prte_slurm_wait_tracker_t *trk)
 {
-    PRTE_HIDE_UNUSED_PARAMS(fd, args);
- 
-    pmix_list_t added_nodes;
     pmix_pointer_array_t reused_nodes;
-    bool have_added_nodes = false;
-    bool have_reused_nodes = false;
-    bool resources_added = false;
-    bool requester_recorded = false;
-    int added_node_count = 0;
-    int reused_node_count = 0;
-    
-    prte_slurm_wait_tracker_t *trk = cbdata;
     prte_pmix_server_req_t *req = trk->req;
-
     char *job_id = trk->job_id;
     char *request_id = trk->request_id;
+    int added_node_count = 0;
+    int reused_node_count = 0;
+    int err;
 
-    int err = trk->err;
-
-    /* The only place a tracker is released, so the only place it is dropped */
-    if (0 <= trk->tracker_index) {
-        pmix_pointer_array_set_item(&prte_slurm_wait_trackers, trk->tracker_index, NULL);
-        trk->tracker_index = -1;
-    }
-
-    if(PRTE_SUCCESS != err) {
-        goto complete;
-    }
-
-    /* The job is running, so its window is known for the first time here. A
-     * failed trim is not fatal: the nodes are granted and usable, and the job
-     * is scancelled with its session either way. */
-    if (prte_mca_ras_slurm_component.propagate_time) {
-        int trim_err = prte_ras_slurm_trim_job_to_parent(job_id, trk->start_time,
-                                                         trk->end_time);
-
-        if (PRTE_SUCCESS != trim_err) {
-            pmix_output(0, "ras:slurm:modify: could not align job %s with the end of"
-                           " the parent allocation: %s. It may outlive the DVM.",
-                        job_id, prte_strerror(trim_err));
-        }
-    }
-
-    PMIX_CONSTRUCT(&added_nodes, pmix_list_t);
-    have_added_nodes = true;
     PMIX_CONSTRUCT(&reused_nodes, pmix_pointer_array_t);
-    have_reused_nodes = true;
 
-    err = prte_ras_slurm_add_modified_resources(job_id, &added_nodes);
-
-    if(PRTE_SUCCESS != err) {
-        goto complete;
-    }
-
-    err = prte_ras_slurm_extract_reused_nodes(job_id, &added_nodes, &reused_nodes);
+    err = prte_ras_slurm_extract_reused_nodes(job_id, &trk->added_nodes, &reused_nodes);
 
     if (PRTE_SUCCESS != err) {
         PRTE_ERROR_LOG(err);
-        goto complete;
+        goto done;
     }
 
     /* Reject any remaining nodes that are already present in prte_node_pool.
      * Nodes that are safe to relaunch are removed above and tracked
      * separately as reused nodes. */
-    err = prte_ras_slurm_reject_node_duplicates(&added_nodes);
+    err = prte_ras_slurm_reject_node_duplicates(&trk->added_nodes);
 
     if(PRTE_SUCCESS != err) {
         PRTE_ERROR_LOG(err);
-        goto complete;
+        goto done;
     }
 
     /* Tag nodes with session ID (Slurm job ID) */
-    err = prte_ras_slurm_tag_node_allocation(job_id, &added_nodes);
+    err = prte_ras_slurm_tag_node_allocation(job_id, &trk->added_nodes);
 
     if(PRTE_SUCCESS != err) {
-        goto complete;
+        goto done;
     }
 
-    added_node_count = pmix_list_get_size(&added_nodes);
+    added_node_count = pmix_list_get_size(&trk->added_nodes);
     for (int i = 0; i < reused_nodes.size; i++) {
         if (NULL != pmix_pointer_array_get_item(&reused_nodes, i)) {
             reused_node_count++;
@@ -1892,10 +1660,10 @@ static void prte_ras_slurm_extend_wait_complete(int fd, short args, void *cbdata
     /* Create a session  */
     err = prte_ras_slurm_assign_new_session(job_id,
                                             trk->user_request_id_provided ? request_id : NULL,
-                                            &added_nodes, true);
+                                            &trk->added_nodes, true);
 
     if(PRTE_SUCCESS != err) {
-        goto complete;
+        goto done;
     }
 
     /* Record who asked. The grow campaign resolves its requesters through the
@@ -1910,7 +1678,7 @@ static void prte_ras_slurm_extend_wait_complete(int fd, short args, void *cbdata
             /* the grant time, taken at the reap: Slurm has been queried since */
             session->granted = trk->reaped;
             session->submitted = req->submitted;
-            requester_recorded = true;
+            trk->requester_recorded = true;
         }
     }
 
@@ -1919,20 +1687,20 @@ static void prte_ras_slurm_extend_wait_complete(int fd, short args, void *cbdata
     if (PRTE_SUCCESS != err) {
         prte_ras_slurm_rollback_session(job_id);
         PRTE_ERROR_LOG(err);
-        goto complete;
+        goto done;
     }
     
     /* Insert into global node list. This consumes the list. */
-    err = prte_ras_base_node_insert(&added_nodes, NULL);
+    err = prte_ras_base_node_insert(&trk->added_nodes, NULL);
 
     if(PRTE_SUCCESS != err) {
         prte_ras_slurm_rollback_session(job_id);
         PRTE_ERROR_LOG(err);
-        goto complete;
+        goto done;
     }
 
     prte_num_allocated_nodes += added_node_count + reused_node_count;
-    resources_added = true;
+    trk->resources_added = true;
 
     int pending_err = prte_ras_slurm_remove_pending_req(trk->req->tproc.nspace, request_id);
     if(PRTE_SUCCESS != pending_err) {
@@ -1941,30 +1709,65 @@ static void prte_ras_slurm_extend_wait_complete(int fd, short args, void *cbdata
                        request_id, prte_strerror(pending_err));
     }
 
-    complete:
+    done:
 
-    if(PRTE_ERR_JOB_CANCELLED == err) {
+    PMIX_DESTRUCT(&reused_nodes);
+
+    return err;
+}
+
+/**
+ * @brief Answer a Slurm resource extension request.
+ *
+ * The end of every extend, whichever way it went: posted by a cancel, or
+ * called once the granted nodes are in the DVM or the extend has failed.
+ * On success, daemon launch is triggered on the new resources and the
+ * original request callback is completed.
+ */
+static void prte_ras_slurm_extend_answer(int fd, short args, void *cbdata)
+{
+    PRTE_HIDE_UNUSED_PARAMS(fd, args);
+
+    prte_slurm_wait_tracker_t *trk = cbdata;
+    prte_pmix_server_req_t *req = trk->req;
+
+    char *job_id = trk->job_id;
+    char *request_id = trk->request_id;
+
+    int err = trk->err;
+
+    if (trk->finished) {
+        return;
+    }
+    trk->finished = true;
+
+    /* The only place a tracker is released, so the only place it is dropped */
+    if (0 <= trk->tracker_index) {
+        pmix_pointer_array_set_item(&prte_slurm_wait_trackers, trk->tracker_index, NULL);
+        trk->tracker_index = -1;
+    }
+
+
+    if (!trk->pending_added) {
+        /* nothing Slurm knows of, unless salloc is still to name it; only
+         * it can revoke a request it has not named yet, so ask it to */
+        if (NULL != trk->salloc && NULL == job_id) {
+            prte_child_signal(trk->salloc, SIGTERM);
+        }
+    } else if(PRTE_ERR_JOB_CANCELLED == err) {
         /* Gone already, whether we asked or Slurm did. Drop the record rather
          * than cancel it, or the job id outlives the job and is scancelled
          * again later. */
         prte_ras_slurm_remove_pending_req(trk->req->tproc.nspace, request_id);
-    } else if(PRTE_SUCCESS != err && !resources_added) {
+    } else if(PRTE_SUCCESS != err && !trk->resources_added) {
         prte_ras_slurm_cancel_pending_req(trk->req->tproc.nspace, request_id);
     }
 
-    if(have_added_nodes) {
-        /* every error path above reaches here with nodes still on the list -
-         * including prte_ras_base_node_insert's, which drains only as far as
-         * it got - so the items have to be released, not just the list
-         * re-initialized */
-        PMIX_LIST_DESTRUCT(&added_nodes);
-        have_added_nodes = false;
-    }
-
-    if (have_reused_nodes) {
-        PMIX_DESTRUCT(&reused_nodes);
-        have_reused_nodes = false;
-    }
+    /* every error path reaches here with nodes still on the list -
+     * including prte_ras_base_node_insert's, which drains only as far as
+     * it got - so the items have to be released */
+    PMIX_LIST_DESTRUCT(&trk->added_nodes);
+    PMIX_CONSTRUCT(&trk->added_nodes, pmix_list_t);
 
     req->pstatus = prte_pmix_convert_rc(err);
 
@@ -1980,7 +1783,7 @@ static void prte_ras_slurm_extend_wait_complete(int fd, short args, void *cbdata
 
         if (PMIX_SUCCESS == req->pstatus) {
             prte_ras_base_activate_dvm_grow();
-            if (!requester_recorded) {
+            if (!trk->requester_recorded) {
                 prte_plm_base_dvm_mod_notify(&req->tproc, job_id, user_req_id,
                                              true, PMIX_SUCCESS);
             }
@@ -2025,7 +1828,7 @@ static void prte_ras_slurm_extend_wait_complete(int fd, short args, void *cbdata
         /* A grant is not usable nodes, so the campaign's PMIX_DVM_IS_READY is
          * the answer, as it is for a release. */
 #if PRTE_HAVE_DVM_MOD_EVENTS
-        if (requester_recorded) {
+        if (trk->requester_recorded) {
             req->pstatus = PMIX_OPERATION_IN_PROGRESS;
         }
 #endif
@@ -2046,22 +1849,50 @@ static void prte_ras_slurm_extend_wait_complete(int fd, short args, void *cbdata
     PMIX_RELEASE(trk);
 }
 
-/**
- * @brief Ask Slurm what became of an expander job.
- *
- * Runs when the submitting salloc exits. Retries briefly and boundedly: this
- * closes a gap of milliseconds, not a queue wait.
- */
-static void slurm_grant_check_cb(int fd, short args, void *cbdata)
+static void prte_ras_slurm_resources_read(int err, void *cbdata)
 {
-    PRTE_HIDE_UNUSED_PARAMS(fd, args);
+    prte_slurm_wait_tracker_t *trk = (prte_slurm_wait_tracker_t *) cbdata;
 
-    prte_slurm_wait_tracker_t *trk = cbdata;
+    if (prte_ras_slurm_extend_live(trk)) {
+        if (PRTE_SUCCESS == err) {
+            err = prte_ras_slurm_extend_add_resources(trk);
+        }
+        trk->err = err;
+        prte_ras_slurm_extend_answer(-1, 0, trk);
+    }
+    /* the read's */
+    PMIX_RELEASE(trk);
+}
 
+/*
+ * The job is running, so its window is known for the first time here, and
+ * so are its nodes.
+ */
+static void prte_ras_slurm_extend_granted(prte_slurm_wait_tracker_t *trk)
+{
     int err;
 
-    err = prte_ras_slurm_check_resources(trk->job_id, &trk->start_time, &trk->end_time);
+    if (prte_mca_ras_slurm_component.propagate_time) {
+        int trim_err = prte_ras_slurm_trim_job_to_parent(trk->job_id, trk->start_time,
+                                                         trk->end_time);
 
+        if (PRTE_SUCCESS != trim_err) {
+            prte_ras_slurm_trim_failed(trk->job_id, trim_err);
+        }
+    }
+
+    PMIX_RETAIN(trk);
+    err = prte_ras_slurm_add_modified_resources(trk->job_id, &trk->added_nodes,
+                                                prte_ras_slurm_resources_read, trk);
+    if (PRTE_SUCCESS != err) {
+        prte_ras_slurm_extend_fail(trk, err);
+        PMIX_RELEASE(trk);
+    }
+}
+
+/* What the grant check found */
+static void prte_ras_slurm_grant_judged(prte_slurm_wait_tracker_t *trk, int err)
+{
     if (PRTE_ERR_RESOURCE_BUSY == err && PRTE_SLURM_GRANT_RETRY_MAX > trk->attempts) {
 
         struct timeval delay = {
@@ -2097,9 +1928,53 @@ static void slurm_grant_check_cb(int fd, short args, void *cbdata)
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), trk->job_id));
     }
 
-    trk->err = err;
+    if (PRTE_SUCCESS != err) {
+        prte_ras_slurm_extend_fail(trk, err);
+        return;
+    }
 
-    prte_ras_slurm_extend_wait_complete(-1, 0, trk);
+    prte_ras_slurm_extend_granted(trk);
+}
+
+static void prte_ras_slurm_grant_checked(int err, time_t start_time, time_t end_time,
+                                         void *cbdata)
+{
+    prte_slurm_wait_tracker_t *trk = (prte_slurm_wait_tracker_t *) cbdata;
+
+    if (prte_ras_slurm_extend_live(trk)) {
+        /* what the trim needs */
+        trk->start_time = start_time;
+        trk->end_time = end_time;
+        prte_ras_slurm_grant_judged(trk, err);
+    }
+    /* the check's */
+    PMIX_RELEASE(trk);
+}
+
+/**
+ * @brief Ask Slurm what became of an expander job.
+ *
+ * Runs when the submitting salloc exits. Retries briefly and boundedly: this
+ * closes a gap of milliseconds, not a queue wait.
+ */
+static void slurm_grant_check_cb(int fd, short args, void *cbdata)
+{
+    PRTE_HIDE_UNUSED_PARAMS(fd, args);
+
+    prte_slurm_wait_tracker_t *trk = cbdata;
+
+    int err;
+
+    if (!prte_ras_slurm_extend_live(trk)) {
+        return;
+    }
+
+    PMIX_RETAIN(trk);
+    err = prte_ras_slurm_check_resources(trk->job_id, prte_ras_slurm_grant_checked, trk);
+    if (PRTE_SUCCESS != err) {
+        prte_ras_slurm_grant_judged(trk, err);
+        PMIX_RELEASE(trk);
+    }
 }
 
 /**
@@ -2181,25 +2056,121 @@ void prte_ras_slurm_extend_abort_request(const char *nspace, const char *request
         prte_slurm_wait_tracker_t *trk =
             (prte_slurm_wait_tracker_t *) pmix_pointer_array_get_item(&prte_slurm_wait_trackers, i);
 
+        /* only an extend whose job is named has a record to cancel */
         if (NULL == trk || NULL == trk->request_id || NULL == trk->req
+            || NULL == trk->job_id || trk->finished
             || !PMIX_CHECK_NSPACE(trk->req->tproc.nspace, nspace)
             || 0 != strcmp(trk->request_id, request_id)) {
             continue;
         }
 
         /* Claim it before posting: the scancel kills this extend's salloc, and
-         * that reap could otherwise answer first and release the tracker. Left
-         * in the registry so a finalize in the same window still frees it. */
+         * that reap - or whichever command the extend is waiting on - could
+         * otherwise answer first. Left in the registry so a finalize in the
+         * same window still frees it. */
         trk->completing = true;
         trk->err = PRTE_ERR_JOB_CANCELLED;
 
         /* Only pending if a retry was in flight */
         prte_event_evtimer_del(&trk->ev);
         prte_event_set(prte_event_base, &trk->ev, -1, 0,
-                       prte_ras_slurm_extend_wait_complete, trk);
+                       prte_ras_slurm_extend_answer, trk);
         prte_event_evtimer_add(&trk->ev, &immediate);
         return;
     }
+}
+
+/*
+ * The DVM's own job record has been read: ask Slurm for the expander.
+ */
+static void prte_ras_slurm_parent_read(int err, time_t parent_start, time_t parent_end,
+                                       void *cbdata)
+{
+    prte_slurm_wait_tracker_t *trk = (prte_slurm_wait_tracker_t *) cbdata;
+    char *nodes_string = NULL;
+    int pmix_err;
+    PRTE_HIDE_UNUSED_PARAMS(parent_start);
+
+    if (!prte_ras_slurm_extend_live(trk)) {
+        goto done;
+    }
+
+    if(PRTE_SUCCESS != err) {
+        goto failed;
+    }
+
+    /* Ask for what is left of the parent, not for its whole limit again.
+     * Failing to work that out is not fatal - the parent's limit is a valid,
+     * if generous, request, and the trim at the grant is what makes the
+     * window exact. */
+    if (prte_mca_ras_slurm_component.propagate_time) {
+        int limit_err = prte_ras_slurm_limit_to_parent_remainder(&trk->fields,
+                                                                 parent_end);
+
+        if (PRTE_SUCCESS != limit_err) {
+            pmix_output(0, "ras:slurm:modify: could not reduce the requested time"
+                           " limit to what is left of the parent allocation: %s.",
+                        prte_strerror(limit_err));
+        }
+    }
+
+    if(0 > asprintf(&nodes_string, "%" PRIu64, trk->num_nodes)) {
+        nodes_string = NULL;
+        err = PRTE_ERR_OUT_OF_RESOURCE;
+        PRTE_ERROR_LOG(err);
+        goto failed;
+    }
+
+    pmix_err = pmix_hash_table_set_value_ptr(&trk->fields, record_job_data_fields[PRTE_JOB_DATA_NODES],
+                            strlen(record_job_data_fields[PRTE_JOB_DATA_NODES]), (void*)nodes_string);
+
+    if(PMIX_SUCCESS != pmix_err) {
+        free(nodes_string);
+        err = prte_pmix_convert_status(pmix_err);
+        PRTE_ERROR_LOG(err);
+        goto failed;
+    }
+
+    /* Now owned by hash table */
+    nodes_string = NULL;
+
+    if (NULL != trk->node_names) {
+        char *joined = PMIx_Argv_join(trk->node_names, ',');
+
+        if (NULL == joined) {
+            err = PRTE_ERR_OUT_OF_RESOURCE;
+            PRTE_ERROR_LOG(err);
+            goto failed;
+        }
+
+        pmix_err = pmix_hash_table_set_value_ptr(&trk->fields,
+                        record_job_data_fields[PRTE_JOB_DATA_NODELIST],
+                        strlen(record_job_data_fields[PRTE_JOB_DATA_NODELIST]),
+                        (void *) joined);
+
+        if(PMIX_SUCCESS != pmix_err) {
+            free(joined);
+            err = prte_pmix_convert_status(pmix_err);
+            PRTE_ERROR_LOG(err);
+            goto failed;
+        }
+    }
+
+    err = prte_ras_slurm_launch_expander_job(trk);
+
+    if(PRTE_SUCCESS != err) {
+        pmix_output(0, "ras:slurm:modify: error launching Slurm job with new resources.");
+        goto failed;
+    }
+
+    goto done;
+
+failed:
+    prte_ras_slurm_extend_fail(trk, err);
+
+done:
+    /* the read's */
+    PMIX_RELEASE(trk);
 }
 
 /**
@@ -2254,13 +2225,7 @@ int prte_ras_slurm_serve_extend_req(prte_pmix_server_req_t *req)
     int err = PRTE_SUCCESS;
     int pmix_err = PMIX_SUCCESS;
 
-    pmix_hash_table_t slurm_jobfields;
-    bool have_slurm_jobfields = false;
-    time_t parent_end = 0;
-    bool pending_req_added = false;
-    
-    char *nodes_string = NULL;
-    char *job_id = NULL;
+    prte_slurm_wait_tracker_t *trk = NULL;
     char *request_id = NULL;
     bool user_request_id_provided = false;
 
@@ -2324,136 +2289,6 @@ int prte_ras_slurm_serve_extend_req(prte_pmix_server_req_t *req)
         goto cleanup;
     }
     
-    PMIX_CONSTRUCT(&slurm_jobfields, pmix_hash_table_t);
-
-    have_slurm_jobfields = true;
-
-    pmix_err = pmix_hash_table_init(&slurm_jobfields, total_fields_len);
-
-    if(PMIX_SUCCESS != pmix_err) {
-        err = prte_pmix_convert_status(pmix_err);
-        PRTE_ERROR_LOG(err);
-        goto cleanup;
-    }
-    
-    err = prte_ras_slurm_extract_job_fields(&slurm_jobfields, NULL, &parent_end);
-
-    if(PRTE_SUCCESS != err) {
-        goto cleanup;
-    }
-
-    /* Ask for what is left of the parent, not for its whole limit again.
-     * Failing to work that out is not fatal - the parent's limit is a valid,
-     * if generous, request, and the trim at the grant is what makes the
-     * window exact. */
-    if (prte_mca_ras_slurm_component.propagate_time) {
-        int limit_err = prte_ras_slurm_limit_to_parent_remainder(&slurm_jobfields,
-                                                                 parent_end);
-
-        if (PRTE_SUCCESS != limit_err) {
-            pmix_output(0, "ras:slurm:modify: could not reduce the requested time"
-                           " limit to what is left of the parent allocation: %s.",
-                        prte_strerror(limit_err));
-        }
-    }
-
-    int rc = asprintf(&nodes_string, "%" PRIu64, num_nodes);
-    
-    if(0 > rc) {
-        err = PRTE_ERR_OUT_OF_RESOURCE;
-        PRTE_ERROR_LOG(err);
-        goto cleanup;
-    }
-
-    pmix_err = pmix_hash_table_set_value_ptr(&slurm_jobfields, record_job_data_fields[PRTE_JOB_DATA_NODES],
-                            strlen(record_job_data_fields[PRTE_JOB_DATA_NODES]), (void*)nodes_string);
-
-    if(PMIX_SUCCESS != pmix_err) {
-        err = prte_pmix_convert_status(pmix_err);
-        PRTE_ERROR_LOG(err);
-        goto cleanup;
-    }
-
-    /* Now owned by hash table */
-    nodes_string = NULL;
-
-    if (NULL != node_names) {
-        char *joined = PMIx_Argv_join(node_names, ',');
-
-        if (NULL == joined) {
-            err = PRTE_ERR_OUT_OF_RESOURCE;
-            PRTE_ERROR_LOG(err);
-            goto cleanup;
-        }
-
-        pmix_err = pmix_hash_table_set_value_ptr(&slurm_jobfields,
-                        record_job_data_fields[PRTE_JOB_DATA_NODELIST],
-                        strlen(record_job_data_fields[PRTE_JOB_DATA_NODELIST]),
-                        (void *) joined);
-
-        if(PMIX_SUCCESS != pmix_err) {
-            free(joined);
-            err = prte_pmix_convert_status(pmix_err);
-            PRTE_ERROR_LOG(err);
-            goto cleanup;
-        }
-    }
-
-    err = prte_ras_slurm_launch_expander_job(&slurm_jobfields);
-
-    if(PRTE_SUCCESS != err) {
-        pmix_output(0, "ras:slurm:modify: error launching Slurm job with new resources.");
-        goto cleanup;
-    }
-
-    pmix_err = pmix_hash_table_get_value_ptr(&slurm_jobfields, record_job_data_fields[PRTE_JOB_DATA_JOB_ID],
-                    strlen(record_job_data_fields[PRTE_JOB_DATA_JOB_ID]), (void**)&job_id);
-
-    if(PMIX_SUCCESS != pmix_err) {
-        err = prte_pmix_convert_status(pmix_err);
-        PRTE_ERROR_LOG(err);
-        goto cleanup;
-    }
-
-    if (NULL == request_id || '\0' == request_id[0]) {
-        request_id = job_id;
-    }
-
-    {
-        uid_t owner;
-
-        /* the user the PMIx server named for the request, or - where it
-         * named none, a request we made ourselves - our own */
-        if (!prte_pmix_server_requester_uid(req->info, req->ninfo, &owner)) {
-            owner = prte_process_info.euid;
-        }
-        err = prte_ras_slurm_add_pending_req(req->tproc.nspace, request_id, job_id, owner);
-    }
-
-    if(PRTE_SUCCESS != err) {
-        prte_ras_slurm_kill_job(job_id, NULL, 0);
-        goto cleanup;
-    }
-
-    pending_req_added = true;
-
-    /* From here on the request is an allocation of its own, named by the
-     * Slurm job id it will keep when granted: PMIX_QUERY_ALLOC_IDS lists it
-     * and a cancel may name it by that id. On a failure below, the cleanup's
-     * cancel drops it with the pending record. */
-    err = prte_ras_slurm_register_pending_session(job_id,
-                                                  user_request_id_provided ? request_id : NULL,
-                                                  &req->tproc);
-    if (PRTE_SUCCESS != err) {
-        goto cleanup;
-    }
-
-    /* Nothing is asked of Slurm here. salloc holds the handshake until the job
-     * leaves PENDING, so its exit is the notice that there is something to
-     * ask about. */
-
-    prte_slurm_wait_tracker_t *trk;
-    
     trk = PMIX_NEW(prte_slurm_wait_tracker_t);
 
     if(NULL == trk) {
@@ -2465,32 +2300,37 @@ int prte_ras_slurm_serve_extend_req(prte_pmix_server_req_t *req)
     trk->req = req;
     PMIX_RETAIN(req);
 
-    trk->request_id = strdup(request_id);
+    /* Otherwise the Slurm job id, once salloc names it */
+    if (user_request_id_provided) {
+        trk->request_id = strdup(request_id);
 
-    if(NULL == trk->request_id) {
-        err = PRTE_ERR_OUT_OF_RESOURCE;
-        PRTE_ERROR_LOG(err);
-        PMIX_RELEASE(trk);
-        goto cleanup;
+        if(NULL == trk->request_id) {
+            err = PRTE_ERR_OUT_OF_RESOURCE;
+            PRTE_ERROR_LOG(err);
+            goto cleanup;
+        }
     }
 
     trk->user_request_id_provided = user_request_id_provided;
+    trk->num_nodes = num_nodes;
+    trk->node_names = node_names;
+    node_names = NULL;
 
-    trk->job_id = strdup(job_id);
+    pmix_err = pmix_hash_table_init(&trk->fields, total_fields_len);
 
-    if(NULL == trk->job_id) {
-        err = PRTE_ERR_OUT_OF_RESOURCE;
+    if(PMIX_SUCCESS != pmix_err) {
+        err = prte_pmix_convert_status(pmix_err);
         PRTE_ERROR_LOG(err);
-        PMIX_RELEASE(trk);
         goto cleanup;
     }
+
+    trk->have_fields = true;
 
     trk->tracker_index = pmix_pointer_array_add(&prte_slurm_wait_trackers, trk);
 
     if(0 > trk->tracker_index) {
         err = PRTE_ERR_OUT_OF_RESOURCE;
         PRTE_ERROR_LOG(err);
-        PMIX_RELEASE(trk);
         goto cleanup;
     }
 
@@ -2498,35 +2338,31 @@ int prte_ras_slurm_serve_extend_req(prte_pmix_server_req_t *req)
      * finalize delete it without knowing whether it ever armed. */
     prte_event_set(prte_event_base, &trk->ev, -1, 0, slurm_grant_check_cb, trk);
 
-    prte_ras_slurm_link_child_to_tracker(job_id, trk->tracker_index);
+    /* What the expander is asked for starts from what the DVM's own job
+     * has; the rest happens as each command ends (see the note at the top
+     * of this file), and the request is answered from there */
+    PMIX_RETAIN(trk);
+    err = prte_ras_slurm_extract_job_fields(&trk->fields, prte_ras_slurm_parent_read, trk);
 
-    /* Tell a client the allocation's id while Slurm has it queued, so it -
-     * or anyone it passes the id to - can cancel it */
-    answer_when_queued(trk, job_id);
+    if(PRTE_SUCCESS != err) {
+        PMIX_RELEASE(trk);
+        goto cleanup;
+    }
 
     /* Return control to application while we wait */
     err = PRTE_ERR_OP_IN_PROGRESS;
 
     cleanup:
 
-    if(PRTE_SUCCESS != err && PRTE_ERR_OP_IN_PROGRESS != err && pending_req_added) {
-        prte_ras_slurm_cancel_pending_req(req->tproc.nspace, request_id);
+    if(PRTE_SUCCESS != err && PRTE_ERR_OP_IN_PROGRESS != err && NULL != trk) {
+        if (0 <= trk->tracker_index) {
+            pmix_pointer_array_set_item(&prte_slurm_wait_trackers, trk->tracker_index, NULL);
+        }
+        PMIX_RELEASE(trk);
     }
 
-    free(nodes_string);
     free(node_string);
     PMIx_Argv_free(node_names);
-
-    if(have_slurm_jobfields) {
-        void *key;
-        void *val;
-
-        PMIX_HASH_TABLE_FOREACH_PTR(key, val, &slurm_jobfields, {
-            free(val);
-        });
-
-        PMIX_DESTRUCT(&slurm_jobfields);
-    }
 
     return err;
 }

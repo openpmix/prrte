@@ -438,10 +438,17 @@ trees, and appends every remaining file path to `inbnd->link_pts`. Because
 different apps may share a directory tree but need different files, each
 individual file becomes its own link point.
 
-**Both archive commands go through a shell** (`system` for the extract,
-`popen` for the listing), so the path is passed through
-`prte_filem_base_shell_quote()`. Without it a perfectly ordinary
-`my data.tar.gz` reaches `tar` as two arguments and the extract fails.
+**Both archive commands are run by `prte_child`** (`src/util/prte_child.h`):
+`tar tf <path>` for the listing and `tar x[jz]f <path>` for the extract,
+each with no shell, so a path is one argument whatever it contains, and
+each read from events, so a large archive does not hold up the daemon.
+The extract runs with its working directory set to the job's staging
+directory; the daemon's own never changes. The listing is read a line at a
+time, and a member name longer than the line limit refuses the archive: a
+name cut short is not the one `tar` would write. `incoming_reset()` - a
+restage, the job's end, the record's release - stops a `tar` still running
+(`archive_stop()`), and the master hears of the file only from
+`archive_extracted()`.
 
 ### `send_complete(file, nspace, status)`
 
@@ -754,8 +761,8 @@ data file on node1 only and has the remote ranks read it back by its bare
 relative name out of their working directory; a relative `sub/pf.dat`
 proves the directory component survives and is recreated; a `0755` script
 proves the mode crossed with the bytes; an archive named
-`"my run.v2.tar.gz"` proves both the shell quoting and the end-of-name
-suffix classification; the collision case plants a *different* file of that
+`"my run.v2.tar.gz"` proves both that the name reaches `tar` as one
+argument and the end-of-name suffix classification; the collision case plants a *different* file of that
 name on one node and requires the launch to be refused with that node's
 data intact; and a `..` inside the delivered name must be refused rather
 than resolved. None of them can pass unless the bytes were actually staged
