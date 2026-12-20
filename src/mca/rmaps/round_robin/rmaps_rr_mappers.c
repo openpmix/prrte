@@ -53,11 +53,13 @@
 static void cap_at_max_slots(prte_app_context_t *app, prte_node_t *node,
                              prte_rmaps_options_t *options)
 {
-    if (PRTE_FLAG_TEST(app, PRTE_APP_FLAG_TOOL) || 0 == node->slots_max) {
+    int32_t smax = prte_rmaps_base_node_slots_max(node);
+
+    if (PRTE_FLAG_TEST(app, PRTE_APP_FLAG_TOOL) || 0 == smax) {
         return;
     }
-    if (node->slots_max - node->slots_inuse < options->nprocs) {
-        options->nprocs = node->slots_max - node->slots_inuse;
+    if (smax - node->slots_inuse < options->nprocs) {
+        options->nprocs = smax - node->slots_inuse;
     }
 }
 

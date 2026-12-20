@@ -205,41 +205,53 @@ int test_node_rank(void)
  * slots_max unlimited - the default - nothing else stopped a mapper placing
  * one proc per requested process, however many that was, and every daemon
  * builds the same objects again when it unpacks the job.  The limit is
- * max_procs_per_slot times the node's slots, at least the floor, and never
- * more than a node rank can name; setup_proc refuses a proc past it, which
- * every mapper reads as "this node is full".
+ * prte_rmaps_base_max_procs_per_node, counting every job's procs and a
+ * tool's too, and never more than a node rank can name; setup_proc refuses
+ * a proc past it, which every mapper reads as "this node is full".  The
+ * slot side is prte_rmaps_base_node_slots_max: a node's own max_slots, else
+ * prte_rmaps_base_max_slots_per_node - and a tool takes no slot.
  */
 int test_node_proc_limit(void)
 {
     int failures = 0;
-    unsigned int saved_slot = prte_rmaps_base.max_procs_per_slot;
-    unsigned int saved_floor = prte_rmaps_base.max_procs_per_node_floor;
+    unsigned int saved_procs = prte_rmaps_base.max_procs_per_node;
+    unsigned int saved_slots = prte_rmaps_base.max_slots_per_node;
     prte_job_t *job, *jtool;
     prte_node_t *node;
     prte_proc_t *p[5], *t;
     prte_rmaps_options_t opts;
-    int i;
+    int i, inuse;
 
     node = PMIX_NEW(prte_node_t);
     node->name = strdup("node0");
 
-    prte_rmaps_base.max_procs_per_slot = 64;
-    prte_rmaps_base.max_procs_per_node_floor = 1024;
-    node->slots = 4;
-    CHECK("a small node gets the floor", 1024 == prte_rmaps_base_node_proc_limit(node));
-    node->slots = 100;
-    CHECK("a larger one gets its multiple", 6400 == prte_rmaps_base_node_proc_limit(node));
-    node->slots = 4000;
+    CHECK("the procs limit defaults to what a node rank can name",
+          PRTE_NODE_RANK_MAX == saved_procs &&
+          PRTE_NODE_RANK_MAX == prte_rmaps_base_node_proc_limit(node));
+    CHECK("...and so does the slots limit", PRTE_NODE_RANK_MAX == saved_slots);
+    prte_rmaps_base.max_procs_per_node = 0;
+    CHECK("zero means only the node-rank bound",
+          PRTE_NODE_RANK_MAX == prte_rmaps_base_node_proc_limit(node));
+    prte_rmaps_base.max_procs_per_node = PRTE_NODE_RANK_MAX + 10;
     CHECK("never more than a node rank can name",
           PRTE_NODE_RANK_MAX == prte_rmaps_base_node_proc_limit(node));
-    prte_rmaps_base.max_procs_per_slot = 0;
-    node->slots = 4;
-    CHECK("zero per slot means only the node-rank bound",
-          PRTE_NODE_RANK_MAX == prte_rmaps_base_node_proc_limit(node));
+    prte_rmaps_base.max_procs_per_node = 7;
+    node->slots = 4000;
+    CHECK("the limit is the parameter, whatever the node's slots",
+          7 == prte_rmaps_base_node_proc_limit(node));
 
-    /* two slots, two per slot, a floor of three: four procs fit */
-    prte_rmaps_base.max_procs_per_slot = 2;
-    prte_rmaps_base.max_procs_per_node_floor = 3;
+    /* the slots a node may have in use: its own max_slots, else the
+     * parameter, 0 for none */
+    node->slots_max = 3;
+    CHECK("a node's own max_slots is its slot limit", 3 == prte_rmaps_base_node_slots_max(node));
+    node->slots_max = 0;
+    prte_rmaps_base.max_slots_per_node = 5;
+    CHECK("a node with none takes the parameter", 5 == prte_rmaps_base_node_slots_max(node));
+    prte_rmaps_base.max_slots_per_node = 0;
+    CHECK("...and with the parameter 0 has no limit", 0 == prte_rmaps_base_node_slots_max(node));
+
+    /* a limit of four: four procs fit, whatever the slots */
+    prte_rmaps_base.max_procs_per_node = 4;
     node->slots = 2;
     node->slots_available = 2;
     job = mkjob("nplimit", false);
@@ -252,8 +264,20 @@ int test_node_proc_limit(void)
           NULL != p[0] && NULL != p[1] && NULL != p[2] && NULL != p[3]);
     CHECK("the one past it is refused", NULL == p[4]);
     CHECK("...and nothing of it is left on the node", 4 == node->num_procs);
+    /* a tool's procs take no slot, so the procs limit is all that bounds
+     * them, and a spawn marks itself a tool's */
     t = prte_rmaps_base_setup_proc(jtool, 0, node, NULL, &opts);
-    CHECK("a tool proc takes no slot, so is not refused", NULL != t);
+    CHECK("a tool proc on a full node is refused as well", NULL == t);
+    CHECK("...and nothing of it is left on the node", 4 == node->num_procs);
+    if (NULL != t) {
+        PMIX_RELEASE(t);
+    }
+    /* with room for one more, a tool proc is placed - and takes no slot */
+    prte_rmaps_base.max_procs_per_node = 5;
+    inuse = node->slots_inuse;
+    t = prte_rmaps_base_setup_proc(jtool, 0, node, NULL, &opts);
+    CHECK("a tool proc is placed where the procs limit has room", NULL != t);
+    CHECK("...and takes no slot", inuse == node->slots_inuse);
     if (NULL != t) {
         PMIX_RELEASE(t);
     }
@@ -268,8 +292,8 @@ int test_node_proc_limit(void)
     PMIX_RELEASE(job);
     PMIX_RELEASE(jtool);
     PMIX_RELEASE(node);
-    prte_rmaps_base.max_procs_per_slot = saved_slot;
-    prte_rmaps_base.max_procs_per_node_floor = saved_floor;
+    prte_rmaps_base.max_procs_per_node = saved_procs;
+    prte_rmaps_base.max_slots_per_node = saved_slots;
 
     if (0 == failures) {
         fprintf(stderr, "test_node_proc_limit: PASS\n");

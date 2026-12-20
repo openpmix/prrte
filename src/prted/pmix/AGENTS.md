@@ -314,8 +314,13 @@ and `dmodex_req()`'s de-duplication scan parked every later request for the
 same proc behind it. So now it waits on its own `cycle` timer. Each second it
 leaves the array and runs `dmodex_req()` again from the top. It is answered
 `PMIX_ERR_NOT_FOUND` after `prte_pmix_dmodex_job_wait` seconds (default 60).
-No more than `prte_pmix_dmodex_job_wait_max` (default 1024) wait at once;
-past that, a new one is answered `NOT_FOUND` immediately. While it waits it
+No more than `prte_dmodex_wait_max` (default 1024) wait at once for any one
+namespace - counted in `dmdx_waiting`, a hash of namespace to count, by
+`dmdx_waiting()` - and past that, a new one for that namespace is answered
+`NOT_FOUND` immediately. It replaced `prte_pmix_dmodex_job_wait_max`, a
+count across every namespace, on 2026-12-20: then requests naming
+namespaces that never existed filled it, and a request for a job whose
+launch message was merely late was refused with them. While it waits it
 is marked `awaiting_job`, and both the de-duplication scan and
 `pmix_server_dmdx_resp()` skip it: it asked nobody, so nothing it could be
 paired with is coming. `test_dmodex_job_wait` pins the cap, the timeout,

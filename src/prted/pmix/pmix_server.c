@@ -574,13 +574,14 @@ void pmix_server_register_params(void)
                                       "before it is answered as not found (default 60)",
                                       PMIX_MCA_BASE_VAR_TYPE_UNSIGNED_INT,
                                       &prte_pmix_server_globals.dmdx_job_wait);
-    prte_pmix_server_globals.dmdx_job_wait_max = 1024;
-    (void) pmix_mca_base_var_register("prte", "pmix", NULL, "dmodex_job_wait_max",
-                                      "How many requests for the data of jobs this daemon "
-                                      "has not yet heard of may wait at once. Beyond this, a "
-                                      "new one is answered as not found at once (default 1024)",
+    prte_pmix_server_globals.dmdx_wait_max = 1024;
+    (void) pmix_mca_base_var_register("prte", NULL, NULL, "dmodex_wait_max",
+                                      "How many requests for the data of any one job this "
+                                      "daemon has not yet heard of may wait at once. Beyond "
+                                      "this, a new one for that job is answered as not found "
+                                      "at once (default 1024)",
                                       PMIX_MCA_BASE_VAR_TYPE_UNSIGNED_INT,
-                                      &prte_pmix_server_globals.dmdx_job_wait_max);
+                                      &prte_pmix_server_globals.dmdx_wait_max);
 
     /* whether or not to generate device distances */
     (void) pmix_mca_base_var_register("prte", "pmix", NULL, "generate_distances",
@@ -896,6 +897,8 @@ int pmix_server_init(void)
     prte_pmix_server_connection_init();
     PMIX_CONSTRUCT(&prte_pmix_server_globals.local_reqs, pmix_pointer_array_t);
     pmix_pointer_array_init(&prte_pmix_server_globals.local_reqs, 128, INT_MAX, 2);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.dmdx_waiting, pmix_hash_table_t);
+    pmix_hash_table_init(&prte_pmix_server_globals.dmdx_waiting, 32);
     PMIX_CONSTRUCT(&prte_pmix_server_globals.remote_reqs, pmix_pointer_array_t);
     pmix_pointer_array_init(&prte_pmix_server_globals.remote_reqs, 128, INT_MAX, 2);
     PMIX_CONSTRUCT(&prte_pmix_server_globals.notifications, pmix_list_t);
@@ -1485,6 +1488,7 @@ void pmix_server_finalize(void)
 
     PMIX_DESTRUCT(&prte_pmix_server_globals.remote_reqs);
     PMIX_DESTRUCT(&prte_pmix_server_globals.local_reqs);
+    PMIX_DESTRUCT(&prte_pmix_server_globals.dmdx_waiting);
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.notifications);
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.psets);
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.departed_jobs);

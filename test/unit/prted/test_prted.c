@@ -2584,7 +2584,8 @@ static int test_monitor_accounting(void)
  * the daemon, and any later request for the same proc was parked behind it
  * and waited too.  It now rechecks once a second, is answered NOT_FOUND
  * after prte_pmix_dmodex_job_wait seconds, and no more than
- * prte_pmix_dmodex_job_wait_max wait at once. */
+ * prte_dmodex_wait_max wait at once for any one namespace - so requests for
+ * one namespace do not turn away a request for another. */
 #define DMDX_NREQ 4
 static int dmdx_calls[DMDX_NREQ];
 static pmix_status_t dmdx_status[DMDX_NREQ];
@@ -2623,13 +2624,27 @@ static void dmdx_spin(void)
     }
 }
 
+/* how many wait for a namespace, as the daemon's own table says */
+static unsigned int dmdx_count(const char *nspace)
+{
+    void *val = NULL;
+
+    if (PMIX_SUCCESS != pmix_hash_table_get_value_ptr(&prte_pmix_server_globals.dmdx_waiting,
+                                                      nspace, strnlen(nspace, PMIX_MAX_NSLEN),
+                                                      &val)) {
+        return 0;
+    }
+    return (unsigned int) (uintptr_t) val;
+}
+#define DMDX_COUNT(n) dmdx_count(n)
+
 static int test_dmodex_job_wait(void)
 {
     int failures = 0;
     unsigned int saved_wait = prte_pmix_server_globals.dmdx_job_wait;
-    unsigned int saved_max = prte_pmix_server_globals.dmdx_job_wait_max;
+    unsigned int saved_max = prte_pmix_server_globals.dmdx_wait_max;
     bool made_array = false;
-    pmix_proc_t ghost, other;
+    pmix_proc_t ghost, ghost1, other;
     prte_job_t *jdata;
     time_t start;
 
@@ -2643,38 +2658,48 @@ static int test_dmodex_job_wait(void)
      * that */
     PMIX_CONSTRUCT(&prte_pmix_server_globals.local_reqs, pmix_pointer_array_t);
     pmix_pointer_array_init(&prte_pmix_server_globals.local_reqs, 8, INT32_MAX, 8);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.dmdx_waiting, pmix_hash_table_t);
+    pmix_hash_table_init(&prte_pmix_server_globals.dmdx_waiting, 8);
     memset(dmdx_calls, 0, sizeof(dmdx_calls));
     PMIX_LOAD_PROCID(&ghost, "unit-test-dmdx-ghost@1", 0);
     PMIX_LOAD_PROCID(&other, "unit-test-dmdx-ghost@2", 0);
+    PMIX_LOAD_PROCID(&ghost1, "unit-test-dmdx-ghost@1", 1);
 
-    /* one may wait, for one second */
+    /* one may wait for each namespace, for one second */
     prte_pmix_server_globals.dmdx_job_wait = 1;
-    prte_pmix_server_globals.dmdx_job_wait_max = 1;
+    prte_pmix_server_globals.dmdx_wait_max = 1;
     CHECK("dmdx/upcall",
           PMIX_SUCCESS == pmix_server_dmodex_req_fn(&ghost, NULL, 0, dmdx_cbfunc, (void *) 0));
     dmdx_spin();
     CHECK("a request for an unknown job waits", 0 == dmdx_calls[0]);
-    CHECK("...and is counted", 1 == prte_pmix_server_globals.dmdx_awaiting_job);
+    CHECK("...and is counted against its namespace", 1 == DMDX_COUNT(ghost.nspace));
     (void) pmix_server_dmodex_req_fn(&other, NULL, 0, dmdx_cbfunc, (void *) 1);
     dmdx_spin();
-    CHECK("one past the cap is answered at once", 1 == dmdx_calls[1]);
-    CHECK("...as not found", PMIX_ERR_NOT_FOUND == dmdx_status[1]);
-    CHECK("the waiting one is answered when its wait runs out", dmdx_wait(0, 5));
-    CHECK("...as not found", PMIX_ERR_NOT_FOUND == dmdx_status[0]);
-    CHECK("...exactly once", 1 == dmdx_calls[0]);
-    CHECK("...and is no longer counted", 0 == prte_pmix_server_globals.dmdx_awaiting_job);
+    CHECK("one for another namespace waits too", 0 == dmdx_calls[1]);
+    CHECK("...counted against that namespace", 1 == DMDX_COUNT(other.nspace) &&
+                                                1 == DMDX_COUNT(ghost.nspace));
+    (void) pmix_server_dmodex_req_fn(&ghost1, NULL, 0, dmdx_cbfunc, (void *) 2);
+    dmdx_spin();
+    CHECK("one past the cap of its namespace is answered at once", 1 == dmdx_calls[2]);
+    CHECK("...as not found", PMIX_ERR_NOT_FOUND == dmdx_status[2]);
+    CHECK("the waiting ones are answered when their wait runs out",
+          dmdx_wait(0, 5) && dmdx_wait(1, 5));
+    CHECK("...as not found",
+          PMIX_ERR_NOT_FOUND == dmdx_status[0] && PMIX_ERR_NOT_FOUND == dmdx_status[1]);
+    CHECK("...exactly once", 1 == dmdx_calls[0] && 1 == dmdx_calls[1]);
+    CHECK("...and are no longer counted",
+          0 == DMDX_COUNT(ghost.nspace) && 0 == DMDX_COUNT(other.nspace));
 
     /* two requests for the same proc of a job that turns up: neither may be
      * parked behind the other, and both are answered once it is known */
     memset(dmdx_calls, 0, sizeof(dmdx_calls));
     prte_pmix_server_globals.dmdx_job_wait = 30;
-    prte_pmix_server_globals.dmdx_job_wait_max = 8;
+    prte_pmix_server_globals.dmdx_wait_max = 8;
     (void) pmix_server_dmodex_req_fn(&ghost, NULL, 0, dmdx_cbfunc, (void *) 2);
     (void) pmix_server_dmodex_req_fn(&ghost, NULL, 0, dmdx_cbfunc, (void *) 3);
     dmdx_spin();
     CHECK("both requests for the same unknown proc wait",
-          0 == dmdx_calls[2] && 0 == dmdx_calls[3] &&
-          2 == prte_pmix_server_globals.dmdx_awaiting_job);
+          0 == dmdx_calls[2] && 0 == dmdx_calls[3] && 2 == DMDX_COUNT(ghost.nspace));
     jdata = PMIX_NEW(prte_job_t);
     PMIX_LOAD_NSPACE(jdata->nspace, ghost.nspace);
     if (PRTE_SUCCESS != prte_set_job_data_object(jdata)) {
@@ -2685,15 +2710,15 @@ static int test_dmodex_job_wait(void)
         CHECK("the first is answered once the job arrives", dmdx_wait(2, 5));
         CHECK("...and so is the second", dmdx_wait(3, 5));
         CHECK("...well before the wait would have run out", time(NULL) - start < 10);
-        CHECK("...and neither is counted any more",
-              0 == prte_pmix_server_globals.dmdx_awaiting_job);
+        CHECK("...and neither is counted any more", 0 == DMDX_COUNT(ghost.nspace));
         pmix_pointer_array_set_item(prte_job_data, jdata->index, NULL);
     }
     PMIX_RELEASE(jdata);
 
     prte_pmix_server_globals.dmdx_job_wait = saved_wait;
-    prte_pmix_server_globals.dmdx_job_wait_max = saved_max;
+    prte_pmix_server_globals.dmdx_wait_max = saved_max;
     PMIX_DESTRUCT(&prte_pmix_server_globals.local_reqs);
+    PMIX_DESTRUCT(&prte_pmix_server_globals.dmdx_waiting);
     if (made_array) {
         PMIX_RELEASE(prte_job_data);
         prte_job_data = NULL;

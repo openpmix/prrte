@@ -91,6 +91,9 @@ PRTE_EXPORT int prte_plm_base_create_jobid(prte_job_t *jdata);
 PRTE_EXPORT int prte_plm_base_job_owner(prte_job_t *jdata, const pmix_proc_t *proxy);
 /* Load nspace with the next "base@N" no job or tool of ours holds */
 PRTE_EXPORT int prte_plm_base_next_jobid(pmix_nspace_t nspace);
+/* Whether nspace is one of the DVM's own names: "base@N", N a number.
+ * Those are the DVM's to hand out - see prte_pmix_server_tool_may_name */
+PRTE_EXPORT bool prte_plm_base_dvm_nspace(const char *nspace);
 PRTE_EXPORT int prte_plm_base_set_hnp_name(void);
 PRTE_EXPORT int prte_plm_base_setup_prted_cmd(int *argc, char ***argv);
 PRTE_EXPORT int prte_plm_base_setup_virtual_machine(prte_job_t *jdata);

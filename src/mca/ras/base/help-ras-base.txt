@@ -238,6 +238,18 @@ The DVM reaches every node as the user it runs as, and runs no daemon as
 any other user, so a host may not name an account. Remove it and try
 again.
 #
+[ras-base:bad-request]
+An allocation request was refused, because it cannot be served as given:
+
+  Request:   %s
+  Directive: %s
+  Problem:   %s
+
+Each directive has to carry the type the PMIx standard gives it and a
+value it can take, and the directives have to agree with each other. A new
+allocation has to ask for some resource: nodes, a number of nodes or cpus,
+cpus, memory, or resource blocks.
+#
 [ras-base:grow-not-permitted]
 A request to bring hosts into the DVM was refused, because the user
 who made it may not ask for what it named:

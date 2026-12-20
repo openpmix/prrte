@@ -27,6 +27,7 @@
 #include "constants.h"
 
 #include <stdio.h>
+#include <string.h>
 
 #include "src/mca/errmgr/errmgr.h"
 #include "src/mca/plm/base/plm_private.h"
@@ -132,6 +133,30 @@ int prte_plm_base_set_hnp_name(void)
  * job named at the door may still be waiting on an allocation, or parked
  * in prte_cache until the DVM is ready, with no map to describe yet.
  */
+bool prte_plm_base_dvm_nspace(const char *nspace)
+{
+    size_t len;
+    const char *p;
+
+    if (NULL == nspace || NULL == prte_plm_globals.base_nspace) {
+        return false;
+    }
+    len = strlen(prte_plm_globals.base_nspace);
+    if (0 != strncmp(nspace, prte_plm_globals.base_nspace, len) || '@' != nspace[len]) {
+        return false;
+    }
+    p = &nspace[len + 1];
+    if ('\0' == *p) {
+        return false;
+    }
+    for (; '\0' != *p; p++) {
+        if ('0' > *p || '9' < *p) {
+            return false;
+        }
+    }
+    return true;
+}
+
 int prte_plm_base_next_jobid(pmix_nspace_t nspace)
 {
     uint32_t i, jid;

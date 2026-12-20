@@ -704,6 +704,18 @@ static void _toolconn(int sd, short args, void *cbdata)
                 rc = prte_pmix_convert_rc(rc);
                 goto complete;
             }
+        } else {
+            /* a name of the DVM's own family only to join a job there */
+            rc = prte_pmix_server_tool_may_name(cd->target.nspace,
+                                                prte_get_job_data_object(cd->target.nspace));
+            if (PRTE_SUCCESS != rc) {
+                pmix_output_verbose(2, prte_pmix_server_globals.output,
+                                    "%s refusing tool %s: the DVM has not handed that name out",
+                                    PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                                    PRTE_NAME_PRINT(&cd->target));
+                rc = prte_pmix_convert_rc(rc);
+                goto complete;
+            }
         }
         // record this job - will add to our array of jobs
         rc = prte_pmix_server_register_tool(cd);
