@@ -1025,6 +1025,99 @@ static int test_recover_resources_num_nodes(void)
 }
 
 /*
+ * prte_state_base_recover_resources() for a tool's proc.  A tool's proc -
+ * a debugger daemon, or any proc of a job spawned as a tool's - takes no
+ * slot, so the mapper counts it in num_tool_procs and leaves num_procs and
+ * slots_inuse alone.  Recovering one took it off num_procs and slots_inuse
+ * all the same, and a recoverable tool job whose procs were killed drove
+ * both below what the node's other jobs held - num_procs, a uint16, wrapping
+ * to a node that refuses every proc.  It has to come off the count it went
+ * onto, whichever flag marks it.
+ */
+static void recover_one(const char *nspace, bool app_tool, bool job_tool,
+                       int *num_procs, int *tool_procs, int *inuse)
+{
+    prte_job_t *jdata;
+    prte_app_context_t *app;
+    prte_proc_t *proc;
+    prte_node_t *node;
+
+    jdata = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(jdata->nspace, nspace);
+    jdata->map = PMIX_NEW(prte_job_map_t);
+    if (job_tool) {
+        PRTE_FLAG_SET(jdata, PRTE_JOB_FLAG_TOOL);
+    }
+    app = PMIX_NEW(prte_app_context_t);
+    if (app_tool) {
+        PRTE_FLAG_SET(app, PRTE_APP_FLAG_TOOL);
+    }
+    app->idx = pmix_pointer_array_add(jdata->apps, app);
+    jdata->num_apps = 1;
+
+    node = PMIX_NEW(prte_node_t);
+    node->name = strdup("nodeT");
+    PMIX_RETAIN(node);
+    pmix_pointer_array_set_item(jdata->map->nodes, 0, node);
+    jdata->map->num_nodes = 1;
+
+    /* two procs of other jobs hold slots here, and one tool proc is on
+     * the node already - this proc is counted on top of them */
+    node->num_procs = 2;
+    node->slots_inuse = 2;
+    node->num_tool_procs = 1;
+    proc = PMIX_NEW(prte_proc_t);
+    PMIX_LOAD_PROCID(&proc->name, jdata->nspace, 0);
+    proc->app_idx = app->idx;
+    PMIX_RETAIN(proc);
+    pmix_pointer_array_set_item(node->procs, 0, proc);
+    proc->node = node;
+    if (prte_app_is_tool(jdata, app)) {
+        node->num_tool_procs++;
+    } else {
+        node->num_procs++;
+        node->slots_inuse++;
+    }
+
+    prte_state_base_recover_resources(jdata, proc);
+    /* and again: a second terminal state for the proc is a no-op */
+    prte_state_base_recover_resources(jdata, proc);
+    *num_procs = node->num_procs;
+    *tool_procs = node->num_tool_procs;
+    *inuse = node->slots_inuse;
+
+    PMIX_RELEASE(proc);
+    PMIX_RELEASE(node);
+    PMIX_RELEASE(jdata);
+}
+
+static int test_recover_resources_tool(void)
+{
+    int failures = 0;
+    int np, ntp, inuse;
+
+    recover_one("recover-tool-app", true, false, &np, &ntp, &inuse);
+    CHECK("recover:tool-app-leaves-num-procs", 2 == np);
+    CHECK("recover:tool-app-leaves-slots", 2 == inuse);
+    CHECK("recover:tool-app-off-the-tool-count", 1 == ntp);
+
+    recover_one("recover-tool-job", false, true, &np, &ntp, &inuse);
+    CHECK("recover:tool-job-leaves-num-procs", 2 == np);
+    CHECK("recover:tool-job-leaves-slots", 2 == inuse);
+    CHECK("recover:tool-job-off-the-tool-count", 1 == ntp);
+
+    recover_one("recover-plain", false, false, &np, &ntp, &inuse);
+    CHECK("recover:plain-off-num-procs", 2 == np);
+    CHECK("recover:plain-off-slots", 2 == inuse);
+    CHECK("recover:plain-leaves-the-tool-count", 1 == ntp);
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_recover_resources_tool\n");
+    }
+    return failures;
+}
+
+/*
  * prte_state_base_cpu_release_policy() - how a proc's cpus are handed back
  * when it goes away.  A proc was bound in its own app's terms - a hwthread
  * each for an app that counts hwthreads as its cpus, a core each otherwise -
@@ -1140,6 +1233,7 @@ int main(void)
     failures += test_state_log();
     failures += test_recover_resources();
     failures += test_recover_resources_num_nodes();
+    failures += test_recover_resources_tool();
     failures += test_cpu_release_policy();
 
     /* the framework close frees log_file, so take a copy to clean up with */

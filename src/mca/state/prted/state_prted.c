@@ -695,8 +695,9 @@ static void job_teardown(int fd, short argc, void *cbdata)
                     continue;
                 }
                 app = (prte_app_context_t*) pmix_pointer_array_get_item(jdata->apps, pptr->app_idx);
-                if (!PRTE_FLAG_TEST(app, PRTE_APP_FLAG_TOOL) &&
-                    !PRTE_FLAG_TEST(jdata, PRTE_JOB_FLAG_TOOL)) {
+                if (prte_app_is_tool(jdata, app)) {
+                    node->num_tool_procs--;
+                } else {
                     node->slots_inuse--;
                     node->num_procs--;
                 }

@@ -311,20 +311,25 @@ the job arrives. PMIx has already handed us the target and will not ask
 again (`pmix_pending_nspace_requests()` skips a target it has already sent
 up). Such a request used to sit in `local_reqs` for the life of the daemon,
 and `dmodex_req()`'s de-duplication scan parked every later request for the
-same proc behind it. So now it waits on its own `cycle` timer. Each second it
-leaves the array and runs `dmodex_req()` again from the top. It is answered
-`PMIX_ERR_NOT_FOUND` after `prte_pmix_dmodex_job_wait` seconds (default 60).
-No more than `prte_dmodex_wait_max` (default 1024) wait at once for any one
-namespace - counted in `dmdx_waiting`, a hash of namespace to count, by
-`dmdx_waiting()` - and past that, a new one for that namespace is answered
-`NOT_FOUND` immediately. It replaced `prte_pmix_dmodex_job_wait_max`, a
-count across every namespace, on 2026-12-20: then requests naming
-namespaces that never existed filled it, and a request for a job whose
-launch message was merely late was refused with them. While it waits it
-is marked `awaiting_job`, and both the de-duplication scan and
-`pmix_server_dmdx_resp()` skip it: it asked nobody, so nothing it could be
-paired with is coming. `test_dmodex_job_wait` pins the cap, the timeout,
-and two requests for one proc both being answered once the job appears.
+same proc behind it. So now it waits on its own `cycle` timer, on its own
+list, `dmdx_wait_list` - not in `local_reqs`, since it asked nobody and no
+answer will look for it there, and a later request for the same proc must not
+be parked behind it. Each second it leaves the list and runs `dmodex_req()`
+again from the top. It is answered `PMIX_ERR_NOT_FOUND` after
+`prte_pmix_dmodex_job_wait` seconds (default 60). No more than
+`prte_dmodex_wait_max` (default 1024) wait at once for any one namespace -
+counted in `dmdx_waiting`, a hash of namespace to count, by `dmdx_waiting()`
+- and no more than `PRTE_PMIX_DMDX_MAX_NSPACES` (10,000, fixed, no MCA
+parameter) namespaces are waited for at once, which is the size of that hash.
+Past either, a new request is answered `NOT_FOUND` immediately; a request
+coming back round its recheck is held to neither, since it was counted when
+it began. The per-namespace count replaced `prte_pmix_dmodex_job_wait_max`, a
+count across every namespace, on 2026-12-20: requests naming namespaces that
+never existed filled it, and a request for a job whose launch message was
+merely late was refused with them. The namespace limit gives the total a
+bound without reaching anything a DVM runs. `test_dmodex_job_wait` pins both
+limits, the timeout, the list, and two requests for one proc both being
+answered once the job appears.
 
 **An answer finds its request by kind, not by room alone.** Every kind of
 request shares `local_reqs`, and a room is reused the moment its occupant

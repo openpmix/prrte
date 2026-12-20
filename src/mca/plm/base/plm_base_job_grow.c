@@ -216,9 +216,11 @@ static void rollback(prte_plm_grow_req_t *g)
                 continue;
             }
             pmix_pointer_array_set_item(node->procs, m, NULL);
-            node->num_procs--;
             app = (prte_app_context_t *) pmix_pointer_array_get_item(jdata->apps, proc->app_idx);
-            if (NULL == app || !PRTE_FLAG_TEST(app, PRTE_APP_FLAG_TOOL)) {
+            if (prte_app_is_tool(jdata, app)) {
+                node->num_tool_procs--;
+            } else {
+                node->num_procs--;
                 node->slots_inuse--;
             }
             if (PMIX_RANK_INVALID != proc->name.rank &&
