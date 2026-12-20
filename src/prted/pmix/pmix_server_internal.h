@@ -42,6 +42,7 @@
 #include <pmix_server.h>
 
 #include "src/class/pmix_bitmap.h"
+#include "src/class/pmix_hash_table.h"
 #include "src/class/pmix_hotel.h"
 #include "src/event/event-internal.h"
 #include "src/mca/base/pmix_base.h"
@@ -531,6 +532,8 @@ PRTE_EXPORT extern void pmix_server_query_resp(int status, pmix_proc_t *sender,
 PRTE_EXPORT extern int prte_pmix_server_tool_may_join(const char *nspace, prte_job_t *jdata,
                                                       pmix_rank_t rank, uid_t uid);
 PRTE_EXPORT extern int prte_pmix_server_register_tool(prte_pmix_server_req_t *cd);
+PRTE_EXPORT extern int prte_pmix_server_tool_may_name(const char *nspace,
+                                                      const prte_job_t *jdata);
 
 PRTE_EXPORT extern int pmix_server_cache_job_info(prte_job_t *jdata, pmix_info_t *info);
 
@@ -820,10 +823,11 @@ typedef struct {
     unsigned int tool_rank_limit;
     /* how long, in seconds, a direct-modex request for a namespace this
      * daemon does not know waits for the job to appear; how many may wait
-     * at once; and how many are waiting now */
+     * at once for any one namespace; and how many wait now, by namespace
+     * (a count, as the value's pointer, for each namespace with one) */
     unsigned int dmdx_job_wait;
-    unsigned int dmdx_job_wait_max;
-    unsigned int dmdx_awaiting_job;
+    unsigned int dmdx_wait_max;
+    pmix_hash_table_t dmdx_waiting;
     /* the users, besides root and our own, a tool may run as to be accepted
      * as the scheduler: the MCA list, and what it resolved to */
     char *scheduler_uids;
@@ -1067,6 +1071,11 @@ PRTE_EXPORT int prte_pmix_server_scheduler_uids_resolve(void);
 /* May a tool running as uid be the scheduler? Root, our own user, and the
  * users prte_pmix_scheduler_uids names. */
 PRTE_EXPORT bool prte_pmix_server_scheduler_permitted(uid_t uid);
+
+/* The same users, as the comma-separated uids PMIX_SERVER_UID takes - so a
+ * scheduler the DVM connects to is held to the rule one attaching to it is.
+ * NULL if it cannot be made; the caller frees it. */
+PRTE_EXPORT char *prte_pmix_server_scheduler_uid_list(void);
 
 /* May the requester an up-call's info names manage session - grow, shrink,
  * release, cancel, terminate, pause or signal it? The scheduler, root, our

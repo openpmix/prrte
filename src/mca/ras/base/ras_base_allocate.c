@@ -29,6 +29,7 @@
 #include "prte_config.h"
 
 #include <limits.h>
+#include <math.h>
 #include <string.h>
 #include <sys/time.h>
 #ifdef HAVE_STRINGS_H
@@ -1292,6 +1293,190 @@ static pmix_status_t ras_base_resolve_req_id(prte_pmix_server_req_t *req)
 }
 
 
+/* Is this request one that can be served at all?  Every directive given has
+ * the type the PMIx standard gives it and a value it can take, and the
+ * directives agree with each other - the same rules DynaSched applies to a
+ * request when it arrives, so a request is refused for the same reasons
+ * whether or not a scheduler is to see it.  Whether what it asks for can
+ * be had is for the module serving it to say.  A NEW has to ask for some
+ * resource, though: nodes (by list, host or hostfile), a number of nodes or
+ * cpus, cpus, memory, or resource blocks.  Nothing is changed or kept;
+ * *what and *why say what was wrong, for the requester. */
+static pmix_status_t ras_base_check_request(const prte_pmix_server_req_t *req,
+                                            const char **what, const char **why)
+{
+    const pmix_info_t *info;
+    const pmix_data_array_t *darray;
+    char *str, *nodes;
+    uint64_t u64;
+    uint32_t u32;
+    float fl;
+    pmix_status_t rc;
+    bool has_time = false, has_tlimit = false, has_apps = false, has_job = false;
+    bool asks = false;
+    size_t n;
+
+    *what = NULL;
+    *why = NULL;
+    for (n = 0; n < req->ninfo; n++) {
+        info = &req->info[n];
+        *what = info->key;
+        if (PMIx_Check_key(info->key, PMIX_ALLOC_REQ_ID) ||
+            PMIx_Check_key(info->key, PMIX_ALLOC_ID) ||
+            PMIx_Check_key(info->key, PMIX_ALLOC_QUEUE) ||
+            PMIx_Check_key(info->key, PMIX_ALLOC_LEND) ||
+            PMIx_Check_key(info->key, PMIX_ALLOC_IMAGE) ||
+            PMIx_Check_key(info->key, PMIX_ALLOC_DEPENDENCY) ||
+            PMIx_Check_key(info->key, PMIX_ALLOC_BEGIN)) {
+            if (!ras_base_get_string(info, &str)) {
+                *why = "it is not a string";
+                return PMIX_ERR_BAD_PARAM;
+            }
+        } else if (PMIx_Check_key(info->key, PMIX_ALLOC_NUM_CPU_LIST) ||
+                   PMIx_Check_key(info->key, PMIX_ALLOC_CPU_LIST)) {
+            if (!ras_base_get_string(info, &str)) {
+                *why = "it is not a string";
+                return PMIX_ERR_BAD_PARAM;
+            }
+            asks = true;
+        } else if (PMIx_Check_key(info->key, PMIX_ADD_HOST) ||
+                   PMIx_Check_key(info->key, PMIX_ADD_HOSTFILE)) {
+            if (!ras_base_get_string(info, &str)) {
+                *why = "it is not a string";
+                return PMIX_ERR_BAD_PARAM;
+            }
+            asks = true;
+        } else if (PMIx_Check_key(info->key, PMIX_ALLOC_NODE_LIST) ||
+                   PMIx_Check_key(info->key, PMIX_ALLOC_EXCLUDE)) {
+            /* a list of hosts, or a regex of them */
+            nodes = NULL;
+            rc = prte_ras_base_parse_node_list((pmix_info_t *) info, &nodes);
+            free(nodes);
+            if (PMIX_SUCCESS != rc) {
+                *why = "it is not a list or regex of hosts";
+                return PMIX_ERR_BAD_PARAM;
+            }
+            if (PMIx_Check_key(info->key, PMIX_ALLOC_NODE_LIST)) {
+                asks = true;
+            }
+        } else if (PMIx_Check_key(info->key, PMIX_SESSION_ID)) {
+            if (PMIX_SUCCESS != PMIx_Value_get_number(&info->value, &u32, PMIX_UINT32)) {
+                *why = "it is not a session id";
+                return PMIX_ERR_BAD_PARAM;
+            }
+        } else if (PMIx_Check_key(info->key, PMIX_ALLOC_UID) ||
+                   PMIx_Check_key(info->key, PMIX_ALLOC_GID)) {
+            if (PMIX_SUCCESS != PMIx_Value_get_number(&info->value, &u32, PMIX_UINT32)) {
+                *why = "it is not a uint32";
+                return PMIX_ERR_BAD_PARAM;
+            }
+        } else if (PMIx_Check_key(info->key, PMIX_ALLOC_NUM_NODES) ||
+                   PMIx_Check_key(info->key, PMIX_ALLOC_NUM_CPUS)) {
+            if (PMIX_SUCCESS != PMIx_Value_get_number(&info->value, &u64, PMIX_UINT64) ||
+                (uint64_t) INT_MAX < u64) {
+                *why = "it is not a count of at most INT_MAX";
+                return PMIX_ERR_BAD_PARAM;
+            }
+            if (0 < u64) {
+                asks = true;
+            }
+        } else if (PMIx_Check_key(info->key, PMIX_ALLOC_MEM_SIZE)) {
+            if (PMIX_SUCCESS != PMIx_Value_get_number(&info->value, &fl, PMIX_FLOAT) ||
+                !isfinite(fl) || 0.0f > fl) {
+                *why = "it is not a size in Mbytes";
+                return PMIX_ERR_BAD_PARAM;
+            }
+            if (0.0f < fl) {
+                asks = true;
+            }
+        } else if (PMIx_Check_key(info->key, PMIX_ALLOC_RES_BLOCK)) {
+            if (!ras_base_get_string(info, &str)) {
+                *why = "it is not a string";
+                return PMIX_ERR_BAD_PARAM;
+            }
+            asks = true;
+        } else if (PMIx_Check_key(info->key, PMIX_ALLOC_NUM_BLOCKS)) {
+            if (PMIX_SUCCESS != PMIx_Value_get_number(&info->value, &u64, PMIX_UINT64) ||
+                0 == u64) {
+                *why = "it is not a count of at least one";
+                return PMIX_ERR_BAD_PARAM;
+            }
+            asks = true;
+        } else if (PMIx_Check_key(info->key, PMIX_ALLOC_TIME)
+#if defined(PMIX_ALLOC_TIME_LIMIT)
+                   || PMIx_Check_key(info->key, PMIX_ALLOC_TIME_LIMIT)
+#endif
+                   ) {
+            if (!ras_base_get_string(info, &str) ||
+                0 > prte_pmix_server_parse_session_time(str)) {
+                *why = "it is not a time of the form [[[[months:]days:]hours:]minutes:]seconds";
+                return PMIX_ERR_BAD_PARAM;
+            }
+            if (PMIx_Check_key(info->key, PMIX_ALLOC_TIME)) {
+                has_time = true;
+            } else {
+                has_tlimit = true;
+            }
+        } else if (PMIx_Check_key(info->key, PMIX_ALLOC_PREEMPTIBLE) ||
+                   PMIx_Check_key(info->key, PMIX_ALLOC_WAIT_ALL_NODES) ||
+                   PMIx_Check_key(info->key, PMIX_ALLOC_SHARE) ||
+                   PMIx_Check_key(info->key, PMIX_ALLOC_NOSHELL) ||
+                   PMIx_Check_key(info->key, PMIX_ALLOC_NOT_WAITING) ||
+                   PMIx_Check_key(info->key, PMIX_ALLOC_CHILD_SEP)) {
+            if (PMIX_NON_BOOL == PMIx_Value_true(&info->value)) {
+                *why = "it is not a boolean";
+                return PMIX_ERR_BAD_PARAM;
+            }
+#if defined(PMIX_ALLOC_INHERITANCE)
+        } else if (PMIx_Check_key(info->key, PMIX_ALLOC_INHERITANCE)) {
+            pmix_alloc_inheritance_t inh;
+
+            if (PMIX_SUCCESS != PMIx_Value_get_number(&info->value, &inh, PMIX_ALLOC_INHERIT) ||
+                PMIX_ALLOC_INHERIT_NONE > inh || PMIX_ALLOC_INHERIT_CHILD_DEFAULT < inh) {
+                *why = "it is not an inheritance rule";
+                return PMIX_ERR_BAD_PARAM;
+            }
+#endif
+        } else if (PMIx_Check_key(info->key, PMIX_SESSION_APP) ||
+                   PMIx_Check_key(info->key, PMIX_SESSION_JOB)) {
+            bool apps = PMIx_Check_key(info->key, PMIX_SESSION_APP);
+
+            darray = info->value.data.darray;
+            if (PMIX_DATA_ARRAY != info->value.type || NULL == darray ||
+                (apps ? PMIX_APP : PMIX_INFO) != darray->type ||
+                (apps && (0 == darray->size || NULL == darray->array))) {
+                *why = apps ? "it is not an array of apps" : "it is not an array of info";
+                return PMIX_ERR_BAD_PARAM;
+            }
+            if (apps) {
+                has_apps = true;
+            } else {
+                has_job = true;
+            }
+        }
+    }
+
+    /* and do they agree */
+    *what = "(the request as a whole)";
+    /* PMIX_ALLOC_TIME_LIMIT is the limit an existing allocation is to have
+     * from now on: not for a new one, whose limit PMIX_ALLOC_TIME gives,
+     * and not together with PMIX_ALLOC_TIME */
+    if (has_tlimit && (has_time || PMIX_ALLOC_NEW == req->allocdir)) {
+        *why = "it gives PMIX_ALLOC_TIME_LIMIT with PMIX_ALLOC_TIME, or for a new allocation";
+        return PMIX_ERR_BAD_PARAM;
+    }
+    if ((has_apps || has_job) && (PMIX_ALLOC_NEW != req->allocdir || !has_apps)) {
+        *why = "it brings a job other than with the apps of a new allocation";
+        return PMIX_ERR_BAD_PARAM;
+    }
+    if (PMIX_ALLOC_NEW == req->allocdir && !asks) {
+        *why = "it asks for no nodes, cpus, memory or resource blocks";
+        return PMIX_ERR_BAD_PARAM;
+    }
+    *what = NULL;
+    return PMIX_SUCCESS;
+}
+
 void prte_ras_base_modify(int fd, short args, void *cbdata)
 {
     prte_pmix_server_req_t *req = (prte_pmix_server_req_t*)cbdata;
@@ -1304,6 +1489,21 @@ void prte_ras_base_modify(int fd, short args, void *cbdata)
 
     /* When the request reached us, before anything here can delay it */
     gettimeofday(&req->submitted, NULL);
+
+    /* a request that cannot be served is refused before anything acts on
+     * it, a scheduler included */
+    {
+        const char *what, *why;
+
+        rc = ras_base_check_request(req, &what, &why);
+        if (PMIX_SUCCESS != rc) {
+            prte_show_help_proc(&req->tproc, "help-ras-base.txt", "ras-base:bad-request", true,
+                                PMIx_Alloc_directive_string(req->allocdir),
+                                (NULL == what) ? "" : what, (NULL == why) ? "" : why);
+            req->pstatus = rc;
+            goto respond;
+        }
+    }
 
     /* Hold a release while the DVM is still growing, and replay it once the
      * grow resolves.  Deferring beats rejecting: a caller has no way to know a

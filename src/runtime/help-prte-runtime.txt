@@ -466,6 +466,19 @@ request, so it has to run as root, as the user the DVM runs as, or as a
 user the "prte_pmix_scheduler_uids" MCA parameter names. The connection
 was refused.
 #
+[scheduler-name-held]
+A scheduler asked to attach to this DVM, but the namespace it names
+itself by is already held:
+
+   Namespace:       %s
+   Scheduler uid:   %u
+   Held by:         a %s of uid %u, pid %d
+
+A request in the scheduler's namespace is taken for the scheduler's, so
+the DVM takes the scheduler only under a namespace nothing else holds. The
+scheduler was refused; it can attach once the holder is gone, or under
+another namespace.
+#
 [scheduler-uid-unknown]
 The "prte_pmix_scheduler_uids" MCA parameter names a user this system
 does not know:

@@ -66,8 +66,8 @@ prte_rmaps_base_t prte_rmaps_base = {
     .hwthread_cpus = false,
     .file = NULL,
     .default_pes = 0,
-    .max_procs_per_slot = 64,
-    .max_procs_per_node_floor = 1024,
+    .max_procs_per_node = PRTE_NODE_RANK_MAX,
+    .max_slots_per_node = PRTE_NODE_RANK_MAX,
     .available = NULL,
     .baseset = NULL,
     .default_mapping_policy = NULL,
@@ -137,19 +137,21 @@ static int prte_rmaps_base_register(pmix_mca_base_register_flag_t flags)
 
     /* with oversubscription allowed and slots_max unlimited, nothing else
      * bounds how many procs a mapping places on a node */
-    prte_rmaps_base.max_procs_per_slot = 64;
-    (void) pmix_mca_base_var_register("prte", "rmaps", "base", "max_procs_per_slot",
-                                      "The most processes a node may hold, as a multiple of "
-                                      "its slots - including when the mapping oversubscribes "
-                                      "it. 0 means no limit (default 64)",
+    prte_rmaps_base.max_procs_per_node = PRTE_NODE_RANK_MAX;
+    (void) pmix_mca_base_var_register("prte", "rmaps", "base", "max_procs_per_node",
+                                      "The most processes a node may hold, from every job, "
+                                      "debugger daemons included. 0 means no limit beyond "
+                                      "what a node rank can name (default 65534)",
                                       PMIX_MCA_BASE_VAR_TYPE_UNSIGNED_INT,
-                                      &prte_rmaps_base.max_procs_per_slot);
-    prte_rmaps_base.max_procs_per_node_floor = 1024;
-    (void) pmix_mca_base_var_register("prte", "rmaps", "base", "max_procs_per_node_floor",
-                                      "However few slots a node has, it may hold at least "
-                                      "this many processes (default 1024)",
+                                      &prte_rmaps_base.max_procs_per_node);
+    prte_rmaps_base.max_slots_per_node = PRTE_NODE_RANK_MAX;
+    (void) pmix_mca_base_var_register("prte", "rmaps", "base", "max_slots_per_node",
+                                      "The most slots a node may have in use, oversubscribed "
+                                      "or not, where neither the allocation nor a hostfile's "
+                                      "max_slots sets one. Debugger daemons take no slot. 0 "
+                                      "means no limit (default 65534)",
                                       PMIX_MCA_BASE_VAR_TYPE_UNSIGNED_INT,
-                                      &prte_rmaps_base.max_procs_per_node_floor);
+                                      &prte_rmaps_base.max_slots_per_node);
 
     return PRTE_SUCCESS;
 }
