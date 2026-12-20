@@ -129,21 +129,18 @@ static unsigned int dmdx_waiting(const char *nspace, int change)
 }
 
 /* A direct-modex request for a namespace this daemon has not heard of waits
- * for the job on the request's cycle timer, and this is where it wakes: off
- * the array, and back through dmodex_req() from the top, which answers it if
- * the job has arrived (or has come and gone) and puts it back to wait if not.
- * dmodex_req() gives up once it has waited prte_pmix_dmodex_job_wait times. */
+ * for the job on the request's cycle timer, on dmdx_wait_list, and this is
+ * where it wakes: off the list, and back through dmodex_req() from the top,
+ * which answers it if the job has arrived (or has come and gone) and puts it
+ * back to wait if not.  dmodex_req() gives up once it has waited
+ * prte_pmix_dmodex_job_wait times. */
 static void dmodex_job_recheck(int sd, short args, void *cbdata)
 {
     prte_pmix_server_req_t *req = (prte_pmix_server_req_t *) cbdata;
 
     req->cycle_active = false;
-    req->awaiting_job = false;
     (void) dmdx_waiting(req->tproc.nspace, -1);
-    if (0 <= req->local_index) {
-        pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, req->local_index, NULL);
-        req->local_index = -1;
-    }
+    pmix_list_remove_item(&prte_pmix_server_globals.dmdx_wait_list, &req->super);
     dmodex_req(sd, args, req);
 }
 
@@ -237,13 +234,6 @@ static void dmodex_req(int sd, short args, void *cbdata)
         if (PMIX_NSPACE_INVALID(r->tproc.nspace)) {
             continue;
         }
-        /* ...and not against one waiting for its job to appear.  That one
-         * has asked nobody, so no answer is on its way, and when it does
-         * resolve it may do so locally, answering only itself.  A request
-         * parked behind it was never answered at all. */
-        if (r->awaiting_job) {
-            continue;
-        }
         if (PMIX_CHECK_PROCID(&r->tproc, &req->tproc)) {
             /* save the request in the array until the
              * data is returned */
@@ -291,9 +281,24 @@ static void dmodex_req(int sd, short args, void *cbdata)
          * answered NOT_FOUND after that.  Each waiting request holds memory
          * here and in PMIx, and a namespace that never existed costs the
          * asker nothing to name, so no more than prte_dmodex_wait_max wait
-         * at once for any one namespace; a new one past that is answered
-         * NOT_FOUND now.  Counted by namespace, a request for one job is
-         * not turned away because others are waiting for another. */
+         * at once for any one namespace, and no more than
+         * PRTE_PMIX_DMDX_MAX_NSPACES namespaces are waited for at once; a
+         * new one past either is answered NOT_FOUND now.  Counted by
+         * namespace, a request for one job is not turned away because
+         * others are waiting for another.  A request already waiting is
+         * held to neither when it comes back round: it was counted when it
+         * began. */
+        if (0 == req->job_waits && 0 == dmdx_waiting(req->tproc.nspace, 0) &&
+            PRTE_PMIX_DMDX_MAX_NSPACES <=
+                pmix_hash_table_get_size(&prte_pmix_server_globals.dmdx_waiting)) {
+            pmix_output_verbose(2, prte_pmix_server_globals.output,
+                                "%s DMODX REQ FOR %s:%u - %d NAMESPACES ALREADY WAITED FOR",
+                                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                                req->tproc.nspace, req->tproc.rank,
+                                PRTE_PMIX_DMDX_MAX_NSPACES);
+            prc = PMIX_ERR_NOT_FOUND;
+            goto callback;
+        }
         if (0 == req->job_waits &&
             prte_pmix_server_globals.dmdx_wait_max <= dmdx_waiting(req->tproc.nspace, 0)) {
             pmix_output_verbose(2, prte_pmix_server_globals.output,
@@ -316,10 +321,12 @@ static void dmodex_req(int sd, short args, void *cbdata)
             struct timeval tv = {1, 0};
 
             ++req->job_waits;
-            req->awaiting_job = true;
             (void) dmdx_waiting(req->tproc.nspace, 1);
-            /* on the array only so that finalize finds the armed timer */
-            prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_DMODEX);
+            /* not in local_reqs: it has asked nobody, so no answer will
+             * look for it there, and a request for the same target must
+             * not be parked behind it.  On its own list so that finalize
+             * finds the armed timer */
+            pmix_list_append(&prte_pmix_server_globals.dmdx_wait_list, &req->super);
             prte_event_evtimer_set(prte_event_base, &req->cycle, dmodex_job_recheck, req);
             prte_event_evtimer_add(&req->cycle, &tv);
             req->cycle_active = true;

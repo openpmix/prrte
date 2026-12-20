@@ -84,15 +84,16 @@ typedef enum {
 } prte_pmix_server_req_kind_t;
 
 typedef struct {
-    pmix_object_t super;
+    /* a list item only so that a direct-modex request waiting for its job
+     * can sit on dmdx_wait_list; every other request lives in a table */
+    pmix_list_item_t super;
     prte_event_t ev;
     prte_pmix_server_req_kind_t kind;
     bool event_active;
     prte_event_t cycle;
     bool cycle_active;
-    /* a direct-modex request waiting, on the cycle timer, for a job this
-     * daemon has not heard of yet - and how many times it has waited */
-    bool awaiting_job;
+    /* how many times a direct-modex request has waited, on the cycle
+     * timer and on dmdx_wait_list, for a job this daemon has not heard of */
     int job_waits;
     bool inprogress;
     bool timed_out;
@@ -767,11 +768,15 @@ typedef struct {
     unsigned int tool_rank_limit;
     /* how long, in seconds, a direct-modex request for a namespace this
      * daemon does not know waits for the job to appear; how many may wait
-     * at once for any one namespace; and how many wait now, by namespace
-     * (a count, as the value's pointer, for each namespace with one) */
+     * at once for any one namespace; how many wait now, by namespace (a
+     * count, as the value's pointer, for each namespace with one - so its
+     * size is the namespaces waited for, held to PRTE_PMIX_DMDX_MAX_NSPACES);
+     * and the requests waiting, apart from local_reqs since nothing will
+     * answer them through it */
     unsigned int dmdx_job_wait;
     unsigned int dmdx_wait_max;
     pmix_hash_table_t dmdx_waiting;
+    pmix_list_t dmdx_wait_list;
     /* who may act on the DVM itself - a pmix_access_t, made from the DVM
      * job's access list (none in v5.0: a v5.0 DVM is single-user) */
     void *dvm_access;
@@ -841,6 +846,12 @@ PRTE_EXPORT gid_t prte_pmix_server_requester_gid(const pmix_info_t *info, size_t
  * user this DVM runs as included. It is the data server's rule for a
  * process a tool relays for (prte_ds_check_requestor). */
 PRTE_EXPORT bool prte_pmix_server_relay_permitted(uid_t relay, uid_t origin);
+
+/* The most namespaces this daemon has not heard of that direct-modex
+ * requests may wait for at once.  A request for one more is answered as not
+ * found at once.  Far above the jobs a DVM runs at a time; there to give the
+ * waits a bound, not to be reached */
+#define PRTE_PMIX_DMDX_MAX_NSPACES 10000
 
 /* True for the keys that say who made a request - the ones PMIx stamps on
  * an up-call */

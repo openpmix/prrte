@@ -899,6 +899,7 @@ int pmix_server_init(void)
     pmix_pointer_array_init(&prte_pmix_server_globals.local_reqs, 128, INT_MAX, 2);
     PMIX_CONSTRUCT(&prte_pmix_server_globals.dmdx_waiting, pmix_hash_table_t);
     pmix_hash_table_init(&prte_pmix_server_globals.dmdx_waiting, 32);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.dmdx_wait_list, pmix_list_t);
     PMIX_CONSTRUCT(&prte_pmix_server_globals.remote_reqs, pmix_pointer_array_t);
     pmix_pointer_array_init(&prte_pmix_server_globals.remote_reqs, 128, INT_MAX, 2);
     PMIX_CONSTRUCT(&prte_pmix_server_globals.notifications, pmix_list_t);
@@ -1471,6 +1472,15 @@ void pmix_server_finalize(void)
             PMIX_RELEASE(cd);
         }
     }
+    /* a request waiting for its job holds its armed cycle timer */
+    while (NULL != (cd = (prte_pmix_server_req_t *)
+                    pmix_list_remove_first(&prte_pmix_server_globals.dmdx_wait_list))) {
+        if (cd->cycle_active) {
+            prte_event_del(&cd->cycle);
+            cd->cycle_active = false;
+        }
+        PMIX_RELEASE(cd);
+    }
     for (int i = 0; i < prte_pmix_server_globals.remote_reqs.size; i++) {
         cd = (prte_pmix_server_req_t*)pmix_pointer_array_get_item(&prte_pmix_server_globals.remote_reqs, i);
         if (NULL != cd) {
@@ -1489,6 +1499,7 @@ void pmix_server_finalize(void)
     PMIX_DESTRUCT(&prte_pmix_server_globals.remote_reqs);
     PMIX_DESTRUCT(&prte_pmix_server_globals.local_reqs);
     PMIX_DESTRUCT(&prte_pmix_server_globals.dmdx_waiting);
+    PMIX_DESTRUCT(&prte_pmix_server_globals.dmdx_wait_list);
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.notifications);
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.psets);
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.departed_jobs);
@@ -2374,7 +2385,7 @@ static void pmix_server_dmdx_resp(int status, pmix_proc_t *sender,
      * it.  mdxcbfunc is the discriminator: PRTE_DMX_REQ is the only thing
      * that builds a direct-modex request and it always sets one, and no
      * other operation sets it at all. */
-    if (NULL != req && (NULL == req->mdxcbfunc || req->awaiting_job)) {
+    if (NULL != req && NULL == req->mdxcbfunc) {
         pmix_output_verbose(2, prte_pmix_server_globals.output,
                             "%s dmdx response for index %d found a %s request - dropping it",
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), index,
@@ -2418,11 +2429,6 @@ static void pmix_server_dmdx_resp(int status, pmix_proc_t *sender,
          * the life of the DVM.  For allocate and session control that
          * release is also one of three on an object built to take two. */
         if (NULL == req->mdxcbfunc || PMIX_NSPACE_INVALID(req->tproc.nspace)) {
-            continue;
-        }
-        /* nor one waiting for its job to appear: it never sent a request,
-         * and it answers itself from its own timer */
-        if (req->awaiting_job) {
             continue;
         }
         if (PMIX_CHECK_PROCID(&req->tproc, &pproc)) {
@@ -3176,7 +3182,6 @@ static void rqcon(prte_pmix_server_req_t *p)
     p->kind = PRTE_PMIX_SERVER_REQ_UNKNOWN;
     p->event_active = false;
     p->cycle_active = false;
-    p->awaiting_job = false;
     p->job_waits = 0;
     p->inprogress = false;
     p->timed_out = false;
@@ -3284,7 +3289,7 @@ static void rqdes(prte_pmix_server_req_t *p)
     PMIX_DESTRUCT(&p->reported_dmns);
 }
 PMIX_CLASS_INSTANCE(prte_pmix_server_req_t,
-                    pmix_object_t,
+                    pmix_list_item_t,
                     rqcon, rqdes);
 
 static void pscon(prte_pmix_server_pset_t *p)

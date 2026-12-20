@@ -424,8 +424,14 @@ typedef struct {
     hwloc_cpuset_t available;
     /* cache the cpuset prior to mapping a job for easy reset */
     hwloc_cpuset_t jobcache;
-    /** number of procs on this node */
+    /** number of procs on this node that take a slot - every proc but a
+     * tool's (see prte_app_is_tool) */
     prte_node_rank_t num_procs;
+    /** number of tool procs on this node - debugger daemons, and the procs
+     * of a job spawned as a tool's.  They take no slot, so they are kept
+     * out of num_procs and slots_inuse, but they count toward
+     * prte_rmaps_base_max_procs_per_node with everything else */
+    prte_node_rank_t num_tool_procs;
     /* array of pointers to procs on this node */
     pmix_pointer_array_t *procs;
     /** State of this node */
@@ -586,6 +592,17 @@ typedef struct prte_job_t {
     pmix_cli_result_t cli;
 } prte_job_t;
 PRTE_EXPORT PMIX_CLASS_DECLARATION(prte_job_t);
+
+/* Whether the procs of this app are a tool's: a debugger daemon, or any
+ * proc of a job spawned as a tool's.  One test for every place that counts
+ * procs onto a node or off it - the counts go wrong the moment two of them
+ * disagree.  A spawn flags a tool job's apps as well (pmix_server_dyn.c),
+ * and both flags reach the daemons, so either one is enough. */
+static inline bool prte_app_is_tool(const prte_job_t *jdata, const prte_app_context_t *app)
+{
+    return ((NULL != jdata && PRTE_FLAG_TEST(jdata, PRTE_JOB_FLAG_TOOL)) ||
+            (NULL != app && PRTE_FLAG_TEST(app, PRTE_APP_FLAG_TOOL)));
+}
 
 struct prte_proc_t {
     /** Base object so this can be put on a list */

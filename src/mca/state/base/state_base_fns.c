@@ -1118,9 +1118,14 @@ void prte_state_base_recover_resources(prte_job_t *jdata, prte_proc_t *pptr)
         return;
     }
 
-    // recover node resources
-    node->slots_inuse--;
-    node->num_procs--;
+    // recover node resources - a tool's proc took no slot
+    if (prte_app_is_tool(jdata, (prte_app_context_t *)
+                         pmix_pointer_array_get_item(jdata->apps, pptr->app_idx))) {
+        node->num_tool_procs--;
+    } else {
+        node->slots_inuse--;
+        node->num_procs--;
+    }
 
     // find the node in the map
     node_idx = INT_MAX;

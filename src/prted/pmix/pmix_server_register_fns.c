@@ -428,8 +428,9 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
              * field. The extra two are the padding before node->procs -
              * PMIX_NEW does not zero its allocation - so the value the
              * client is told is num_procs with heap garbage in its upper
-             * half. */
-            nodesize = node->num_procs;
+             * half.  Every proc on the node, a tool's too, as it has
+             * always been told. */
+            nodesize = (uint32_t) node->num_procs + (uint32_t) node->num_tool_procs;
             PMIX_INFO_LIST_ADD(ret, iarray, PMIX_NODE_SIZE, &nodesize, PMIX_UINT32);
             /* add local size for this job */
             PMIX_INFO_LIST_ADD(ret, iarray, PMIX_LOCAL_SIZE, &ui32, PMIX_UINT32);
