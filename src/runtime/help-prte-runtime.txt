@@ -195,7 +195,9 @@ Please fix the error and try again.
 [bootstrap-bad-entry]
 
 Bootstrap startup was requested, but a line in the configuration file
-on at least one node could not be parsed as a "Key=Value" entry:
+on at least one node could not be parsed as a "Key=Value" entry, or
+holds a value its key does not take (a number must be written in full,
+in decimal, and DVMPort must be from 1 to 65535):
 
    node:   %s
    file:   %s

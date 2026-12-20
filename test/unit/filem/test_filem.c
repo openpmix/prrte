@@ -838,6 +838,7 @@ static char *raw_make_tar(const char *name, const char *content, int32_t *len)
     prte_child_t *c = NULL;
     struct stat st;
     int fd;
+    bool written = false;
 
     if (NULL == mkdtemp(dir)) {
         return NULL;
@@ -846,7 +847,8 @@ static char *raw_make_tar(const char *name, const char *content, int32_t *len)
     tarpath = pmix_os_path(false, dir, "out.tar", NULL);
     fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
     if (0 <= fd) {
-        (void) write(fd, content, strlen(content));
+        /* an archive of a member short of its content would test nothing */
+        written = (ssize_t) strlen(content) == write(fd, content, strlen(content));
         close(fd);
     }
     argv[2] = tarpath;
@@ -854,7 +856,7 @@ static char *raw_make_tar(const char *name, const char *content, int32_t *len)
     memset(&opts, 0, sizeof(opts));
     opts.argv = argv;
     opts.cwd = dir;
-    if (PRTE_SUCCESS == prte_child_run(&opts, &c) && prte_child_succeeded(c->status) &&
+    if (written && PRTE_SUCCESS == prte_child_run(&opts, &c) && prte_child_succeeded(c->status) &&
         0 == stat(tarpath, &st) && 0 < st.st_size &&
         NULL != (data = malloc(st.st_size)) && 0 <= (fd = open(tarpath, O_RDONLY))) {
         *len = (int32_t) read(fd, data, st.st_size);

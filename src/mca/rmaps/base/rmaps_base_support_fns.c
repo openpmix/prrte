@@ -677,11 +677,16 @@ int prte_rmaps_base_get_target_nodes(pmix_list_t *allocated_nodes,
                  item != pmix_list_get_end(allocated_nodes); item = pmix_list_get_next(item)) {
                 alloc = (prte_node_t *) item;
                 if (parsable) {
-                    /* need to create the output in XML format */
+                    /* need to create the output in XML format: an empty
+                     * element that closes itself, holding an escaped name
+                     * (see prte_ras_base_display_alloc) */
+                    char *xname = prte_xml_escape((NULL == alloc->name) ? "UNKNOWN" : alloc->name);
+
                     pmix_asprintf(&tmp2,
-                                  "\t<host name=\"%s\" slots=\"%d\" max_slots=\"%d\" slots_inuse=\"%d\">\n",
-                                  (NULL == alloc->name) ? "UNKNOWN" : alloc->name, (int) alloc->slots_available,
+                                  "\t<host name=\"%s\" slots=\"%d\" max_slots=\"%d\" slots_inuse=\"%d\"/>\n",
+                                  (NULL == xname) ? "" : xname, (int) alloc->slots_available,
                                   (int) alloc->slots_max, (int) alloc->slots_inuse);
+                    free(xname);
                 } else {
                     pmix_asprintf(&tmp2, "    %s: slots=%d max_slots=%d slots_inuse=%d\n",
                                   (NULL == alloc->name) ? "UNKNOWN" : alloc->name, (int) alloc->slots_available,

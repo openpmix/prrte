@@ -163,11 +163,18 @@ void prte_ras_base_display_alloc(prte_job_t *jdata)
             continue;
         }
         if (parsable) {
-            /* need to create the output in XML format */
+            /* need to create the output in XML format. The element has
+             * nothing inside it, so it closes itself - no </host> ever
+             * followed it, and the document did not parse - and the name
+             * is escaped, since a resource manager's may hold any of
+             * & < > " ' (prte_util_node_name_ok) */
+            char *xname = prte_xml_escape((NULL == alloc->name) ? "UNKNOWN" : alloc->name);
+
             pmix_asprintf(&tmp2,
-                          "\t<host name=\"%s\" slots=\"%d\" max_slots=\"%d\" slots_inuse=\"%d\">\n",
-                          (NULL == alloc->name) ? "UNKNOWN" : alloc->name, (int) alloc->slots,
+                          "\t<host name=\"%s\" slots=\"%d\" max_slots=\"%d\" slots_inuse=\"%d\"/>\n",
+                          (NULL == xname) ? "" : xname, (int) alloc->slots,
                           (int) alloc->slots_max, (int) alloc->slots_inuse);
+            free(xname);
         } else {
             /* build the flags string */
             flgs = prte_ras_base_flag_string(alloc);
@@ -243,7 +250,10 @@ static void display_cpus(prte_topology_t *t,
          * <package id="0" cpus="0-7"/> - the two spellings of one fact, one
          * of them unusable by any XML reader. Follow the map document's
          * shape; see prte_node_print() in runtime/data_type_support. */
-        pmix_output(prte_clean_output, "<processors node=\"%s\">", node);
+        char *xname = prte_xml_escape(node);
+
+        pmix_output(prte_clean_output, "<processors node=\"%s\">", (NULL == xname) ? "" : xname);
+        free(xname);
     } else {
         pmix_output(prte_clean_output,
                     "\n======================   AVAILABLE PROCESSORS [node: %s]   ======================\n\n", node);

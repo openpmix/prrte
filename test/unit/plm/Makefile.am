@@ -14,6 +14,14 @@ test_plm_SOURCES = \
 
 test_plm_LDADD = $(top_builddir)/src/libprrte.la
 
+# plm/ssh's own functions are tested only where it is linked into
+# libprrte, as test/unit/filem does for filem/raw
+if MCA_BUILD_prte_plm_ssh_DSO
+test_plm_CPPFLAGS = $(AM_CPPFLAGS) -DPRTE_TEST_PLM_SSH=0
+else
+test_plm_CPPFLAGS = $(AM_CPPFLAGS) -DPRTE_TEST_PLM_SSH=1
+endif
+
 TESTS = test_plm
 
 # Run against the components in this build tree, not just an installed

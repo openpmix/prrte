@@ -46,9 +46,10 @@ Files:
 3. Reads `SLURM_NODELIST` (checked against `max_envar_length` by
    `check_taint`) and the per-node task counts:
    - default: `SLURM_TASKS_PER_NODE`, one slot per task. `SLURM_CPUS_PER_TASK`
-     is read and checked — a value that is not a positive number refuses the
-     allocation — but nothing uses it: the slot count is not scaled by it and
-     it does not become the job's cpus per process, so `-c 2` gives each
+     is not read at all. It used to be read and checked, so a value that was
+     not a positive number refused the allocation, though nothing used it: the
+     slot count is not scaled by it and it does not become the job's cpus per
+     process, so `-c 2` gives each
      rank one cpu unless the user asks for `--map-by slot:pe=2`. Applying it
      as the default `pe` is not a one-liner: SLURM counts a "CPU" as a
      hwthread on most SMT configurations, PRRTE's `pe` counts cores unless

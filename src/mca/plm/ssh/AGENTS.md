@@ -32,7 +32,7 @@ Files:
 | File | Contents |
 |------|----------|
 | `plm_ssh_component.c` | Registration (all MCA params), `query` (agent/RM detection, priority), `prte_plm_ssh_search` (locate an agent in PATH). |
-| `plm_ssh_module.c` | The whole launcher: `ssh_init`, `ssh_launch` (spawn), `launch_daemons`, `remote_spawn` (tree fan-out), `setup_launch` (build the remote cmd), `process_launch_list` (throttled fork/exec), `ssh_wait_daemon` (SIGCHLD), shell detection. |
+| `plm_ssh_module.c` | The whole launcher: `ssh_init`, `ssh_launch` (spawn), `launch_daemons` / `launch_daemons_go`, `remote_spawn` / `remote_spawn_go` (tree fan-out), `with_remote_shell` (shell detection), `setup_launch` (build the remote cmd), `process_launch_list` (throttled launch through `prte_child`), `ssh_wait_daemon` / `daemon_ended` (agent exit). |
 | `plm_ssh.h` | `prte_mca_plm_ssh_component_t` struct + `prte_plm_ssh_search` prototype. |
 | `help-plm-ssh.txt` | User-facing error text (agent-not-found, deadlock-params, cmd-line-too-long, …). |
 
@@ -113,9 +113,9 @@ This is the intricate part. It assembles the argv passed to the agent:
 
 - Copies the agent argv (`ssh_agent_argv`) and any `plm_ssh_args`;
   records `node_name_index1` (the host slot, substituted per node).
-- `setup_shell` determines the remote shell (via `assume_same_shell`, or
-  `ssh_probe` which runs `echo $SHELL` over the agent) and, for `sh`/
-  `ksh`, prepends a `.profile`-sourcing prelude.
+- It is given the remote shell, which `launch_daemons` and `remote_spawn`
+  found first (see "Finding the remote shell" below), and `setup_shell`
+  prepends a `.profile`-sourcing prelude for `sh`/`ksh`.
 - Builds the prefix/`LD_LIBRARY_PATH`/`DYLD_LIBRARY_PATH` exports —
   **shell-specific**: `PRTE_PREFIX=...; export ...` form for
   sh/ksh/zsh/bash vs. `setenv ...` with `$?LD_LIBRARY_PATH` guards for
@@ -135,18 +135,56 @@ This is the intricate part. It assembles the argv passed to the agent:
 - Forces `--prtemca plm ssh` on the remote daemon, and — **when
   tree-spawning** — adds `--tree-spawn --prtemca prte_parent_uri
   <my-uri>` so each child learns its parent's contact info.
-- `prte_plm_base_wrap_args` quotes multi-word mca args; if the resulting
+- **Everything in it is read by the remote shell**, which the agent hands
+  the whole command to as one string, so every value put into it is
+  quoted as one word by `sh_quote()` (single quotes, a `'` written as
+  `'\''`; nothing inside is split or expanded by sh, ksh, bash, zsh, csh
+  or tcsh): `plm_ssh_chdir`, the prefixes and the library paths built from
+  them, `plm_ssh_pass_libpath`, the `prted` path built from a prefix, and
+  each of the daemon's arguments. Only what is shell syntax on purpose
+  stays bare - the commands, the shell prelude, `$LD_LIBRARY_PATH` after a
+  path. A launch agent the user names (`prte_launch_agent`, a `valgrind
+  ...` wrapper) is the user's shell text and is left as given. The daemon's
+  arguments do *not* go through `prte_plm_base_wrap_args` here: its double
+  quotes are for launchers with no shell in the way, and inside them the
+  remote shell would still expand `$`, `` ` `` and `\`. The vpid slot is
+  left bare, since it is filled in later with digits. If the resulting
   command exceeds `_SC_ARG_MAX`, error with `cmd-line-too-long`.
 
-### `process_launch_list` — throttled fork/exec
+### Finding the remote shell
+
+With `assume_same_shell` (the default) the remote shell is taken to be
+ours (`local_shell()`). Otherwise `with_remote_shell` asks a node, with
+`echo $SHELL` over the agent, and the launch goes on from the answer: the
+part of `launch_daemons` after the probe is `launch_daemons_go`, and of
+`remote_spawn`, `remote_spawn_go`. The progress thread never waits for the
+agent, which can take its whole connect timeout over a node that does not
+answer. The probe is run through `prte_child` as the launch runs the
+agent: the program `ssh_init` found (`ssh_agent_path`, with the
+`ssh_agent_argv` it built - `-x`, or qrsh's `-inherit -V`), the
+`plm_ssh_args`, the launch environment, the node by the name and port the
+launch uses, and `/dev/null` for its stdin - the HNP's stdin is a job's,
+and an agent that inherits it reads bytes meant for rank 0. A probe still
+waiting at finalize is ended there and its launch abandoned
+(`probe_list`). `launch_daemons_go` reads the map again, because other
+launches may have come and gone meanwhile, and goes no further if the DVM
+is already coming down.
+
+### `process_launch_list` — throttled launch
 
 Drains `launch_list` up to `num_concurrent` (default **128**) at a time.
-For each caddy it registers a `prte_wait_cb` (SIGCHLD → `ssh_wait_daemon`)
-on the daemon proc, then `fork()`s. The child calls **`ssh_child`**:
-make stdin the read end of a pipe, close inherited fds, reset signal
-handlers to default and unblock signals, then `execve` the agent. The
-parent writes the **DVM key** down that pipe and closes it: ssh carries
-it, over its encrypted channel, to the remote prted's stdin, which the
+Each caddy's agent is started with `prte_child_start()`
+([`src/util/prte_child.h`](../../../util/prte_child.h)), which does
+nothing between `fork()` and `execve()` that is not async-signal-safe -
+the HNP and the prteds are threaded, and a child that allocates can
+deadlock on a lock another thread held at the fork. The argv, the
+environment (`prte_launch_environ`) and the agent's path are all ready
+before it; in the child the helper only moves descriptors, closes the
+rest, resets every signal and unblocks them, and execs. The agent's
+stdout and stderr are ours (`PRTE_CHILD_OUTPUT_INHERIT`). The **DVM key**
+is the agent's stdin (`opts.input`), written by the helper and ended
+after it, and the local copy is zeroed: ssh carries it, over its
+encrypted channel, to the remote prted's stdin, which the
 prted reads before it daemonizes (`setup_launch` adds
 `--prtemca prte_dvm_key_stdin 1` to tell it to). That is the one route to
 the remote daemon that stays private to the DVM's user - the remote
@@ -163,13 +201,30 @@ rsh, and `rsh` is not in the default agent list. Under Grid Engine the
 agent is `qrsh -inherit`, which is never given `-nostdin`: with it, no
 daemon would receive its key.
 How private qrsh's channel is depends on the site's Grid Engine
-configuration (`qrsh_command`/`rsh_command`, or the builtin transport), which
-PRRTE cannot see. See
-`src/util/prte_dvm_key.h`. Both
-sides `setpgid` the child into its own process group so a `Ctrl-C` to
-the HNP doesn't `SIGINT` the ssh processes (which would litter the
-session dir and lose orted diagnostics). The parent records the ssh
-fork's pid and marks the daemon `RUNNING`.
+configuration: `rsh_command` (the host's own configuration over the
+cell's; unset means `builtin`) and, for the builtin transport, the cell's
+`security_mode` (only `csp`, or `tls` where a Grid Engine calls it that,
+protects commlib's stream). That is trusted, as the RM transport is for
+Slurm, LSF, PALS and PBS, and not refused; but the first launch that
+starts a daemon through qrsh asks (`ge_check_start()`): `qconf -sconf`,
+then `qconf -sconf <this host>` - run through prte_child from beside qrsh,
+by event, and the launch does not wait for them - and the cell's
+`bootstrap` file. `prte_plm_ssh_ge_plaintext()` (exported for
+`test/unit/plm`) decides, and `qrsh-unencrypted` is the warning: for
+`builtin` outside CSP, or an `rsh`/`remsh` command. `NONE` (qrsh with a
+command turned off) and anything else, ssh or a site script, is not
+warned about. A qconf that fails - a host Grid Engine does not answer
+from - means no warning; one still running at finalize is ended. Only the
+HNP asks (`launch_daemons`), once per DVM; a daemon launching others
+under tree spawn does not ask again. See
+`src/util/prte_dvm_key.h`. The child gets a process group of its own
+(`own_pgrp`, set on both sides of the fork) so a `Ctrl-C` to the HNP
+doesn't `SIGINT` the ssh processes (which would litter the session dir
+and lose orted diagnostics). The caller records the agent's pid as the
+daemon's and marks the daemon `RUNNING`. An agent that cannot be started
+at all - it was found at init and is gone now - is reported as one that
+ran and failed would be (`daemon_ended(caddy, true, ...)`), so the daemon
+it was for is accounted for rather than waited on forever.
 
 Launch metering is via `launch_event` + `num_in_progress`:
 `ssh_wait_daemon` decrements `num_in_progress` as each ssh exits and
@@ -209,11 +264,12 @@ still reports directly back to the HNP via
 
 ---
 
-## Failure reporting (`ssh_wait_daemon`)
+## Failure reporting (`ssh_wait_daemon` / `daemon_ended`)
 
-Registered as the SIGCHLD callback on each ssh fork. If the fork exits
-abnormally (non-zero / non-`WIFEXITED`) and we're not already
-terminating:
+`ssh_wait_daemon` is the helper's exit callback for each agent; it hands
+the wait status, decoded, to `daemon_ended`. If the agent exited
+abnormally (non-zero / non-`WIFEXITED`), or could not be started, and
+we're not already terminating:
 
 - **On a daemon** (tree-spawn child): pack the failed daemon's rank +
   exit code and send to the HNP on `PRTE_RML_TAG_REPORT_REMOTE_LAUNCH`
@@ -289,19 +345,19 @@ process exits — see the ownership note below.
   base, so `ssh_init` copies it into
   `prte_plm_globals.pass_environ_mca_params`; keep that assignment or the
   documented remedy silently does nothing.
-- **The caddy belongs to `ssh_wait_daemon`.** `process_launch_list` hands
-  each `prte_plm_ssh_caddy_t` to `prte_wait_cb` as `cbdata`, and the wait
-  tracker frees only its `child` — so the callback must `PMIX_RELEASE`
-  the caddy on every exit path, not just the early ones. Each caddy holds
-  a full copy of the remote command line and a retained daemon proc.
+- **The caddy belongs to `daemon_ended`.** `process_launch_list` hands
+  each `prte_plm_ssh_caddy_t` to the helper as `cbdata`, and nothing else
+  frees it — so `daemon_ended` must `PMIX_RELEASE` the caddy on every exit
+  path, not just the early ones. Each caddy holds a full copy of the
+  remote command line and a retained daemon proc.
 - **Check `node->daemon` before the tree-spawn filter.** The
   "is this daemon one of my routing children?" loop in `launch_daemons`
   reads `node->daemon->name.rank`, so it must come *after* the NULL
   check, not before it.
-- **`ssh_probe` forks.** If you touch it, keep the pipe fds closed on the
-  error paths and keep reaping the probe child — PRRTE's SIGCHLD handler
-  knows nothing about it. The child keeps only its stdio: everything else,
-  the read end of its own pipe included, is closed before the exec.
+- **Nothing between fork and exec.** Every child this component starts -
+  the agents and the shell probe - goes through `prte_child`, which builds
+  everything first. Do not add a `fork()` here that does its own work in
+  the child; add what the child needs to `prte_child_opts_t` instead.
 - **Launch pacing is `num_concurrent`, nothing else.** There used to be a
   `plm_ssh_delay` parameter that was parsed into `component.delay` and
   never read by anything; it was retired rather than left advertising a

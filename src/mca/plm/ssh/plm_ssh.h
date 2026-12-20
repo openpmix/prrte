@@ -77,6 +77,17 @@ extern prte_plm_base_module_t prte_plm_ssh_module;
 
 PRTE_MODULE_EXPORT char **prte_plm_ssh_search(const char *agent_list, const char *path);
 
+/* Whether a Grid Engine configuration has "qrsh -inherit" carry what it
+ * forwards - each daemon's DVM key - unencrypted. global and host are what
+ * "qconf -sconf" printed for the cell and for this host, NULL for one not
+ * known (a host with no configuration of its own); bootstrap is the cell's
+ * bootstrap file, NULL if it could not be read. *transport is set to the
+ * rsh_command in force ("builtin" where neither sets it) and *mode to the
+ * cell's security_mode ("none" where unknown), for the caller to free. */
+PRTE_MODULE_EXPORT bool prte_plm_ssh_ge_plaintext(const char *global, const char *host,
+                                                  const char *bootstrap, char **transport,
+                                                  char **mode);
+
 END_C_DECLS
 
 #endif /* PRTE_PLS_SSH_EXPORT_H */

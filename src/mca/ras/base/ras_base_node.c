@@ -39,6 +39,8 @@
 #include "src/util/name_fns.h"
 #include "src/util/pmix_net.h"
 #include "src/util/proc_info.h"
+#include "src/util/dash_host/dash_host.h"
+#include "src/util/prte_show_help.h"
 
 #include "src/mca/ras/base/base.h"
 
@@ -332,6 +334,18 @@ int prte_ras_base_node_insert(pmix_list_t *nodes, prte_job_t *jdata)
      * other node looked up in the pool, by name - or a node the allocation
      * qualifies ("n01.cluster.org") is taken for a different node from the
      * one the pool or this host already knows as "n01". */
+    /* ...and where they are checked, all of them before any goes in, so a
+     * refusal leaves the pool as it was. A list from --host or a hostfile
+     * was held to a narrower rule where it was read; this one covers every
+     * resource manager's, and whatever component comes next. */
+    PMIX_LIST_FOREACH(node, nodes, prte_node_t) {
+        if (!prte_util_node_name_ok(node->name) ||
+            (NULL != node->rawname && !prte_util_node_name_ok(node->rawname))) {
+            prte_show_help_job(jdata, "help-ras-base.txt", "ras-base:bad-node-name", true,
+                               (NULL == node->name) ? "" : node->name, PRTE_NODE_NAME_MAX);
+            return PRTE_ERR_SILENT;
+        }
+    }
     PMIX_LIST_FOREACH(node, nodes, prte_node_t) {
         normalize_node(node);
     }

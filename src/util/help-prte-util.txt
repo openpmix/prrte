@@ -91,6 +91,16 @@ A file was not read because it is larger than PRRTE accepts:
 Files named for a job - a hostfile, a rankfile - are read by the DVM
 master itself, so what one may hold is bounded. The file was not used.
 #
+[file-too-many-entries]
+A file was not read because it holds more entries than PRRTE accepts:
+
+  File:   %s
+  Line:   %d
+  Limit:  %d entries
+
+Files named for a job - a hostfile, a rankfile - are read by the DVM
+master itself, so what one may hold is bounded. The file was not used.
+#
 [file-not-answered]
 A file was not read because reading it did not finish in time:
 

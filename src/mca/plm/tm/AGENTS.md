@@ -63,7 +63,13 @@ handed, so `prted` is found along our `PATH` (with `--prefix`, the prefix's
 
 The key travels over PBS's own channels - to the local mom, and from the
 mother superior's mom to each sister's - as srun's environment travels over
-Slurm's.
+Slurm's. Those channels are not encrypted unless the site configured PBS to
+encrypt them, and PRRTE cannot tell which it has. That is the same
+assumption made of Slurm, LSF and PALS: the resource manager's transport is
+trusted with the key, and `docs/launching-apps/tm.rst` says so. It is not
+the rule `plm/ssh` applies to an agent it knows to be unencrypted (`rsh`,
+which it refuses); do not add such a refusal here without changing the
+other launchers too.
 
 ### Which TM node a host is
 

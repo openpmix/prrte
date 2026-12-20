@@ -163,3 +163,32 @@ daemons write the copies on every node as that user - not as the user
 the job belongs to. Preloading is accepted only from root and from the
 DVM's own user. Start the job without the directive, or have it started
 by the DVM's own user.
+#
+[base-nspace-too-long]
+The namespace PRRTE names the DVM and its jobs from is too long:
+
+  Taken from:  %s
+  Namespace:   %s
+  Length:      %d characters, at most %d
+
+Each job is named this namespace followed by "@" and a number, and the
+whole must fit in a PMIx namespace. Use a shorter one.
+#
+[bad-server-rank]
+PMIX_SERVER_RANK holds something that is not a rank:
+
+  PMIX_SERVER_RANK:  %s
+
+It must be a non-negative whole number, written in digits alone.
+#
+[bad-reported-name]
+
+A daemon reported a name for its node that PRRTE cannot use:
+
+   Daemon:  %s
+   Node:    %s
+   Name:    "%s"
+
+A node's name, and each of its aliases, may not be empty, longer than %d
+bytes, hold a space or control character, or begin with "-". The daemon
+was treated as having failed to start.

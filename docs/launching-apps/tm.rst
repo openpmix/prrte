@@ -88,6 +88,13 @@ and the key travels there, as it does under Slurm: it never appears on
 a command line, and the daemon removes it from its environment as soon
 as it has read it.
 
+PBS carries that environment over its own connections - from PRRTE to
+the local ``pbs_mom``, and from there to the mom on each of the job's
+other nodes - and does not encrypt them unless the site has configured
+PBS to. PRRTE relies on that channel to keep the key private, as it
+relies on Slurm's, LSF's and PALS's: the network between the job's
+nodes must be one the site trusts with it.
+
 The daemons are started with PRRTE's own ``PATH`` and
 ``LD_LIBRARY_PATH``, and PBS looks for ``prted`` along that ``PATH`` on
 each node. Where PRRTE is installed somewhere else on the other nodes,

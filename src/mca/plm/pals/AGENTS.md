@@ -24,7 +24,7 @@ Files:
 | File | Contents |
 |------|----------|
 | `plm_pals_component.c` | Registration (`debug`, `priority`, `aprun`, `args`), `query` (always available → priority 100). |
-| `plm_pals_module.c` | `plm_pals_init`, `plm_pals_launch_job` (spawn), `launch_daemons` (build & exec aprun), `plm_pals_start_proc` (fork/exec), `pals_wait_cb`, terminate/signal/finalize. |
+| `plm_pals_module.c` | `plm_pals_init`, `plm_pals_launch_job` (spawn), `launch_daemons` (build & exec aprun), `plm_pals_start_proc` (start aprun through `prte_child`), `pals_wait_cb`, terminate/signal/finalize. |
 | `plm_pals.h` | `prte_mca_plm_pals_component_t` (priority, debug, aprun_cmd, custom_args). |
 | `help-plm-pals.txt` | Error text. |
 
@@ -61,31 +61,36 @@ is the default launcher.
    daemons of a later add-host launch to claim ranks live daemons own),
    `prte_plm_base_wrap_args`.
 4. Copy `prte_launch_environ` (already stripped of `PRTE_`/`PMIX_`
-   vars) as the child env; read the prefix(es) from the daemon job
+   vars) as aprun's env; read the prefix(es) from the daemon job
    object.
 5. Exec via `plm_pals_start_proc`; set state `DAEMONS_LAUNCHED`. On error
    jump to `cleanup:` and activate `FAILED_TO_START`.
 
-### `plm_pals_start_proc` — fork/exec aprun
+### `plm_pals_start_proc` — starting aprun
 
-`fork()`s and, in both parent and child, records a global `palsrun`
-proc; registers a `prte_wait_cb` (`pals_wait_cb`) so it notices aprun's
-exit. The child rewrites `PATH`/`LD_LIBRARY_PATH` and exports
-`PRTE_PREFIX`/`PMIX_PREFIX` if a prefix was set, ties stdout/stderr to
-`/dev/null` (unless debugging), closes every other inherited descriptor
-(`pmix_close_open_file_descriptors`; aprun lives as long as the daemons, so
-anything it inherited would stay open until the job ended), `setpgid`s out
-of prun's process group, and `execve`s aprun.
+aprun is started with `prte_child_start()`
+([`src/util/prte_child.h`](../../../util/prte_child.h)), which does
+nothing between `fork()` and `execve()` that is not async-signal-safe, so
+the environment is finished before it, on a copy of the caller's: `PATH`/
+`LD_LIBRARY_PATH` rewritten (from that environment's own values) and
+`PRTE_PREFIX`/`PMIX_PREFIX` exported if a prefix was set, and the DVM key
+added. aprun's stdout/stderr are `/dev/null` unless debugging, it gets a
+process group of its own, keeps ignoring SIGHUP if we do, and has every
+other signal reset and every other descriptor closed (aprun lives as long
+as the daemons, so anything it inherited would stay open until the job
+ended). The global `palsrun` holds the helper's `prte_child_t` for it;
+`pals_wait_cb` is the exit callback, and sets `palsrun_ended`.
 
 ### aprun exit handling (`pals_wait_cb`)
 
 Like srun, `aprun` returns the highest exit code among the tasks. On a
 non-zero exit the callback activates `FAILED_TO_START` if the launch
 hadn't yet succeeded, else `ABORTED` (a daemon died after launch).
-`plm_pals_terminate_prteds` cancels the `palsrun` wait callback (so a
+`plm_pals_terminate_prteds` disowns `palsrun` (`prte_child_disown()`, so a
 normal teardown doesn't look like an aprun failure) before xcasting the
-exit command; `plm_pals_signal_job` signals `palsrun` directly via
-`kill()`.
+exit command; `plm_pals_signal_job` signals aprun's pid directly via
+`kill()`, and not once it has been reaped (`palsrun_ended`), when the pid
+may be someone else's.
 
 ---
 
@@ -127,7 +132,7 @@ exit command; `plm_pals_signal_job` signals `palsrun` directly via
   after launch" (`ABORTED`). `launch_daemons` therefore sets it `true` on
   entry — without that the `cleanup:` path can never report a failure and
   a broken launch just hangs.
-- **Register the waitpid callback in the parent only.** `palsrun` and its
-  `prte_wait_cb` belong to the forking process; doing it before the
-  parent/child branch means the child registers a callback on a proc with
-  pid 0 moments before `execve` replaces it.
+- **Nothing between fork and exec.** aprun goes through `prte_child`, which
+  builds everything first. Do not go back to a `fork()` that finishes the
+  environment in the child; add what the child needs to
+  `prte_child_opts_t` instead.

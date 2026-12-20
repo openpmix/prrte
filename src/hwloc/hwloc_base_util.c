@@ -270,14 +270,25 @@ hwloc_cpuset_t prte_hwloc_base_generate_cpuset(const pmix_nspace_t nspace, hwloc
     return avail;
 }
 
+/* qsort() order for NUMA objects: increasing OS index */
+static int numa_by_os_index(const void *a, const void *b)
+{
+    const hwloc_obj_t x = *(const hwloc_obj_t *) a;
+    const hwloc_obj_t y = *(const hwloc_obj_t *) b;
+
+    if (x->os_index < y->os_index) {
+        return -1;
+    }
+    return (x->os_index > y->os_index) ? 1 : 0;
+}
+
 void prte_hwloc_base_setup_summary(hwloc_topology_t topo)
 {
     hwloc_obj_t root;
     prte_hwloc_topo_data_t *sum;
     int val;
-    unsigned width, w, m, N, last, maxidx;
-    hwloc_bitmap_t *numas;
-    hwloc_obj_t obj;
+    unsigned width, w, m, N, last;
+    hwloc_obj_t *numas, obj;
 
     /* Historically, CPU packages contained a single cpu die
      * and nothing else. NUMA was therefore determined by simply
@@ -337,57 +348,41 @@ void prte_hwloc_base_setup_summary(hwloc_topology_t topo)
     if (0 == width) {
         return;
     }
-    numas = (hwloc_bitmap_t*)malloc(width * sizeof(hwloc_bitmap_t));
+    /* Take the NUMA objects in OS-index order - the order the rule above is
+     * written in - by sorting them, rather than by counting through OS-index
+     * numbers looking for them, which took as many lookups as the largest
+     * index - one a topology's XML gives out of range included. A node with
+     * no OS index
+     * (HWLOC_UNKNOWN_INDEX, which XML written by hand or by an old hwloc can
+     * produce) is never a CPU NUMA. */
+    numas = (hwloc_obj_t *) malloc(width * sizeof(hwloc_obj_t));
     if (NULL == numas) {
         PMIX_ERROR_LOG(PMIX_ERR_OUT_OF_RESOURCE);
         return;
     }
-    /* Bound the OS-index scan by the largest index actually present. The
-     * scan cannot rely on finding "width" nodes by OS index: a topology
-     * whose NUMA nodes carry no OS index (HWLOC_UNKNOWN_INDEX, which XML
-     * written by hand or by an old hwloc can produce) never satisfies
-     * N < width, and the loop then runs to UINT_MAX. */
-    maxidx = 0;
+    N = 0;
     for (w = 0; w < width; w++) {
         obj = hwloc_get_obj_by_type(topo, HWLOC_OBJ_NUMANODE, w);
-        if (NULL != obj && HWLOC_UNKNOWN_INDEX != obj->os_index &&
-            obj->os_index > maxidx) {
-            maxidx = obj->os_index;
+        if (NULL != obj && HWLOC_UNKNOWN_INDEX != obj->os_index) {
+            numas[N++] = obj;
         }
     }
-    sum->numa_cutoff = UINT_MAX;
-    N = 0;
+    qsort(numas, N, sizeof(hwloc_obj_t), numa_by_os_index);
+
+    /* the CPU NUMAs are those before the first that overlaps one of them */
     last = 0;
-    for (w=0; w <= maxidx && N < width; w++) {
-        /* get the object at this index */
-        obj = hwloc_get_numanode_obj_by_os_index(topo, w);
-        if (NULL == obj) {
-            continue;
-        }
-        /* check for overlap with all preceding numas */
-        for (m=0; m < N; m++) {
-            if (hwloc_bitmap_intersects(obj->cpuset, numas[m])) {
-                // if it intersects anyone, then we are done
-                sum->numa_cutoff = last+1;
+    for (w = 0; w < N; w++) {
+        for (m = 0; m < w; m++) {
+            if (hwloc_bitmap_intersects(numas[w]->cpuset, numas[m]->cpuset)) {
                 break;
             }
         }
-        if (UINT_MAX != sum->numa_cutoff) {
+        if (m < w) {
             break;
-        } else {
-            last = w;
-            /* cache this bitmap */
-            numas[N] = hwloc_bitmap_alloc();
-            hwloc_bitmap_copy(numas[N], obj->cpuset);
-            ++N;
         }
+        last = numas[w]->os_index;
     }
-    if (UINT_MAX == sum->numa_cutoff) {
-        sum->numa_cutoff = last + 1;
-    }
-    for (m=0; m < N; m++) {
-        hwloc_bitmap_free(numas[m]);
-    }
+    sum->numa_cutoff = last + 1;
     free(numas);
 }
 
@@ -709,7 +704,7 @@ unsigned int prte_hwloc_base_get_npus(hwloc_topology_t topo, bool use_hwthread_c
 unsigned int prte_hwloc_base_get_nbobjs_by_type(hwloc_topology_t topo,
                                                 hwloc_obj_type_t target)
 {
-    unsigned w, rc;
+    unsigned w, rc, width;
     hwloc_obj_t obj, root;
     prte_hwloc_topo_data_t *sum;
 
@@ -732,10 +727,13 @@ unsigned int prte_hwloc_base_get_nbobjs_by_type(hwloc_topology_t topo,
             }
         }
 
+        /* the CPU NUMAs are those below the cutoff */
         rc = 0;
-        for (w=0; w < sum->numa_cutoff; w++) {
-            obj = hwloc_get_numanode_obj_by_os_index(topo, w);
-            if (NULL != obj) {
+        width = hwloc_get_nbobjs_by_type(topo, HWLOC_OBJ_NUMANODE);
+        for (w = 0; 0 < (int) width && w < width; w++) {
+            obj = hwloc_get_obj_by_type(topo, HWLOC_OBJ_NUMANODE, w);
+            if (NULL != obj && HWLOC_UNKNOWN_INDEX != obj->os_index &&
+                obj->os_index < sum->numa_cutoff) {
                 ++rc;
             }
         }
@@ -753,8 +751,8 @@ hwloc_obj_t prte_hwloc_base_get_obj_by_type(hwloc_topology_t topo,
                                             hwloc_obj_type_t target,
                                             unsigned int instance)
 {
-    unsigned w, cnt;
-    hwloc_obj_t obj, root;
+    unsigned w, m, cnt, width;
+    hwloc_obj_t obj, other, root;
     prte_hwloc_topo_data_t *sum;
 
     /* if we are looking for NUMA, then ignore all the
@@ -771,14 +769,25 @@ hwloc_obj_t prte_hwloc_base_get_obj_by_type(hwloc_topology_t topo,
             }
         }
 
-        cnt = 0;
-        for (w=0; w < sum->numa_cutoff; w++) {
-            obj = hwloc_get_numanode_obj_by_os_index(topo, w);
-            if (NULL != obj) {
-                if (cnt == instance) {
-                    return obj;
+        /* the instance'th CPU NUMA in OS-index order: the one with exactly
+         * instance CPU NUMAs below it */
+        width = hwloc_get_nbobjs_by_type(topo, HWLOC_OBJ_NUMANODE);
+        for (w = 0; 0 < (int) width && w < width; w++) {
+            obj = hwloc_get_obj_by_type(topo, HWLOC_OBJ_NUMANODE, w);
+            if (NULL == obj || HWLOC_UNKNOWN_INDEX == obj->os_index ||
+                obj->os_index >= sum->numa_cutoff) {
+                continue;
+            }
+            cnt = 0;
+            for (m = 0; m < width; m++) {
+                other = hwloc_get_obj_by_type(topo, HWLOC_OBJ_NUMANODE, m);
+                if (NULL != other && HWLOC_UNKNOWN_INDEX != other->os_index &&
+                    other->os_index < obj->os_index) {
+                    ++cnt;
                 }
-                ++cnt;
+            }
+            if (cnt == instance) {
+                return obj;
             }
         }
         return NULL;
