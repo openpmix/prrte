@@ -865,6 +865,10 @@ typedef struct {
     bool tool_support;
     bool require_pid_match;
     pmix_proc_t scheduler;
+    /* the user the scheduler connected as - the owner of the jobs it
+     * spawns, as it has no job object of its own */
+    uid_t scheduler_uid;
+    gid_t scheduler_gid;
     /* PMIx directs a tool's client-side operations at whichever attached
      * server is currently PRIMARY, and only one server may be primary at a
      * time.  A daemon can be attached to more than one - a scheduler and an

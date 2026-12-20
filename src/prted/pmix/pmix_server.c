@@ -1064,6 +1064,8 @@ int pmix_server_init(void)
     PMIX_CONSTRUCT(&prte_pmix_server_globals.notifications, pmix_list_t);
     prte_pmix_server_globals.server = *PRTE_NAME_INVALID;
     prte_pmix_server_globals.scheduler_connected = false;
+    prte_pmix_server_globals.scheduler_uid = PRTE_INVALID_UID;
+    prte_pmix_server_globals.scheduler_gid = PRTE_INVALID_GID;
     prte_pmix_server_globals.scheduler_lookup_done = false;
     prte_pmix_server_globals.scheduler_directives = NULL;
     prte_pmix_server_globals.nscheddirs = 0;

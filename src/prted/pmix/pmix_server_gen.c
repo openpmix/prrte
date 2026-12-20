@@ -758,6 +758,8 @@ static void _toolconn(int sd, short args, void *cbdata)
             prte_pmix_server_globals.scheduler_connected = true;
             PMIX_LOAD_PROCID(&prte_pmix_server_globals.scheduler,
                              cd->target.nspace, cd->target.rank);
+            prte_pmix_server_globals.scheduler_uid = cd->uid;
+            prte_pmix_server_globals.scheduler_gid = cd->gid;
             rc = PMIX_SUCCESS;
 
             if (!primary) {
