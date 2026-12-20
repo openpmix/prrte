@@ -63,6 +63,9 @@ version you are using to ensure that it is fully compatible.
 
 Bootstrap Options
 ^^^^^^^^^^^^^^^^^
+A numeric value is written as a whole decimal number. A daemon refuses to
+start on a value it cannot read in full, or one out of its key's range.
+
 ``ClusterName=<string> (default: "cluster")`` is the name of the cluster upon
 which the DVM is executing. This is used by PRRTE to form the namespace
 for the DVM daemons, which is taken as ``<clustername>-prte-dvm``.
@@ -79,7 +82,8 @@ process listens for connections from its peers. The controller uses it to
 accept connections from its ``prted`` daemons, and each ``prted`` uses it to
 accept connections from peer daemons. Because a single well-known port is
 shared across the DVM, any process can construct any peer's contact address
-from that peer's host without a discovery exchange.
+from that peer's host without a discovery exchange. It must be from 1 to
+65535.
 
 ``DVMNodes=<regex of DVM nodes> (default: none)`` provides a regular expression
 identifying the nodes upon which user applications can run. IP addresses can

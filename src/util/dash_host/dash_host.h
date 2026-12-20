@@ -53,6 +53,16 @@ PRTE_EXPORT int prte_util_dash_host_compute_slots(prte_node_t *node, char *hosts
  * against it, since the launch agent puts these names on a command line. */
 PRTE_EXPORT bool prte_util_host_name_ok(const char *s);
 
+/* The longest node name taken from a resource manager or a daemon */
+#define PRTE_NODE_NAME_MAX 255
+
+/* Whether a node's name, as a resource manager or a daemon reporting in
+ * gives it, is one PRRTE takes: not empty, at most PRTE_NODE_NAME_MAX
+ * bytes, no space or control character, and not beginning with '-'.
+ * Anything else is allowed - these names are not ours to narrow - and the
+ * places that print them escape what their format needs. */
+PRTE_EXPORT bool prte_util_node_name_ok(const char *s);
+
 END_C_DECLS
 
 #endif

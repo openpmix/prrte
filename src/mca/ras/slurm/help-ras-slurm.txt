@@ -47,6 +47,16 @@ However, an error was encountered when trying to parse the following variable:
 
 This is a fatal error.
 #
+[slurm-nodelist-too-many]
+While trying to determine what resources are available, the SLURM
+resource allocator found that SLURM_NODELIST names more nodes than
+SLURM_NNODES says the job holds:
+
+    SLURM_NODELIST value: %s
+    SLURM_NNODES   value: %lu
+
+This is a fatal error.
+#
 [tainted-envar]
 While trying to determine what resources are available, the SLURM
 resource allocator expects to find the following environment variable:

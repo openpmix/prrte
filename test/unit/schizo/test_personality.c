@@ -18,6 +18,8 @@
 #include "test_schizo.h"
 
 #include <stdarg.h>
+#include <stdio.h>
+#include <unistd.h>
 
 #include "src/runtime/prte_globals.h"
 #include "src/util/proc_info.h"
@@ -221,6 +223,53 @@ static int test_ompi_personality(prte_schizo_base_module_t *mod)
     CHECK("ompi:npernode-rc", PRTE_SUCCESS == rc);
     CHECK("ompi:npernode-value", NULL != v && 0 == strcmp(v, "ppr:2:node"));
     free(v);
+
+    /* A tune file may write "-x NAME = VALUE" with spaces around the "=".
+     * The name, the "=" and the value are three options, and the loop
+     * stepped over only two of them, so the value was read as an option of
+     * its own - looked up as an environment variable, which refused the
+     * line. The --mca after it on the same line must still be read. */
+    {
+        char name[64], *file = NULL, *argv[5], **dstenv = NULL;
+        pmix_cli_result_t results;
+        FILE *fp;
+        int k;
+        bool xset = false, mcaset = false;
+
+        snprintf(name, sizeof(name), "prte_ompi_tune_%lu.conf", (unsigned long) getpid());
+        file = name;
+        unsetenv("prte_tune_spaced_value");
+        fp = fopen(file, "w");
+        if (NULL != fp) {
+            fputs("-x PRTE_TUNE_SPACED = prte_tune_spaced_value --mca prte_tune_after 7\n", fp);
+            fclose(fp);
+        }
+        argv[0] = "mpirun";
+        argv[1] = "--tune";
+        argv[2] = file;
+        argv[3] = "hostname";
+        argv[4] = NULL;
+        PMIX_CONSTRUCT(&results, pmix_cli_result_t);
+        rc = (NULL == fp) ? PRTE_ERROR : mod->parse_cli(argv, &results, PMIX_CLI_SILENT);
+        CHECK("ompi:tune-spaced-parse-rc", PRTE_SUCCESS == rc);
+        if (PRTE_SUCCESS == rc) {
+            rc = mod->parse_env(NULL, &dstenv, &results);  // it reads no source env
+            CHECK("ompi:tune-spaced-env-rc", PRTE_SUCCESS == rc);
+            for (k = 0; NULL != dstenv && NULL != dstenv[k]; k++) {
+                if (0 == strcmp(dstenv[k], "PRTE_TUNE_SPACED=prte_tune_spaced_value")) {
+                    xset = true;
+                }
+                if (NULL != strstr(dstenv[k], "prte_tune_after=7")) {
+                    mcaset = true;
+                }
+            }
+            CHECK("ompi:tune-spaced-x-value", xset);
+            CHECK("ompi:tune-spaced-then-mca", mcaset);
+        }
+        PMIX_DESTRUCT(&results);
+        PMIx_Argv_free(dstenv);
+        unlink(file);
+    }
 
     return failures;
 }

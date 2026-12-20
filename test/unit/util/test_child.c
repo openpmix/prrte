@@ -320,6 +320,30 @@ static void test_not_found(void)
     CHECK("empty name refused", PRTE_ERR_BAD_PARAM == prte_child_start(&o, NULL));
     o.argv = NULL;
     CHECK("no argv refused", PRTE_ERR_BAD_PARAM == prte_child_start(&o, NULL));
+    /* a path given is what is run, argv[0] or no argv[0] */
+    o.argv = name;
+    o.path = "/nonexistent/prte-child-test";
+    CHECK("missing given path refused", PRTE_ERR_NOT_FOUND == prte_child_start(&o, NULL));
+}
+
+/* A program given by path runs under the name argv[0] gives it, and
+ * argv[0] is not looked up */
+static void test_given_path(void)
+{
+    char *argv[] = {"prte-child-test-no-such-command", "-c", "printf '%s' \"$0\"", NULL};
+    prte_child_opts_t o;
+    result_t r;
+
+    memset(&o, 0, sizeof(o));
+    memset(&r, 0, sizeof(r));
+    o.argv = argv;
+    o.path = "/bin/sh";
+    o.output = PRTE_CHILD_OUTPUT_COLLECT;
+    CHECK("given path: ran", PRTE_SUCCESS == start_and_wait(&o, &r));
+    CHECK("given path: exit 0", prte_child_succeeded(r.status));
+    CHECK("given path: argv[0] as given",
+          NULL != r.output && 0 == strcmp("prte-child-test-no-such-command", r.output));
+    result_clear(&r);
 }
 
 static void test_status_and_stderr(void)
@@ -348,6 +372,61 @@ static void test_status_and_stderr(void)
     CHECK("stderr dropped: ran", PRTE_SUCCESS == start_and_wait(&o, &r));
     CHECK("stderr dropped: not in the output", 0 == r.output_len);
     result_clear(&r);
+}
+
+/* Output left to the command goes where ours goes - and to /dev/null
+ * when we have none, rather than the command failing for it */
+static void test_inherit(const char *dir)
+{
+    char *argv[] = {"printf", "INHERITED", NULL};
+    char path[PATH_MAX], buf[64];
+    prte_child_opts_t o;
+    result_t r;
+    int fd, save;
+    ssize_t n;
+
+    snprintf(path, sizeof(path), "%s/inherit.out", dir);
+    memset(&o, 0, sizeof(o));
+    memset(&r, 0, sizeof(r));
+    o.argv = argv;
+    o.output = PRTE_CHILD_OUTPUT_INHERIT;
+
+    fflush(stdout);
+    save = dup(STDOUT_FILENO);
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    CHECK("inherit: set up", 0 <= save && 0 <= fd);
+    if (0 > save || 0 > fd) {
+        return;
+    }
+    dup2(fd, STDOUT_FILENO);
+    close(fd);
+    CHECK("inherit: ran", PRTE_SUCCESS == start_and_wait(&o, &r));
+    CHECK("inherit: exit 0", prte_child_succeeded(r.status));
+    CHECK("inherit: nothing kept", NULL == r.output || 0 == r.output_len);
+    result_clear(&r);
+
+    /* with our stdout closed */
+    close(STDOUT_FILENO);
+    CHECK("inherit, none of ours: ran", PRTE_SUCCESS == start_and_wait(&o, &r));
+    CHECK("inherit, none of ours: exit 0", prte_child_succeeded(r.status));
+    result_clear(&r);
+    dup2(save, STDOUT_FILENO);
+    close(save);
+
+    fd = open(path, O_RDONLY);
+    n = (0 <= fd) ? read(fd, buf, sizeof(buf) - 1) : -1;
+    if (0 <= fd) {
+        close(fd);
+    }
+    buf[(0 > n) ? 0 : n] = '\0';
+    CHECK("inherit: written where ours goes", 0 == strcmp("INHERITED", buf));
+    unlink(path);
+
+    o.output = PRTE_CHILD_OUTPUT_INHERIT;
+    {
+        prte_child_t *c = NULL;
+        CHECK("run: refuses inherit", PRTE_ERR_BAD_PARAM == prte_child_run(&o, &c));
+    }
 }
 
 static void test_stream(void)
@@ -611,7 +690,9 @@ int test_child(void)
     test_input();
     test_place(dir);
     test_not_found();
+    test_given_path();
     test_status_and_stderr();
+    test_inherit(dir);
     test_stream();
     test_stream_blocking();
     test_signals();

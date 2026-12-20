@@ -690,9 +690,13 @@ placed daemons) or wireup stalls.
 
 - **Non-blocking is the law.** `spawn` returns immediately; launch
   completes asynchronously via the daemon callback. Never block the
-  progress thread waiting for `ssh`/`srun`/`aprun`. Components that fork
-  a launcher process register a `prte_wait_cb` (SIGCHLD) to notice its
-  exit rather than waiting on it.
+  progress thread waiting for `ssh`/`srun`/`aprun`. Components that run
+  a launcher process - ssh, slurm, pals, tm - start it with
+  `prte_child_start()` ([`src/util/prte_child.h`](../../util/prte_child.h))
+  and hear of its exit from the helper's callback rather than waiting on
+  it. The helper is also what keeps the child to async-signal-safe calls
+  between `fork()` and `execve()`, which a threaded HNP or prted needs:
+  build the launcher's argv and environment before it, never in a child.
 - **State activation, not inline error handling.** On a launch error,
   activate a failure state and let the errmgr/state machine unwind — every
   component's `launch_daemons` funnels errors to a `cleanup:` label that
@@ -707,7 +711,7 @@ placed daemons) or wireup stalls.
   `failed-daemon-launch` checklist (firewalls, missing libraries, ...),
   which after a pre-launch refusal only buries the reason already given.
   The requester is told `PMIX_ERR_JOB_FAILED_TO_LAUNCH` either way.
-  `plm/ssh` forks nothing in `launch_daemons` (that is
+  `plm/ssh` starts no daemon in `launch_daemons` (that is
   `process_launch_list`), so its whole `cleanup:` is pre-launch; `slurm`,
   `lsf` and `pals` switch their `failed_state` just before the launch
   call.

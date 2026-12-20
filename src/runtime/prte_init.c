@@ -212,7 +212,7 @@ int prte_init_minimum(void)
      * assigned and thrown away, so a version string we could not parse left
      * major/minor/release uninitialized and the range checks below then ran
      * on whatever was on the stack - which can as easily pass as fail. */
-    if (4 != sscanf(rvers, "%s %u.%u.%u",
+    if (4 != sscanf(rvers, "%99s %u.%u.%u",
                     token, &major, &minor, &release) ||
         3 != sscanf(PRTE_PMIX_MIN_VERSION_STRING, "%u.%u.%u",
                     &reqmajor, &reqminor, &reqrelease) ||

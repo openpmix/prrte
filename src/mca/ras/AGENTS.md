@@ -555,6 +555,20 @@ input list.** Walk it carefully before touching allocation code:
   instead is how a PBS node file naming the HNP's node
   `n01.cluster.org`, on a host that calls itself `n01`, got that node
   into the pool twice and a second daemon started beside the HNP.
+- **Name check, before that.** Every node on the list is held to
+  `prte_util_node_name_ok()` (`util/dash_host`) - not empty, at most 255
+  bytes, no space or control character, not beginning with `-` - and one
+  that fails refuses the whole list with `ras-base:bad-node-name` before
+  any node goes in, so the pool is left as it was. This is the one check
+  for every resource manager's names (Slurm's environment and JSON, the
+  PBS node file, `PE_HOSTFILE`, LSF, Flux) and for any component added
+  later; do not add per-component copies. It is deliberately looser than
+  `prte_util_host_name_ok()`, which `--host` and hostfiles are held to: what
+  a resource manager calls a node is not PRRTE's to narrow. So a name may
+  carry `& < > " '`, and the `--display ...:parseable` writers escape it
+  with `prte_xml_escape()` (`util/name_fns`). The HNP applies the same rule
+  to the name and aliases a daemon reports for its node
+  (`prte_plm_base_daemon_callback`).
 - **`DO_NOT_LAUNCH` daemons.** When the daemon job carries
   `PRTE_JOB_DO_NOT_LAUNCH` (offline mapper tests), a synthetic
   `prte_proc_t` daemon is attached to each node so the mapper sees a

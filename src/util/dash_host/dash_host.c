@@ -230,6 +230,29 @@ bool prte_util_host_name_ok(const char *s)
     return true;
 }
 
+/* Is this a name a resource manager, or a daemon reporting in, may give a
+ * node? Looser than prte_util_host_name_ok(): what a resource manager or a
+ * host's own resolver calls a node is not ours to narrow, and is allowed
+ * here unless it is empty, longer than a host name can be (255 bytes),
+ * holds a space or control character, or begins with '-' - and so would
+ * split a list, break a line, or read as an option where it is handed to
+ * a launcher. */
+bool prte_util_node_name_ok(const char *s)
+{
+    size_t n;
+
+    if (NULL == s || '\0' == *s || '-' == *s) {
+        return false;
+    }
+    for (n = 0; '\0' != s[n]; n++) {
+        if (PRTE_NODE_NAME_MAX <= n || isspace((unsigned char) s[n]) ||
+            iscntrl((unsigned char) s[n])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Add the nodes named by a -host/--host specification to an allocation
  * being built. Every caller is doing exactly that - selecting nodes for a
  * job from an allocation that already exists goes through
@@ -712,6 +735,20 @@ int prte_util_filter_dash_host_nodes(pmix_list_t *nodes, char *hosts, bool remov
      */
 
     len_mapped_node = PMIx_Argv_count(mapped_nodes);
+    /* A "*N" entry takes N empty nodes, and N is a count like any other
+     * here: strtol alone read "*x" as zero nodes and "*2x" as two. Check
+     * them all before any node is moved, so a refusal leaves the list as
+     * it was. */
+    for (i = 0; i < len_mapped_node; ++i) {
+        if ('*' == mapped_nodes[i][0] && '\0' != mapped_nodes[i][1] &&
+            !dash_count(&mapped_nodes[i][1], false, &num_empty)) {
+            prte_show_help_info(req, nreq, "help-dash-host.txt", "dash-host:invalid-name", true,
+                                mapped_nodes[i]);
+            rc = PRTE_ERR_SILENT;
+            goto cleanup;
+        }
+    }
+    num_empty = 0;
     /* setup a working list so we can put the final list
      * of nodes in order. This way, if the user specifies a
      * set of nodes, we will use them in the order in which
@@ -733,8 +770,8 @@ int prte_util_filter_dash_host_nodes(pmix_list_t *nodes, char *hosts, bool remov
                 num_empty = INT_MAX;
                 want_all_empty = true;
             } else {
-                /* extract number of nodes to take */
-                num_empty = strtol(&mapped_nodes[i][1], NULL, 10);
+                /* extract number of nodes to take - checked above */
+                (void) dash_count(&mapped_nodes[i][1], false, &num_empty);
             }
             /* search for empty nodes and take them */
             item = pmix_list_get_first(nodes);

@@ -168,9 +168,12 @@ static int prte_ras_gridengine_allocate(prte_job_t *jdata, pmix_list_t *nodelist
             node->slots = nslots;
             /* the count came from PE_HOSTFILE - authoritative */
             PRTE_FLAG_SET(node, PRTE_NODE_FLAG_SLOTS_GIVEN);
+            /* a line may stop after the slot count, leaving queue and arch
+             * NULL - and NULL is not a string %s may be handed */
             pmix_output(prte_mca_ras_gridengine_component.verbose,
                         "ras:gridengine: %s: PE_HOSTFILE shows slots=%d queue=%s arch=%s",
-                        node->name, node->slots, queue, arch);
+                        node->name, node->slots, (NULL == queue) ? "" : queue,
+                        (NULL == arch) ? "" : arch);
             pmix_list_append(nodelist, &node->super);
         }
         free(line);

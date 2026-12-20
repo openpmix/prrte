@@ -3451,6 +3451,94 @@ static int test_large_messages(void)
     return failures;
 }
 
+/*
+ * prtereachable/weighted scores a pair of interfaces higher when they are
+ * on the same network: when their addresses agree in every bit the local
+ * prefix covers. All of the address is compared - an IPv6 one included,
+ * whose last 8 bytes a struct sockaddr has no room for, so a prefix longer
+ * than /64 must still tell two networks apart. With equal bandwidths b a
+ * weight is quality * (b + 1).
+ */
+static pmix_pif_t *reach_if(pmix_list_t *list, int family, const char *addr, uint32_t mask)
+{
+    pmix_pif_t *pif = PMIX_NEW(pmix_pif_t);
+
+    pif->af_family = (uint16_t) family;
+    pif->if_mask = mask;
+    pif->if_bandwidth = 1;
+    if (AF_INET == family) {
+        struct sockaddr_in *sin = (struct sockaddr_in *) &pif->if_addr;
+        sin->sin_family = AF_INET;
+        (void) inet_pton(AF_INET, addr, &sin->sin_addr);
+    } else {
+        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *) &pif->if_addr;
+        sin6->sin6_family = AF_INET6;
+        (void) inet_pton(AF_INET6, addr, &sin6->sin6_addr);
+    }
+    pmix_list_append(list, &pif->super);
+    return pif;
+}
+
+static int reach_weight(int family, const char *local, uint32_t mask, const char *remote)
+{
+    pmix_list_t locals, remotes;
+    prte_reachable_t *r;
+    int weight = -1;
+
+    PMIX_CONSTRUCT(&locals, pmix_list_t);
+    PMIX_CONSTRUCT(&remotes, pmix_list_t);
+    reach_if(&locals, family, local, mask);
+    reach_if(&remotes, family, remote, mask);
+    r = prte_reachable.reachable(&locals, &remotes);
+    if (NULL != r) {
+        weight = r->weights[0][0];
+        PMIX_RELEASE(r);
+    }
+    PMIX_LIST_DESTRUCT(&locals);
+    PMIX_LIST_DESTRUCT(&remotes);
+    return weight;
+}
+
+static int test_reachable_weighted(void)
+{
+    int failures = 0, rc;
+    prte_reachable_base_module_t save = prte_reachable;
+
+    setenv("PRTE_MCA_prtereachable", "weighted", 1);
+    rc = pmix_mca_base_framework_open(&prte_prtereachable_base_framework,
+                                      PMIX_MCA_BASE_OPEN_DEFAULT);
+    if (PRTE_SUCCESS == rc) {
+        rc = prte_reachable_base_select();
+    }
+    if (PRTE_SUCCESS != rc) {
+        fprintf(stderr, "SKIP [reachable weighted]: component not selected (%d)\n", rc);
+        unsetenv("PRTE_MCA_prtereachable");
+        prte_reachable = save;
+        return 0;
+    }
+
+    /* which IPv4 addresses are private is PMIx's net layer's to say, once
+     * it is initialized; until then every one is public */
+    CHECK("reachable: IPv4 public, same /24",
+          100 * 2 == reach_weight(AF_INET, "198.51.100.1", 24, "198.51.100.7"));
+    CHECK("reachable: IPv4 public, other /24",
+          90 * 2 == reach_weight(AF_INET, "198.51.100.1", 24, "198.51.101.7"));
+#if PRTE_ENABLE_IPV6
+    CHECK("reachable: IPv6, same /112",
+          100 * 2 == reach_weight(AF_INET6, "2001:db8:1:2::5", 112, "2001:db8:1:2::1"));
+    /* the same first 64 bits, a different /112 */
+    CHECK("reachable: IPv6, other /112 past the first 64 bits",
+          90 * 2 == reach_weight(AF_INET6, "2001:db8:1:2::5", 112, "2001:db8:1:2::1:1"));
+    CHECK("reachable: IPv6, other /64",
+          90 * 2 == reach_weight(AF_INET6, "2001:db8:1:2::5", 64, "2001:db8:1:3::5"));
+#endif
+
+    (void) pmix_mca_base_framework_close(&prte_prtereachable_base_framework);
+    unsetenv("PRTE_MCA_prtereachable");
+    prte_reachable = save;
+    return failures;
+}
+
 int main(void)
 {
     int rc, failures = 0;
@@ -3470,6 +3558,8 @@ int main(void)
     failures += test_duplicate_names_collapse();
     failures += test_list_accumulates();
     failures += test_null_inputs();
+    /* opens a framework, so it has to run while PMIx's MCA layer is up */
+    failures += test_reachable_weighted();
     fprintf(stdout, "-- the next test drives invalid specifications;"
                     " the warnings it prints are expected --\n");
     failures += test_bad_subnets_dropped();

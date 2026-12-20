@@ -21,6 +21,9 @@
  */
 
 #include "prte_config.h"
+
+#include <ctype.h>
+#include <errno.h>
 #include "constants.h"
 
 #include <stdio.h>
@@ -32,22 +35,54 @@
 #include "src/runtime/prte_globals.h"
 #include "src/util/name_fns.h"
 #include "src/util/pmix_printf.h"
+#include "src/util/pmix_show_help.h"
 #include "src/util/proc_info.h"
+
+/* The longest base the jobs' names can be made from: "@" and as many as ten
+ * digits of jobid follow it, and the whole must fit in a pmix_nspace_t. A
+ * longer one leaves the jobid cut off, so that every job would be given the
+ * same name. */
+#define PRTE_PLM_BASE_NSPACE_MAX (PMIX_MAX_NSLEN - 11)
+
+static int base_nspace_ok(const char *base, const char *source)
+{
+    size_t len = strlen(base);
+
+    if (PRTE_PLM_BASE_NSPACE_MAX < len) {
+        pmix_show_help("help-plm-base.txt", "base-nspace-too-long", true, source,
+                       base, (int) len, (int) PRTE_PLM_BASE_NSPACE_MAX);
+        return PRTE_ERR_SILENT;
+    }
+    return PRTE_SUCCESS;
+}
 
 /*
  * attempt to create a globally unique name
  */
 int prte_plm_base_set_hnp_name(void)
 {
-    char *evar;
+    char *evar, *end;
+    unsigned long rank;
+    int rc;
 
     /* we may have been passed a PMIx nspace to use */
     if (NULL != (evar = getenv("PMIX_SERVER_NSPACE"))) {
+        if (PRTE_SUCCESS != (rc = base_nspace_ok(evar, "PMIX_SERVER_NSPACE"))) {
+            return rc;
+        }
         PMIX_LOAD_PROCID(&prte_process_info.myproc, evar, 0);
         prte_plm_globals.base_nspace = strdup(evar);
 
         if (NULL != (evar = getenv("PMIX_SERVER_RANK"))) {
-            PRTE_PROC_MY_NAME->rank = strtoul(evar, NULL, 10);
+            /* the whole of it a rank, or none of it is used */
+            errno = 0;
+            rank = strtoul(evar, &end, 10);
+            if ('\0' == *evar || '\0' != *end || 0 != errno || !isdigit((unsigned char) *evar) ||
+                (unsigned long) (PMIX_RANK_VALID) <= rank) {
+                pmix_show_help("help-plm-base.txt", "bad-server-rank", true, evar);
+                return PRTE_ERR_SILENT;
+            }
+            PRTE_PROC_MY_NAME->rank = (pmix_rank_t) rank;
         }
         /* copy it to the HNP field */
         memcpy(PRTE_PROC_MY_HNP, PRTE_PROC_MY_NAME, sizeof(pmix_proc_t));
@@ -58,6 +93,11 @@ int prte_plm_base_set_hnp_name(void)
         /* use pmix_basename.hostname-pid as our base nspace */
         pmix_asprintf(&prte_plm_globals.base_nspace, "%s-%s-%u", prte_tool_basename,
                       prte_process_info.nodename, (uint32_t) prte_process_info.pid);
+    }
+
+    if (PRTE_SUCCESS != (rc = base_nspace_ok(prte_plm_globals.base_nspace,
+                                             "the tool's name, host name and pid"))) {
+        return rc;
     }
 
     /* create the DVM nspace */
@@ -112,7 +152,13 @@ int prte_plm_base_next_jobid(pmix_nspace_t nspace)
             /* "@0" is the DVM itself */
             jid = 1;
         }
-        (void) snprintf(pjid, PMIX_MAX_NSLEN - 1, "%s@%u", prte_plm_globals.base_nspace, jid);
+        /* a name cut short is no name: every jobid would give the same one.
+         * set_hnp_name() refuses a base that long, so this is a guard */
+        if (sizeof(pjid) <= (size_t) snprintf(pjid, sizeof(pjid), "%s@%u",
+                                              prte_plm_globals.base_nspace, jid)) {
+            PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
+            return PRTE_ERR_BAD_PARAM;
+        }
         /* nor the scheduler's, which it chose itself and holds no job
          * object for */
         if (NULL == prte_get_job_data_object(pjid) &&

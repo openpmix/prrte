@@ -375,6 +375,10 @@ bool prte_textfile_report_limit(prte_textfile_t *tf, const pmix_info_t *req, siz
         prte_show_help_info(req, nreq, "help-prte-util.txt", "file-line-too-long", true, path,
                             tf->lineno, PRTE_TEXTFILE_MAX_LINE / 1024);
         return true;
+    case PRTE_TEXTFILE_LIMIT_ENTRIES:
+        prte_show_help_info(req, nreq, "help-prte-util.txt", "file-too-many-entries", true, path,
+                            tf->lineno, PRTE_TEXTFILE_MAX_ENTRIES);
+        return true;
     case PRTE_TEXTFILE_LIMIT_TIME:
         prte_show_help_info(req, nreq, "help-prte-util.txt", "file-not-answered", true, path,
                             pmix_util_runas_timeout);
@@ -430,10 +434,24 @@ char **prte_textfile_next(prte_textfile_t *tf)
         split_fields(tf);
 
         if (0 < tf->nfields) {
+            if (!prte_textfile_count_entry(tf)) {
+                return NULL;
+            }
             return tf->fields;
         }
         /* the line held nothing but whitespace and comments */
     }
+}
+
+bool prte_textfile_count_entry(prte_textfile_t *tf)
+{
+    if (PRTE_TEXTFILE_MAX_ENTRIES <= tf->entries) {
+        tf->failed = true;
+        tf->limit = PRTE_TEXTFILE_LIMIT_ENTRIES;
+        return false;
+    }
+    tf->entries++;
+    return true;
 }
 
 void prte_textfile_close(prte_textfile_t *tf)

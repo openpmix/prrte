@@ -11323,12 +11323,26 @@ test_resize_elastic() {
     # grow_rollback tells it directly.
     w=$(mktemp)
     printf '#!/bin/sh\ncase "$*" in *node3*) sleep 6; exit 1 ;; esac\nexec ssh "$@"\n' > "$w"
-    COPY_IN "$w" 1 /tmp/prte-failssh >/dev/null 2>&1
-    ON 1 'chmod +x /tmp/prte-failssh' >/dev/null 2>&1
+    # on every node: the daemons are handed plm_ssh_agent too, and one that
+    # cannot find it fails to start - node2's and node4's included
+    for i in 1 2 3 4; do
+        COPY_IN "$w" $i /tmp/prte-failssh >/dev/null 2>&1
+        ON $i 'chmod +x /tmp/prte-failssh' >/dev/null 2>&1
+    done
     rm -f "$w"
     RUN 'nohup prte --daemonize --prtemca prte_elastic_mode 1 --prtemca plm_ssh_agent /tmp/prte-failssh >/tmp/prte.out 2>&1 & sleep 8' >/dev/null
     if RUN 'pgrep -x prte >/dev/null'; then
-        out=$(RUN 'timeout 90 elastic grow node2:1,node3:1' 2>&1); rc=$?
+        RUN '(nohup timeout 90 elastic grow node2:1,node3:1 >/tmp/partgrow.out 2>&1 &)' >/dev/null 2>&1
+        # node3's agent pauses 6s before failing: node2's daemon is up by now
+        sleep 4
+        [ "$(prted_count 2)" = 1 ] \
+            && ok "node2's daemon started while node3's launch was still pending" \
+            || bad "node2's daemon did not start, so its rollback is not tested"
+        for _ in $(seq 90); do
+            RUN 'pgrep -x elastic >/dev/null' || break
+            sleep 1
+        done
+        out=$(RUN 'cat /tmp/partgrow.out; rm -f /tmp/partgrow.out' 2>&1)
         echo "$out" | grep -q 'PMIX_DVM_IS_READY' \
             && bad "a grow with a node that cannot start reported success" \
             || ok "a grow with a node that cannot start did not report success"
@@ -11355,8 +11369,12 @@ test_resize_elastic() {
     # none of the nodes it was started with.  The agent fails node3 only.
     w=$(mktemp)
     printf '#!/bin/sh\ncase "$*" in *node3*) exit 1 ;; esac\nexec ssh "$@"\n' > "$w"
-    COPY_IN "$w" 1 /tmp/prte-failssh >/dev/null 2>&1
-    ON 1 'chmod +x /tmp/prte-failssh' >/dev/null 2>&1
+    # on every node: the daemons are handed plm_ssh_agent too, and one that
+    # cannot find it fails to start - node2's and node4's included
+    for i in 1 2 3 4; do
+        COPY_IN "$w" $i /tmp/prte-failssh >/dev/null 2>&1
+        ON $i 'chmod +x /tmp/prte-failssh' >/dev/null 2>&1
+    done
     rm -f "$w"
     out=$(RUN 'timeout -k 5 60 prterun --prtemca prte_elastic_mode 1 --prtemca plm_ssh_agent /tmp/prte-failssh --host node1:1,node2:1,node3:1,node4:1 -n 4 hostname' 2>&1); rc=$?
     [ "$rc" != 0 ] && [ "$rc" != 124 ] && ! echo "$out" | grep -qE '^node[1-4]$' \
@@ -12708,6 +12726,56 @@ gcc -o /root/staged_marker /root/staged_marker.c' >/dev/null 2>&1
         && ok "daemons launched with an '='-bearing mca value" \
         || bad "launch broke on an '='-bearing mca value (rc=$rc, procs=$n): $(echo "$out" | tr '\n' ' ')"
 
+    banner "plm/ssh: values reach the daemons as they are, through the remote shell"
+    # The agent hands the daemon's whole command to the remote login shell as
+    # one string, so every value put into it is quoted as one word: a prefix
+    # with a space in it is used as it is, and an MCA value holding '$(...)',
+    # a backtick or a double quote reaches the daemon's command line as it
+    # is, rather than being run.  The value is set in a script, so no layer
+    # of this harness's own quoting is in the way; any PRTE_MCA_ value in the
+    # environment is copied onto the daemon's command line.
+    w=$(mktemp)
+    cat > "$w" <<'QEOF'
+#!/bin/sh
+PRTE_MCA_prte_quote_check='a$(touch /tmp/prte-quote-ran)`touch /tmp/prte-quote-ran`"b' \
+    exec prte --daemonize --host node1:1,node2:1,node3:1
+QEOF
+    COPY_IN "$w" 1 /tmp/prte-quote.sh >/dev/null 2>&1
+    rm -f "$w"
+    ON 1 'chmod +x /tmp/prte-quote.sh' >/dev/null 2>&1
+    cleanup_swarm
+    for i in 1 2 3; do
+        ON $i 'rm -f /tmp/prte-quote-ran; ln -sfn /opt/prte/prte "/tmp/prte pfx"' >/dev/null 2>&1
+    done
+    out=$(RUN 'timeout -k 5 60 prterun --prefix "/tmp/prte pfx" \
+                 --host node1:1,node2:1,node3:1 -np 3 --map-by node hostname' 2>&1); rc=$?
+    n=$(echo "$out" | grep -cE '^node[1-3]$')
+    [ "$rc" = 0 ] && [ "$n" = 3 ] \
+        && ok "daemons launched from a prefix with a space in it" \
+        || bad "a prefix with a space in it broke the launch (rc=$rc, procs=$n): $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    cleanup_swarm
+    RUN '(timeout -k 5 60 /tmp/prte-quote.sh >/tmp/prte-quote.out 2>&1); sleep 6' >/dev/null 2>&1
+    if [ "$(prted_count 2)" = 1 ]; then
+        ok "daemons launched with an MCA value holding \$(), a backtick and a quote"
+        ON 2 "tr '\\0' '\\n' < /proc/\$(pgrep $PSOPT -x prted | head -1)/cmdline" 2>/dev/null \
+            | grep -qxF 'a$(touch /tmp/prte-quote-ran)`touch /tmp/prte-quote-ran`"b' \
+            && ok "...and the value reached the daemon's command line as given" \
+            || bad "the value did not reach node2's daemon as given: $(ON 2 "tr '\\0' ' ' < /proc/\$(pgrep $PSOPT -x prted | head -1)/cmdline" 2>&1 | tail -c 300)"
+        RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+    else
+        bad "an MCA value holding shell syntax broke the launch: $(RUN 'cat /tmp/prte-quote.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
+    fi
+    ran=""
+    for i in 1 2 3; do
+        ON $i 'test -e /tmp/prte-quote-ran' >/dev/null 2>&1 && ran="$ran node$i"
+    done
+    [ -z "$ran" ] && ok "...and nothing in it was run" \
+                  || bad "the remote shell ran what was in an MCA value, on:$ran"
+    for i in 1 2 3; do
+        ON $i 'rm -f /tmp/prte-quote-ran "/tmp/prte pfx" /tmp/prte-quote.sh /tmp/prte-quote.out' >/dev/null 2>&1
+    done
+    cleanup_swarm
+
     banner "plm/ssh: environ mca params can be dropped from the prted cmd line"
     # plm_ssh_pass_environ_mca_params=0 is what the "cmd-line-too-long" help
     # text tells users to set. It must actually take effect AND still leave a
@@ -12720,6 +12788,258 @@ gcc -o /root/staged_marker /root/staged_marker.c' >/dev/null 2>&1
         && ok "launch works with pass_environ_mca_params=0" \
         || bad "pass_environ_mca_params=0 broke the launch (rc=$rc, procs=$n): $(echo "$out" | tr '\n' ' ')"
     cleanup_swarm
+
+    banner "plm/ssh: the remote shell is asked with the launch agent, off the progress thread"
+    # With plm_ssh_assume_same_shell 0 a launch first asks a node for its
+    # login shell, with "echo $SHELL" over the launch agent, and builds the
+    # daemons' command for that shell.  The question is put as the launch
+    # puts the agent - the program found at init, with its arguments - and
+    # with /dev/null for its stdin, and the launch goes on when the answer
+    # comes, rather than the progress thread waiting for it.  So: a launch
+    # through it works; the job's stdin reaches rank 0 rather than being
+    # read by the probe's agent; and a probe that takes its time does not
+    # hold up a running DVM, nor its shutdown.
+    cleanup_swarm
+    out=$(RUN 'prterun --prtemca plm_ssh_assume_same_shell 0 --prtemca plm_base_verbose 1 \
+                 --prtemca plm_ssh_no_tree_spawn 1 \
+                 --host node1:1,node2:1,node3:1 -np 3 --map-by node hostname' 2>&1); rc=$?
+    n=$(echo "$out" | grep -cE '^node[1-3]$')
+    [ "$rc" = 0 ] && [ "$n" = 3 ] \
+        && ok "a launch that asks for the remote shell reached all 3 nodes" \
+        || bad "a launch that asks for the remote shell failed (rc=$rc, procs=$n): $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    echo "$out" | grep -qE 'plm:ssh: node node[23] has SHELL: ' \
+        && ok "...and the node was asked" \
+        || bad "...but no node was asked for its shell: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    # Under tree spawn a daemon launches the next ones itself, and asks the
+    # node of one it launches - not its own.  With a radix of 1 the daemons
+    # form a chain, each launching one; the session is left attached so
+    # their own verbose lines reach us.
+    out=$(RUN 'timeout -k 5 90 prterun --prtemca plm_ssh_assume_same_shell 0 --prtemca plm_base_verbose 1 \
+                 --prtemca rml_base_radix 1 --leave-session-attached \
+                 --host node1:1,node2:1,node3:1,node4:1 -np 4 --map-by node hostname' 2>&1); rc=$?
+    n=$(echo "$out" | grep -cE '^node[1-4]$')
+    [ "$rc" = 0 ] && [ "$n" = 4 ] \
+        && ok "a tree-spawned launch that asks for the remote shell reached all 4 nodes" \
+        || bad "a tree-spawned launch that asks for the remote shell failed (rc=$rc, procs=$n): $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    asked=$(echo "$out" | grep -E '^\[node[2-4]:[0-9]+\].*check SHELL variable on node ')
+    self=$(echo "$asked" | sed -nE 's/^\[(node[0-9]+):.* on node (node[0-9]+).*/\1 \2/p' | awk '$1 == $2')
+    if [ -z "$asked" ]; then
+        bad "...but no daemon asked a node for its shell: $(echo "$out" | grep 'SHELL' | tr '\n' ' ' | tail -c 250)"
+    elif [ -n "$self" ]; then
+        bad "...but a daemon asked its own node rather than one it launches: $self"
+    else
+        ok "...and each daemon asked a node it launches"
+    fi
+    RUN "printf 'PROBE-STDIN-OK\n' > /tmp/probe_stdin.txt" >/dev/null 2>&1
+    out=$(RUN 'timeout -k 5 60 prterun --prtemca plm_ssh_assume_same_shell 0 --prtemca plm_ssh_no_tree_spawn 1 \
+                 --host node2:1,node3:1 -np 2 --map-by node head -1 < /tmp/probe_stdin.txt' 2>&1); rc=$?
+    [ "$rc" = 0 ] && echo "$out" | grep -q '^PROBE-STDIN-OK$' \
+        && ok "the job's stdin reached rank 0, not the shell probe" \
+        || bad "the job's stdin did not reach rank 0 (rc=$rc): $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    RUN 'rm -f /tmp/probe_stdin.txt' >/dev/null 2>&1
+    cleanup_swarm
+
+    # The slow agent goes on every node: the daemons are handed
+    # plm_ssh_agent too, and one that cannot find the agent its plm is told
+    # to use fails to start.  A job submitted during a grow is held until the
+    # grow is done, by design, so what shows the probe is not waited on is
+    # that the DVM still answers - pterm takes it down at once.
+    w=$(mktemp)
+    printf '#!/bin/sh\ncase "$*" in *%s*) sleep 15 ;; esac\nexec ssh "$@"\n' "'echo \$SHELL'" > "$w"
+    for i in 1 2 3; do
+        COPY_IN "$w" $i /tmp/prte-slowprobe >/dev/null 2>&1
+        ON $i 'chmod +x /tmp/prte-slowprobe' >/dev/null 2>&1
+    done
+    rm -f "$w"
+    RUN 'nohup prte --daemonize --prtemca prte_elastic_mode 1 --prtemca plm_ssh_assume_same_shell 0 \
+           --prtemca plm_ssh_agent /tmp/prte-slowprobe --host node1:2 >/tmp/prte.out 2>&1 & sleep 8' >/dev/null
+    if RUN 'pgrep -x prte >/dev/null'; then
+        out=$(RUN 'timeout -k 5 90 prun --add-host node2:1 --host node2:1 -n 1 hostname' 2>&1); rc=$?
+        [ "$rc" = 0 ] && echo "$out" | grep -q '^node2$' \
+            && ok "a grow went on once the node answered its shell probe" \
+            || bad "a grow did not complete after its shell probe (rc=$rc): $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        # a probe still waiting at shutdown is ended with the DVM
+        RUN '(nohup timeout -k 5 60 prun --add-host node3:1 --host node3:1 -n 1 hostname \
+               >/dev/null 2>&1 &)' >/dev/null 2>&1
+        sleep 3
+        # the map holds every node the DVM has had: what is asked is the
+        # node being added, not the first of those
+        p=$(RUN 'pgrep -a -x prte-slowprobe' 2>/dev/null)
+        if [ -z "$p" ]; then
+            bad "the shell probe of node3 was not running when pterm was sent"
+        else
+            echo "$p" | grep -q ' node3 ' \
+                && ok "the grow asked the node it is adding for its shell" \
+                || bad "the grow asked another node for its shell: $(echo "$p" | tr '\n' ' ')"
+        fi
+        t0=$(date +%s)
+        RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1; rc=$?
+        sleep 2
+        t1=$(date +%s)
+        if RUN 'pgrep -x prte >/dev/null'; then
+            bad "the DVM did not come down while a shell probe waited (pterm rc=$rc)"
+        elif [ $((t1 - t0)) -ge 10 ]; then
+            bad "pterm waited on a shell probe ($((t1 - t0))s, rc=$rc)"
+        else
+            ok "pterm took the DVM down in $((t1 - t0))s while a shell probe waited (rc=$rc)"
+        fi
+        RUN 'pgrep -x prte-slowprobe >/dev/null' \
+            && bad "...but the probe was left running" \
+            || ok "...and the probe went with it"
+        [ "$(prted_count 3)" = 0 ] && ok "...and launched no daemon on the node it was asking" \
+                                   || bad "a daemon was launched on node3 after shutdown began"
+    else
+        bad "could not start an elastic DVM for the slow shell probe test"
+    fi
+    for i in 1 2 3; do
+        ON $i 'rm -f /tmp/prte-slowprobe' >/dev/null 2>&1
+    done
+    cleanup_swarm
+
+    banner "plm/ssh: under Grid Engine, a qrsh that Grid Engine says is unencrypted is warned about"
+    # Under Grid Engine each daemon's key goes down "qrsh -inherit"'s stdin,
+    # and how qrsh carries it is the cell's choice: rsh_command, the host's
+    # own over the cell's, and for the builtin transport the cell's
+    # security_mode.  The HNP asks qconf once per DVM and warns - never
+    # refuses - when that says the channel is unencrypted, and says nothing
+    # when qconf will not answer.  A stand-in Grid Engine on node1: a qrsh
+    # that drops its own flags and runs ssh, and a qconf that prints a
+    # configuration from files and records what it was asked.  Only the
+    # HNP launches (no tree spawn), as only the HNP asks.
+    cleanup_swarm
+    w=$(mktemp)
+    printf '%s\n' '#!/bin/sh' \
+        'while [ $# -gt 0 ]; do case "$1" in -inherit|-V|-verbose) shift ;; *) break ;; esac; done' \
+        'exec ssh "$@"' > "$w"
+    COPY_IN "$w" 1 /tmp/prte-qrsh >/dev/null 2>&1
+    printf '%s\n' '#!/bin/sh' \
+        'echo "$*" >> /tmp/fakesge/asked' \
+        '[ -e /tmp/fakesge/qconf-fails ] && exit 1' \
+        'f=/tmp/fakesge/conf.${2:-global}' \
+        '[ -f "$f" ] || { echo "configuration $2 not defined" >&2; exit 1; }' \
+        'exec cat "$f"' > "$w"
+    COPY_IN "$w" 1 /tmp/prte-qconf >/dev/null 2>&1
+    rm -f "$w"
+    ON 1 'rm -rf /tmp/fakesge && mkdir -p /tmp/fakesge/bin/lx-test /tmp/fakesge/default/common &&
+          mv /tmp/prte-qrsh /tmp/fakesge/bin/lx-test/qrsh &&
+          mv /tmp/prte-qconf /tmp/fakesge/bin/lx-test/qconf &&
+          chmod 755 /tmp/fakesge/bin/lx-test/qrsh /tmp/fakesge/bin/lx-test/qconf &&
+          : > /tmp/fakesge/pe_hostfile &&
+          printf "#global:\nqlogin_command builtin\nrsh_daemon builtin\nrsh_command builtin\n" \
+              > /tmp/fakesge/conf.global &&
+          printf "admin_user root\nsecurity_mode none\n" > /tmp/fakesge/default/common/bootstrap &&
+          chmod -R a+rwX /tmp/fakesge' >/dev/null 2>&1
+    GE_ENV='SGE_ROOT=/tmp/fakesge ARC=lx-test JOB_ID=4711 PE_HOSTFILE=/tmp/fakesge/pe_hostfile'
+    GE_RUN="env $GE_ENV timeout -k 5 60 prterun --prtemca plm_ssh_no_tree_spawn 1 --prtemca plm_base_verbose 1 \
+                 --host node1:1,node2:1,node3:1 -np 3 --map-by node hostname"
+    GE_WARN="has qrsh carry that unencrypted"
+
+    out=$(RUN "$GE_RUN" 2>&1); rc=$?
+    n=$(echo "$out" | grep -cE '^node[1-3]$')
+    if ! echo "$out" | grep -qE 'plm:ssh: using ".*qrsh -inherit'; then
+        bad "the stand-in Grid Engine's qrsh was not the launch agent: $(echo "$out" | grep 'plm:ssh' | tr '\n' ' ' | tail -c 250)"
+    else
+        [ "$rc" = 0 ] && [ "$n" = 3 ] \
+            && ok "a launch through qrsh reached all 3 nodes" \
+            || bad "a launch through qrsh failed (rc=$rc, procs=$n): $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        echo "$out" | grep -qF "$GE_WARN" && echo "$out" | grep -qE 'rsh_command: +builtin' \
+            && echo "$out" | grep -qE 'security_mode: +none' \
+            && ok "...and the builtin transport, security mode none, was warned about" \
+            || bad "...but the builtin transport was not warned about: $(echo "$out" | tr '\n' ' ' | tail -c 300)"
+        asked=$(ON 1 'cat /tmp/fakesge/asked' 2>/dev/null | tr '\n' '|')
+        [ "$asked" = "-sconf|-sconf node1|" ] \
+            && ok "...and Grid Engine was asked for the cell's configuration, then this host's" \
+            || bad "...but qconf was asked: '$asked'"
+
+        ON 1 'printf "#node1:\nrsh_command /usr/bin/ssh -x\n" > /tmp/fakesge/conf.node1' >/dev/null 2>&1
+        out=$(RUN "$GE_RUN" 2>&1); rc=$?
+        n=$(echo "$out" | grep -cE '^node[1-3]$')
+        [ "$rc" = 0 ] && [ "$n" = 3 ] && ! echo "$out" | grep -qF "$GE_WARN" \
+            && echo "$out" | grep -q 'qrsh transport "/usr/bin/ssh -x"' \
+            && ok "a host whose own configuration names ssh is not warned about" \
+            || bad "a host configured for ssh (rc=$rc, procs=$n): $(echo "$out" | tr '\n' ' ' | tail -c 300)"
+        ON 1 'rm -f /tmp/fakesge/conf.node1' >/dev/null 2>&1
+
+        ON 1 'printf "security_mode csp\n" > /tmp/fakesge/default/common/bootstrap' >/dev/null 2>&1
+        out=$(RUN "$GE_RUN" 2>&1); rc=$?
+        n=$(echo "$out" | grep -cE '^node[1-3]$')
+        [ "$rc" = 0 ] && [ "$n" = 3 ] && ! echo "$out" | grep -qF "$GE_WARN" \
+            && echo "$out" | grep -q 'security mode "csp"' \
+            && ok "the builtin transport in a CSP cell is not warned about" \
+            || bad "the builtin transport in a CSP cell (rc=$rc, procs=$n): $(echo "$out" | tr '\n' ' ' | tail -c 300)"
+        ON 1 'printf "security_mode none\n" > /tmp/fakesge/default/common/bootstrap' >/dev/null 2>&1
+
+        ON 1 'touch /tmp/fakesge/qconf-fails' >/dev/null 2>&1
+        out=$(RUN "$GE_RUN" 2>&1); rc=$?
+        n=$(echo "$out" | grep -cE '^node[1-3]$')
+        [ "$rc" = 0 ] && [ "$n" = 3 ] && ! echo "$out" | grep -qF "$GE_WARN" \
+            && echo "$out" | grep -q 'qconf -sconf failed: qrsh transport not checked' \
+            && ok "a qconf that will not answer means no warning, and the launch goes on" \
+            || bad "a failing qconf (rc=$rc, procs=$n): $(echo "$out" | tr '\n' ' ' | tail -c 300)"
+        ON 1 'rm -f /tmp/fakesge/qconf-fails' >/dev/null 2>&1
+
+        # once per DVM: a grow is a second launch, and is not asked about again
+        ON 1 'rm -f /tmp/fakesge/asked' >/dev/null 2>&1
+        RUN "env $GE_ENV nohup prte --prtemca prte_elastic_mode 1 --prtemca plm_ssh_no_tree_spawn 1 \
+               --host node1:1,node2:1 >/tmp/prte-ge.out 2>&1 & sleep 6" >/dev/null 2>&1
+        if RUN 'pgrep -x prte >/dev/null'; then
+            out=$(RUN 'timeout -k 5 60 prun --add-host node3:1 --host node3:1 -n 1 hostname' 2>&1); rc=$?
+            [ "$rc" = 0 ] && echo "$out" | grep -q '^node3$' \
+                && ok "a DVM under qrsh grew through qrsh" \
+                || bad "a grow through qrsh failed (rc=$rc): $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+            sleep 1
+            w=$(RUN "grep -cF '$GE_WARN' /tmp/prte-ge.out" 2>/dev/null | tr -d ' \r')
+            asked=$(ON 1 'cat /tmp/fakesge/asked' 2>/dev/null | tr '\n' '|')
+            [ "$w" = 1 ] && [ "$asked" = "-sconf|-sconf node1|" ] \
+                && ok "...and Grid Engine was asked, and the warning given, once for the DVM" \
+                || bad "...but the warning was given $w time(s), and qconf asked '$asked': $(RUN 'cat /tmp/prte-ge.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
+        else
+            bad "could not start a DVM under the stand-in Grid Engine: $(RUN 'cat /tmp/prte-ge.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
+        fi
+    fi
+    ON 1 'rm -rf /tmp/fakesge /tmp/prte-ge.out' >/dev/null 2>&1
+    cleanup_swarm
+
+    banner "--get-stack-traces: each proc's trace comes back, and a gstack is cut off in time"
+    # Each daemon runs gstack, found on its own PATH, against its procs one
+    # at a time, with no shell and without the progress thread waiting on
+    # it.  The master prints nothing it has not been sent by the end of its
+    # wait (prte_timeout_for_stack_trace), so a daemon sends what it has
+    # after three quarters of that: a gstack still running is stopped, and
+    # a proc it left no time for is named.
+    if ! ON 2 'command -v gstack >/dev/null && command -v gdb >/dev/null'; then
+        skp "gstack/gdb not on the nodes -- rebuild the image (./build.sh image)"
+    else
+        cleanup_swarm
+        out=$(RUN 'timeout -k 5 90 prterun --timeout 5 --get-stack-traces \
+                     --host node1:1,node2:1 -np 2 --map-by node sleep 120' 2>&1); rc=$?
+        n=$(echo "$out" | grep -c 'STACK TRACE FOR PROC')
+        [ "$n" = 2 ] && echo "$out" | grep -q '(node1, PID' && echo "$out" | grep -q '(node2, PID' \
+            && ok "a trace came back for the proc on each node" \
+            || bad "traces did not come back for both procs ($n, rc=$rc): $(echo "$out" | tr '\n' ' ' | tail -c 300)"
+        echo "$out" | grep -qE '^[[:space:]]*#[0-9]+ ' \
+            && ok "...holding gdb's backtrace" \
+            || bad "...but with no backtrace in them: $(echo "$out" | grep -A3 'STACK TRACE' | tr '\n' ' ' | tail -c 300)"
+        cleanup_swarm
+        # a gstack that never finishes, on the HNP's own PATH
+        ON 1 'mkdir -p /tmp/hanggstack && printf "#!/bin/sh\nexec sleep 300\n" > /tmp/hanggstack/gstack && chmod +x /tmp/hanggstack/gstack' >/dev/null 2>&1
+        t0=$(date +%s)
+        out=$(RUN 'PATH=/tmp/hanggstack:$PATH timeout -k 5 90 prterun --timeout 3 --get-stack-traces \
+                     --prtemca prte_timeout_for_stack_trace 8 --host node1:2 -np 2 sleep 120' 2>&1); rc=$?
+        t1=$(date +%s)
+        echo "$out" | grep -q 'gstack was stopped' \
+            && ok "a gstack that did not finish was stopped, and the traces printed ($((t1 - t0))s)" \
+            || bad "a gstack that did not finish held up the traces (rc=$rc, $((t1 - t0))s): $(echo "$out" | tr '\n' ' ' | tail -c 300)"
+        echo "$out" | grep -q 'No stack trace taken on node1' \
+            && ok "...and the proc it left no time for was named" \
+            || bad "...but the proc it left no time for was not named"
+        ON 1 "pgrep $PSOPT -f '^sleep 300' >/dev/null" \
+            && bad "...but the stopped gstack was left running" \
+            || ok "...and the stopped gstack did not outlive it"
+        ON 1 "pkill $PSOPT -f '^sleep 300'; rm -f /tmp/hanggstack/gstack; rmdir /tmp/hanggstack" >/dev/null 2>&1
+        cleanup_swarm
+    fi
 
     banner "plm: --uniform-nodes topology inheritance"
     # Under prte_homo_nodes (--uniform-nodes) ONLY daemon rank 1 reports a

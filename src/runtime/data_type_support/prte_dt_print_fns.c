@@ -181,9 +181,12 @@ void prte_node_print(char **output, prte_job_t *jdata, prte_node_t *src)
     *output = NULL;
 
     if (PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_DISPLAY_PARSEABLE_OUTPUT)) {
+        /* a resource manager's name may hold any of & < > " ' */
+        char *xname = prte_xml_escape((NULL == src->name) ? "UNKNOWN" : src->name);
+
         pmix_asprintf(&tmp, "    <host name=\"%s\" slots=\"%d\" max_slots=\"%d\">\n",
-                      (NULL == src->name) ? "UNKNOWN" : src->name, (int) src->slots,
-                      (int) src->slots_max);
+                      (NULL == xname) ? "" : xname, (int) src->slots, (int) src->slots_max);
+        free(xname);
 
         tmp2 = (char*)malloc(1);
         tmp2[0] = '\0';
