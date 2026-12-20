@@ -774,7 +774,8 @@ prte_proc_t *prte_rmaps_base_setup_proc(prte_job_t *jdata,
      * A tool's procs count too: they take no slot, so nothing else on the
      * mapping path bounds how many of them a node is given, and a spawn
      * says for itself that it is a tool's. */
-    if (prte_rmaps_base_node_proc_limit(node) <= (int) node->num_procs) {
+    if (prte_rmaps_base_node_proc_limit(node) <=
+        (int) node->num_procs + (int) node->num_tool_procs) {
         static pmix_nspace_t reported = {0};
 
         /* once per job - the mapper will try every node */
@@ -835,11 +836,12 @@ prte_proc_t *prte_rmaps_base_setup_proc(prte_job_t *jdata,
         return NULL;
     }
 
-    /* if this is a tool app, then it doesn't count against
-     * available slots - otherwise, it does */
-    if (PRTE_FLAG_TEST(app, PRTE_APP_FLAG_TOOL)) {
+    /* a tool's proc takes no slot and is counted apart, toward the procs
+     * limit only - otherwise it takes a slot */
+    if (prte_app_is_tool(jdata, app)) {
         proc->local_rank = 0;
         proc->node_rank = PRTE_NODE_RANK_INVALID;
+        node->num_tool_procs++;
     } else {
         proc->node_rank = (prte_node_rank_t) rc;
         node->num_procs++;

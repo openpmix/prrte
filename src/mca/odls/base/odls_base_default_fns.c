@@ -1339,10 +1339,16 @@ int prte_odls_base_default_construct_child_list(pmix_data_buffer_t *buffer, pmix
                 jdata->map->num_nodes++;
                 PRTE_FLAG_SET(pptr->node, PRTE_NODE_FLAG_MAPPED);
             }
-            /* add this proc to that node */
+            /* add this proc to that node - a tool's apart, as the master
+             * counted it */
             PMIX_RETAIN(pptr);
             pmix_pointer_array_add(pptr->node->procs, pptr);
-            pptr->node->num_procs++;
+            if (prte_app_is_tool(jdata, (prte_app_context_t *)
+                                 pmix_pointer_array_get_item(jdata->apps, pptr->app_idx))) {
+                pptr->node->num_tool_procs++;
+            } else {
+                pptr->node->num_procs++;
+            }
         }
         /* see if it belongs to us */
         if (pptr->parent == PRTE_PROC_MY_NAME->rank) {

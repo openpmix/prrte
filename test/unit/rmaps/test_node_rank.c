@@ -92,8 +92,13 @@ static void retire(prte_node_t *node, prte_job_t *jdata)
         if (!PMIX_CHECK_NSPACE(proc->name.nspace, jdata->nspace)) {
             continue;
         }
-        node->slots_inuse--;
-        node->num_procs--;
+        if (prte_app_is_tool(jdata, (prte_app_context_t *)
+                             pmix_pointer_array_get_item(jdata->apps, proc->app_idx))) {
+            node->num_tool_procs--;
+        } else {
+            node->slots_inuse--;
+            node->num_procs--;
+        }
         pmix_pointer_array_set_item(node->procs, i, NULL);
         PMIX_RELEASE(proc);
     }
@@ -216,9 +221,9 @@ int test_node_proc_limit(void)
     int failures = 0;
     unsigned int saved_procs = prte_rmaps_base.max_procs_per_node;
     unsigned int saved_slots = prte_rmaps_base.max_slots_per_node;
-    prte_job_t *job, *jtool;
+    prte_job_t *job, *jtool, *jflag;
     prte_node_t *node;
-    prte_proc_t *p[5], *t;
+    prte_proc_t *p[5], *t, *t2;
     prte_rmaps_options_t opts;
     int i, inuse;
 
@@ -278,6 +283,20 @@ int test_node_proc_limit(void)
     t = prte_rmaps_base_setup_proc(jtool, 0, node, NULL, &opts);
     CHECK("a tool proc is placed where the procs limit has room", NULL != t);
     CHECK("...and takes no slot", inuse == node->slots_inuse);
+    CHECK("...nor a place in num_procs", 4 == node->num_procs);
+    CHECK("...but is counted as a tool's", 1 == node->num_tool_procs);
+    /* and it is counted toward the limit: the node is now full for
+     * everyone, the tool included */
+    t2 = prte_rmaps_base_setup_proc(job, 0, node, NULL, &opts);
+    CHECK("with the tool proc, the node is full for a job", NULL == t2);
+    if (NULL != t2) {
+        PMIX_RELEASE(t2);
+    }
+    t2 = prte_rmaps_base_setup_proc(jtool, 0, node, NULL, &opts);
+    CHECK("...and for another tool proc", NULL == t2);
+    if (NULL != t2) {
+        PMIX_RELEASE(t2);
+    }
     if (NULL != t) {
         PMIX_RELEASE(t);
     }
@@ -289,6 +308,38 @@ int test_node_proc_limit(void)
     }
     retire(node, job);
     retire(node, jtool);
+    CHECK("retiring both jobs leaves nothing counted",
+          0 == node->num_procs && 0 == node->num_tool_procs && 0 == node->slots_inuse);
+
+    /* tool procs alone fill the limit - nothing else on the mapping path
+     * bounds them - and a job flagged a tool's counts as one whether or not
+     * its apps are flagged */
+    prte_rmaps_base.max_procs_per_node = 3;
+    jflag = mkjob("nplimitJ", false);
+    PRTE_FLAG_SET(jflag, PRTE_JOB_FLAG_TOOL);
+    for (i = 0; i < 4; i++) {
+        p[i] = prte_rmaps_base_setup_proc(i < 2 ? jtool : jflag, 0, node, NULL, &opts);
+    }
+    CHECK("tool procs are placed up to the limit",
+          NULL != p[0] && NULL != p[1] && NULL != p[2]);
+    CHECK("...the next tool proc is refused", NULL == p[3]);
+    CHECK("...a job's tool flag counts as a tool's",
+          3 == node->num_tool_procs && 0 == node->num_procs && 0 == node->slots_inuse);
+    t = prte_rmaps_base_setup_proc(job, 0, node, NULL, &opts);
+    CHECK("...and a job's proc is refused on a node tools filled", NULL == t);
+    if (NULL != t) {
+        PMIX_RELEASE(t);
+    }
+    for (i = 0; i < 4; i++) {
+        if (NULL != p[i]) {
+            PMIX_RELEASE(p[i]);
+        }
+    }
+    retire(node, jtool);
+    retire(node, jflag);
+    CHECK("retiring them leaves nothing counted",
+          0 == node->num_procs && 0 == node->num_tool_procs && 0 == node->slots_inuse);
+    PMIX_RELEASE(jflag);
     PMIX_RELEASE(job);
     PMIX_RELEASE(jtool);
     PMIX_RELEASE(node);

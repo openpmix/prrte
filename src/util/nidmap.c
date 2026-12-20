@@ -914,10 +914,16 @@ int prte_util_decode_job_catchup(pmix_data_buffer_t *buffer)
                 jptr->map->num_nodes++;
                 PRTE_FLAG_SET(pptr->node, PRTE_NODE_FLAG_MAPPED);
             }
-            /* add this proc to that node */
+            /* add this proc to that node - a tool's apart, as the master
+             * counted it */
             PMIX_RETAIN(pptr);
             pmix_pointer_array_add(pptr->node->procs, pptr);
-            pptr->node->num_procs++;
+            if (prte_app_is_tool(jptr, (prte_app_context_t *)
+                                 pmix_pointer_array_get_item(jptr->apps, pptr->app_idx))) {
+                pptr->node->num_tool_procs++;
+            } else {
+                pptr->node->num_procs++;
+            }
         }
         /* reset the mapped flags */
         for (v = 0; v < jptr->map->nodes->size; v++) {
