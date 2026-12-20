@@ -6,6 +6,16 @@ by an application process, and can arrive at any daemon in the DVM. A daemon
 other than the DVM master relays it to the master, which returns the answer
 by the same path.
 
+Before anything else, the master checks that the request is well formed.
+Each directive has to carry the type the PMIx standard gives it
+and a value it can take; a job (``PMIX_SESSION_APP``, ``PMIX_SESSION_JOB``)
+comes only with the apps of a new allocation; ``PMIX_ALLOC_TIME_LIMIT`` is
+for an allocation that exists, and not together with ``PMIX_ALLOC_TIME``; and
+a new allocation has to ask for some resource - nodes, a number of nodes or
+cpus, cpus, memory, or resource blocks. A request that is not is refused
+with ``PMIX_ERR_BAD_PARAM``, and the requester is told which directive was
+wrong. Whether what it asks for can be had is for whoever serves it to say.
+
 The master hands the request to the ``ras`` component that provided the
 DVM's own allocation. Under a resource manager PRRTE can ask for more - Slurm
 is the one supported - that component passes the request to it. With no

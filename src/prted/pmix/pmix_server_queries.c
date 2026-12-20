@@ -44,6 +44,7 @@
 #include "src/util/pmix_path.h"
 
 #include "src/mca/errmgr/errmgr.h"
+#include "src/mca/rmaps/base/rmaps_private.h"
 #include "src/mca/rmaps/rmaps_types.h"
 #include "src/rml/rml.h"
 #include "src/runtime/prte_globals.h"
@@ -1816,7 +1817,8 @@ static void _query(int sd, short args, void *cbdata)
                         continue;
                     }
                     // ignore nodes that are at/above max
-                    if (0 != node->slots_max && node->slots_inuse >= node->slots_max) {
+                    if (0 != prte_rmaps_base_node_slots_max(node) &&
+                        node->slots_inuse >= prte_rmaps_base_node_slots_max(node)) {
                         continue;
                     }
                     /* if the hnp was not allocated, then ignore it here */

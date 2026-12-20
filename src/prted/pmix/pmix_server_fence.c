@@ -29,6 +29,8 @@
 
 #include "prte_config.h"
 
+#include <string.h>
+
 #ifdef HAVE_UNISTD_H
 #    include <unistd.h>
 #endif
@@ -92,6 +94,40 @@ static void wildcard_reg_complete(pmix_status_t status, void *cbdata)
 static void derived_relfn(void *cbdata);
 static void dmodex_req(int sd, short args, void *cbdata);
 
+/* How many direct-modex requests wait for nspace's job - and, given a
+ * change, that many more or fewer.  The count is the value's pointer in
+ * dmdx_waiting; a namespace none waits for has no entry. */
+static unsigned int dmdx_waiting(const char *nspace, int change)
+{
+    size_t len = strnlen(nspace, PMIX_MAX_NSLEN);
+    void *val = NULL;
+    uintptr_t count = 0;
+
+    if (PMIX_SUCCESS == pmix_hash_table_get_value_ptr(&prte_pmix_server_globals.dmdx_waiting,
+                                                      nspace, len, &val)) {
+        count = (uintptr_t) val;
+    }
+    if (0 == change) {
+        return (unsigned int) count;
+    }
+    if (0 > change && count < (uintptr_t) -change) {
+        count = 0;
+    } else {
+        count = (uintptr_t) ((intptr_t) count + change);
+    }
+    if (0 == count) {
+        (void) pmix_hash_table_remove_value_ptr(&prte_pmix_server_globals.dmdx_waiting,
+                                                nspace, len);
+    } else if (PMIX_SUCCESS !=
+               pmix_hash_table_set_value_ptr(&prte_pmix_server_globals.dmdx_waiting,
+                                             nspace, len, (void *) count)) {
+        /* not recorded is as good as not counted - it cannot be decremented
+         * past zero later, so this only lets one more wait */
+        PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
+    }
+    return (unsigned int) count;
+}
+
 /* A direct-modex request for a namespace this daemon has not heard of waits
  * for the job on the request's cycle timer, and this is where it wakes: off
  * the array, and back through dmodex_req() from the top, which answers it if
@@ -103,7 +139,7 @@ static void dmodex_job_recheck(int sd, short args, void *cbdata)
 
     req->cycle_active = false;
     req->awaiting_job = false;
-    --prte_pmix_server_globals.dmdx_awaiting_job;
+    (void) dmdx_waiting(req->tproc.nspace, -1);
     if (0 <= req->local_index) {
         pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, req->local_index, NULL);
         req->local_index = -1;
@@ -254,15 +290,17 @@ static void dmodex_req(int sd, short args, void *cbdata)
          * once a second, for prte_pmix_dmodex_job_wait seconds, and is
          * answered NOT_FOUND after that.  Each waiting request holds memory
          * here and in PMIx, and a namespace that never existed costs the
-         * asker nothing to name, so no more than prte_pmix_dmodex_job_wait_max
-         * wait at once; a new one past that is answered NOT_FOUND now. */
+         * asker nothing to name, so no more than prte_dmodex_wait_max wait
+         * at once for any one namespace; a new one past that is answered
+         * NOT_FOUND now.  Counted by namespace, a request for one job is
+         * not turned away because others are waiting for another. */
         if (0 == req->job_waits &&
-            prte_pmix_server_globals.dmdx_job_wait_max <= prte_pmix_server_globals.dmdx_awaiting_job) {
+            prte_pmix_server_globals.dmdx_wait_max <= dmdx_waiting(req->tproc.nspace, 0)) {
             pmix_output_verbose(2, prte_pmix_server_globals.output,
-                                "%s DMODX REQ FOR %s:%u - %u ALREADY WAITING FOR THEIR JOBS",
+                                "%s DMODX REQ FOR %s:%u - %u ALREADY WAITING FOR THAT JOB",
                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
                                 req->tproc.nspace, req->tproc.rank,
-                                prte_pmix_server_globals.dmdx_awaiting_job);
+                                dmdx_waiting(req->tproc.nspace, 0));
             prc = PMIX_ERR_NOT_FOUND;
             goto callback;
         }
@@ -279,7 +317,7 @@ static void dmodex_req(int sd, short args, void *cbdata)
 
             ++req->job_waits;
             req->awaiting_job = true;
-            ++prte_pmix_server_globals.dmdx_awaiting_job;
+            (void) dmdx_waiting(req->tproc.nspace, 1);
             /* on the array only so that finalize finds the armed timer */
             prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_DMODEX);
             prte_event_evtimer_set(prte_event_base, &req->cycle, dmodex_job_recheck, req);

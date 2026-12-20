@@ -717,6 +717,11 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
             jdata = prte_get_job_data_object(name.nspace);
             rc = prte_pmix_server_tool_may_join(jdata, name.rank, tooluid);
         }
+        /* a tool that named itself - not one we just named - takes a name
+         * of the DVM's own family only to join a job there */
+        if (PRTE_SUCCESS == rc && found) {
+            rc = prte_pmix_server_tool_may_name(name.nspace, jdata);
+        }
         if (PRTE_SUCCESS != rc) {
             free(tmp);
             PMIX_OUTPUT_VERBOSE((2, prte_plm_base_framework.framework_output,

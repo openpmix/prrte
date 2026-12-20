@@ -50,6 +50,7 @@
 #include "types.h"
 
 #include "src/mca/errmgr/errmgr.h"
+#include "src/mca/plm/base/plm_private.h"
 #include "src/mca/rmaps/base/base.h"
 #include "src/runtime/prte_globals.h"
 #include "src/runtime/prte_wait.h"
@@ -1151,6 +1152,24 @@ int prte_pmix_server_tool_may_join(prte_job_t *jdata, pmix_rank_t rank, uid_t ui
         return PRTE_SUCCESS;
     }
     if (NULL == pmix_pointer_array_get_item(jdata->procs, rank)) {
+        return PRTE_EXISTS;
+    }
+    return PRTE_SUCCESS;
+}
+
+/* May a connecting tool that named itself take this namespace?  jdata is
+ * the namespace's job, or NULL for one not yet known.  The DVM's own names
+ * - "base@N" - are the DVM's to hand out: a job is given one when its
+ * request arrives but is entered in prte_job_data only when it reaches
+ * INIT, and a tool that took the name meanwhile left the job unable to
+ * register.  So a tool may name itself into that family only to join a job
+ * that is already there; one asking for a name the DVM has not yet handed
+ * out is told it exists, which sends a tool that took the name from its
+ * environment back under a namespace of its own.  A name the DVM assigns
+ * a tool is not asked about. */
+int prte_pmix_server_tool_may_name(const char *nspace, const prte_job_t *jdata)
+{
+    if (NULL == jdata && prte_plm_base_dvm_nspace(nspace)) {
         return PRTE_EXISTS;
     }
     return PRTE_SUCCESS;

@@ -42,6 +42,7 @@
 #include <pmix_server.h>
 
 #include "src/class/pmix_bitmap.h"
+#include "src/class/pmix_hash_table.h"
 #include "src/class/pmix_hotel.h"
 #include "src/event/event-internal.h"
 #include "src/mca/base/pmix_base.h"
@@ -498,6 +499,8 @@ PRTE_EXPORT extern void pmix_server_query_resp(int status, pmix_proc_t *sender,
 PRTE_EXPORT extern int prte_pmix_server_tool_may_join(prte_job_t *jdata, pmix_rank_t rank,
                                                       uid_t uid);
 PRTE_EXPORT extern int prte_pmix_server_register_tool(prte_pmix_server_req_t *cd);
+PRTE_EXPORT extern int prte_pmix_server_tool_may_name(const char *nspace,
+                                                      const prte_job_t *jdata);
 
 PRTE_EXPORT extern int pmix_server_cache_job_info(prte_job_t *jdata, pmix_info_t *info);
 
@@ -764,10 +767,11 @@ typedef struct {
     unsigned int tool_rank_limit;
     /* how long, in seconds, a direct-modex request for a namespace this
      * daemon does not know waits for the job to appear; how many may wait
-     * at once; and how many are waiting now */
+     * at once for any one namespace; and how many wait now, by namespace
+     * (a count, as the value's pointer, for each namespace with one) */
     unsigned int dmdx_job_wait;
-    unsigned int dmdx_job_wait_max;
-    unsigned int dmdx_awaiting_job;
+    unsigned int dmdx_wait_max;
+    pmix_hash_table_t dmdx_waiting;
     /* who may act on the DVM itself - a pmix_access_t, made from the DVM
      * job's access list (none in v5.0: a v5.0 DVM is single-user) */
     void *dvm_access;

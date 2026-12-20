@@ -60,6 +60,8 @@
  */
 
 #include "prte_config.h"
+
+#include <math.h>
 #include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -1884,15 +1886,20 @@ static void resize_cb(pmix_status_t status, pmix_info_t *info, size_t ninfo,
     PMIX_RELEASE(req);
 }
 
+/* a request naming a node, or else asking for one node by count - a NEW
+ * has to ask for something to be a request at all */
 static pmix_status_t resize_request(pmix_alloc_directive_t dir, bool with_nodes)
 {
     prte_pmix_server_req_t *req = PMIX_NEW(prte_pmix_server_req_t);
+    uint64_t one = 1;
 
     req->allocdir = dir;
+    req->ninfo = 1;
+    req->info = PMIx_Info_create(1);
     if (with_nodes) {
-        req->ninfo = 1;
-        req->info = PMIx_Info_create(1);
         PMIX_INFO_LOAD(&req->info[0], PMIX_ALLOC_NODE_LIST, "resize-nosuch", PMIX_STRING);
+    } else {
+        PMIX_INFO_LOAD(&req->info[0], PMIX_ALLOC_NUM_NODES, &one, PMIX_UINT64);
     }
     /* not added to prte_pmix_server_globals.local_reqs: nothing here
      * initializes that array, and growing an uninitialized one divides by
@@ -2865,7 +2872,8 @@ static int test_repeated_keys(void)
     /* a request names its allocation and its node list once */
     {
         prte_pmix_server_req_t *req;
-        pmix_info_t x[3];
+        pmix_info_t x[4];
+        uint64_t one = 1;
 
         PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_NODE_LIST, "nodeA", PMIX_STRING);
         PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_NODE_LIST, "nodeB", PMIX_STRING);
@@ -2890,7 +2898,9 @@ static int test_repeated_keys(void)
         PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_UID, &me, PMIX_UINT32);
         PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_UID, &me, PMIX_UINT32);
         PMIX_INFO_LOAD(&x[2], PMIX_ALLOC_GID, &mygrp, PMIX_UINT32);
-        req = mkalloc_req(PMIX_ALLOC_NEW, me, mygrp, x, 3);
+        /* each asks for a node, so is refused for what it repeats */
+        PMIX_INFO_LOAD(&x[3], PMIX_ALLOC_NUM_NODES, &one, PMIX_UINT64);
+        req = mkalloc_req(PMIX_ALLOC_NEW, me, mygrp, x, 4);
         req->infocbfunc = resize_cb;
         resize_answered = false;
         prte_ras_base_modify(0, 0, req);
@@ -2901,7 +2911,9 @@ static int test_repeated_keys(void)
         PMIX_INFO_DESTRUCT(&x[2]);
         PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_GID, &mygrp, PMIX_UINT32);
         PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_GID, &mygrp, PMIX_UINT32);
-        req = mkalloc_req(PMIX_ALLOC_NEW, me, mygrp, x, 2);
+        PMIX_INFO_DESTRUCT(&x[2]);
+        PMIX_INFO_LOAD(&x[2], PMIX_ALLOC_NUM_NODES, &one, PMIX_UINT64);
+        req = mkalloc_req(PMIX_ALLOC_NEW, me, mygrp, x, 3);
         req->infocbfunc = resize_cb;
         resize_answered = false;
         prte_ras_base_modify(0, 0, req);
@@ -2909,16 +2921,20 @@ static int test_repeated_keys(void)
               resize_answered && PMIX_ERR_BAD_PARAM == resize_status);
         PMIX_INFO_DESTRUCT(&x[0]);
         PMIX_INFO_DESTRUCT(&x[1]);
+        PMIX_INFO_DESTRUCT(&x[2]);
+        PMIX_INFO_DESTRUCT(&x[3]);
     }
 
     /* and one naming each once is not refused for it */
     {
         prte_pmix_server_req_t *req;
-        pmix_info_t x[2];
+        pmix_info_t x[3];
+        uint64_t one = 1;
 
         PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_UID, &me, PMIX_UINT32);
         PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_GID, &mygrp, PMIX_UINT32);
-        req = mkalloc_req(PMIX_ALLOC_NEW, me, mygrp, x, 2);
+        PMIX_INFO_LOAD(&x[2], PMIX_ALLOC_NUM_NODES, &one, PMIX_UINT64);
+        req = mkalloc_req(PMIX_ALLOC_NEW, me, mygrp, x, 3);
         req->infocbfunc = resize_cb;
         resize_answered = false;
         prte_ras_base_modify(0, 0, req);
@@ -2926,6 +2942,7 @@ static int test_repeated_keys(void)
               resize_answered && PMIX_ERR_BAD_PARAM != resize_status);
         PMIX_INFO_DESTRUCT(&x[0]);
         PMIX_INFO_DESTRUCT(&x[1]);
+        PMIX_INFO_DESTRUCT(&x[2]);
     }
 
     pmix_list_join(&prte_ras_base.selected_modules,
@@ -2935,6 +2952,209 @@ static int test_repeated_keys(void)
 
     if (0 == failures) {
         fprintf(stdout, "PASSED test_repeated_keys\n");
+    }
+    return failures;
+}
+
+/* The check prte_ras_base_modify makes of a request before anything acts on
+ * it: each directive of the type the standard gives it and a value it can
+ * take, a job only with the apps of a new allocation, a time limit only for
+ * one that exists, and a new allocation asking for some resource.  Whether
+ * what is asked for can be had is not its business: no module is selected
+ * here, so a request it passes falls through to "not supported". */
+static pmix_status_t check_one(pmix_alloc_directive_t dir, const pmix_info_t *x, size_t nx)
+{
+    prte_pmix_server_req_t *req;
+
+    req = mkalloc_req(dir, (uint32_t) prte_process_info.euid,
+                      (uint32_t) prte_process_info.egid, x, nx);
+    req->infocbfunc = resize_cb;
+    resize_answered = false;
+    resize_status = PMIX_SUCCESS;
+    prte_ras_base_modify(0, 0, req);
+    return resize_answered ? resize_status : PMIX_ERR_TIMEOUT;
+}
+
+static int test_request_check(void)
+{
+    int failures = 0;
+    bool saved_elastic = prte_elastic_mode;
+    bool saved_owned = prte_ras_base.scheduler_owned;
+    pmix_list_t saved_mods;
+    pmix_info_t x[2];
+    pmix_data_array_t darray;
+    pmix_app_t app;
+    uint64_t u64;
+    uint32_t u32;
+    int32_t i32;
+    float fl;
+    pmix_status_t ok;
+    size_t k;
+
+#define CLEAR_X()                          \
+    do {                                   \
+        for (k = 0; k < 2; k++) {          \
+            PMIX_INFO_DESTRUCT(&x[k]);     \
+            PMIX_INFO_CONSTRUCT(&x[k]);    \
+        }                                  \
+    } while (0)
+
+    PMIX_CONSTRUCT(&saved_mods, pmix_list_t);
+    pmix_list_join(&saved_mods, pmix_list_get_first(&saved_mods), &prte_ras_base.selected_modules);
+    prte_elastic_mode = true;
+    prte_ras_base.scheduler_owned = false;
+    PMIX_INFO_CONSTRUCT(&x[0]);
+    PMIX_INFO_CONSTRUCT(&x[1]);
+    fprintf(stdout, "-- the next test refuses malformed requests; the messages it "
+                    "prints are expected --\n");
+
+    /* what a request the check passes comes to */
+    u64 = 2;
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_NUM_NODES, &u64, PMIX_UINT64);
+    ok = check_one(PMIX_ALLOC_NEW, x, 1);
+    CHECK("check: a NEW for two nodes passes", PMIX_ERR_BAD_PARAM != ok);
+
+    /* a NEW has to ask for some resource */
+    CLEAR_X();
+    CHECK("check: a NEW asking for nothing is refused",
+          PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, NULL, 0));
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_EXCLUDE, "nodeA", PMIX_STRING);
+    PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_TIME, "60", PMIX_STRING);
+    CHECK("check: ...as is one naming only hosts to leave out and a time",
+          PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, x, 2));
+    CLEAR_X();
+    u64 = 0;
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_NUM_NODES, &u64, PMIX_UINT64);
+    CHECK("check: ...or for no nodes", PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, x, 1));
+    CLEAR_X();
+    fl = 1.5f;
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_MEM_SIZE, &fl, PMIX_FLOAT);
+    CHECK("check: memory alone is something", ok == check_one(PMIX_ALLOC_NEW, x, 1));
+    CLEAR_X();
+    u64 = 3;
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_NUM_BLOCKS, &u64, PMIX_UINT64);
+    CHECK("check: so is a number of blocks with no block named",
+          ok == check_one(PMIX_ALLOC_NEW, x, 1));
+    PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_NUM_NODES, &u64, PMIX_UINT64);
+    CHECK("check: blocks and nodes together are the scheduler's to judge",
+          ok == check_one(PMIX_ALLOC_NEW, x, 2));
+    CLEAR_X();
+    u32 = 5;
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_NUM_CPUS, &u32, PMIX_UINT32);
+    CHECK("check: a count of another unsigned type is a count",
+          ok == check_one(PMIX_ALLOC_NEW, x, 1));
+
+    /* each directive of its own type, with a value it can take */
+    CLEAR_X();
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_NUM_NODES, "foo", PMIX_STRING);
+    CHECK("check: num_nodes=foo is refused", PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, x, 1));
+    CLEAR_X();
+    i32 = -1;
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_NUM_NODES, &i32, PMIX_INT32);
+    CHECK("check: ...and so is a negative count",
+          PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, x, 1));
+    CLEAR_X();
+    u64 = (uint64_t) INT_MAX + 1;
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_NUM_CPUS, &u64, PMIX_UINT64);
+    CHECK("check: ...and one past INT_MAX", PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, x, 1));
+    /* with a node asked for too, so that only the size can be wrong */
+    CLEAR_X();
+    u64 = 1;
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_NUM_NODES, &u64, PMIX_UINT64);
+    fl = -1.0f;
+    PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_MEM_SIZE, &fl, PMIX_FLOAT);
+    CHECK("check: a negative memory size is refused",
+          PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, x, 2));
+    PMIX_INFO_DESTRUCT(&x[1]);
+    fl = NAN;
+    PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_MEM_SIZE, &fl, PMIX_FLOAT);
+    CHECK("check: ...and so is one that is not a number",
+          PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, x, 2));
+    CLEAR_X();
+    u64 = 0;
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_NUM_BLOCKS, &u64, PMIX_UINT64);
+    CHECK("check: no blocks is refused", PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, x, 1));
+    CLEAR_X();
+    u32 = 7;
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_NODE_LIST, &u32, PMIX_UINT32);
+    CHECK("check: a node list that is not one is refused",
+          PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, x, 1));
+    CLEAR_X();
+    u64 = 1;
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_NUM_NODES, &u64, PMIX_UINT64);
+    u32 = 1;
+    PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_SHARE, &u32, PMIX_UINT32);
+    CHECK("check: a boolean that is not one is refused",
+          PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, x, 2));
+    PMIX_INFO_DESTRUCT(&x[1]);
+    PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_REQ_ID, &u32, PMIX_UINT32);
+    CHECK("check: a request id that is not a string is refused",
+          PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, x, 2));
+    PMIX_INFO_DESTRUCT(&x[1]);
+    PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_TIME, "soon", PMIX_STRING);
+    CHECK("check: a time that is not one is refused",
+          PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, x, 2));
+#if defined(PMIX_ALLOC_INHERITANCE)
+    {
+        pmix_alloc_inheritance_t inh = 9;
+
+        PMIX_INFO_DESTRUCT(&x[1]);
+        PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_INHERITANCE, &inh, PMIX_ALLOC_INHERIT);
+        CHECK("check: an inheritance rule that is not one is refused",
+              PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, x, 2));
+    }
+#endif
+
+#if defined(PMIX_ALLOC_TIME_LIMIT)
+    /* a time limit is set on an allocation that exists, by itself */
+    PMIX_INFO_DESTRUCT(&x[1]);
+    PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_TIME_LIMIT, "60", PMIX_STRING);
+    CHECK("check: a NEW with a time limit is refused",
+          PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, x, 2));
+    CLEAR_X();
+    PMIX_INFO_LOAD(&x[0], PMIX_ALLOC_TIME, "60", PMIX_STRING);
+    PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_TIME_LIMIT, "60", PMIX_STRING);
+    CHECK("check: ...and an EXTEND giving it with a time",
+          PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_EXTEND, x, 2));
+#endif
+
+    /* a job comes with the apps of a new allocation */
+    CLEAR_X();
+    PMIX_APP_CONSTRUCT(&app);
+    app.cmd = strdup("hostname");
+    darray.type = PMIX_APP;
+    darray.size = 1;
+    darray.array = &app;
+    PMIX_INFO_LOAD(&x[0], PMIX_SESSION_APP, &darray, PMIX_DATA_ARRAY);
+    CHECK("check: apps with an EXTEND are refused",
+          PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_EXTEND, x, 1));
+    u64 = 1;
+    PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_NUM_NODES, &u64, PMIX_UINT64);
+    CHECK("check: ...but not with a NEW", ok == check_one(PMIX_ALLOC_NEW, x, 2));
+    CLEAR_X();
+    darray.type = PMIX_INFO;
+    darray.size = 0;
+    darray.array = NULL;
+    PMIX_INFO_LOAD(&x[0], PMIX_SESSION_JOB, &darray, PMIX_DATA_ARRAY);
+    PMIX_INFO_LOAD(&x[1], PMIX_ALLOC_NUM_NODES, &u64, PMIX_UINT64);
+    CHECK("check: job info with no apps is refused",
+          PMIX_ERR_BAD_PARAM == check_one(PMIX_ALLOC_NEW, x, 2));
+    CHECK("check: ...where the same NEW without it passes",
+          ok == check_one(PMIX_ALLOC_NEW, &x[1], 1));
+    CLEAR_X();
+    PMIX_APP_DESTRUCT(&app);
+
+    PMIX_INFO_DESTRUCT(&x[0]);
+    PMIX_INFO_DESTRUCT(&x[1]);
+#undef CLEAR_X
+    pmix_list_join(&prte_ras_base.selected_modules,
+                   pmix_list_get_first(&prte_ras_base.selected_modules), &saved_mods);
+    PMIX_DESTRUCT(&saved_mods);
+    prte_elastic_mode = saved_elastic;
+    prte_ras_base.scheduler_owned = saved_owned;
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_request_check\n");
     }
     return failures;
 }
@@ -3733,6 +3953,7 @@ int main(void)
     failures += test_dvm_growing();
     failures += test_resize_requires_elastic();
     failures += test_repeated_keys();
+    failures += test_request_check();
     failures += test_modify_stamps_submit_time();
     failures += test_activate_hosts();
     failures += test_activate_nodes();
