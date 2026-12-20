@@ -2638,6 +2638,49 @@ static unsigned int dmdx_count(const char *nspace)
 }
 #define DMDX_COUNT(n) dmdx_count(n)
 
+/* how many requests local_reqs holds */
+static int dmdx_tracked(void)
+{
+    int i, n = 0;
+
+    for (i = 0; i < prte_pmix_server_globals.local_reqs.size; i++) {
+        if (NULL != pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs, i)) {
+            ++n;
+        }
+    }
+    return n;
+}
+
+/* stand-ins in the daemon's table for namespaces with a request waiting */
+static int dmdx_nfill = 0;
+
+static void dmdx_fill(int n)
+{
+    char ns[PMIX_MAX_NSLEN + 1];
+    int i;
+
+    for (i = 0; i < n; i++) {
+        snprintf(ns, sizeof(ns), "unit-test-dmdx-fill@%d", i);
+        (void) pmix_hash_table_set_value_ptr(&prte_pmix_server_globals.dmdx_waiting, ns,
+                                             strnlen(ns, PMIX_MAX_NSLEN),
+                                             (void *) (uintptr_t) 1);
+    }
+    dmdx_nfill = n;
+}
+
+static void dmdx_unfill(void)
+{
+    char ns[PMIX_MAX_NSLEN + 1];
+    int i;
+
+    for (i = 0; i < dmdx_nfill; i++) {
+        snprintf(ns, sizeof(ns), "unit-test-dmdx-fill@%d", i);
+        (void) pmix_hash_table_remove_value_ptr(&prte_pmix_server_globals.dmdx_waiting, ns,
+                                                strnlen(ns, PMIX_MAX_NSLEN));
+    }
+    dmdx_nfill = 0;
+}
+
 static int test_dmodex_job_wait(void)
 {
     int failures = 0;
@@ -2653,13 +2696,14 @@ static int test_dmodex_job_wait(void)
         pmix_pointer_array_init(prte_job_data, 8, INT32_MAX, 8);
         made_array = true;
     }
-    /* a waiting request is held in local_reqs, which nothing has set up
-     * here: zero storage has a block size of 0, and growing it divides by
-     * that */
+    /* an answered request passes through local_reqs, which nothing has set
+     * up here: zero storage has a block size of 0, and growing it divides
+     * by that */
     PMIX_CONSTRUCT(&prte_pmix_server_globals.local_reqs, pmix_pointer_array_t);
     pmix_pointer_array_init(&prte_pmix_server_globals.local_reqs, 8, INT32_MAX, 8);
     PMIX_CONSTRUCT(&prte_pmix_server_globals.dmdx_waiting, pmix_hash_table_t);
     pmix_hash_table_init(&prte_pmix_server_globals.dmdx_waiting, 8);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.dmdx_wait_list, pmix_list_t);
     memset(dmdx_calls, 0, sizeof(dmdx_calls));
     PMIX_LOAD_PROCID(&ghost, "unit-test-dmdx-ghost@1", 0);
     PMIX_LOAD_PROCID(&other, "unit-test-dmdx-ghost@2", 0);
@@ -2678,6 +2722,9 @@ static int test_dmodex_job_wait(void)
     CHECK("one for another namespace waits too", 0 == dmdx_calls[1]);
     CHECK("...counted against that namespace", 1 == DMDX_COUNT(other.nspace) &&
                                                 1 == DMDX_COUNT(ghost.nspace));
+    CHECK("waiting requests are on the wait list",
+          2 == pmix_list_get_size(&prte_pmix_server_globals.dmdx_wait_list));
+    CHECK("...and not in local_reqs", 0 == dmdx_tracked());
     (void) pmix_server_dmodex_req_fn(&ghost1, NULL, 0, dmdx_cbfunc, (void *) 2);
     dmdx_spin();
     CHECK("one past the cap of its namespace is answered at once", 1 == dmdx_calls[2]);
@@ -2689,6 +2736,58 @@ static int test_dmodex_job_wait(void)
     CHECK("...exactly once", 1 == dmdx_calls[0] && 1 == dmdx_calls[1]);
     CHECK("...and are no longer counted",
           0 == DMDX_COUNT(ghost.nspace) && 0 == DMDX_COUNT(other.nspace));
+    CHECK("...nor on the wait list",
+          0 == pmix_list_get_size(&prte_pmix_server_globals.dmdx_wait_list));
+
+    /* no more than PRTE_PMIX_DMDX_MAX_NSPACES namespaces are waited for at
+     * once.  Fill the table to one short of that - entries stand for
+     * namespaces with a request waiting - and one more may wait; past it, a
+     * request for a new namespace is answered at once, while one for a
+     * namespace already waited for may still wait */
+    memset(dmdx_calls, 0, sizeof(dmdx_calls));
+    prte_pmix_server_globals.dmdx_job_wait = 3;
+    prte_pmix_server_globals.dmdx_wait_max = 8;
+    dmdx_fill(PRTE_PMIX_DMDX_MAX_NSPACES - 1);
+    (void) pmix_server_dmodex_req_fn(&ghost, NULL, 0, dmdx_cbfunc, (void *) 0);
+    dmdx_spin();
+    CHECK("the last namespace that fits waits",
+          0 == dmdx_calls[0] && 1 == DMDX_COUNT(ghost.nspace));
+    (void) pmix_server_dmodex_req_fn(&other, NULL, 0, dmdx_cbfunc, (void *) 1);
+    dmdx_spin();
+    CHECK("a namespace past the limit is answered at once",
+          1 == dmdx_calls[1] && PMIX_ERR_NOT_FOUND == dmdx_status[1]);
+    CHECK("...and not counted", 0 == DMDX_COUNT(other.nspace));
+    (void) pmix_server_dmodex_req_fn(&ghost1, NULL, 0, dmdx_cbfunc, (void *) 2);
+    dmdx_spin();
+    CHECK("a namespace already waited for may still wait",
+          0 == dmdx_calls[2] && 2 == DMDX_COUNT(ghost.nspace));
+    CHECK("both run out their wait", dmdx_wait(0, 5) && dmdx_wait(2, 5));
+    CHECK("...as not found",
+          PMIX_ERR_NOT_FOUND == dmdx_status[0] && PMIX_ERR_NOT_FOUND == dmdx_status[2]);
+    dmdx_unfill();
+
+    /* a waiting request coming back round its recheck is not refused when
+     * the table has filled since it began: it was counted then.  One
+     * request waits alone for its namespace, so the recheck takes that
+     * namespace out of the table, and the table holds the limit without
+     * it */
+    memset(dmdx_calls, 0, sizeof(dmdx_calls));
+    (void) pmix_server_dmodex_req_fn(&other, NULL, 0, dmdx_cbfunc, (void *) 1);
+    dmdx_spin();
+    CHECK("a request waits alone for its namespace",
+          0 == dmdx_calls[1] && 1 == DMDX_COUNT(other.nspace));
+    dmdx_fill(PRTE_PMIX_DMDX_MAX_NSPACES);
+    start = time(NULL);
+    while (time(NULL) - start < 2) {
+        prte_event_loop(prte_event_base, PRTE_EVLOOP_ONCE | PRTE_EVLOOP_NONBLOCK);
+    }
+    CHECK("...is not refused at its recheck though the table is full", 0 == dmdx_calls[1]);
+    CHECK("...and runs out its wait",
+          dmdx_wait(1, 5) && PMIX_ERR_NOT_FOUND == dmdx_status[1]);
+    dmdx_unfill();
+    CHECK("the limit test leaves nothing behind",
+          0 == pmix_hash_table_get_size(&prte_pmix_server_globals.dmdx_waiting) &&
+          0 == pmix_list_get_size(&prte_pmix_server_globals.dmdx_wait_list));
 
     /* two requests for the same proc of a job that turns up: neither may be
      * parked behind the other, and both are answered once it is known */
@@ -2719,6 +2818,7 @@ static int test_dmodex_job_wait(void)
     prte_pmix_server_globals.dmdx_wait_max = saved_max;
     PMIX_DESTRUCT(&prte_pmix_server_globals.local_reqs);
     PMIX_DESTRUCT(&prte_pmix_server_globals.dmdx_waiting);
+    PMIX_DESTRUCT(&prte_pmix_server_globals.dmdx_wait_list);
     if (made_array) {
         PMIX_RELEASE(prte_job_data);
         prte_job_data = NULL;
