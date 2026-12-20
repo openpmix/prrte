@@ -799,6 +799,34 @@ int prte_pmix_server_scheduler_uids_resolve(void)
     return rc;
 }
 
+char *prte_pmix_server_scheduler_uid_list(void)
+{
+    char **ids = NULL, *list;
+    char num[16];
+    size_t n;
+
+    /* root, our own user, then the ones the parameter names */
+    snprintf(num, sizeof(num), "0");
+    if (PMIX_SUCCESS != pmix_argv_append_unique_nosize(&ids, num)) {
+        return NULL;
+    }
+    snprintf(num, sizeof(num), "%u", (unsigned) prte_process_info.euid);
+    if (PMIX_SUCCESS != pmix_argv_append_unique_nosize(&ids, num)) {
+        pmix_argv_free(ids);
+        return NULL;
+    }
+    for (n = 0; n < prte_pmix_server_globals.nsched_uids; n++) {
+        snprintf(num, sizeof(num), "%u", (unsigned) prte_pmix_server_globals.sched_uids[n]);
+        if (PMIX_SUCCESS != pmix_argv_append_unique_nosize(&ids, num)) {
+            pmix_argv_free(ids);
+            return NULL;
+        }
+    }
+    list = pmix_argv_join(ids, ',');
+    pmix_argv_free(ids);
+    return list;
+}
+
 bool prte_pmix_server_scheduler_permitted(uid_t uid)
 {
     size_t n;

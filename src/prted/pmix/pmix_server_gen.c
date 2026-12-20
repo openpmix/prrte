@@ -567,6 +567,10 @@ static void _toolconn(int sd, short args, void *cbdata)
     bool nspace_given = false;
     bool rank_given = false;
     bool uid_given = false;
+    prte_job_t *holder;
+    prte_proc_t *hproc;
+    pid_t hpid;
+    int i;
     PRTE_HIDE_UNUSED_PARAMS(sd, args);
 
     PMIX_ACQUIRE_OBJECT(cd);
@@ -727,11 +731,23 @@ static void _toolconn(int sd, short args, void *cbdata)
             /* and its namespace becomes its alone - a request in it is
              * taken for the scheduler's - so it may not be one a job or a
              * tool already holds */
-            if (NULL != prte_get_job_data_object(cd->target.nspace)) {
-                pmix_output_verbose(2, prte_pmix_server_globals.output,
-                                    "%s refusing scheduler %s: its namespace is held",
-                                    PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
-                                    PRTE_NAME_PRINT(&cd->target));
+            holder = prte_get_job_data_object(cd->target.nspace);
+            if (NULL != holder) {
+                /* say who holds it, as the DVM's own message: the
+                 * scheduler is not connected, and a message about its
+                 * namespace would go to the holder, not to it */
+                hpid = 0;
+                for (i = 0; 0 == hpid && i < holder->procs->size; i++) {
+                    hproc = (prte_proc_t *) pmix_pointer_array_get_item(holder->procs, i);
+                    if (NULL != hproc) {
+                        hpid = hproc->pid;
+                    }
+                }
+                prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prte-runtime.txt",
+                               "scheduler-name-held", true, cd->target.nspace,
+                               (unsigned) cd->uid,
+                               PRTE_FLAG_TEST(holder, PRTE_JOB_FLAG_TOOL) ? "tool" : "job",
+                               (unsigned) prte_pmix_server_job_owner(holder), (int) hpid);
                 if (NULL != cd->toolcbfunc) {
                     cd->toolcbfunc(PMIX_ERR_EXISTS, NULL, cd->cbdata);
                 }
@@ -770,6 +786,18 @@ static void _toolconn(int sd, short args, void *cbdata)
              * tool that named itself may have taken the next in line */
             rc = prte_plm_base_next_jobid(cd->target.nspace);
             if (PRTE_SUCCESS != rc) {
+                rc = prte_pmix_convert_rc(rc);
+                goto complete;
+            }
+        } else {
+            /* a name of the DVM's own family only to join a job there */
+            rc = prte_pmix_server_tool_may_name(cd->target.nspace,
+                                                prte_get_job_data_object(cd->target.nspace));
+            if (PRTE_SUCCESS != rc) {
+                pmix_output_verbose(2, prte_pmix_server_globals.output,
+                                    "%s refusing tool %s: the DVM has not handed that name out",
+                                    PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                                    PRTE_NAME_PRINT(&cd->target));
                 rc = prte_pmix_convert_rc(rc);
                 goto complete;
             }

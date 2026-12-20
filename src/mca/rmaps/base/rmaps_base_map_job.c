@@ -2214,7 +2214,8 @@ static int map_colocate(prte_job_t *jdata,
                 if (!daemons) {
                     cnt = nptr->slots_inuse + procs_per_target;
                     // first check the absolute limit
-                    if (0 != nptr->slots_max && nptr->slots_max < cnt) {
+                    if (0 != prte_rmaps_base_node_slots_max(nptr) &&
+                        prte_rmaps_base_node_slots_max(nptr) < cnt) {
                         // violates the max limit
                         ret = PRTE_ERR_OUT_OF_RESOURCE;
                         goto done;
@@ -2299,7 +2300,8 @@ static int map_colocate(prte_job_t *jdata,
             if (!daemons) {
                 cnt = nptr->slots_inuse + options->nprocs;
                 // first check the absolute limit
-                if (0 != nptr->slots_max && nptr->slots_max < cnt) {
+                if (0 != prte_rmaps_base_node_slots_max(nptr) &&
+                    prte_rmaps_base_node_slots_max(nptr) < cnt) {
                     // violates the max limit
                     ret = PRTE_ERR_OUT_OF_RESOURCE;
                     goto done;

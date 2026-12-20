@@ -255,6 +255,19 @@ AC_DEFUN([PRTE_CHECK_PMIX],[
                        [$prte_pmix_have_server_uid],
                        [Whether PMIx supports PMIX_SERVER_UID, the user a tool requires its server to run as])
 
+    # the scheduler the DVM connects to is held to the scheduler rule - root,
+    # the DVM's user, prte_pmix_scheduler_uids - where PMIX_SERVER_UID takes
+    # a list of uids; a PMIx without that applies its own server rule
+    AC_MSG_CHECKING([for PMIx support of naming several server users])
+    PRTE_CHECK_PMIX_CAP([SERVER_UID_LIST],
+                        [AC_MSG_RESULT([yes])
+                         prte_pmix_have_server_uid_list=1],
+                        [AC_MSG_RESULT([no])
+                         prte_pmix_have_server_uid_list=0])
+    AC_DEFINE_UNQUOTED([PRTE_PMIX_HAVE_SERVER_UID_LIST],
+                       [$prte_pmix_have_server_uid_list],
+                       [Whether PMIX_SERVER_UID takes a comma-separated list of uids])
+
     # Who may act on a job or a session is decided from the requester's
     # identity, which PMIx names on every up-call, and by PMIx's own access
     # rule - so both are required. Every PMIx release at or above the

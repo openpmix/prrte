@@ -634,6 +634,35 @@ static int test_naming(void)
      * prte_cache, with no map for a joining daemon to be caught up from. */
     CHECK("naming did not register the job", NULL == prte_get_job_data_object(jdata->nspace));
 
+    /* The "base@N" names are the DVM's own.  A tool naming itself takes one
+     * only to join a job already there: one taking the name of a job named
+     * but not yet registered - this one - left that job unable to register.
+     * The test is of the name alone; a job under it decides the rest. */
+    {
+        char nm[PMIX_MAX_NSLEN + 8];
+
+        CHECK("dvm nspace: base@1 is the DVM's", prte_plm_base_dvm_nspace(jdata->nspace));
+        snprintf(nm, sizeof(nm), "%s@123456", prte_plm_globals.base_nspace);
+        CHECK("dvm nspace: ...as is any base@N", prte_plm_base_dvm_nspace(nm));
+        snprintf(nm, sizeof(nm), "%s@", prte_plm_globals.base_nspace);
+        CHECK("dvm nspace: not base@ with no number", !prte_plm_base_dvm_nspace(nm));
+        snprintf(nm, sizeof(nm), "%s@1x", prte_plm_globals.base_nspace);
+        CHECK("dvm nspace: not base@ and more than a number", !prte_plm_base_dvm_nspace(nm));
+        snprintf(nm, sizeof(nm), "%sx@1", prte_plm_globals.base_nspace);
+        CHECK("dvm nspace: not another base", !prte_plm_base_dvm_nspace(nm));
+        CHECK("dvm nspace: not the base itself",
+              !prte_plm_base_dvm_nspace(prte_plm_globals.base_nspace));
+        CHECK("dvm nspace: not a name of the tool's own", !prte_plm_base_dvm_nspace("mytool"));
+        CHECK("dvm nspace: not nothing", !prte_plm_base_dvm_nspace(NULL));
+
+        CHECK("tool name: a tool may not name itself into a job not yet registered",
+              PRTE_EXISTS == prte_pmix_server_tool_may_name(jdata->nspace, NULL));
+        CHECK("tool name: ...but may join one that is",
+              PRTE_SUCCESS == prte_pmix_server_tool_may_name(jdata->nspace, jdata));
+        CHECK("tool name: ...and may take a name of its own",
+              PRTE_SUCCESS == prte_pmix_server_tool_may_name("mytool", NULL));
+    }
+
     /* ...so a second job named while the first is still unregistered must
      * still get a name of its own */
     jdata2 = PMIX_NEW(prte_job_t);

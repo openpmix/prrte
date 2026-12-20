@@ -123,6 +123,20 @@ Because of `TAKE_NEXT_OPTION`, **the first thing a component does is
 decide whether the job is for it**. RM components gate on their env var
 and bail with `TAKE_NEXT_OPTION` (or a hard error) when absent.
 
+Before any module sees a request, `prte_ras_base_modify()` checks it
+(`ras_base_check_request()`): each directive of the type the PMIx standard
+gives it and a value it can take (`num_nodes=2`, not `num_nodes=foo`); a
+job (`PMIX_SESSION_APP`/`JOB`) only with the apps of a NEW;
+`PMIX_ALLOC_TIME_LIMIT` not on a NEW and not with `PMIX_ALLOC_TIME`; and a
+NEW asking for some resource (a node list, add-host/hostfile, a count of
+nodes or cpus, cpus, memory, or blocks). A request that fails is answered
+`PMIX_ERR_BAD_PARAM` with `ras-base:bad-request`. It judges the pieces of
+the request, never whether they can be served: that is the module's - and
+the scheduler's - to say (Ralph, 2026-12-20), so blocks with nodes, or a
+count of blocks naming none, pass. DynaSched's intake
+(`dsched_req_received()`) applies the same rules; keep the two in step.
+`test_request_check` in `test/unit/ras` covers it.
+
 The `modify()` path has its own protocol (`prte_ras_base_modify`):
 `PMIX_SUCCESS`/`OPERATION_IN_PROGRESS` → module owns the callback;
 `PMIX_OPERATION_SUCCEEDED` → done atomically, base completes it;

@@ -309,6 +309,7 @@ int prte_rmaps_base_get_target_nodes(pmix_list_t *allocated_nodes,
                                      prte_mapping_policy_t policy,
                                      bool initial_map, bool silent, bool keepall)
 {
+    int32_t smax;
     pmix_list_item_t *item;
     prte_node_t *node, *nd, *next;
     int32_t num_slots;
@@ -522,11 +523,12 @@ int prte_rmaps_base_get_target_nodes(pmix_list_t *allocated_nodes,
                 }
             }
             /** check to see if this node is fully used - remove if so */
-            if (!keepall && 0 != node->slots_max && node->slots_inuse >= node->slots_max) {
+            smax = prte_rmaps_base_node_slots_max(node);
+            if (!keepall && 0 != smax && node->slots_inuse >= smax) {
                 PMIX_OUTPUT_VERBOSE((5, prte_rmaps_base_framework.framework_output,
                                      "%s Removing node %s: max %d inuse %d",
                                      PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), node->name,
-                                     node->slots_max, node->slots_inuse));
+                                     smax, node->slots_inuse));
                 pmix_list_remove_item(allocated_nodes, &node->super);
                 PMIX_RELEASE(node); /* "un-retain" it */
                 continue;
@@ -573,13 +575,12 @@ int prte_rmaps_base_get_target_nodes(pmix_list_t *allocated_nodes,
                                                node->slots - node->slots_inuse);
                             return PRTE_ERR_SILENT;
                         }
-                        if (0 != node->slots_max &&
-                            (long long) node->slots_inuse + s > node->slots_max) {
+                        if (0 != smax &&
+                            (long long) node->slots_inuse + s > smax) {
                             prte_show_help_job(jdata, "help-dash-host.txt",
                                                "dash-host:slots-exceed-max", true,
                                                node->name, s,
-                                               node->slots_max - node->slots_inuse,
-                                               node->slots_max);
+                                               smax - node->slots_inuse, smax);
                             return PRTE_ERR_SILENT;
                         }
                         /* grow the node to what the user just told us it is,
@@ -720,24 +721,30 @@ int prte_rmaps_base_get_target_nodes(pmix_list_t *allocated_nodes,
  * else to stop it: with slots_max unlimited, which is the default, a mapper
  * places one proc per requested process however many were asked for, and
  * every daemon builds the same proc objects again when it unpacks the job.
- * So a node holds at most max_procs_per_slot times its slots, never fewer
- * than max_procs_per_node_floor, and never more than a node rank can name. */
+ * So a node holds at most prte_rmaps_base_max_procs_per_node, from every job
+ * - a tool's procs too, though they take no slot - and never more than a
+ * node rank can name. */
 int prte_rmaps_base_node_proc_limit(const prte_node_t *node)
 {
-    uint64_t lim;
+    PRTE_HIDE_UNUSED_PARAMS(node);
 
-    if (0 == prte_rmaps_base.max_procs_per_slot) {
+    if (0 == prte_rmaps_base.max_procs_per_node ||
+        PRTE_NODE_RANK_MAX < prte_rmaps_base.max_procs_per_node) {
         return PRTE_NODE_RANK_MAX;
     }
-    lim = (uint64_t) prte_rmaps_base.max_procs_per_slot *
-          (uint64_t) ((0 < node->slots) ? node->slots : 0);
-    if (lim < prte_rmaps_base.max_procs_per_node_floor) {
-        lim = prte_rmaps_base.max_procs_per_node_floor;
+    return (int) prte_rmaps_base.max_procs_per_node;
+}
+
+int32_t prte_rmaps_base_node_slots_max(const prte_node_t *node)
+{
+    if (0 < node->slots_max) {
+        return node->slots_max;
     }
-    if ((uint64_t) PRTE_NODE_RANK_MAX < lim) {
-        lim = PRTE_NODE_RANK_MAX;
+    if (0 == prte_rmaps_base.max_slots_per_node ||
+        (unsigned int) INT32_MAX < prte_rmaps_base.max_slots_per_node) {
+        return 0;
     }
-    return (int) lim;
+    return (int32_t) prte_rmaps_base.max_slots_per_node;
 }
 
 prte_proc_t *prte_rmaps_base_setup_proc(prte_job_t *jdata,
@@ -774,10 +781,8 @@ prte_proc_t *prte_rmaps_base_setup_proc(prte_job_t *jdata,
         if (0 != strncmp(reported, jdata->nspace, PMIX_MAX_NSLEN)) {
             PMIX_LOAD_NSPACE(reported, jdata->nspace);
             prte_show_help_job(jdata, "help-prte-rmaps-base.txt",
-                               "node-proc-limit", true, node->name, (int) node->slots,
-                               prte_rmaps_base_node_proc_limit(node),
-                               prte_rmaps_base.max_procs_per_slot,
-                               prte_rmaps_base.max_procs_per_node_floor);
+                               "node-proc-limit", true, node->name,
+                               prte_rmaps_base_node_proc_limit(node));
         }
         PMIX_RELEASE(proc);
         return NULL;
@@ -958,8 +963,8 @@ bool prte_rmaps_base_check_avail(prte_job_t *jdata,
             goto done;
         }
     }
-    if (0 != node->slots_max &&
-        node->slots_max <= node->slots_inuse) {
+    if (0 != prte_rmaps_base_node_slots_max(node) &&
+        prte_rmaps_base_node_slots_max(node) <= node->slots_inuse) {
         /* cannot use this node - already at max_slots. Drop it from the
          * caller's node list so no later pass considers it again; a caller
          * that has no such list (its list holds something other than the

@@ -232,11 +232,12 @@ while ``--mapby device=gpu,ndev=2`` names a device called
   elements. Note that this describes the whole job. It may be written in
   a per-app ``--mapby`` string, where it is taken to describe the job
   (see "Per-app-context mapping" below). An oversubscribed node still
-  holds at most 64 processes per slot, and at least 1024 however few
-  slots it has; a job asking for more than its nodes can hold that way
-  fails to map. The ``prte_rmaps_base_max_procs_per_slot`` and
-  ``prte_rmaps_base_max_procs_per_node_floor`` MCA parameters set those
-  two numbers, and a per-slot value of 0 removes the limit.
+  has at most its ``max_slots`` in use, where a hostfile gives one, and
+  otherwise at most ``prte_rmaps_base_max_slots_per_node`` (default
+  65534); and it holds at most ``prte_rmaps_base_max_procs_per_node``
+  processes from every job, debugger daemons included (default 65534).
+  Debugger daemons take no slot. A job asking for more fails to map; a
+  value of 0 removes either limit.
 
 * ``NOOVERSUBSCRIBE`` means ``!OVERSUBSCRIBE``. Note that this describes
   the whole job (see above).

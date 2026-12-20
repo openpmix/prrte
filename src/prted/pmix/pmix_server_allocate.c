@@ -148,8 +148,9 @@ pmix_status_t prte_pmix_set_scheduler(void)
 {
     pmix_status_t rc;
     pmix_info_t *info;
-    size_t n, ninfo;
+    size_t n, m, ninfo;
     pmix_proc_t found;
+    char *uids = NULL;
 
     if (!prte_pmix_server_globals.scheduler_connected) {
         /* Look for a scheduler to attach to - ONCE.
@@ -174,16 +175,40 @@ pmix_status_t prte_pmix_set_scheduler(void)
          * search is latched as done: an array we could not allocate is not a
          * search that happened. */
         ninfo = prte_pmix_server_globals.nscheddirs + 2;
-        PMIX_INFO_CREATE(info, ninfo);
-        if (NULL == info) {
+#if PRTE_PMIX_HAVE_SERVER_UID_LIST
+        /* and the users the scheduler may run as, as for one attaching to
+         * us (_toolconn) - in place of any the allocator gave */
+        uids = prte_pmix_server_scheduler_uid_list();
+        if (NULL == uids) {
             return PMIX_ERR_NOMEM;
         }
+        ++ninfo;
+#endif
+        PMIX_INFO_CREATE(info, ninfo);
+        if (NULL == info) {
+            free(uids);
+            return PMIX_ERR_NOMEM;
+        }
+        m = 0;
         for (n = 0; n < prte_pmix_server_globals.nscheddirs; n++) {
-            PMIX_INFO_XFER(&info[n], &prte_pmix_server_globals.scheduler_directives[n]);
+#if PRTE_PMIX_HAVE_SERVER_UID_LIST
+            if (PMIx_Check_key(prte_pmix_server_globals.scheduler_directives[n].key,
+                               PMIX_SERVER_UID)) {
+                continue;
+            }
+#endif
+            PMIX_INFO_XFER(&info[m], &prte_pmix_server_globals.scheduler_directives[n]);
+            ++m;
         }
         /* make it optional so we don't hang if there is no scheduler */
-        PMIX_INFO_LOAD(&info[ninfo - 2], PMIX_CONNECT_TO_SCHEDULER, NULL, PMIX_BOOL);
-        PMIX_INFO_LOAD(&info[ninfo - 1], PMIX_TOOL_CONNECT_OPTIONAL, NULL, PMIX_BOOL);
+        PMIX_INFO_LOAD(&info[m++], PMIX_CONNECT_TO_SCHEDULER, NULL, PMIX_BOOL);
+        PMIX_INFO_LOAD(&info[m++], PMIX_TOOL_CONNECT_OPTIONAL, NULL, PMIX_BOOL);
+#if PRTE_PMIX_HAVE_SERVER_UID_LIST
+        PMIX_INFO_LOAD(&info[m++], PMIX_SERVER_UID, uids, PMIX_STRING);
+        free(uids);
+        uids = NULL;
+#endif
+        ninfo = m;
         prte_pmix_server_globals.scheduler_lookup_done = true;
         pmix_output_verbose(2, prte_pmix_server_globals.output,
                             "%s looking for a scheduler to attach to with %"
