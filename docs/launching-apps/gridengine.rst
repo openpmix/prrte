@@ -135,6 +135,27 @@ that is used to send parallel tasks to the remote Grid Engine
 execution hosts. It will show whether the connections to the remote
 hosts are established successfully or not.
 
+Each daemon must receive a secret key from PRRTE before any other daemon
+will talk to it. PRRTE writes it to the standard input of ``qrsh
+-inherit``, which carries it to the daemon on the remote host, so the
+key travels however the site's Grid Engine starts ``qrsh`` commands: the
+``rsh_command`` entry of the cluster configuration, or of the host's own
+configuration where it has one (see ``remote_startup(5)``). Grid
+Engine's ``builtin`` transport, the default, is encrypted only when the
+cell runs in a security mode that protects its communication (CSP);
+``rsh`` is never encrypted. PRRTE relies on that channel to keep the key
+private, as it relies on Slurm's, LSF's and PALS's.
+
+When it first starts daemons through ``qrsh``, PRRTE asks Grid Engine
+(``qconf -sconf``, for the cluster and for the local host, and the cell's
+``bootstrap`` file for its ``security_mode``) how ``qrsh`` will carry the
+key, and warns if Grid Engine says it will be unencrypted. The daemons
+are started either way. To have the key cross the network encrypted,
+configure ``rsh_command`` and ``rsh_daemon`` to use ``ssh``, or run the
+cell in CSP mode. If Grid Engine does not answer - for instance because
+the host is not one it accepts ``qconf`` requests from - PRRTE says
+nothing.
+
 Various Grid Engine documentation with pointers to more used to be available
 at `the Son of GridEngine site <http://arc.liv.ac.uk/sge/>`_, and
 configuration instructions were found at `the Son of GridEngine

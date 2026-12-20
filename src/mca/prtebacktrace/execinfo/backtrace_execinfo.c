@@ -40,7 +40,7 @@ int prte_backtrace_print(FILE *file, char *prefix, int strip)
     int i, len;
     int trace_size;
     void *trace[32];
-    char buf[6];
+    char buf[16];
     int fd = prte_stacktrace_output_fileno;
 
     if (NULL != file) {
@@ -58,6 +58,12 @@ int prte_backtrace_print(FILE *file, char *prefix, int strip)
             pmix_fd_write(fd, strlen(prefix), prefix);
         }
         len = snprintf(buf, sizeof(buf), "[%2d] ", i - strip);
+        /* what was written, not what would have been */
+        if (0 > len) {
+            len = 0;
+        } else if ((size_t) len >= sizeof(buf)) {
+            len = (int) sizeof(buf) - 1;
+        }
         pmix_fd_write(fd, len, buf);
         backtrace_symbols_fd(&trace[i], 1, fd);
     }

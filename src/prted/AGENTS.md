@@ -335,14 +335,17 @@ Rules that this switch has broken before and will break again:
 - **`PMIX_NEW` objects need `PMIX_RELEASE`, not `free()`.** A
   `prte_proc_t` built to carry a name still has a destructor.
 - **`break` inside a `for` inside a `case` leaves the loop, not the
-  switch.** The `GET_STACK_TRACES` case relies on this deliberately;
-  read carefully before adding one.
-- **`GET_STACK_TRACES` is the one command that does block the loop**, and
-  knowingly: it `popen`s `gstack` against each local proc and reads it to
-  EOF, on the progress thread. It is a diagnostic reached from
-  `--timeout --get-stack-traces`, when the daemon is already in trouble
-  and the traces matter more than its latency. Do not take it as licence
-  for anything else here, and do not add work to it.
+  switch.** Read carefully before adding one.
+- **`GET_STACK_TRACES` runs `gstack` through `prte_child`**, one local
+  proc of the job at a time (`traces_start` / `traces_next`), and sends
+  the reply when the last has ended. gstack is found on the daemon's own
+  `PATH`, in the parent, and run with no shell, as the daemon's user - it
+  has to be able to attach to the procs - from the daemon's environment
+  and from `/`, in a process group of its own so that stopping it stops
+  its gdb. The HNP stops waiting after `prte_timeout_for_stack_trace` and
+  prints nothing it has not been sent by then, so the daemon sends what it
+  has after three quarters of that: a gstack still running is stopped,
+  and the procs not reached get a line saying so.
 - **Do not block.** See the thread rule above — a command that must wait
   on PMIx is written as a continuation, not as a wait on a lock.
 - **Do not assume the daemon job object exists.** `prte_get_job_data_object`

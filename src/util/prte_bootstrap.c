@@ -15,6 +15,8 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -60,6 +62,28 @@ static bool parse_bool(const char *value)
         return true;
     }
     return false;
+}
+
+/* A numeric value is the whole string, a decimal number from lo to hi.
+ * strtoul() alone read "abc" as 0 and "80x" as 80, and took "-1" as a huge
+ * number; each value goes on to an int MCA parameter (or, for DVMPort, to
+ * a 16-bit port), where any of those becomes something nobody wrote. */
+static bool parse_number(const char *value, unsigned long lo, unsigned long hi,
+                         unsigned long *out)
+{
+    char *end;
+    unsigned long v;
+
+    if (!isdigit((unsigned char) value[0])) {
+        return false;
+    }
+    errno = 0;
+    v = strtoul(value, &end, 10);
+    if ('\0' != *end || 0 != errno || v < lo || v > hi) {
+        return false;
+    }
+    *out = v;
+    return true;
 }
 
 /* return a normalized (short-form unless FQDN is kept, or an IP address)
@@ -131,7 +155,8 @@ int prte_bootstrap_parse(prte_bootstrap_config_t *cfg)
     int rc = PRTE_ERR_SILENT;
     int i, j;
     pmix_status_t ret;
-    bool failed = false;
+    bool failed = false, good;
+    unsigned long num;
 
     /* set the defaults */
     memset(cfg, 0, sizeof(*cfg));
@@ -192,6 +217,7 @@ int prte_bootstrap_parse(prte_bootstrap_config_t *cfg)
         }
 
         /* identify and cache the option */
+        good = true;
         if (0 == strcmp(line, "ClusterName")) {
             free(cfg->cluster);
             cfg->cluster = strdup(ptr);
@@ -203,16 +229,27 @@ int prte_bootstrap_parse(prte_bootstrap_config_t *cfg)
             cfg->ctrlhost = strdup(ptr);
 
         } else if (0 == strcmp(line, "DVMPort")) {
-            cfg->port = strtoul(ptr, NULL, 10);
+            if ((good = parse_number(ptr, 1, UINT16_MAX, &num))) {
+                cfg->port = (uint32_t) num;
+            }
 
         } else if (0 == strcmp(line, "DVMIPVersion")) {
-            cfg->ip_version = (int) strtol(ptr, NULL, 10);
+            /* which numbers are versions is checked once the file is read */
+            if ((good = parse_number(ptr, 0, INT_MAX, &num))) {
+                cfg->ip_version = (int) num;
+            }
 
         } else if (0 == strcmp(line, "DVMRadix")) {
-            cfg->radix = (int) strtol(ptr, NULL, 10);
+            /* a radix below 2 is the rml's to correct, as it is for the
+             * MCA parameter this becomes */
+            if ((good = parse_number(ptr, 0, INT_MAX, &num))) {
+                cfg->radix = (int) num;
+            }
 
         } else if (0 == strcmp(line, "DVMConnectMaxTime")) {
-            cfg->connect_max_time = strtoul(ptr, NULL, 10);
+            if ((good = parse_number(ptr, 0, INT_MAX, &num))) {
+                cfg->connect_max_time = (uint32_t) num;
+            }
 
         } else if (0 == strcmp(line, "DVMNodes")) {
             if (NULL != dvmnodes) {
@@ -236,7 +273,9 @@ int prte_bootstrap_parse(prte_bootstrap_config_t *cfg)
             cfg->dvm_netmask = strdup(ptr);
 
         } else if (0 == strcmp(line, "DVMRetryMaxDelay")) {
-            cfg->retry_max_delay = strtoul(ptr, NULL, 10);
+            if ((good = parse_number(ptr, 0, INT_MAX, &num))) {
+                cfg->retry_max_delay = (uint32_t) num;
+            }
 
         } else if (0 == strcmp(line, "DVMTempDir")) {
             if (NULL != cfg->dvmtmpdir) {
@@ -256,6 +295,15 @@ int prte_bootstrap_parse(prte_bootstrap_config_t *cfg)
             }
             cfg->sessiontmpdir = strdup(ptr);
 
+        }
+        if (!good) {
+            /* put the line back together to show it as it was written */
+            ptr[-1] = '=';
+            prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prte-runtime.txt", "bootstrap-bad-entry", true,
+                           prte_process_info.nodename, path, line);
+            free(line);
+            fclose(fp);
+            goto cleanup;
         }
         /* Unknown keys are silently ignored for forward compatibility.
          * That is also what now happens to the ControllerLog* and PRTEDLog*

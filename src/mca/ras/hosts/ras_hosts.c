@@ -189,6 +189,12 @@ static pmix_status_t read_hostfile(const pmix_info_t *rq, size_t nrq, char *host
             free(line);
             continue;
         }
+        /* an entry, held to the count every file we read is (and the
+         * failure reported below, as any other limit is) */
+        if (!prte_textfile_count_entry(&tf)) {
+            free(line);
+            break;
+        }
         addslots = false;
         // because there can be arbitrary whitespace around keywords,
         // we manually parse the line to get the directives

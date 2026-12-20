@@ -553,6 +553,62 @@ static int test_naming(void)
     free(prte_plm_globals.base_nspace);
     unsetenv("PMIX_SERVER_NSPACE");
 
+    /* A base too long to leave room for "@" and a ten-digit jobid is
+     * refused, wherever it comes from: cut short, every job's name came out
+     * the same, and the jobid search then ran through every jobid. The
+     * longest that fits is taken, and its last jobid still fits whole. */
+    {
+        char longbase[PMIX_MAX_NSLEN + 2];
+        pmix_nspace_t nm;
+
+        memset(longbase, 'n', sizeof(longbase));
+        longbase[PMIX_MAX_NSLEN - 10] = '\0'; /* one too many */
+        setenv("PMIX_SERVER_NSPACE", longbase, 1);
+        prte_plm_globals.base_nspace = NULL;
+        CHECK("an inherited base too long for a jobid is refused",
+              PRTE_ERR_SILENT == prte_plm_base_set_hnp_name() &&
+              NULL == prte_plm_globals.base_nspace);
+        unsetenv("PMIX_SERVER_NSPACE");
+
+        prte_plm_globals.base_nspace = strdup(longbase);
+        CHECK("a derived base too long for a jobid is refused",
+              PRTE_ERR_SILENT == prte_plm_base_set_hnp_name());
+        free(prte_plm_globals.base_nspace);
+
+        longbase[PMIX_MAX_NSLEN - 11] = '\0'; /* the longest that fits */
+        prte_plm_globals.base_nspace = strdup(longbase);
+        CHECK("the longest base that fits is taken",
+              PRTE_SUCCESS == prte_plm_base_set_hnp_name());
+        prte_plm_globals.next_jobid = UINT32_MAX - 1;
+        CHECK("...and its largest jobid is named whole",
+              PRTE_SUCCESS == prte_plm_base_next_jobid(nm) &&
+              PMIX_MAX_NSLEN == strlen(nm) &&
+              0 == strcmp(nm + strlen(longbase), "@4294967294"));
+        free(prte_plm_globals.base_nspace);
+        prte_plm_globals.base_nspace = NULL;
+    }
+
+    /* PMIX_SERVER_RANK is a rank in full or refused */
+    setenv("PMIX_SERVER_NSPACE", "inherited-nspace", 1);
+    setenv("PMIX_SERVER_RANK", "12x", 1);
+    CHECK("a server rank with trailing junk is refused",
+          PRTE_ERR_SILENT == prte_plm_base_set_hnp_name());
+    free(prte_plm_globals.base_nspace);
+    prte_plm_globals.base_nspace = NULL;
+    setenv("PMIX_SERVER_RANK", "-1", 1);
+    CHECK("a negative server rank is refused",
+          PRTE_ERR_SILENT == prte_plm_base_set_hnp_name());
+    free(prte_plm_globals.base_nspace);
+    prte_plm_globals.base_nspace = NULL;
+    setenv("PMIX_SERVER_RANK", "7", 1);
+    CHECK("a server rank is taken",
+          PRTE_SUCCESS == prte_plm_base_set_hnp_name() && 7 == PRTE_PROC_MY_NAME->rank);
+    free(prte_plm_globals.base_nspace);
+    prte_plm_globals.base_nspace = NULL;
+    unsetenv("PMIX_SERVER_RANK");
+    unsetenv("PMIX_SERVER_NSPACE");
+    PRTE_PROC_MY_NAME->rank = 0;
+
     /* otherwise it derives one and hangs the HNP off it at "@0" */
     prte_plm_globals.base_nspace = strdup("prte-testhost-1234");
     CHECK("set_hnp_name succeeds", PRTE_SUCCESS == prte_plm_base_set_hnp_name());
@@ -1322,7 +1378,9 @@ typedef enum {
     REPORT_NO_URI,
     REPORT_NO_NODENAME,
     REPORT_SHORT_COMPRESSED,
-    REPORT_NO_TOPOLOGY
+    REPORT_NO_TOPOLOGY,
+    REPORT_BAD_NODENAME,
+    REPORT_BAD_ALIAS
 } report_flaw_t;
 
 static pmix_data_buffer_t *daemon_report(const pmix_proc_t *dname, report_flaw_t flaw)
@@ -1331,8 +1389,11 @@ static pmix_data_buffer_t *daemon_report(const pmix_proc_t *dname, report_flaw_t
     pmix_byte_object_t bo;
     pmix_topology_t topo;
     char *uri = (REPORT_NO_URI == flaw) ? "" : "prte-test-uri";
-    char *name = (REPORT_NO_NODENAME == flaw) ? "" : "plm-test-n1";
-    char *alias = NULL, *cpus = NULL;
+    char *name = (REPORT_NO_NODENAME == flaw)    ? ""
+                 : (REPORT_BAD_NODENAME == flaw) ? "plm test n1"
+                                                 : "plm-test-n1";
+    char *alias = (REPORT_BAD_ALIAS == flaw) ? "plm-test-a1,-plm-test-a2" : NULL;
+    char *cpus = NULL;
     bool compressed = (REPORT_SHORT_COMPRESSED == flaw);
     uint8_t shortbytes[2] = {0, 1};
 
@@ -1656,7 +1717,8 @@ static int test_malformed_daemon_report(void)
     void (*save_activate)(prte_job_t *, prte_job_state_t) = prte_state.activate_job_state;
     const char *what[] = {"an empty URI", "an empty node name",
                           "a compressed topology too short to decompress",
-                          "an empty topology"};
+                          "an empty topology", "a node name holding a space",
+                          "an alias beginning with '-'"};
 
     memcpy(&save_me, PRTE_PROC_MY_NAME, sizeof(pmix_proc_t));
     if (PRTE_SUCCESS != setup_vm_globals("plm-test-report")) {
@@ -1679,7 +1741,7 @@ static int test_malformed_daemon_report(void)
     PMIX_LOAD_PROCID(&hnp, PRTE_PROC_MY_NAME->nspace, 0);
 
     prte_state.activate_job_state = record_job_state;
-    for (int flaw = REPORT_NO_URI; flaw <= REPORT_NO_TOPOLOGY; flaw++) {
+    for (int flaw = REPORT_NO_URI; flaw <= REPORT_BAD_ALIAS; flaw++) {
         char label[128];
 
         recorded_job_state = -1;
@@ -1698,6 +1760,17 @@ static int test_malformed_daemon_report(void)
         CHECK(label, NULL != nd->name && 0 == strcmp("plm-test-n1", nd->name));
         snprintf(label, sizeof(label), "%s records no topology", what[flaw]);
         CHECK(label, NULL == nd->topology);
+        snprintf(label, sizeof(label), "%s keeps none of its aliases", what[flaw]);
+        {
+            bool kept = false;
+
+            for (int a = 0; NULL != nd->aliases && NULL != nd->aliases[a]; a++) {
+                if (NULL != strstr(nd->aliases[a], "plm-test-a")) {
+                    kept = true;
+                }
+            }
+            CHECK(label, !kept);
+        }
     }
     prte_state.activate_job_state = save_activate;
 
@@ -1707,6 +1780,98 @@ static int test_malformed_daemon_report(void)
     }
     return failures;
 }
+
+#if PRTE_TEST_PLM_SSH
+/*
+ * What plm/ssh reads from Grid Engine to decide whether to warn that
+ * "qrsh -inherit" - which carries each daemon's DVM key - is unencrypted:
+ * the rsh_command in force (the host's own over the cell's, "builtin" when
+ * neither sets it) and, for the builtin transport, the cell's
+ * security_mode.
+ */
+static int ge_case(const char *label, const char *global, const char *host,
+                   const char *bootstrap, bool want_plain, const char *want_transport,
+                   const char *want_mode)
+{
+    int failures = 0;
+    char *transport = NULL, *mode = NULL;
+    bool plain;
+
+    plain = prte_plm_ssh_ge_plaintext(global, host, bootstrap, &transport, &mode);
+    if (plain != want_plain) {
+        fprintf(stderr, "FAIL [ge %s]: plaintext %d, wanted %d\n", label, plain, want_plain);
+        failures++;
+    }
+    if (NULL == transport || 0 != strcmp(transport, want_transport)) {
+        fprintf(stderr, "FAIL [ge %s]: transport \"%s\", wanted \"%s\"\n", label,
+                (NULL == transport) ? "(null)" : transport, want_transport);
+        failures++;
+    }
+    if (NULL == mode || 0 != strcmp(mode, want_mode)) {
+        fprintf(stderr, "FAIL [ge %s]: mode \"%s\", wanted \"%s\"\n", label,
+                (NULL == mode) ? "(null)" : mode, want_mode);
+        failures++;
+    }
+    free(transport);
+    free(mode);
+    return failures;
+}
+
+static int test_ge_transport(void)
+{
+    int failures = 0;
+    /* as "qconf -sconf" prints the cell's configuration */
+    const char *g_builtin = "#global:\n"
+                            "execd_spool_dir              /opt/sge/default/spool\n"
+                            "qlogin_command               builtin\n"
+                            "rsh_daemon                   builtin\n"
+                            "rsh_command                  builtin\n"
+                            "rlogin_command               builtin\n";
+    const char *g_ssh = "#global:\n"
+                        "rsh_daemon                   /usr/sbin/sshd -i\n"
+                        "rsh_command                  /usr/bin/ssh -o BatchMode=yes\n";
+    const char *g_unset = "#global:\n"
+                          "execd_spool_dir              /opt/sge/default/spool\n"
+                          "rsh_daemon                   builtin\n"
+                          "rsh_command_extra            /usr/bin/ssh\n";
+    const char *g_rsh = "#global:\nrsh_command /usr/bin/rsh\n";
+    const char *g_none = "#global:\nrsh_command NONE\n";
+    const char *g_cont = "#global:\r\n"
+                         "execd_params                 ENABLE_ADDGRP_KILL=true \\\n"
+                         "                             H_MEMORYLOCKED=infinity\r\n"
+                         "rsh_command                  /usr/bin/ssh \\\n"
+                         "                             -x\r\n";
+    const char *h_ssh = "#node1:\nrsh_command /usr/bin/ssh\n";
+    const char *h_builtin = "#node1:\nrsh_command builtin\n";
+    /* the cell's bootstrap file */
+    const char *b_none = "# Version: 8.1.9\nadmin_user sgeadmin\nsecurity_mode none\n";
+    const char *b_csp = "admin_user sgeadmin\nsecurity_mode         csp\n";
+    const char *b_list = "security_mode afs, CSP\n";
+    const char *b_tls = "security_mode tls\n";
+    const char *b_munge = "security_mode munge\n";
+
+    failures += ge_case("builtin, mode none", g_builtin, NULL, b_none, true, "builtin", "none");
+    failures += ge_case("builtin, no bootstrap", g_builtin, NULL, NULL, true, "builtin", "none");
+    failures += ge_case("unset is builtin", g_unset, NULL, b_none, true, "builtin", "none");
+    failures += ge_case("no configuration", NULL, NULL, NULL, true, "builtin", "none");
+    failures += ge_case("builtin, csp", g_builtin, NULL, b_csp, false, "builtin", "csp");
+    failures += ge_case("builtin, csp in a list", g_builtin, NULL, b_list, false, "builtin",
+                        "afs, CSP");
+    failures += ge_case("builtin, tls", g_builtin, NULL, b_tls, false, "builtin", "tls");
+    failures += ge_case("builtin, munge", g_builtin, NULL, b_munge, true, "builtin", "munge");
+    failures += ge_case("ssh", g_ssh, NULL, b_none, false, "/usr/bin/ssh -o BatchMode=yes",
+                        "none");
+    failures += ge_case("host ssh over cell builtin", g_builtin, h_ssh, b_none, false,
+                        "/usr/bin/ssh", "none");
+    failures += ge_case("host builtin over cell ssh", g_ssh, h_builtin, b_none, true, "builtin",
+                        "none");
+    failures += ge_case("rsh, even under csp", g_rsh, NULL, b_csp, true, "/usr/bin/rsh", "csp");
+    failures += ge_case("NONE starts nothing", g_none, NULL, b_none, false, "NONE", "none");
+    failures += ge_case("continued lines, CRLF", g_cont, NULL, b_none, false, "/usr/bin/ssh",
+                        "none");
+    return failures;
+}
+#endif
 
 int main(void)
 {
@@ -1764,6 +1929,9 @@ int main(void)
     failures += test_late_report_keeps_termination();
     failures += test_malformed_daemon_report();
     failures += test_reports_from_host_daemon();
+#if PRTE_TEST_PLM_SSH
+    failures += test_ge_transport();
+#endif
     /* leaves the global job/node pools populated, so run it last */
     failures += test_setup_vm();
 

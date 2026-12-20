@@ -2053,6 +2053,15 @@ void prte_plm_base_daemon_callback(int status, pmix_proc_t *sender, pmix_data_bu
             prted_failed_launch = true;
             goto CLEANUP;
         }
+        /* the node is renamed to this below, so it is held to the rule a
+         * resource manager's names are (prte_ras_base_node_insert) */
+        if (!prte_util_node_name_ok(nodename)) {
+            prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-plm-base.txt", "bad-reported-name", true,
+                           PRTE_NAME_PRINT(&daemon->name), daemon->node->name, nodename,
+                           PRTE_NODE_NAME_MAX);
+            prted_failed_launch = true;
+            goto CLEANUP;
+        }
 
         if (!pmix_net_isaddr(nodename) &&
             NULL != (ptr = strchr(nodename, '.'))) {
@@ -2103,6 +2112,19 @@ void prte_plm_base_daemon_callback(int status, pmix_proc_t *sender, pmix_data_bu
              * spec will use to refer to this node. Replacing the array would
              * both leak it and lose those names, breaking node matching */
             dalias = PMIx_Argv_split(alias, ',');
+            /* an alias is a name the node is matched by, so it is held to
+             * the same rule as the node's name, checked before any is kept */
+            for (na = 0; NULL != dalias && NULL != dalias[na]; na++) {
+                if (!prte_util_node_name_ok(dalias[na])) {
+                    prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-plm-base.txt", "bad-reported-name",
+                                   true, PRTE_NAME_PRINT(&daemon->name), daemon->node->name,
+                                   dalias[na], PRTE_NODE_NAME_MAX);
+                    PMIx_Argv_free(dalias);
+                    free(alias);
+                    prted_failed_launch = true;
+                    goto CLEANUP;
+                }
+            }
             for (na = 0; NULL != dalias && NULL != dalias[na]; na++) {
                 PMIx_Argv_append_unique_nosize(&daemon->node->aliases, dalias[na]);
             }

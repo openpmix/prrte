@@ -356,6 +356,56 @@ int test_textfile(void)
             }
         }
 
+        /* and a file of more than PRTE_TEXTFILE_MAX_ENTRIES entries is
+         * refused at the first one past it. Blank lines and comments are
+         * not entries, so a file of exactly the limit, with them between,
+         * reads to its end. */
+        for (k = 0; k < 2; k++) {
+            size_t n, nread = 0;
+            int lines = 0;
+
+            fp = fopen(path, "w");
+            if (NULL == fp) {
+                break;
+            }
+            for (n = 0; n < (size_t) PRTE_TEXTFILE_MAX_ENTRIES + k; n++) {
+                if (0 == n % 100000) {
+                    fputs("\n# not an entry\n", fp);
+                    lines += 2;
+                }
+                fputs("a\n", fp);
+                lines++;
+            }
+            fclose(fp);
+            CHECK("a file of many entries opens",
+                  PRTE_SUCCESS == prte_textfile_open(&tf, path, geteuid(), getegid()));
+            while (NULL != prte_textfile_next(&tf)) {
+                nread++;
+            }
+            if (0 == k) {
+                CHECK("a file of exactly the entry limit reads whole",
+                      !tf.failed && (size_t) PRTE_TEXTFILE_MAX_ENTRIES == nread);
+            } else {
+                CHECK("one entry more is refused, at that entry",
+                      tf.failed && PRTE_TEXTFILE_LIMIT_ENTRIES == tf.limit &&
+                          (size_t) PRTE_TEXTFILE_MAX_ENTRIES == nread && lines == tf.lineno);
+            }
+            prte_textfile_close(&tf);
+        }
+        /* the raw reader's caller counts its own entries the same way */
+        {
+            size_t n;
+            bool ok = true;
+
+            memset(&tf, 0, sizeof(tf));
+            for (n = 0; n < (size_t) PRTE_TEXTFILE_MAX_ENTRIES && ok; n++) {
+                ok = prte_textfile_count_entry(&tf);
+            }
+            CHECK("counting to the entry limit is allowed", ok && !tf.failed);
+            CHECK("one more is not", !prte_textfile_count_entry(&tf) && tf.failed &&
+                                         PRTE_TEXTFILE_LIMIT_ENTRIES == tf.limit);
+        }
+
         /* the raw reader, for a reader with a syntax of its own */
         fp = fopen(path, "w");
         if (NULL != fp) {

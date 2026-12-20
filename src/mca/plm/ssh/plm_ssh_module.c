@@ -101,6 +101,7 @@
 #include "src/mca/plm/ssh/plm_ssh.h"
 #include "src/util/prte_dvm_key.h"
 #include "src/util/prte_hmac.h"
+#include "src/util/prte_child.h"
 
 static int ssh_init(void);
 static int ssh_launch(prte_job_t *jdata);
@@ -159,14 +160,17 @@ static const char *prte_plm_ssh_shell_name[7]
 /*
  * Local functions
  */
-static void set_handler_default(int sig);
 static prte_plm_ssh_shell_t find_shell(char *shell);
 static int launch_agent_setup(const char *agent, char *path);
-static void ssh_child(int argc, char **argv, int keyfd) __prte_attribute_noreturn__;
-static int ssh_probe(char *nodename, prte_plm_ssh_shell_t *shell);
+/* a launch, going on once the remote shell is known */
+typedef void (*shell_known_fn_t)(prte_plm_ssh_shell_t shell, void *cbdata);
+/* a launch that will not go on, because we are finalizing */
+typedef void (*shell_abandon_fn_t)(void *cbdata);
+static int with_remote_shell(const char *nodename, const int *port, shell_known_fn_t done,
+                             shell_abandon_fn_t abandon, void *cbdata);
 static bool host_arg_ok(const char *host);
-static int setup_shell(prte_plm_ssh_shell_t *sshell, prte_plm_ssh_shell_t *lshell, char *nodename,
-                       int *argc, char ***argv);
+static char *sh_quote(const char *str);
+static int setup_shell(prte_plm_ssh_shell_t remote_shell, int *argc, char ***argv);
 static void launch_daemons(int fd, short args, void *cbdata);
 static void process_launch_list(int fd, short args, void *cbdata);
 
@@ -174,11 +178,49 @@ static void process_launch_list(int fd, short args, void *cbdata);
 static int num_in_progress = 0;
 static pmix_list_t launch_list;
 static prte_event_t launch_event;
+/* shell probes waiting for an answer */
+static pmix_list_t probe_list;
+
+/* A node's login shell being asked for, until the agent answers. The launch
+ * that wanted it goes on from the answer, so that the agent - which can
+ * take as long as its connect timeout to a node that does not answer -
+ * does not hold up the progress thread meanwhile. */
+typedef struct {
+    pmix_list_item_t super;
+    prte_child_t *child;
+    char *nodename;
+    shell_known_fn_t done;
+    shell_abandon_fn_t abandon;
+    void *cbdata;
+} ssh_probe_t;
+
+static void probe_con(ssh_probe_t *p)
+{
+    p->child = NULL;
+    p->nodename = NULL;
+    p->done = NULL;
+    p->abandon = NULL;
+    p->cbdata = NULL;
+}
+static void probe_des(ssh_probe_t *p)
+{
+    if (NULL != p->child) {
+        PMIX_RELEASE(p->child);
+    }
+    free(p->nodename);
+}
+static PMIX_CLASS_INSTANCE(ssh_probe_t, pmix_list_item_t, probe_con, probe_des);
 static char *ssh_agent_path = NULL;
 static char **ssh_agent_argv = NULL;
 /* the agent carries what it forwards unencrypted (rsh and its relatives), so
  * it cannot be given the DVM key - see setup_launch() */
 static bool agent_unencrypted = false;
+/* Grid Engine's account of the channel qrsh carries each daemon's key over,
+ * asked for once per DVM - see ge_check_start() */
+static bool ge_checked = false;
+static prte_child_t *ge_child = NULL;
+static char *ge_global = NULL;
+static void ge_check_start(void);
 
 /**
  * Init the module
@@ -205,8 +247,8 @@ static int ssh_init(void)
          *
          * The daemon's key comes down the agent's stdin (process_launch_list),
          * so qrsh must forward it: no "-nostdin". That flag only kept qrsh
-         * from reading our own stdin, which ssh_child replaces with the key
-         * pipe anyway. */
+         * from reading our own stdin, which the launch replaces with the key
+         * anyway. */
         PMIx_Argv_append_nosize(&ssh_agent_argv, "-V");
         if (0 < pmix_output_get_verbosity(prte_plm_base_framework.framework_output)) {
             PMIx_Argv_append_nosize(&ssh_agent_argv, "-verbose");
@@ -243,6 +285,7 @@ static int ssh_init(void)
 
     /* setup the event for metering the launch */
     PMIX_CONSTRUCT(&launch_list, pmix_list_t);
+    PMIX_CONSTRUCT(&probe_list, pmix_list_t);
     prte_event_set(prte_event_base, &launch_event, -1, 0, process_launch_list, NULL);
 
     /* start the recvs */
@@ -263,29 +306,25 @@ static int ssh_init(void)
 }
 
 /**
- * Callback on daemon exit.
+ * The agent that launched a daemon has ended - or could not be started,
+ * which is reported the same way. failed says whether it ended in error,
+ * and xstat is the exit status to report for it.
  */
-static void ssh_wait_daemon(int sd, short flags, void *cbdata)
+static void daemon_ended(prte_plm_ssh_caddy_t *caddy, bool failed, int32_t xstat)
 {
     prte_job_t *jdata;
-    prte_wait_tracker_t *t2 = (prte_wait_tracker_t *) cbdata;
-    prte_plm_ssh_caddy_t *caddy = (prte_plm_ssh_caddy_t *) t2->cbdata;
     prte_proc_t *daemon = caddy->daemon;
     pmix_status_t rc;
-    int32_t xstat;
-    PRTE_HIDE_UNUSED_PARAMS(sd, flags);
 
     if (prte_prteds_term_ordered || prte_abnormal_term_ordered) {
         /* ignore any such report - it will occur if we left the
          * session attached, e.g., while debugging
          */
         PMIX_RELEASE(caddy);
-        PMIX_RELEASE(t2);
         return;
     }
 
-    if (!WIFEXITED(daemon->exit_code)
-        || WEXITSTATUS(daemon->exit_code) != 0) { /* if abnormal exit */
+    if (failed) {
         /* if we are not the HNP, send a message to the HNP alerting it
          * to the failure
          */
@@ -294,38 +333,29 @@ static void ssh_wait_daemon(int sd, short flags, void *cbdata)
             PMIX_OUTPUT_VERBOSE(
                 (1, prte_plm_base_framework.framework_output, "%s daemon %s failed with status %d",
                  PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_VPID_PRINT(daemon->name.rank),
-                 WEXITSTATUS(daemon->exit_code)));
+                 (int) xstat));
             PMIX_DATA_BUFFER_CREATE(buf);
             rc = PMIx_Data_pack(NULL, buf, &(daemon->name.rank), 1, PMIX_PROC_RANK);
             if (PMIX_SUCCESS != rc) {
                 PMIX_ERROR_LOG(rc);
                 PMIX_DATA_BUFFER_RELEASE(buf);
-                PMIX_RELEASE(caddy);
-                PMIX_RELEASE(t2);
-                return;
+                goto done;
             }
-            /* send a plain exit status - the HNP records what it is given.
-             * daemon->exit_code is a raw waitpid() status here, so decode it
-             * rather than putting a wait status on the wire (remote_spawn's
-             * failure report on this same tag sends a PRTE error code, so the
-             * receiver cannot know which it was handed) */
-            xstat = WIFEXITED(daemon->exit_code) ? WEXITSTATUS(daemon->exit_code)
-                                                 : PRTE_ERROR_DEFAULT_EXIT_CODE;
+            /* send a plain exit status - the HNP records what it is given,
+             * and a raw wait status on the wire would be read as one
+             * (remote_spawn's failure report on this same tag sends a PRTE
+             * error code, so the receiver cannot know which it was handed) */
             rc = PMIx_Data_pack(NULL, buf, &xstat, 1, PMIX_INT32);
             if (PMIX_SUCCESS != rc) {
                 PMIX_ERROR_LOG(rc);
                 PMIX_DATA_BUFFER_RELEASE(buf);
-                PMIX_RELEASE(caddy);
-                PMIX_RELEASE(t2);
-                return;
+                goto done;
             }
             PRTE_RML_SEND(rc, PRTE_PROC_MY_HNP->rank, buf, PRTE_RML_TAG_REPORT_REMOTE_LAUNCH);
             if (PRTE_SUCCESS != rc) {
                 PRTE_ERROR_LOG(rc);
                 PMIX_DATA_BUFFER_RELEASE(buf);
-                PMIX_RELEASE(caddy);
-                PMIX_RELEASE(t2);
-                return;
+                goto done;
             }
             /* note that this daemon failed */
             daemon->state = PRTE_PROC_STATE_FAILED_TO_START;
@@ -347,11 +377,12 @@ static void ssh_wait_daemon(int sd, short flags, void *cbdata)
                         "try again.\n"
                         "------------------------------------------------------------",
                         prte_tool_basename, prte_process_info.nodename,
-                        (NULL == daemon->node->name) ? "<unknown>" : daemon->node->name,
-                        WEXITSTATUS(daemon->exit_code));
+                        (NULL == daemon->node || NULL == daemon->node->name)
+                            ? "<unknown>" : daemon->node->name,
+                        (int) xstat);
 
             /* set the exit status */
-            PRTE_UPDATE_EXIT_STATUS(WEXITSTATUS(daemon->exit_code));
+            PRTE_UPDATE_EXIT_STATUS(xstat);
             /* note that this daemon failed */
             daemon->state = PRTE_PROC_STATE_FAILED_TO_START;
             /* increment the #daemons terminated so we will exit properly */
@@ -365,6 +396,7 @@ static void ssh_wait_daemon(int sd, short flags, void *cbdata)
         }
     }
 
+done:
     /* one fewer ssh in flight - admit the next from the launch list */
     --num_in_progress;
     if (num_in_progress < prte_mca_plm_ssh_component.num_concurrent) {
@@ -372,21 +404,30 @@ static void ssh_wait_daemon(int sd, short flags, void *cbdata)
         prte_event_active(&launch_event, EV_WRITE, 1);
     }
     /* cleanup - the caddy was handed to us by process_launch_list and
-     * nobody else owns it (the wait tracker only releases its child), so
-     * releasing it here is what frees the launch argv and the retained
-     * daemon proc. Missing this leaks one copy of the full remote command
-     * line for every daemon we start */
+     * nobody else owns it, so releasing it here is what frees the launch
+     * argv and the retained daemon proc. Missing this leaks one copy of the
+     * full remote command line for every daemon we start */
     PMIX_RELEASE(caddy);
-    PMIX_RELEASE(t2);
 }
 
-static int setup_launch(int *argcptr, char ***argvptr, char *nodename, int *node_name_index1,
-                        int *proc_vpid_index, char *prefix_dir, char *pmix_prefix)
+/* The launch agent of a daemon has been reaped */
+static void ssh_wait_daemon(prte_child_t *child, void *cbdata)
+{
+    prte_plm_ssh_caddy_t *caddy = (prte_plm_ssh_caddy_t *) cbdata;
+
+    caddy->daemon->exit_code = child->status;
+    daemon_ended(caddy, !prte_child_succeeded(child->status),
+                 WIFEXITED(child->status) ? WEXITSTATUS(child->status)
+                                          : PRTE_ERROR_DEFAULT_EXIT_CODE);
+}
+
+static int setup_launch(int *argcptr, char ***argvptr, prte_plm_ssh_shell_t remote_shell,
+                        int *node_name_index1, int *proc_vpid_index, char *prefix_dir,
+                        char *pmix_prefix)
 {
     int argc;
     char **argv;
     char *param, *value, *value2;
-    prte_plm_ssh_shell_t remote_shell, local_shell;
     int orted_argc;
     char **orted_argv;
     char *orted_cmd, *orted_prefix, *final_cmd;
@@ -395,7 +436,8 @@ static int setup_launch(int *argcptr, char ***argvptr, char *nodename, int *node
     int i;
     char *full_orted_cmd = NULL;
     char **final_argv = NULL;
-    char *tmp;
+    char *tmp, *q;
+    int cmd_index;
 
     /* The daemon's key goes down the agent's stdin and the agent takes it
      * to the remote node, so the agent's channel is the key's channel: rsh
@@ -454,7 +496,7 @@ static int setup_launch(int *argcptr, char ***argvptr, char *nodename, int *node
     pmix_argv_append(&argc, &argv, "<template>");
 
     /* setup the correct shell info */
-    if (PRTE_SUCCESS != (rc = setup_shell(&remote_shell, &local_shell, nodename, &argc, &argv))) {
+    if (PRTE_SUCCESS != (rc = setup_shell(remote_shell, &argc, &argv))) {
         PRTE_ERROR_LOG(rc);
         PMIx_Argv_free(argv);
         return rc;
@@ -510,141 +552,68 @@ static int setup_launch(int *argcptr, char ***argvptr, char *nodename, int *node
     }
     PMIx_Argv_free(orted_argv); /* done with this */
 
+    /* Everything below is read by the remote shell, so every value put into
+     * it is quoted as one word (sh_quote()) - a directory with a space in
+     * it, or a '$' or a quote in a value, is then passed as it is rather
+     * than split or expanded. Only what is shell syntax on purpose is left
+     * bare: the commands themselves, and the $LD_LIBRARY_PATH a path is put
+     * ahead of. */
+
     /* if they asked us to change directory, do so */
     if (NULL != prte_mca_plm_ssh_component.chdir) {
-        pmix_asprintf(&tmp, "cd %s", prte_mca_plm_ssh_component.chdir);
+        q = sh_quote(prte_mca_plm_ssh_component.chdir);
+        pmix_asprintf(&tmp, "cd %s", q);
+        free(q);
         PMIx_Argv_append_nosize(&final_argv, tmp);
         free(tmp);
     }
 
     if (NULL != prefix_dir || NULL != pmix_prefix) {
+        char *libs, *qlibs;
+
         value = pmix_basename(prte_install_dirs.libdir);
         value2 = pmix_basename(pmix_pinstall_dirs.libdir);
-        if (PRTE_PLM_SSH_SHELL_SH == remote_shell ||
-            PRTE_PLM_SSH_SHELL_KSH == remote_shell ||
-            PRTE_PLM_SSH_SHELL_ZSH == remote_shell ||
-            PRTE_PLM_SSH_SHELL_BASH == remote_shell) {
-            if (NULL != prefix_dir) {
-                pmix_asprintf(&tmp, "PRTE_PREFIX=%s", prefix_dir);
-                PMIx_Argv_append_nosize(&final_argv, tmp);
-                PMIx_Argv_append_nosize(&final_argv, "export PRTE_PREFIX");
-                free(tmp);
-                if (NULL != pmix_prefix) {
-                    pmix_asprintf(&tmp, "PMIX_PREFIX=%s", pmix_prefix);
-                    PMIx_Argv_append_nosize(&final_argv, tmp);
-                    PMIx_Argv_append_nosize(&final_argv, "export PMIX_PREFIX");
-                    free(tmp);
-                    pmix_asprintf(&tmp, "LD_LIBRARY_PATH=%s/%s:%s/%s:$LD_LIBRARY_PATH",
-                                  prefix_dir, value, pmix_prefix, value2);
-                } else {
-                    pmix_asprintf(&tmp, "LD_LIBRARY_PATH=%s/%s:%s:$LD_LIBRARY_PATH",
-                                  prefix_dir, value, pmix_pinstall_dirs.libdir);
-                }
+        /* the library directories the daemon is to look in first */
+        if (NULL != prefix_dir) {
+            if (NULL != pmix_prefix) {
+                pmix_asprintf(&libs, "%s/%s:%s/%s", prefix_dir, value, pmix_prefix, value2);
             } else {
-                // pmix_prefix must not be NULL
-                pmix_asprintf(&tmp, "PMIX_PREFIX=%s", pmix_prefix);
-                PMIx_Argv_append_nosize(&final_argv, tmp);
-                PMIx_Argv_append_nosize(&final_argv, "export PMIX_PREFIX");
-                free(tmp);
-                pmix_asprintf(&tmp, "LD_LIBRARY_PATH=%s/%s:$LD_LIBRARY_PATH",
-                              pmix_prefix, value2);
+                pmix_asprintf(&libs, "%s/%s:%s", prefix_dir, value, pmix_pinstall_dirs.libdir);
             }
-            PMIx_Argv_append_nosize(&final_argv, tmp);
-            PMIx_Argv_append_nosize(&final_argv, "export LD_LIBRARY_PATH");
-            free(tmp);
-            if (NULL != prefix_dir) {
-                if (NULL != pmix_prefix) {
-                    pmix_asprintf(&tmp, "DYLD_LIBRARY_PATH=%s/%s:%s/%s:$DYLD_LIBRARY_PATH",
-                                  prefix_dir, value, pmix_prefix, value2);
-                } else {
-                    pmix_asprintf(&tmp, "DYLD_LIBRARY_PATH=%s/%s:%s:$DYLD_LIBRARY_PATH",
-                                  prefix_dir, value, pmix_pinstall_dirs.libdir);
-                }
-            } else {
-                // pmix_prefix must not be NULL
-                pmix_asprintf(&tmp, "DYLD_LIBRARY_PATH=%s/%s:$DYLD_LIBRARY_PATH",
-                              pmix_prefix, value2);
-            }
-            PMIx_Argv_append_nosize(&final_argv, tmp);
-            PMIx_Argv_append_nosize(&final_argv, "export DYLD_LIBRARY_PATH");
-            free(tmp);
         } else {
-            /* [t]csh is a bit more challenging -- we
-             have to check whether LD_LIBRARY_PATH
-             is already set before we try to set it.
-             Must be very careful about obeying
-             [t]csh's order of evaluation and not
-             using a variable before it is defined.
-             See this thread for more details:
-             https://www.open-mpi.org/community/lists/users/2006/01/0517.php. */
-            /* if there is nothing preceding orted, then we can just
-             * assemble the cmd with the orted_cmd at the end. Otherwise,
-             * we have to insert the orted_prefix in the right place
-             */
-            if (NULL != prefix_dir) {
-                pmix_asprintf(&tmp, "setenv PRTE_PREFIX %s", prefix_dir);
-                PMIx_Argv_append_nosize(&final_argv, tmp);
-                free(tmp);
-                if (NULL != pmix_prefix) {
-                    pmix_asprintf(&tmp, "setenv PMIX_PREFIX %s", pmix_prefix);
-                    PMIx_Argv_append_nosize(&final_argv, tmp);
-                    free(tmp);
-                }
-            } else {
-                // pmix_prefix must not be NULL
-                pmix_asprintf(&tmp, "setenv PMIX_PREFIX %s", pmix_prefix);
-                PMIx_Argv_append_nosize(&final_argv, tmp);
-                free(tmp);
-            }
-            PMIx_Argv_append_nosize(&final_argv, "if ( $?LD_LIBRARY_PATH == 1 ) set PRTE_have_llp");
-            if (NULL != prefix_dir) {
-                if (NULL != pmix_prefix) {
-                    pmix_asprintf(&tmp, "if ( $?LD_LIBRARY_PATH == 0 ) setenv LD_LIBRARY_PATH %s/%s:%s/%s",
-                                  prefix_dir, value, pmix_prefix, value2);
-                } else {
-                    pmix_asprintf(&tmp, "if ( $?LD_LIBRARY_PATH == 0 ) setenv LD_LIBRARY_PATH %s/%s:%s",
-                                  prefix_dir, value, pmix_pinstall_dirs.libdir);
-                }
-            } else {
-                // pmix_prefix must not be NULL
-                pmix_asprintf(&tmp, "if ( $?LD_LIBRARY_PATH == 0 ) setenv LD_LIBRARY_PATH %s/%s",
-                              pmix_prefix, value2);
-            }
-            PMIx_Argv_append_nosize(&final_argv, tmp);
-            free(tmp);
-            if (NULL != prefix_dir) {
-                if (NULL != pmix_prefix) {
-                    pmix_asprintf(&tmp, "if ( $?PRTE_have_llp == 1 ) setenv LD_LIBRARY_PATH %s/%s:%s/%s:$LD_LIBRARY_PATH",
-                                  prefix_dir, value, pmix_prefix, value2);
-                } else {
-                    pmix_asprintf(&tmp, "if ( $?PRTE_have_llp == 1 ) setenv LD_LIBRARY_PATH %s/%s:%s:$LD_LIBRARY_PATH",
-                                  prefix_dir, value, pmix_pinstall_dirs.libdir);
-                }
-            } else {
-                // pmix_prefix must not be NULL
-                pmix_asprintf(&tmp, "if ( $?PRTE_have_llp == 1 ) setenv LD_LIBRARY_PATH %s/%s:$LD_LIBRARY_PATH",
-                              pmix_prefix, value2);
-            }
-            PMIx_Argv_append_nosize(&final_argv, tmp);
-            free(tmp);
+            // pmix_prefix must not be NULL
+            pmix_asprintf(&libs, "%s/%s", pmix_prefix, value2);
         }
         free(value);
         free(value2);
-    }
+        qlibs = sh_quote(libs);
+        free(libs);
 
-
-
-    /* if the user specified a library path to pass, set it up now */
-    if (NULL != prte_mca_plm_ssh_component.pass_libpath) {
         if (PRTE_PLM_SSH_SHELL_SH == remote_shell ||
             PRTE_PLM_SSH_SHELL_KSH == remote_shell ||
             PRTE_PLM_SSH_SHELL_ZSH == remote_shell ||
             PRTE_PLM_SSH_SHELL_BASH == remote_shell) {
-            pmix_asprintf(&tmp, "LD_LIBRARY_PATH=%s:$LD_LIBRARY_PATH", prte_mca_plm_ssh_component.pass_libpath);
+            if (NULL != prefix_dir) {
+                q = sh_quote(prefix_dir);
+                pmix_asprintf(&tmp, "PRTE_PREFIX=%s", q);
+                free(q);
+                PMIx_Argv_append_nosize(&final_argv, tmp);
+                PMIx_Argv_append_nosize(&final_argv, "export PRTE_PREFIX");
+                free(tmp);
+            }
+            if (NULL != pmix_prefix) {
+                q = sh_quote(pmix_prefix);
+                pmix_asprintf(&tmp, "PMIX_PREFIX=%s", q);
+                free(q);
+                PMIx_Argv_append_nosize(&final_argv, tmp);
+                PMIx_Argv_append_nosize(&final_argv, "export PMIX_PREFIX");
+                free(tmp);
+            }
+            pmix_asprintf(&tmp, "LD_LIBRARY_PATH=%s:$LD_LIBRARY_PATH", qlibs);
             PMIx_Argv_append_nosize(&final_argv, tmp);
             PMIx_Argv_append_nosize(&final_argv, "export LD_LIBRARY_PATH");
             free(tmp);
-            pmix_asprintf(&tmp, "DYLD_LIBRARY_PATH=%s:$DYLD_LIBRARY_PATH", prte_mca_plm_ssh_component.pass_libpath);
+            pmix_asprintf(&tmp, "DYLD_LIBRARY_PATH=%s:$DYLD_LIBRARY_PATH", qlibs);
             PMIx_Argv_append_nosize(&final_argv, tmp);
             PMIx_Argv_append_nosize(&final_argv, "export DYLD_LIBRARY_PATH");
             free(tmp);
@@ -657,20 +626,59 @@ static int setup_launch(int *argcptr, char ***argvptr, char *nodename, int *node
              using a variable before it is defined.
              See this thread for more details:
              https://www.open-mpi.org/community/lists/users/2006/01/0517.php. */
-            /* if there is nothing preceding orted, then we can just
-             * assemble the cmd with the orted_cmd at the end. Otherwise,
-             * we have to insert the orted_prefix in the right place
-             */
+            if (NULL != prefix_dir) {
+                q = sh_quote(prefix_dir);
+                pmix_asprintf(&tmp, "setenv PRTE_PREFIX %s", q);
+                free(q);
+                PMIx_Argv_append_nosize(&final_argv, tmp);
+                free(tmp);
+            }
+            if (NULL != pmix_prefix) {
+                q = sh_quote(pmix_prefix);
+                pmix_asprintf(&tmp, "setenv PMIX_PREFIX %s", q);
+                free(q);
+                PMIx_Argv_append_nosize(&final_argv, tmp);
+                free(tmp);
+            }
             PMIx_Argv_append_nosize(&final_argv, "if ( $?LD_LIBRARY_PATH == 1 ) set PRTE_have_llp");
-            pmix_asprintf(&tmp, "if ( $?LD_LIBRARY_PATH == 0 ) setenv LD_LIBRARY_PATH %s", prte_mca_plm_ssh_component.pass_libpath);
+            pmix_asprintf(&tmp, "if ( $?LD_LIBRARY_PATH == 0 ) setenv LD_LIBRARY_PATH %s", qlibs);
             PMIx_Argv_append_nosize(&final_argv, tmp);
             free(tmp);
-            pmix_asprintf(&tmp, "if ( $?PRTE_have_llp == 1 ) setenv LD_LIBRARY_PATH %s:$LD_LIBRARY_PATH", prte_mca_plm_ssh_component.pass_libpath);
+            pmix_asprintf(&tmp, "if ( $?PRTE_have_llp == 1 ) setenv LD_LIBRARY_PATH %s:$LD_LIBRARY_PATH",
+                          qlibs);
             PMIx_Argv_append_nosize(&final_argv, tmp);
             free(tmp);
         }
+        free(qlibs);
     }
 
+    /* if the user specified a library path to pass, set it up now */
+    if (NULL != prte_mca_plm_ssh_component.pass_libpath) {
+        q = sh_quote(prte_mca_plm_ssh_component.pass_libpath);
+        if (PRTE_PLM_SSH_SHELL_SH == remote_shell ||
+            PRTE_PLM_SSH_SHELL_KSH == remote_shell ||
+            PRTE_PLM_SSH_SHELL_ZSH == remote_shell ||
+            PRTE_PLM_SSH_SHELL_BASH == remote_shell) {
+            pmix_asprintf(&tmp, "LD_LIBRARY_PATH=%s:$LD_LIBRARY_PATH", q);
+            PMIx_Argv_append_nosize(&final_argv, tmp);
+            PMIx_Argv_append_nosize(&final_argv, "export LD_LIBRARY_PATH");
+            free(tmp);
+            pmix_asprintf(&tmp, "DYLD_LIBRARY_PATH=%s:$DYLD_LIBRARY_PATH", q);
+            PMIx_Argv_append_nosize(&final_argv, tmp);
+            PMIx_Argv_append_nosize(&final_argv, "export DYLD_LIBRARY_PATH");
+            free(tmp);
+        } else {
+            /* [t]csh: see the prefix case above */
+            PMIx_Argv_append_nosize(&final_argv, "if ( $?LD_LIBRARY_PATH == 1 ) set PRTE_have_llp");
+            pmix_asprintf(&tmp, "if ( $?LD_LIBRARY_PATH == 0 ) setenv LD_LIBRARY_PATH %s", q);
+            PMIx_Argv_append_nosize(&final_argv, tmp);
+            free(tmp);
+            pmix_asprintf(&tmp, "if ( $?PRTE_have_llp == 1 ) setenv LD_LIBRARY_PATH %s:$LD_LIBRARY_PATH", q);
+            PMIx_Argv_append_nosize(&final_argv, tmp);
+            free(tmp);
+        }
+        free(q);
+    }
 
     /* we now need to assemble the actual cmd that will be executed - this depends
      * upon whether or not a prefix directory is being used
@@ -689,8 +697,10 @@ static int setup_launch(int *argcptr, char ***argvptr, char *nodename, int *node
                     pmix_asprintf(&tmp, "%s/%s", prefix_dir, value);
                 }
                 free(value);
-                pmix_asprintf(&full_orted_cmd, "%s/%s", tmp, orted_cmd);
+                pmix_asprintf(&value, "%s/%s", tmp, orted_cmd);
                 free(tmp);
+                full_orted_cmd = sh_quote(value);
+                free(value);
             } else {
                 /* someone specified something different, so don't prefix it */
                 full_orted_cmd = strdup(orted_cmd);
@@ -705,8 +715,10 @@ static int setup_launch(int *argcptr, char ***argvptr, char *nodename, int *node
                 pmix_asprintf(&tmp, "%s/%s", prefix_dir, value);
             }
             free(value);
-            pmix_asprintf(&full_orted_cmd, "%s/prted", tmp);
+            pmix_asprintf(&value, "%s/prted", tmp);
             free(tmp);
+            full_orted_cmd = sh_quote(value);
+            free(value);
         }
     } else {
         full_orted_cmd = orted_cmd;
@@ -734,6 +746,7 @@ static int setup_launch(int *argcptr, char ***argvptr, char *nodename, int *node
     /* now add the final cmd to the argv array */
     final_cmd = PMIx_Argv_join(final_argv, ';');
     PMIx_Argv_free(final_argv);
+    cmd_index = argc;
     pmix_argv_append(&argc, &argv, final_cmd);
     free(final_cmd); /* done with this */
 
@@ -784,8 +797,24 @@ static int setup_launch(int *argcptr, char ***argvptr, char *nodename, int *node
         pmix_argv_append(&argc, &argv, prte_process_info.my_uri);
     }
 
-    /* protect the params */
-    prte_plm_base_wrap_args(argv);
+    /* The daemon's arguments are read by the remote shell too: each is
+     * quoted as one word (which also takes the place of the double quotes
+     * prte_plm_base_wrap_args() puts around an MCA value for the launchers
+     * that have no shell in the way - inside those, '$', '`', backslash and '"'
+     * are still the shell's). The vpid slot is filled in later, with digits
+     * alone. */
+    for (i = cmd_index + 1; NULL != argv[i]; i++) {
+        if (i == *proc_vpid_index) {
+            continue;
+        }
+        q = sh_quote(argv[i]);
+        if (NULL == q) {
+            PMIx_Argv_free(argv);
+            return PRTE_ERR_OUT_OF_RESOURCE;
+        }
+        free(argv[i]);
+        argv[i] = q;
+    }
 
     value = PMIx_Argv_join(argv, ' ');
     if (sysconf(_SC_ARG_MAX) < (int) strlen(value)) {
@@ -817,140 +846,67 @@ static int setup_launch(int *argcptr, char ***argvptr, char *nodename, int *node
     return PRTE_SUCCESS;
 }
 
-/* actually ssh the child */
-static void ssh_child(int argc, char **argv, int keyfd)
+/* Tell the HNP that the daemon at rank, one of ours to launch, could not be
+ * - or, given our own rank, that none of them could */
+static void report_remote_failure(pmix_rank_t rank, int rc)
 {
-    char **env;
-    char *var;
-    char *exec_path;
-    char **exec_argv;
-    int fdin;
-    sigset_t sigs;
-    PRTE_HIDE_UNUSED_PARAMS(argc);
+    pmix_data_buffer_t *buf;
+    pmix_status_t ret;
 
-    /* setup environment */
-    env = PMIx_Argv_copy(prte_launch_environ);
-
-    /* We don't need to sense an oversubscribed condition and set the sched_yield
-     * for the node as we are only launching the daemons at this time. The daemons
-     * are now smart enough to set the oversubscribed condition themselves when
-     * they launch the local procs.
-     */
-
-    /* We cannot launch locally as this would cause multiple daemons to
-     * exist on a node (HNP counts as a daemon). This is taken care of
-     * by the earlier check for daemon_preexists, so we only have to worry
-     * about remote launches here
-     */
-    exec_argv = argv;
-    exec_path = strdup(ssh_agent_path);
-
-    /* Don't let ssh slurp all of our stdin!  What it gets instead is the
-     * pipe the DVM key is written into, which ssh carries to the remote
-     * daemon's stdin over its encrypted channel - or nothing at all. */
-    if (0 <= keyfd) {
-        fdin = keyfd;
-    } else {
-        fdin = open("/dev/null", O_RDWR);
-        if (0 > fdin) {
-            pmix_output(0, "plm:ssh: open of /dev/null failed with errno=%s(%d)", strerror(errno),
-                        errno);
-            exit(-1);
-        }
+    PMIX_DATA_BUFFER_CREATE(buf);
+    ret = PMIx_Data_pack(NULL, buf, &rank, 1, PMIX_PROC_RANK);
+    if (PMIX_SUCCESS != ret) {
+        PMIX_ERROR_LOG(ret);
+        PMIX_DATA_BUFFER_RELEASE(buf);
+        return;
     }
-    dup2(fdin, 0);
-    if (0 != fdin) {
-        close(fdin);
+    ret = PMIx_Data_pack(NULL, buf, &rc, 1, PMIX_INT32);
+    if (PMIX_SUCCESS != ret) {
+        PMIX_ERROR_LOG(ret);
+        PMIX_DATA_BUFFER_RELEASE(buf);
+        return;
     }
-
-    /* close all file descriptors w/ exception of stdin/stdout/stderr */
-    pmix_close_open_file_descriptors(-1);
-
-    /* Set signal handlers back to the default.  Do this close
-     to the execve() because the event library may (and likely
-     will) reset them.  If we don't do this, the event
-     library may have left some set that, at least on some
-     OS's, don't get reset via fork() or exec().  Hence, the
-     orted could be unkillable (for example). */
-
-    set_handler_default(SIGTERM);
-    set_handler_default(SIGINT);
-    set_handler_default(SIGHUP);
-    set_handler_default(SIGPIPE);
-    set_handler_default(SIGCHLD);
-
-    /* Unblock all signals, for many of the same reasons that
-     we set the default handlers, above.  This is noticable
-     on Linux where the event library blocks SIGTERM, but we
-     don't want that blocked by the orted (or, more
-     specifically, we don't want it to be blocked by the
-     orted and then inherited by the PRTE processes that it
-     forks, making them unkillable by SIGTERM). */
-    sigprocmask(0, 0, &sigs);
-    sigprocmask(SIG_UNBLOCK, &sigs, 0);
-
-    /* exec the daemon */
-    var = PMIx_Argv_join(argv, ' ');
-    PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output,
-                         "%s plm:ssh: executing: (%s) [%s]", PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
-                         exec_path, (NULL == var) ? "NULL" : var));
-    if (NULL != var)
-        free(var);
-
-    execve(exec_path, exec_argv, env);
-    pmix_output(0, "plm:ssh: execv of %s failed with errno=%s(%d)\n", exec_path, strerror(errno),
-                errno);
-    exit(-1);
+    PRTE_RML_SEND(ret, PRTE_PROC_MY_HNP->rank, buf, PRTE_RML_TAG_REPORT_REMOTE_LAUNCH);
+    if (PMIX_SUCCESS != ret) {
+        PMIX_ERROR_LOG(ret);
+        PMIX_DATA_BUFFER_RELEASE(buf);
+    }
 }
 
-/*
- * launch a set of daemons from a remote daemon
- */
-static int remote_spawn(void)
+/* What a launch from a remote daemon needs once the shell is known */
+typedef struct {
+    char *prefix;
+    char *pmix_prefix;
+} ssh_remote_launch_t;
+
+static void remote_launch_free(void *cbdata)
 {
+    ssh_remote_launch_t *rl = (ssh_remote_launch_t *) cbdata;
+
+    free(rl->prefix);
+    free(rl->pmix_prefix);
+    free(rl);
+}
+
+static void remote_spawn_go(prte_plm_ssh_shell_t shell, void *cbdata)
+{
+    ssh_remote_launch_t *rl = (ssh_remote_launch_t *) cbdata;
     int node_name_index1;
     int proc_vpid_index;
     char **argv = NULL;
-    char *prefix, *hostname, *var;
-    char *pmix_prefix = NULL;
+    char *hostname, *var;
     int argc;
     int rc = PRTE_SUCCESS;
     bool failed_launch = true;
     pmix_proc_t target;
     prte_plm_ssh_caddy_t *caddy;
-    pmix_status_t ret;
-
-    PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output,
-                         "%s plm:ssh: remote spawn called", PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
 
     /* if we hit any errors, tell the HNP it was us */
     target.rank = PRTE_PROC_MY_NAME->rank;
 
-    /* check to see if enable-prun-prefix-by-default was given - if
-     * this is being done by a singleton, then prun will not be there
-     * to put the prefix in the app. So make sure we check to find it */
-    if ((bool) PRTE_WANT_PRTE_PREFIX_BY_DEFAULT) {
-        prefix = prte_install_dirs.prefix;
-    } else {
-        // the prefix will have been put in our environment
-        prefix = getenv("PRTE_PREFIX");
-    }
-    // the PMIx prefix will have been put in our environment
-    pmix_prefix = getenv("PMIX_PREFIX");
-
-    /* if I have no children, just return */
-    if (0 == prte_rml_base.n_children) {
-        PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output,
-                             "%s plm:ssh: remote spawn - have no children!",
-                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
-        failed_launch = false;
-        rc = PRTE_SUCCESS;
-        goto cleanup;
-    }
-
     /* setup the launch */
-    rc = setup_launch(&argc, &argv, prte_process_info.nodename, &node_name_index1,
-                      &proc_vpid_index, prefix, pmix_prefix);
+    rc = setup_launch(&argc, &argv, shell, &node_name_index1, &proc_vpid_index, rl->prefix,
+                      rl->pmix_prefix);
     if (PRTE_SUCCESS != rc) {
         PRTE_ERROR_LOG(rc);
         goto cleanup;
@@ -1016,32 +972,77 @@ cleanup:
     if (NULL != argv) {
         PMIx_Argv_free(argv);
     }
+    remote_launch_free(rl);
 
     /* check for failed launch */
     if (failed_launch) {
         /* report cannot launch this daemon to HNP */
-        pmix_data_buffer_t *buf;
-        PMIX_DATA_BUFFER_CREATE(buf);
-        ret = PMIx_Data_pack(NULL, buf, &target.rank, 1, PMIX_PROC_RANK);
-        if (PMIX_SUCCESS != ret) {
-            PMIX_ERROR_LOG(ret);
-            PMIX_DATA_BUFFER_RELEASE(buf);
-            return rc;
-        }
-        ret = PMIx_Data_pack(NULL, buf, &rc, 1, PMIX_INT32);
-        if (PMIX_SUCCESS != ret) {
-            PMIX_ERROR_LOG(ret);
-            PMIX_DATA_BUFFER_RELEASE(buf);
-            return ret;
-        }
-        PRTE_RML_SEND(ret, PRTE_PROC_MY_HNP->rank, buf, PRTE_RML_TAG_REPORT_REMOTE_LAUNCH);
-        if (PMIX_SUCCESS != ret) {
-            PMIX_ERROR_LOG(ret);
-            PMIX_DATA_BUFFER_RELEASE(buf);
-            return rc;
-        }
+        report_remote_failure(target.rank, rc);
+    }
+}
+
+/*
+ * launch a set of daemons from a remote daemon
+ */
+static int remote_spawn(void)
+{
+    char *prefix, *pmix_prefix, *host;
+    ssh_remote_launch_t *rl;
+    pmix_proc_t target;
+    pmix_rank_t *children;
+    size_t i;
+    int rc;
+
+    PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output,
+                         "%s plm:ssh: remote spawn called", PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
+
+    /* check to see if enable-prun-prefix-by-default was given - if
+     * this is being done by a singleton, then prun will not be there
+     * to put the prefix in the app. So make sure we check to find it */
+    if ((bool) PRTE_WANT_PRTE_PREFIX_BY_DEFAULT) {
+        prefix = prte_install_dirs.prefix;
+    } else {
+        // the prefix will have been put in our environment
+        prefix = getenv("PRTE_PREFIX");
+    }
+    // the PMIx prefix will have been put in our environment
+    pmix_prefix = getenv("PMIX_PREFIX");
+
+    /* if I have no children, just return */
+    if (0 == prte_rml_base.n_children) {
+        PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output,
+                             "%s plm:ssh: remote spawn - have no children!",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
+        return PRTE_SUCCESS;
     }
 
+    /* the rest is done once the shell is known - see with_remote_shell() */
+    rl = (ssh_remote_launch_t *) calloc(1, sizeof(*rl));
+    if (NULL == rl) {
+        rc = PRTE_ERR_OUT_OF_RESOURCE;
+        PRTE_ERROR_LOG(rc);
+        report_remote_failure(PRTE_PROC_MY_NAME->rank, rc);
+        return rc;
+    }
+    rl->prefix = (NULL == prefix) ? NULL : strdup(prefix);
+    rl->pmix_prefix = (NULL == pmix_prefix) ? NULL : strdup(pmix_prefix);
+    /* asked of a node we launch a daemon on, as the launch reaches it */
+    host = NULL;
+    PMIX_LOAD_NSPACE(target.nspace, PRTE_PROC_MY_NAME->nspace);
+    children = (pmix_rank_t *) prte_rml_base.children.array;
+    for (i = 0; NULL == host && i < prte_rml_base.children.size; i++) {
+        if (PMIX_RANK_INVALID != children[i]) {
+            target.rank = children[i];
+            host = prte_get_proc_hostname(&target);
+        }
+    }
+    rc = with_remote_shell((NULL == host) ? prte_process_info.nodename : host, NULL,
+                           remote_spawn_go, remote_launch_free, rl);
+    if (PRTE_SUCCESS != rc) {
+        PRTE_ERROR_LOG(rc);
+        remote_launch_free(rl);
+        report_remote_failure(PRTE_PROC_MY_NAME->rank, rc);
+    }
     return rc;
 }
 
@@ -1065,10 +1066,12 @@ static int ssh_launch(prte_job_t *jdata)
 static void process_launch_list(int fd, short args, void *cbdata)
 {
     pmix_list_item_t *item;
-    pid_t pid;
     prte_plm_ssh_caddy_t *caddy;
-    int keypipe[2];
+    prte_child_opts_t opts;
+    prte_child_t *child;
     char keyhex[PRTE_DVM_KEY_HEXLEN + 2];
+    char *var;
+    int rc;
     PRTE_HIDE_UNUSED_PARAMS(fd, args, cbdata);
 
     while (num_in_progress < prte_mca_plm_ssh_component.num_concurrent) {
@@ -1078,140 +1081,158 @@ static void process_launch_list(int fd, short args, void *cbdata)
             break;
         }
         caddy = (prte_plm_ssh_caddy_t *) item;
-        /* register the sigchild callback */
         PRTE_FLAG_SET(caddy->daemon, PRTE_PROC_FLAG_ALIVE);
-        prte_wait_cb(caddy->daemon, ssh_wait_daemon, (void *) caddy);
 
-        /* The daemon's key travels down the stdin of the ssh we start,
-         * which ssh delivers to the daemon's stdin - so the pipe is made
-         * before the fork, and the key written once the child has it. */
-        /* close-on-exec, so no other child this process starts meanwhile
-         * can hold either end - dup2() onto the ssh's stdin clears it */
-        keypipe[0] = keypipe[1] = -1;
-        if (0 != pipe(keypipe)) {
-            PRTE_ERROR_LOG(PRTE_ERR_SYS_LIMITS_PIPES);
-            prte_wait_cb_cancel(caddy->daemon);
-            PMIX_RELEASE(caddy);
-            continue;
-        }
-        (void) pmix_fd_set_cloexec(keypipe[0]);
-        (void) pmix_fd_set_cloexec(keypipe[1]);
-
-        /* fork a child to exec the ssh/ssh session */
-        pid = fork();
-        if (pid < 0) {
-            PRTE_ERROR_LOG(PRTE_ERR_SYS_LIMITS_CHILDREN);
-            if (0 <= keypipe[0]) {
-                close(keypipe[0]);
-                close(keypipe[1]);
-            }
-            prte_wait_cb_cancel(caddy->daemon);
-            /* the callback that would have released this caddy will now
-             * never fire */
-            PMIX_RELEASE(caddy);
-            continue;
+        if (0 < pmix_output_get_verbosity(prte_plm_base_framework.framework_output)) {
+            var = PMIx_Argv_join(caddy->argv, ' ');
+            pmix_output(prte_plm_base_framework.framework_output,
+                        "%s plm:ssh: executing: (%s) [%s]", PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                        ssh_agent_path, (NULL == var) ? "NULL" : var);
+            free(var);
         }
 
-        /* child */
-        if (pid == 0) {
-            /*
-             * When the user presses CTRL-C, SIGINT is sent to the whole process
-             * group which terminates the ssh/ssh command. This can cause the
-             * remote daemon to crash with a SIGPIPE when it tried to print out
-             * status information. This has two concequences:
-             * 1) The remote node is not cleaned up as it should. The local
-             *    processes will notice that the orted failed and cleanup their
-             *    part of the session directory, but the job level part will
-             *    remain littered.
-             * 2) Any debugging information we expected to see from the orted
-             *    during shutdown is lost.
-             *
-             * The solution here is to put the child processes in a separate
-             * process group from the HNP. So when the user presses CTRL-C
-             * then only the HNP receives the signal, and not the ssh/ssh
-             * child processes.
-             */
-#if HAVE_SETPGID
-            if (0 != setpgid(0, 0)) {
-                pmix_output(0, "plm:ssh: Error: setpgid(0,0) failed in child with errno=%s(%d)\n",
-                            strerror(errno), errno);
-                exit(-1);
-            }
-#endif
+        /* The daemon's key travels down the stdin of the agent we start,
+         * which the agent delivers to the daemon's stdin over its encrypted
+         * channel - the one channel to it that is private to the DVM's
+         * user. Ending the input then gives the daemon the end of its
+         * stdin, and the agent nothing of ours to read. */
+        prte_dvm_key_to_hex(prte_dvm_key, keyhex);
+        keyhex[PRTE_DVM_KEY_HEXLEN] = '\n';
 
-            /* do the ssh launch - this will exit if it fails */
-            if (0 <= keypipe[1]) {
-                close(keypipe[1]);
-            }
-            ssh_child(caddy->argc, caddy->argv, keypipe[0]);
-        } else { /* father */
-                 // Put the child in a separate progress group
-                 // - see comment in child section.
-#if HAVE_SETPGID
-            if (0 != setpgid(pid, pid)) {
-                pmix_output(
-                    0, "plm:ssh: Warning: setpgid(%ld,%ld) failed in parent with errno=%s(%d)\n",
-                    (long) pid, (long) pid, strerror(errno), errno);
-                // Ignore this error since the child is off and running.
-                // We still need to track it.
-            }
-#endif
+        memset(&opts, 0, sizeof(opts));
+        opts.argv = caddy->argv;
+        opts.path = ssh_agent_path;
+        opts.env = prte_launch_environ;
+        opts.input = keyhex;
+        opts.input_len = PRTE_DVM_KEY_HEXLEN + 1;
+        /* the agent's output and complaints are ours to show, as are a
+         * daemon's while its session is left attached */
+        opts.output = PRTE_CHILD_OUTPUT_INHERIT;
+        opts.stderr_to = PRTE_CHILD_STDERR_INHERIT;
+        /*
+         * When the user presses CTRL-C, SIGINT is sent to the whole process
+         * group which terminates the ssh/ssh command. This can cause the
+         * remote daemon to crash with a SIGPIPE when it tried to print out
+         * status information. This has two concequences:
+         * 1) The remote node is not cleaned up as it should. The local
+         *    processes will notice that the orted failed and cleanup their
+         *    part of the session directory, but the job level part will
+         *    remain littered.
+         * 2) Any debugging information we expected to see from the orted
+         *    during shutdown is lost.
+         *
+         * The solution here is to put the child processes in a separate
+         * process group from the HNP. So when the user presses CTRL-C
+         * then only the HNP receives the signal, and not the ssh/ssh
+         * child processes.
+         */
+        opts.own_pgrp = true;
+        opts.exit_fn = ssh_wait_daemon;
+        opts.cbdata = caddy;
+        rc = prte_child_start(&opts, &child);
+        prte_secure_zero(keyhex, sizeof(keyhex));
+        num_in_progress++;
+        if (PRTE_SUCCESS != rc) {
+            /* reported as an agent that ran and failed would be - which is
+             * what this was, before the agent was found before the fork */
+            pmix_output(0, "plm:ssh: unable to start %s: %s", ssh_agent_path,
+                        (PRTE_ERR_NOT_FOUND == rc) ? "not found" : strerror(errno));
+            daemon_ended(caddy, true, PRTE_ERROR_DEFAULT_EXIT_CODE);
+            continue;
+        }
 
-            /* Hand the child its key.  It is one short line, which a
-             * fresh pipe takes without blocking, and our end of the read
-             * side is still open while we write - so the write cannot fail
-             * with EPIPE however quickly the child goes away.  Closing the
-             * write side then gives the daemon the end of its stdin. */
-            if (0 <= keypipe[1]) {
-                ssize_t n = 0, len;
-                prte_dvm_key_to_hex(prte_dvm_key, keyhex);
-                keyhex[PRTE_DVM_KEY_HEXLEN] = '\n';
-                len = PRTE_DVM_KEY_HEXLEN + 1;
-                while (n < len) {
-                    ssize_t w = write(keypipe[1], keyhex + n, len - n);
-                    if (0 > w) {
-                        if (EINTR == errno) {
-                            continue;
-                        }
-                        /* the daemon will say it never got its key */
-                        break;
-                    }
-                    n += w;
-                }
-                prte_secure_zero(keyhex, sizeof(keyhex));
-                close(keypipe[1]);
-                close(keypipe[0]);
-            }
+        /* indicate this daemon has been launched */
+        caddy->daemon->state = PRTE_PROC_STATE_RUNNING;
+        /* record the pid of the agent */
+        caddy->daemon->pid = child->pid;
+        PMIX_RELEASE(child);
 
-            /* indicate this daemon has been launched */
-            caddy->daemon->state = PRTE_PROC_STATE_RUNNING;
-            /* record the pid of the ssh fork */
-            caddy->daemon->pid = pid;
+        PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output,
+                             "%s plm:ssh: recording launch of daemon %s",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                             PRTE_NAME_PRINT(&(caddy->daemon->name))));
+    }
+}
 
+/* What launch_daemons() hands on to launch_daemons_go() */
+typedef struct {
+    prte_state_caddy_t *state;
+    char *prefix_dir;
+    char *pmix_prefix;
+} ssh_launch_t;
+
+static void launch_daemons_go(prte_plm_ssh_shell_t shell, void *cbdata);
+static void launch_abandon(void *cbdata);
+
+/* A launch that failed before a single daemon was started - the forks
+ * happen later, in process_launch_list(), and a daemon that fails there is
+ * reported by ssh_wait_daemon(). So this is a job that never launched, not
+ * one whose daemons failed to start: errmgr/dvm answers FAILED_TO_START
+ * with the "failed-daemon-launch" checklist, which here would follow - and
+ * bury - the reason already given, such as a --host outside the allocation
+ * that setup_virtual_machine() refused. */
+static void never_launched(prte_state_caddy_t *state)
+{
+    PRTE_ACTIVATE_JOB_STATE(state->jdata, PRTE_JOB_STATE_NEVER_LAUNCHED);
+    PMIX_RELEASE(state);
+}
+
+/* Whether a launch starts a daemon on node: one with a daemon assigned and
+ * not yet launched - and, when we tree spawn, one of our own children.
+ * report says why a node is passed over, as the launch does */
+static bool launch_target(prte_node_t *node, bool report)
+{
+    pmix_rank_t *children;
+    bool mine;
+    size_t i;
+
+    /* checked first: the tree-spawn filter reads node->daemon */
+    if (NULL == node->daemon) {
+        if (report) {
+            PRTE_ERROR_LOG(PRTE_ERR_FATAL);
             PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output,
-                                 "%s plm:ssh: recording launch of daemon %s",
-                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
-                                 PRTE_NAME_PRINT(&(caddy->daemon->name))));
-            num_in_progress++;
+                                 "%s plm:ssh:launch daemon failed to be defined on node %s",
+                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), node->name));
+        }
+        return false;
+    }
+    if (!prte_mca_plm_ssh_component.no_tree_spawn) {
+        children = (pmix_rank_t *) prte_rml_base.children.array;
+        mine = false;
+        for (i = 0; !mine && i < prte_rml_base.children.size; i++) {
+            mine = (children[i] == node->daemon->name.rank);
+        }
+        if (!mine) {
+            if (report) {
+                PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output,
+                                     "%s plm:ssh:launch daemon %s not a child of mine",
+                                     PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                                     PRTE_VPID_PRINT(node->daemon->name.rank)));
+            }
+            return false;
         }
     }
+    if (PRTE_FLAG_TEST(node, PRTE_NODE_FLAG_DAEMON_LAUNCHED)) {
+        if (report) {
+            PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output,
+                                 "%s plm:ssh:launch daemon already exists on node %s",
+                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), node->name));
+        }
+        return false;
+    }
+    return true;
 }
 
 static void launch_daemons(int fd, short args, void *cbdata)
 {
     prte_job_map_t *map = NULL;
-    int node_name_index1;
-    int proc_vpid_index;
-    char **argv = NULL;
-    char *prefix_dir = NULL, *pmix_prefix = NULL, *var;
-    int argc;
+    char *prefix_dir = NULL, *pmix_prefix = NULL;
     int rc;
     prte_node_t *node, *nd;
     int32_t nnode;
     prte_job_t *daemons;
     prte_state_caddy_t *state = (prte_state_caddy_t *) cbdata;
-    prte_plm_ssh_caddy_t *caddy;
-    char *nname;
+    ssh_launch_t *launch;
     int port, *portptr;
     PRTE_HIDE_UNUSED_PARAMS(fd, args);
 
@@ -1324,21 +1345,33 @@ static void launch_daemons(int fd, short args, void *cbdata)
         }
     }
 
-    /* we also need at least one node name so we can check what shell is
-     * being used, if we have to
-     */
+    /* there is a daemon to launch, and under Grid Engine qrsh takes it its
+     * key: once per DVM, see whether Grid Engine says qrsh does so in the
+     * clear. The launch does not wait for the answer */
+    if (prte_mca_plm_ssh_component.using_qrsh && !ge_checked) {
+        ge_check_start();
+    }
+
+    /* the node to ask for the shell, if it is to be asked: one this launch
+     * starts a daemon on. The map holds every node the DVM has had, so the
+     * first of them is a node launched long ago when the DVM grows */
     node = NULL;
     for (nnode = 0; nnode < map->nodes->size; nnode++) {
-        if (NULL != (nd = (prte_node_t *) pmix_pointer_array_get_item(map->nodes, nnode))) {
+        nd = (prte_node_t *) pmix_pointer_array_get_item(map->nodes, nnode);
+        if (NULL != nd && launch_target(nd, false)) {
             node = nd;
-            /* if the node is me, then we continue - we would
-             * prefer to find some other node so we can tell what the remote
-             * shell is, if necessary
-             */
-            if (!prte_check_host_is_local(node->name)) {
-                break;
-            }
+            break;
         }
+    }
+    /* none - so nothing will be launched - and any node but ours will do */
+    for (nnode = 0; NULL == node && nnode < map->nodes->size; nnode++) {
+        if (NULL != (nd = (prte_node_t *) pmix_pointer_array_get_item(map->nodes, nnode)) &&
+            !prte_check_host_is_local(nd->name)) {
+            node = nd;
+        }
+    }
+    for (nnode = 0; NULL == node && nnode < map->nodes->size; nnode++) {
+        node = (prte_node_t *) pmix_pointer_array_get_item(map->nodes, nnode);
     }
     if (NULL == node) {
         /* this should be impossible, but adding the check will
@@ -1348,8 +1381,76 @@ static void launch_daemons(int fd, short args, void *cbdata)
         goto cleanup;
     }
 
+    /* the rest is done once the shell is known - see with_remote_shell().
+     * Ask the node as its daemon will be launched: by the name and the
+     * port the launch gives the agent */
+    launch = (ssh_launch_t *) calloc(1, sizeof(*launch));
+    if (NULL == launch) {
+        rc = PRTE_ERR_OUT_OF_RESOURCE;
+        PRTE_ERROR_LOG(rc);
+        goto cleanup;
+    }
+    launch->state = state;
+    launch->prefix_dir = prefix_dir;
+    launch->pmix_prefix = pmix_prefix;
+    portptr = &port;
+    if (!prte_get_attribute(&node->attributes, PRTE_NODE_PORT, (void **) &portptr, PMIX_INT)) {
+        portptr = NULL;
+    }
+    rc = with_remote_shell((NULL == node->rawname) ? node->name : node->rawname, portptr,
+                           launch_daemons_go, launch_abandon, launch);
+    if (PRTE_SUCCESS != rc) {
+        PRTE_ERROR_LOG(rc);
+        free(launch);
+        goto cleanup;
+    }
+    return;
+
+cleanup:
+    free(prefix_dir);
+    free(pmix_prefix);
+    never_launched(state);
+}
+
+/* The daemons a job needs, launched once the shell is known */
+static void launch_daemons_go(prte_plm_ssh_shell_t shell, void *cbdata)
+{
+    ssh_launch_t *launch = (ssh_launch_t *) cbdata;
+    prte_state_caddy_t *state = launch->state;
+    char *prefix_dir = launch->prefix_dir, *pmix_prefix = launch->pmix_prefix;
+    prte_job_map_t *map;
+    prte_job_t *daemons;
+    prte_node_t *node;
+    int32_t nnode;
+    int node_name_index1;
+    int proc_vpid_index;
+    char **argv = NULL;
+    char *var, *nname;
+    int argc, rc, port, *portptr;
+    prte_plm_ssh_caddy_t *caddy;
+
+    free(launch);
+
+    if (prte_abnormal_term_ordered || prte_prteds_term_ordered) {
+        /* the DVM is coming down while the node was asked: there is no
+         * launch to go on with */
+        free(prefix_dir);
+        free(pmix_prefix);
+        PMIX_RELEASE(state);
+        return;
+    }
+
+    /* the map as it is now - other launches may have come and gone while
+     * the node was asked */
+    daemons = prte_get_job_data_object(PRTE_PROC_MY_NAME->nspace);
+    if (NULL == daemons || NULL == (map = daemons->map)) {
+        PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
+        rc = PRTE_ERR_NOT_FOUND;
+        goto cleanup;
+    }
+
     /* setup the launch */
-    rc = setup_launch(&argc, &argv, node->name,
+    rc = setup_launch(&argc, &argv, shell,
                       &node_name_index1, &proc_vpid_index,
                       prefix_dir, pmix_prefix);
     if (PRTE_SUCCESS != rc) {
@@ -1365,40 +1466,7 @@ static void launch_daemons(int fd, short args, void *cbdata)
             continue;
         }
 
-        /* if the node's daemon has not been defined, then we
-         * have an error! Check this FIRST - the tree-spawn filter
-         * below reads node->daemon->name.rank
-         */
-        if (NULL == node->daemon) {
-            PRTE_ERROR_LOG(PRTE_ERR_FATAL);
-            PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output,
-                                 "%s plm:ssh:launch daemon failed to be defined on node %s",
-                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), node->name));
-            continue;
-        }
-
-        /* if we are tree launching, only launch our own children */
-        if (!prte_mca_plm_ssh_component.no_tree_spawn) {
-            pmix_rank_t *children = (pmix_rank_t*) prte_rml_base.children.array;
-            for(size_t i = 0; i < prte_rml_base.children.size; i++){
-                if (children[i] == node->daemon->name.rank) {
-                    goto launch;
-                }
-            }
-            /* didn't find it - ignore this node */
-            PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output,
-                                 "%s plm:ssh:launch daemon %s not a child of mine",
-                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
-                                 PRTE_VPID_PRINT(node->daemon->name.rank)));
-            continue;
-        }
-
-    launch:
-        /* if this daemon already exists, don't launch it! */
-        if (PRTE_FLAG_TEST(node, PRTE_NODE_FLAG_DAEMON_LAUNCHED)) {
-            PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output,
-                                 "%s plm:ssh:launch daemon already exists on node %s",
-                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), node->name));
+        if (!launch_target(node, true)) {
             continue;
         }
 
@@ -1470,16 +1538,18 @@ cleanup:
     PMIx_Argv_free(argv);
     free(prefix_dir);
     free(pmix_prefix);
-    /* Every path here is taken before a single daemon has been started -
-     * the forks happen later, in process_launch_list(), and a daemon that
-     * fails there is reported by ssh_wait_daemon().  So this is a job that
-     * never launched, not one whose daemons failed to start: errmgr/dvm
-     * answers FAILED_TO_START with the "failed-daemon-launch" checklist,
-     * which here would follow - and bury - the reason already given, such
-     * as a --host outside the allocation that setup_virtual_machine()
-     * refused. */
-    PRTE_ACTIVATE_JOB_STATE(state->jdata, PRTE_JOB_STATE_NEVER_LAUNCHED);
-    PMIX_RELEASE(state);
+    never_launched(state);
+}
+
+/* The launch never got to the node, because we are finalizing */
+static void launch_abandon(void *cbdata)
+{
+    ssh_launch_t *launch = (ssh_launch_t *) cbdata;
+
+    free(launch->prefix_dir);
+    free(launch->pmix_prefix);
+    PMIX_RELEASE(launch->state);
+    free(launch);
 }
 
 /**
@@ -1502,10 +1572,29 @@ static int ssh_finalize(void)
     prte_job_t *jdata;
     prte_proc_t *proc;
     pid_t ret;
+    ssh_probe_t *probe;
 
     /* remove launch event */
     prte_event_del(&launch_event);
     PMIX_LIST_DESTRUCT(&launch_list);
+
+    /* a node still being asked for its shell: the launch waiting on it
+     * will not go on now */
+    while (NULL != (probe = (ssh_probe_t *) pmix_list_remove_first(&probe_list))) {
+        prte_child_terminate(probe->child);
+        probe->abandon(probe->cbdata);
+        PMIX_RELEASE(probe);
+    }
+    PMIX_DESTRUCT(&probe_list);
+
+    /* Grid Engine still being asked about qrsh's transport */
+    if (NULL != ge_child) {
+        prte_child_terminate(ge_child);
+        PMIX_RELEASE(ge_child);
+        ge_child = NULL;
+    }
+    free(ge_global);
+    ge_global = NULL;
 
     /* cleanup any pending recvs */
     if (PRTE_SUCCESS != (rc = prte_plm_base_comm_stop())) {
@@ -1544,17 +1633,6 @@ static int ssh_finalize(void)
     PMIx_Argv_free(ssh_agent_argv);
 
     return rc;
-}
-
-static void set_handler_default(int sig)
-{
-    struct sigaction act;
-
-    act.sa_handler = SIG_DFL;
-    act.sa_flags = 0;
-    sigemptyset(&act.sa_mask);
-
-    sigaction(sig, &act, (struct sigaction *) 0);
 }
 
 static prte_plm_ssh_shell_t find_shell(char *shell)
@@ -1649,6 +1727,39 @@ static int launch_agent_setup(const char *agent, char *path)
 }
 
 /*
+ * Quote str as one word for the remote shell, which reads the whole command
+ * the agent hands it: in single quotes, with each single quote in it ended,
+ * escaped and begun again. Nothing between single quotes is expanded or
+ * split by sh, ksh, bash, zsh, csh or tcsh. The caller frees the result.
+ */
+static char *sh_quote(const char *str)
+{
+    size_t len = 3, i;
+    char *out, *p;
+
+    for (i = 0; '\0' != str[i]; i++) {
+        len += ('\'' == str[i]) ? 4 : 1;
+    }
+    out = (char *) malloc(len);
+    if (NULL == out) {
+        return NULL;
+    }
+    p = out;
+    *p++ = '\'';
+    for (i = 0; '\0' != str[i]; i++) {
+        if ('\'' == str[i]) {
+            memcpy(p, "'\\''", 4);
+            p += 4;
+        } else {
+            *p++ = str[i];
+        }
+    }
+    *p++ = '\'';
+    *p = '\0';
+    return out;
+}
+
+/*
  * A host is handed to the launch agent as a command-line argument, so
  * one that begins with '-' would be read as an option rather than a
  * host. No valid host name begins with one; say so and refuse it.
@@ -1662,126 +1773,12 @@ static bool host_arg_ok(const char *host)
     return true;
 }
 
-/**
- * Check the Shell variable and system type on the specified node
- */
-static int ssh_probe(char *nodename, prte_plm_ssh_shell_t *shell)
+/* The shell of the user running us, which is the one a remote node is
+ * assumed to give us unless it is asked */
+static prte_plm_ssh_shell_t local_shell(void)
 {
-    char **argv;
-    int argc, rc = PRTE_SUCCESS, i;
-    int fd[2];
-    pid_t pid;
-    char outbuf[4096];
-
-    PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output,
-                         "%s plm:ssh: going to check SHELL variable on node %s",
-                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), nodename));
-
-    *shell = PRTE_PLM_SSH_SHELL_UNKNOWN;
-    if (pipe(fd)) {
-        PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output,
-                             "%s plm:ssh: pipe failed with errno=%d",
-                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), errno));
-        return PRTE_ERR_IN_ERRNO;
-    }
-    if ((pid = fork()) < 0) {
-        PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output,
-                             "%s plm:ssh: fork failed with errno=%d",
-                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), errno));
-        close(fd[0]);
-        close(fd[1]);
-        return PRTE_ERR_IN_ERRNO;
-    } else if (pid == 0) { /* child */
-        if (dup2(fd[1], 1) < 0) {
-            PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output,
-                                 "%s plm:ssh: dup2 failed with errno=%d",
-                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), errno));
-            exit(01);
-        }
-        /* the probe needs only its stdio - in particular, the read end of
-         * its own pipe must not stay open in it */
-        pmix_close_open_file_descriptors(-1);
-        /* Build argv array */
-        argv = PMIx_Argv_copy(prte_mca_plm_ssh_component.agent_argv);
-        argc = PMIx_Argv_count(prte_mca_plm_ssh_component.agent_argv);
-        pmix_argv_append(&argc, &argv, nodename);
-        pmix_argv_append(&argc, &argv, "echo $SHELL");
-
-        execvp(argv[0], argv);
-        exit(errno);
-    }
-    if (close(fd[1])) {
-        PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output,
-                             "%s plm:ssh: close failed with errno=%d",
-                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), errno));
-        close(fd[0]);
-        return PRTE_ERR_IN_ERRNO;
-    }
-
-    {
-        ssize_t ret = 1;
-        char *ptr = outbuf;
-        size_t outbufsize = sizeof(outbuf);
-
-        do {
-            ret = read(fd[0], ptr, outbufsize - 1);
-            if (ret < 0) {
-                if (errno == EINTR)
-                    continue;
-                PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output,
-                                     "%s plm:ssh: Unable to detect the remote shell (error %s)",
-                                     PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), strerror(errno)));
-                rc = PRTE_ERR_IN_ERRNO;
-                break;
-            }
-            if (outbufsize > 1) {
-                outbufsize -= ret;
-                ptr += ret;
-            }
-        } while (0 != ret);
-        *ptr = '\0';
-    }
-    close(fd[0]);
-    /* reap the probe so it does not linger as a zombie - our SIGCHLD
-     * handler knows nothing about this child */
-    while (0 > waitpid(pid, NULL, 0) && EINTR == errno) {
-        continue;
-    }
-
-    if (outbuf[0] != '\0') {
-        char *sh_name = rindex(outbuf, '/');
-        if (NULL != sh_name) {
-            sh_name++; /* skip '/' */
-            /* Search for the substring of known shell-names */
-            for (i = 0;
-                 i < (int) (sizeof(prte_plm_ssh_shell_name) / sizeof(prte_plm_ssh_shell_name[0]));
-                 i++) {
-                if (NULL != strstr(sh_name, prte_plm_ssh_shell_name[i])) {
-                    *shell = (prte_plm_ssh_shell_t) i;
-                    break;
-                }
-            }
-        }
-    }
-
-    PMIX_OUTPUT_VERBOSE(
-        (1, prte_plm_base_framework.framework_output, "%s plm:ssh: node %s has SHELL: %s",
-         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), nodename,
-         (PRTE_PLM_SSH_SHELL_UNKNOWN == *shell) ? "UNHANDLED"
-                                                : (char *) prte_plm_ssh_shell_name[*shell]));
-
-    return rc;
-}
-
-static int setup_shell(prte_plm_ssh_shell_t *sshell, prte_plm_ssh_shell_t *lshell, char *nodename,
-                       int *argc, char ***argv)
-{
-    prte_plm_ssh_shell_t remote_shell, local_shell;
+    prte_plm_ssh_shell_t shell = PRTE_PLM_SSH_SHELL_UNKNOWN;
     char *param = NULL;
-    int rc;
-
-    /* What is our local shell? */
-    local_shell = PRTE_PLM_SSH_SHELL_UNKNOWN;
 
 #if PRTE_ENABLE_GETPWUID
     {
@@ -1790,7 +1787,7 @@ static int setup_shell(prte_plm_ssh_shell_t *sshell, prte_plm_ssh_shell_t *lshel
         p = getpwuid(getuid());
         if (NULL != p) {
             param = p->pw_shell;
-            local_shell = find_shell(p->pw_shell);
+            shell = find_shell(p->pw_shell);
         }
     }
 #endif
@@ -1798,40 +1795,413 @@ static int setup_shell(prte_plm_ssh_shell_t *sshell, prte_plm_ssh_shell_t *lshel
     /* If we didn't find it in getpwuid(), try looking at the $SHELL
        environment variable (see https://svn.open-mpi.org/trac/ompi/ticket/1060)
     */
-    if (PRTE_PLM_SSH_SHELL_UNKNOWN == local_shell && NULL != (param = getenv("SHELL"))) {
-        local_shell = find_shell(param);
+    if (PRTE_PLM_SSH_SHELL_UNKNOWN == shell && NULL != (param = getenv("SHELL"))) {
+        shell = find_shell(param);
     }
 
-    if (PRTE_PLM_SSH_SHELL_UNKNOWN == local_shell) {
+    if (PRTE_PLM_SSH_SHELL_UNKNOWN == shell) {
         pmix_output(0, "WARNING: local probe returned unhandled shell:%s assuming bash\n",
                     (NULL != param) ? param : "unknown");
-        local_shell = PRTE_PLM_SSH_SHELL_BASH;
+        shell = PRTE_PLM_SSH_SHELL_BASH;
     }
 
     PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output,
                          "%s plm:ssh: local shell: %d (%s)", PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
-                         local_shell, prte_plm_ssh_shell_name[local_shell]));
+                         shell, prte_plm_ssh_shell_name[shell]));
+    return shell;
+}
 
-    /* What is our remote shell? */
+static void probe_done(prte_child_t *child, void *cbdata)
+{
+    ssh_probe_t *p = (ssh_probe_t *) cbdata;
+    prte_plm_ssh_shell_t shell;
+
+    /* whatever the agent printed - an agent that failed printed nothing
+     * here, and its own complaint went to our stderr */
+    shell = find_shell(child->output);
+
+    PMIX_OUTPUT_VERBOSE(
+        (1, prte_plm_base_framework.framework_output, "%s plm:ssh: node %s has SHELL: %s",
+         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), p->nodename,
+         (PRTE_PLM_SSH_SHELL_UNKNOWN == shell) ? "UNHANDLED"
+                                               : (char *) prte_plm_ssh_shell_name[shell]));
+
+    if (PRTE_PLM_SSH_SHELL_UNKNOWN == shell) {
+        pmix_output(0, "WARNING: ssh probe returned unhandled shell; assuming bash\n");
+        shell = PRTE_PLM_SSH_SHELL_BASH;
+    }
+
+    pmix_list_remove_item(&probe_list, &p->super);
+    p->done(shell, p->cbdata);
+    PMIX_RELEASE(p);
+}
+
+/**
+ * Find the shell a node gives us, and go on with the launch that wants it:
+ * done is called with it - from this call when we are told to assume it is
+ * ours, and otherwise once the node has been asked. If the node is asked,
+ * abandon is called instead should we finalize first.
+ *
+ * The node is asked with the agent the daemons are launched with, as they
+ * are: the program found at init, its arguments and the plm_ssh_args, the
+ * launch environment, a port the node names, and a stdin of /dev/null - the
+ * one we have belongs to a job's stdin.
+ */
+static int with_remote_shell(const char *nodename, const int *port, shell_known_fn_t done,
+                             shell_abandon_fn_t abandon, void *cbdata)
+{
+    prte_child_opts_t opts;
+    ssh_probe_t *p;
+    char **argv;
+    char portname[16];
+    int argc, rc, i;
+
     if (prte_mca_plm_ssh_component.assume_same_shell) {
-        remote_shell = local_shell;
         PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output,
                              "%s plm:ssh: assuming same remote shell as local shell",
                              PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
-    } else {
-        rc = ssh_probe(nodename, &remote_shell);
-
-        if (PRTE_SUCCESS != rc) {
-            PRTE_ERROR_LOG(rc);
-            return rc;
-        }
-
-        if (PRTE_PLM_SSH_SHELL_UNKNOWN == remote_shell) {
-            pmix_output(0, "WARNING: ssh probe returned unhandled shell; assuming bash\n");
-            remote_shell = PRTE_PLM_SSH_SHELL_BASH;
-        }
+        done(local_shell(), cbdata);
+        return PRTE_SUCCESS;
     }
 
+    PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output,
+                         "%s plm:ssh: going to check SHELL variable on node %s",
+                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), nodename));
+
+    argv = PMIx_Argv_copy(ssh_agent_argv);
+    argc = PMIx_Argv_count(argv);
+    if (NULL != prte_mca_plm_ssh_component.ssh_args) {
+        char **ssh_argv = PMIx_Argv_split(prte_mca_plm_ssh_component.ssh_args, ' ');
+        for (i = 0; NULL != ssh_argv && NULL != ssh_argv[i]; i++) {
+            pmix_argv_append(&argc, &argv, ssh_argv[i]);
+        }
+        PMIx_Argv_free(ssh_argv);
+    }
+    pmix_argv_append(&argc, &argv, nodename);
+    if (NULL != port) {
+        /* where launch_daemons() puts it */
+        pmix_argv_append(&argc, &argv, "-p");
+        snprintf(portname, sizeof(portname), "%d", *port);
+        pmix_argv_append(&argc, &argv, portname);
+    }
+    pmix_argv_append(&argc, &argv, "echo $SHELL");
+
+    p = PMIX_NEW(ssh_probe_t);
+    p->nodename = strdup(nodename);
+    p->done = done;
+    p->abandon = abandon;
+    p->cbdata = cbdata;
+
+    memset(&opts, 0, sizeof(opts));
+    opts.argv = argv;
+    opts.path = ssh_agent_path;
+    opts.env = prte_launch_environ;
+    opts.output = PRTE_CHILD_OUTPUT_COLLECT;
+    opts.stderr_to = PRTE_CHILD_STDERR_INHERIT;
+    opts.max_output = 4096;
+    /* out of the way of a Ctrl-C, as the launch is (process_launch_list) */
+    opts.own_pgrp = true;
+    opts.exit_fn = probe_done;
+    opts.cbdata = p;
+    rc = prte_child_start(&opts, &p->child);
+    PMIx_Argv_free(argv);
+    if (PRTE_SUCCESS != rc) {
+        PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output,
+                             "%s plm:ssh: unable to start the shell probe: %s",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), strerror(errno)));
+        PMIX_RELEASE(p);
+        return rc;
+    }
+    pmix_list_append(&probe_list, &p->super);
+    return PRTE_SUCCESS;
+}
+
+/*
+ * The value of the entry key in a Grid Engine configuration text - what
+ * "qconf -sconf" prints, or the cell's bootstrap file: a name and a value
+ * to a line, "#" beginning a header or a comment - as a copy, with the
+ * white space around it and a closing backslash (a continued line)
+ * removed. NULL when no line names key.
+ */
+static char *ge_conf_value(const char *text, const char *key)
+{
+    const char *line, *end, *p, *q;
+    size_t klen = strlen(key);
+    char *value;
+
+    for (line = text; NULL != line && '\0' != *line;
+         line = ('\0' == *end) ? NULL : end + 1) {
+        end = strchr(line, '\n');
+        if (NULL == end) {
+            end = line + strlen(line);
+        }
+        for (p = line; p < end && (' ' == *p || '\t' == *p); p++) {
+        }
+        if ((size_t) (end - p) < klen || 0 != strncmp(p, key, klen)) {
+            continue;
+        }
+        p += klen;
+        if (p < end && ' ' != *p && '\t' != *p && '\r' != *p) {
+            /* a longer name that begins with key */
+            continue;
+        }
+        for (; p < end && (' ' == *p || '\t' == *p); p++) {
+        }
+        for (q = end; q > p && NULL != strchr(" \t\r\\", q[-1]); q--) {
+        }
+        value = (char *) malloc(q - p + 1);
+        if (NULL == value) {
+            return NULL;
+        }
+        memcpy(value, p, q - p);
+        value[q - p] = '\0';
+        return value;
+    }
+    return NULL;
+}
+
+/* Whether a Grid Engine security_mode - a comma-separated list - names a
+ * mode that protects commlib's stream, which the builtin transport is
+ * carried on: "csp", or "tls" in the Grid Engines that call it that */
+static bool ge_mode_protects(const char *mode)
+{
+    const char *p = mode, *end;
+    size_t n;
+
+    while ('\0' != *p) {
+        p += strspn(p, " \t,");
+        end = p + strcspn(p, ",");
+        for (n = end - p; 0 < n && (' ' == p[n - 1] || '\t' == p[n - 1]); n--) {
+        }
+        if ((3 == n && 0 == strncasecmp(p, "csp", 3)) ||
+            (3 == n && 0 == strncasecmp(p, "tls", 3))) {
+            return true;
+        }
+        p = end;
+    }
+    return false;
+}
+
+bool prte_plm_ssh_ge_plaintext(const char *global, const char *host, const char *bootstrap,
+                               char **transport, char **mode)
+{
+    char *cmd = NULL, *sec = NULL, *word, *bname;
+    size_t n;
+    bool plain;
+
+    /* a host's own configuration overrides the cell's, and Grid Engine
+     * takes an entry neither sets as "builtin" */
+    if (NULL != host) {
+        cmd = ge_conf_value(host, "rsh_command");
+    }
+    if (NULL == cmd && NULL != global) {
+        cmd = ge_conf_value(global, "rsh_command");
+    }
+    if (NULL == cmd || '\0' == *cmd) {
+        free(cmd);
+        cmd = strdup("builtin");
+    }
+    if (NULL != bootstrap) {
+        sec = ge_conf_value(bootstrap, "security_mode");
+    }
+    if (NULL == sec || '\0' == *sec) {
+        free(sec);
+        sec = strdup("none");
+    }
+
+    if (NULL == cmd || NULL == sec) {
+        plain = false;
+    } else if (0 == strcasecmp(cmd, "NONE")) {
+        /* qrsh with a command is turned off: it starts nothing, and the
+         * launch fails on that */
+        plain = false;
+    } else if (0 == strcasecmp(cmd, "builtin")) {
+        plain = !ge_mode_protects(sec);
+    } else {
+        /* a command of the site's: what it is called says what it is */
+        n = strcspn(cmd, " \t");
+        word = strndup(cmd, n);
+        bname = (NULL == word) ? NULL : pmix_basename(word);
+        plain = (NULL != bname && (0 == strcmp(bname, "rsh") || 0 == strcmp(bname, "remsh")));
+        free(bname);
+        free(word);
+    }
+    *transport = cmd;
+    *mode = sec;
+    return plain;
+}
+
+/* The cell's bootstrap file, which names its security_mode; NULL when it
+ * cannot be read. Read whole up to a bound no bootstrap file comes near */
+static char *ge_read_bootstrap(void)
+{
+    const char *root = getenv("SGE_ROOT"), *cell = getenv("SGE_CELL");
+    char *path = NULL, *buf;
+    size_t len = 0, max = 65536;
+    ssize_t got;
+    int fd;
+
+    if (NULL == root) {
+        return NULL;
+    }
+    pmix_asprintf(&path, "%s/%s/common/bootstrap", root,
+                  (NULL == cell || '\0' == *cell) ? "default" : cell);
+    if (NULL == path) {
+        return NULL;
+    }
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    free(path);
+    if (0 > fd) {
+        return NULL;
+    }
+    buf = (char *) malloc(max + 1);
+    if (NULL == buf) {
+        close(fd);
+        return NULL;
+    }
+    while (len < max) {
+        got = read(fd, buf + len, max - len);
+        if (0 > got && EINTR == errno) {
+            continue;
+        }
+        if (0 >= got) {
+            break;
+        }
+        len += got;
+    }
+    close(fd);
+    buf[len] = '\0';
+    return buf;
+}
+
+/* Grid Engine has answered both questions - or the second could not be
+ * asked: warn if it says qrsh carries what it forwards in the clear */
+static void ge_check_finish(const char *host)
+{
+    char *bootstrap, *transport = NULL, *mode = NULL;
+
+    bootstrap = ge_read_bootstrap();
+    if (prte_plm_ssh_ge_plaintext(ge_global, host, bootstrap, &transport, &mode)) {
+        prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-plm-ssh.txt", "qrsh-unencrypted", true,
+                       prte_process_info.nodename, (NULL == transport) ? "" : transport,
+                       (NULL == mode) ? "" : mode);
+    } else {
+        pmix_output_verbose(1, prte_plm_base_framework.framework_output,
+                            "%s plm:ssh: qrsh transport \"%s\", security mode \"%s\"",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                            (NULL == transport) ? "" : transport, (NULL == mode) ? "" : mode);
+    }
+    free(transport);
+    free(mode);
+    free(bootstrap);
+    free(ge_global);
+    ge_global = NULL;
+}
+
+/* what each qconf is asked - its exit callback's cbdata */
+static char ge_ask_global, ge_ask_host;
+static void ge_qconf_done(prte_child_t *child, void *cbdata);
+
+/* Ask Grid Engine for a configuration: the cell's with host NULL, else the
+ * host's own. qconf is beside the qrsh we launch with */
+static int ge_qconf(const char *host)
+{
+    prte_child_opts_t opts;
+    const char *root = getenv("SGE_ROOT"), *arc = getenv("ARC");
+    char *path = NULL, **argv = NULL;
+    int rc;
+
+    if (NULL == root || NULL == arc) {
+        return PRTE_ERR_NOT_FOUND;
+    }
+    pmix_asprintf(&path, "%s/bin/%s/qconf", root, arc);
+    if (NULL == path) {
+        return PRTE_ERR_OUT_OF_RESOURCE;
+    }
+    PMIx_Argv_append_nosize(&argv, "qconf");
+    PMIx_Argv_append_nosize(&argv, "-sconf");
+    if (NULL != host) {
+        PMIx_Argv_append_nosize(&argv, host);
+    }
+
+    memset(&opts, 0, sizeof(opts));
+    opts.argv = argv;
+    opts.path = path;
+    opts.output = PRTE_CHILD_OUTPUT_COLLECT;
+    /* a host with no configuration of its own, or one Grid Engine will not
+     * answer from, is told so on stderr: not the user's business */
+    opts.stderr_to = PRTE_CHILD_STDERR_NULL;
+    opts.max_output = 65536;
+    opts.own_pgrp = true;
+    opts.exit_fn = ge_qconf_done;
+    opts.cbdata = (NULL == host) ? &ge_ask_global : &ge_ask_host;
+    rc = prte_child_start(&opts, &ge_child);
+    PMIx_Argv_free(argv);
+    free(path);
+    return rc;
+}
+
+static void ge_qconf_done(prte_child_t *child, void *cbdata)
+{
+    bool ok = prte_child_succeeded(child->status) && !child->truncated;
+    const char *out = (NULL == child->output) ? "" : child->output;
+    int rc;
+
+    if (&ge_ask_global == cbdata) {
+        if (!ok) {
+            /* Grid Engine will not say: no warning */
+            pmix_output_verbose(1, prte_plm_base_framework.framework_output,
+                                "%s plm:ssh: qconf -sconf failed: qrsh transport not checked",
+                                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME));
+            PMIX_RELEASE(ge_child);
+            ge_child = NULL;
+            return;
+        }
+        ge_global = strdup(out);
+        /* the helper holds its own reference until we return */
+        PMIX_RELEASE(ge_child);
+        ge_child = NULL;
+        if (NULL == ge_global) {
+            return;
+        }
+        rc = ge_qconf(prte_process_info.nodename);
+        if (PRTE_SUCCESS != rc) {
+            ge_child = NULL;
+            ge_check_finish(NULL);
+        }
+        return;
+    }
+
+    /* a host with no configuration of its own - the usual case - is one
+     * qconf fails for */
+    ge_check_finish(ok ? out : NULL);
+    PMIX_RELEASE(ge_child);
+    ge_child = NULL;
+}
+
+/*
+ * Under Grid Engine each daemon's key goes down "qrsh -inherit"'s stdin,
+ * and how qrsh carries it is the cell's choice: rsh_command, for the cell
+ * or for this host, and with the builtin transport the cell's
+ * security_mode. Ask Grid Engine, once per DVM, and warn if it says the
+ * channel is not encrypted. Nothing is refused, and if Grid Engine will
+ * not say - this host may be one it does not answer qconf from - nothing
+ * is said either.
+ */
+static void ge_check_start(void)
+{
+    ge_checked = true;
+    if (PRTE_SUCCESS != ge_qconf(NULL)) {
+        ge_child = NULL;
+        pmix_output_verbose(1, prte_plm_base_framework.framework_output,
+                            "%s plm:ssh: qconf could not be run: qrsh transport not checked",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME));
+    }
+}
+
+/* Begin the remote command with what the remote shell needs first */
+static int setup_shell(prte_plm_ssh_shell_t remote_shell, int *argc, char ***argv)
+{
     PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output,
                          "%s plm:ssh: remote shell: %d (%s)", PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
                          remote_shell, prte_plm_ssh_shell_name[remote_shell]));
@@ -1856,10 +2226,6 @@ static int setup_shell(prte_plm_ssh_shell_t *sshell, prte_plm_ssh_shell_t *lshel
         }
         PMIx_Argv_free(tmp);
     }
-
-    /* pass results back */
-    *sshell = remote_shell;
-    *lshell = local_shell;
 
     return PRTE_SUCCESS;
 }

@@ -89,9 +89,10 @@ prte_ras_base_module_t prte_ras_slurm_module = {
 };
 
 /* Local functions */
-static int prte_ras_slurm_discover(char *regexp, char *tasks_per_node, pmix_list_t *nodelist);
-static int prte_ras_slurm_parse_ranges(char *base, char *ranges, char ***nodelist);
-static int prte_ras_slurm_parse_range(char *base, char *range, char ***nodelist);
+static int prte_ras_slurm_discover(char *regexp, char *tasks_per_node, size_t max_nodes,
+                                   pmix_list_t *nodelist);
+static int prte_ras_slurm_parse_ranges(char *base, char *ranges, char ***nodelist, size_t *room);
+static int prte_ras_slurm_parse_range(char *base, char *range, char ***nodelist, size_t *room);
 
 pmix_list_t *prte_slurm_session_stack = NULL;
 
@@ -171,10 +172,12 @@ cleanup:
  */
 static int prte_ras_slurm_allocate(prte_job_t *jdata, pmix_list_t *nodes)
 {
-    int ret, cpus_per_task;
+    int ret;
     char *regexp;
     char *tasks_per_node, *node_tasks;
-    char *tmp;
+    char *nnodes, *end;
+    unsigned long v;
+    size_t max_nodes = (size_t) INT_MAX;
     char *slurm_jobid;
     prte_session_t *session;
     PRTE_HIDE_UNUSED_PARAMS(jdata);
@@ -226,7 +229,6 @@ static int prte_ras_slurm_allocate(prte_job_t *jdata, pmix_list_t *nodes)
             PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
             return PRTE_ERR_OUT_OF_RESOURCE;
         }
-        cpus_per_task = 1;
 
     } else {
         /* get the number of process slots we were assigned on each node */
@@ -246,30 +248,33 @@ static int prte_ras_slurm_allocate(prte_job_t *jdata, pmix_list_t *nodes)
             PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
             return PRTE_ERR_OUT_OF_RESOURCE;
         }
-
-        /* get the number of CPUs per task that the user provided to slurm */
-        tmp = getenv("SLURM_CPUS_PER_TASK");
-        if (NULL != tmp) {
-            if (check_taint("SLURM_CPUS_PER_TASK", tmp)) {
-                free(node_tasks);
-                return PRTE_ERR_BAD_PARAM;
-            }
-            cpus_per_task = atoi(tmp);
-            if (0 >= cpus_per_task) {
-                pmix_output(0,
-                            "ras:slurm:allocate: Got bad value from SLURM_CPUS_PER_TASK. "
-                            "Variable was: %s\n",
-                            tmp);
-                PRTE_ERROR_LOG(PRTE_ERROR);
-                free(node_tasks);
-                return PRTE_ERROR;
-            }
-        } else {
-            cpus_per_task = 1;
-        }
+        /* SLURM_CPUS_PER_TASK is not read: nothing here uses it (see
+         * AGENTS.md), and an allocation is not refused over a variable
+         * whose value does not matter */
     }
 
-    ret = prte_ras_slurm_discover(regexp, node_tasks, nodes);
+    /* The job's node count bounds how many names the nodelist may expand
+     * to: a range is otherwise held only at INT_MAX, and "n[0-2147483647]"
+     * would be expanded name by name until memory ran out */
+    nnodes = getenv("SLURM_NNODES");
+    if (NULL != nnodes) {
+        if (check_taint("SLURM_NNODES", nnodes)) {
+            free(node_tasks);
+            return PRTE_ERR_BAD_PARAM;
+        }
+        errno = 0;
+        v = strtoul(nnodes, &end, 10);
+        if (!isdigit((unsigned char) nnodes[0]) || '\0' != *end || 0 != errno || 0 == v ||
+            (unsigned long) INT_MAX < v) {
+            prte_show_help_job(jdata, "help-ras-slurm.txt", "slurm-env-var-bad-value", 1, regexp,
+                               node_tasks, "SLURM_NNODES");
+            free(node_tasks);
+            return PRTE_ERR_BAD_PARAM;
+        }
+        max_nodes = (size_t) v;
+    }
+
+    ret = prte_ras_slurm_discover(regexp, node_tasks, max_nodes, nodes);
     free(node_tasks);
     if (PRTE_SUCCESS != ret) {
         PMIX_OUTPUT_VERBOSE((1, prte_ras_base_framework.framework_output,
@@ -380,7 +385,8 @@ static int prte_ras_slurm_finalize(void)
  * @param *nodelist A list which has already been constucted to return
  *                  the found nodes in
  */
-static int prte_ras_slurm_discover(char *regexp, char *tasks_per_node, pmix_list_t *nodelist)
+static int prte_ras_slurm_discover(char *regexp, char *tasks_per_node, size_t max_nodes,
+                                   pmix_list_t *nodelist)
 {
     int i, j, len, ret, count, reps, num_nodes;
     long lv;
@@ -390,6 +396,7 @@ static int prte_ras_slurm_discover(char *regexp, char *tasks_per_node, pmix_list
     int *slots;
     bool found_range = false;
     bool more_to_come = false;
+    size_t room = max_nodes;  /* names the list may still add */
 
     orig = base = strdup(regexp);
     if (NULL == base) {
@@ -451,11 +458,19 @@ static int prte_ras_slurm_discover(char *regexp, char *tasks_per_node, pmix_list
                 return PRTE_ERR_BAD_PARAM;
             }
 
-            ret = prte_ras_slurm_parse_ranges(base, base + i + 1, &names);
+            ret = prte_ras_slurm_parse_ranges(base, base + i + 1, &names, &room);
+            if (PRTE_ERR_VALUE_OUT_OF_BOUNDS == ret) {
+                prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-ras-slurm.txt", "slurm-nodelist-too-many", 1,
+                               regexp, (unsigned long) max_nodes);
+                PMIx_Argv_free(names);
+                free(orig);
+                return PRTE_ERR_BAD_PARAM;
+            }
             if (PRTE_SUCCESS != ret) {
                 prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-ras-slurm.txt", "slurm-env-var-bad-value", 1, regexp,
                                tasks_per_node, "SLURM_NODELIST");
                 PRTE_ERROR_LOG(ret);
+                PMIx_Argv_free(names);
                 free(orig);
                 return ret;
             }
@@ -480,8 +495,17 @@ static int prte_ras_slurm_discover(char *regexp, char *tasks_per_node, pmix_list
                                  "%s ras:slurm:allocate:discover: found node %s",
                                  PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), base));
 
+            if (0 == room) {
+                prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-ras-slurm.txt", "slurm-nodelist-too-many", 1,
+                               regexp, (unsigned long) max_nodes);
+                PMIx_Argv_free(names);
+                free(orig);
+                return PRTE_ERR_BAD_PARAM;
+            }
+            --room;
             if (PRTE_SUCCESS != (ret = PMIx_Argv_append_nosize(&names, base))) {
                 PRTE_ERROR_LOG(ret);
+                PMIx_Argv_free(names);
                 free(orig);
                 return ret;
             }
@@ -618,8 +642,9 @@ static int prte_ras_slurm_discover(char *regexp, char *tasks_per_node, pmix_list
  * @param *ranges  A pointer to a range. This can contain multiple ranges
  *                 (i.e. "1-3,10" or "5" or "9,0100-0130,250")
  * @param ***names An argv array to add the newly discovered nodes to
+ * @param *room    How many more names may be added; reduced by those added
  */
-static int prte_ras_slurm_parse_ranges(char *base, char *ranges, char ***names)
+static int prte_ras_slurm_parse_ranges(char *base, char *ranges, char ***names, size_t *room)
 {
     int i, len, ret;
     char *start, *orig;
@@ -630,9 +655,8 @@ static int prte_ras_slurm_parse_ranges(char *base, char *ranges, char ***names)
     for (orig = start = ranges, i = 0; i < len; ++i) {
         if (',' == ranges[i]) {
             ranges[i] = '\0';
-            ret = prte_ras_slurm_parse_range(base, start, names);
+            ret = prte_ras_slurm_parse_range(base, start, names, room);
             if (PRTE_SUCCESS != ret) {
-                PRTE_ERROR_LOG(ret);
                 return ret;
             }
             start = ranges + i + 1;
@@ -647,9 +671,8 @@ static int prte_ras_slurm_parse_ranges(char *base, char *ranges, char ***names)
                              "%s ras:slurm:allocate:discover: parse range %s (2)",
                              PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), start));
 
-        ret = prte_ras_slurm_parse_range(base, start, names);
+        ret = prte_ras_slurm_parse_range(base, start, names, room);
         if (PRTE_SUCCESS != ret) {
-            PRTE_ERROR_LOG(ret);
             return ret;
         }
     }
@@ -665,6 +688,9 @@ static int prte_ras_slurm_parse_ranges(char *base, char *ranges, char ***names)
  * @param base     The base text of the node name
  * @param *ranges  A pointer to a single range. (i.e. "1-3" or "5")
  * @param ***names An argv array to add the newly discovered nodes to
+ * @param *room    How many more names may be added; a range naming more
+ *                 is refused with PRTE_ERR_VALUE_OUT_OF_BOUNDS before any
+ *                 of it is added
  */
 /* read one node index of a range: digits, no larger than a node count
  * can be - so the loop over the range always ends */
@@ -682,7 +708,7 @@ static bool range_number(const char *p, size_t *val)
     return true;
 }
 
-static int prte_ras_slurm_parse_range(char *base, char *range, char ***names)
+static int prte_ras_slurm_parse_range(char *base, char *range, char ***names, size_t *room)
 {
     char *str, temp1[BUFSIZ];
     size_t i, j, start, end;
@@ -745,6 +771,11 @@ static int prte_ras_slurm_parse_range(char *base, char *range, char ***names)
         PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
         return PRTE_ERR_NOT_FOUND;
     }
+    /* both ends are at most INT_MAX, so this cannot wrap */
+    if (end - start + 1 > *room) {
+        return PRTE_ERR_VALUE_OUT_OF_BOUNDS;
+    }
+    *room -= end - start + 1;
 
     /* Make strings for all values in the range */
 

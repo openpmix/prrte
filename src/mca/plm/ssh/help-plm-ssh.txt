@@ -35,6 +35,20 @@ PRRTE therefore does not launch through rsh or remsh.
 Use ssh as the agent (the default; select another with the
 "plm_ssh_agent" MCA parameter), or launch through a resource manager.
 #
+[qrsh-unencrypted]
+PRRTE is starting its daemons with Grid Engine's "qrsh -inherit", which
+carries each daemon's DVM key to its node on the daemon's standard input.
+Grid Engine's configuration has qrsh carry that unencrypted:
+
+  host:           %s
+  rsh_command:    %s
+  security_mode:  %s
+
+The daemons are started anyway. For the key to cross the network
+encrypted, configure Grid Engine to start "qrsh" commands with ssh (its
+rsh_command and rsh_daemon entries, see remote_startup(5)), or run the
+cell in a security mode that protects its communication (CSP).
+#
 [agent-not-found]
 The value of the MCA parameter "plm_ssh_agent" was set to a path
 that could not be found:

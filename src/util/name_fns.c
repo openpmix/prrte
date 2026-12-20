@@ -26,6 +26,7 @@
 #include "types.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "src/threads/pmix_tsd.h"
@@ -538,4 +539,66 @@ char *prte_util_make_version_string(const char *scope, int major, int minor, int
     }
 
     return str;
+}
+
+char *prte_xml_escape(const char *s)
+{
+    size_t len = 0, i;
+    char *out, *p;
+
+    if (NULL == s) {
+        return strdup("");
+    }
+    /* the longest entity, "&quot;" or "&apos;", is six bytes */
+    for (i = 0; '\0' != s[i]; i++) {
+        switch (s[i]) {
+        case '&':
+            len += 5;
+            break;
+        case '<':
+        case '>':
+            len += 4;
+            break;
+        case '"':
+        case '\'':
+            len += 6;
+            break;
+        default:
+            len += 1;
+            break;
+        }
+    }
+    out = malloc(len + 1);
+    if (NULL == out) {
+        return NULL;
+    }
+    for (p = out, i = 0; '\0' != s[i]; i++) {
+        switch (s[i]) {
+        case '&':
+            memcpy(p, "&amp;", 5);
+            p += 5;
+            break;
+        case '<':
+            memcpy(p, "&lt;", 4);
+            p += 4;
+            break;
+        case '>':
+            memcpy(p, "&gt;", 4);
+            p += 4;
+            break;
+        case '"':
+            memcpy(p, "&quot;", 6);
+            p += 6;
+            break;
+        case '\'':
+            memcpy(p, "&apos;", 6);
+            p += 6;
+            break;
+        default:
+            *p++ = s[i];
+            break;
+        }
+    }
+    *p = '\0';
+    return out;
 }

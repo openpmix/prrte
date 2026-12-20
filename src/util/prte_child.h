@@ -46,6 +46,8 @@ typedef struct prte_child_s prte_child_t;
 typedef enum {
     /* sent to /dev/null */
     PRTE_CHILD_OUTPUT_NONE,
+    /* ours: the command writes where we do. Not for prte_child_run(). */
+    PRTE_CHILD_OUTPUT_INHERIT,
     /* kept, up to max_output bytes, for the exit callback to read in
      * child->output; whatever comes after that is read and dropped */
     PRTE_CHILD_OUTPUT_COLLECT,
@@ -73,6 +75,9 @@ typedef void (*prte_child_exit_fn_t)(prte_child_t *child, void *cbdata);
 typedef struct {
     /* the command: argv[0] a path, or a name to look up in env's PATH */
     char *const *argv;
+    /* the program to run, when it is not argv[0]: one already found, run
+     * under the name argv[0] gives it. NULL to go by argv[0]. */
+    const char *path;
     /* its environment; NULL for ours */
     char *const *env;
     /* the directory it starts in; NULL for ours */
@@ -148,9 +153,9 @@ struct prte_child_s {
 PRTE_EXPORT PMIX_CLASS_DECLARATION(prte_child_t);
 
 /* Start the command opts describes. PRTE_SUCCESS once it has been forked;
- * PRTE_ERR_NOT_FOUND if argv[0] names no command that can be run;
- * another error, with errno set where it applies, if it could not be
- * started. The callbacks are never called from within this call.
+ * PRTE_ERR_NOT_FOUND if path, or else argv[0], names no command that can
+ * be run; another error, with errno set where it applies, if it could not
+ * be started. The callbacks are never called from within this call.
  *
  * With child non-NULL, *child is a reference for the caller, who releases
  * it with PMIX_RELEASE; the helper holds its own until the exit callback

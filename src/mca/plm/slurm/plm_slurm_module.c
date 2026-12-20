@@ -65,6 +65,7 @@
 #include "src/util/pmix_path.h"
 #include "src/util/pmix_environ.h"
 #include "src/util/prte_dvm_key.h"
+#include "src/util/prte_child.h"
 #include "src/util/pmix_fd.h"
 
 #include "constants.h"
@@ -103,7 +104,7 @@ static int plm_slurm_start_proc(int argc, char **argv,
                                 char *prefix, char *pmix_prefix,
                                 uint32_t job_id, char *nodefile,
                                 pmix_rank_t vpid_start, pmix_rank_t ndaemons);
-static void clear_parent_slurm_allocation_env(void);
+static bool srun_env_drops(const char *entry);
 
 /*
  * Global variable
@@ -134,15 +135,16 @@ typedef struct {
 } plm_slurm_srun_t;
 static void launch_daemons(int fd, short args, void *cbdata);
 
-/* Remove allocation-shape values inherited from the Slurm job containing the
- * DVM master.  A later elastic grow can launch srun against a different job ID
+/* Whether an entry of our environment is kept out of srun's: PMIx/PRRTE
+ * settings, and the allocation-shape values inherited from the Slurm job
+ * containing the DVM master.  A later elastic grow can launch srun against a different job ID
  * whose node count and node list differ from that parent allocation.  Leaving
  * these values set makes srun validate the explicit --nodes/--nodelist request
  * against the old allocation.  Slurm regenerates the corresponding values for
  * the remote tasks in the newly-created step.  SLURM_STEPMGR goes too: under
  * step management it sends srun to the parent job's step manager, which does
  * not know the new allocation. */
-static void clear_parent_slurm_allocation_env(void)
+static bool srun_env_drops(const char *entry)
 {
     static const char *const vars[] = {
         "SLURM_JOB_NUM_NODES",
@@ -153,10 +155,22 @@ static void clear_parent_slurm_allocation_env(void)
         "SLURM_STEPMGR",
         NULL
     };
+    size_t len;
 
-    for (int i = 0; NULL != vars[i]; i++) {
-        unsetenv(vars[i]);
+    /* Slurm forwards the entire environment, which we REALLY don't want it
+     * to do as it might contain envars pertaining to tool connections. So
+     * nothing PMIx/PRRTE related goes: we will have put anything we need
+     * on the cmd line */
+    if (0 == strncmp(entry, "PMIX_", 5) || 0 == strncmp(entry, "PRTE_", 5)) {
+        return true;
     }
+    for (int i = 0; NULL != vars[i]; i++) {
+        len = strlen(vars[i]);
+        if (0 == strncmp(entry, vars[i], len) && '=' == entry[len]) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /*
@@ -789,10 +803,8 @@ static int plm_slurm_finalize(void)
 
 /* Remove a reaped srun's node file, and free its tracker and the state it
  * carries */
-static void srun_release(prte_wait_tracker_t *t2)
+static void srun_release(plm_slurm_srun_t *srun)
 {
-    plm_slurm_srun_t *srun = (plm_slurm_srun_t *) t2->cbdata;
-
     if (NULL != srun) {
         if (NULL != srun->nodefile) {
             unlink(srun->nodefile);
@@ -800,17 +812,13 @@ static void srun_release(prte_wait_tracker_t *t2)
         }
         free(srun);
     }
-    PMIX_RELEASE(t2);
 }
 
-static void srun_wait_cb(int sd, short fd, void *cbdata)
+/* An srun has ended: pid was its pid, and status its raw wait status */
+static void srun_wait_cb(pid_t pid, int status, plm_slurm_srun_t *srun)
 {
-    prte_wait_tracker_t *t2 = (prte_wait_tracker_t *) cbdata;
-    prte_proc_t *proc = t2->child;
-    plm_slurm_srun_t *srun = (plm_slurm_srun_t *) t2->cbdata;
     prte_job_t *jdata;
     const prte_common_slurm_version_t *slurm;
-    PRTE_HIDE_UNUSED_PARAMS(sd, fd);
 
     jdata = prte_get_job_data_object(PRTE_PROC_MY_NAME->nspace);
 
@@ -820,7 +828,7 @@ static void srun_wait_cb(int sd, short fd, void *cbdata)
         prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-plm-slurm.txt", "ancient-version", true,
                        slurm->major, slurm->minor);
         PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_DAEMONS_TERMINATED);
-        srun_release(t2);
+        srun_release(srun);
         return;
     }
 
@@ -848,15 +856,15 @@ static void srun_wait_cb(int sd, short fd, void *cbdata)
     /* abort only if the status returned is non-zero - i.e., if
      * the orteds exited with an error
      */
-    if (0 != proc->exit_code) {
+    if (0 != status) {
         if (NULL != srun &&
             (srun_daemons_departed(srun) || srun_exit_expected(srun->job_id))) {
             PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output,
                                  "%s plm:slurm: srun for elastic job %" PRIu32
                                  " exited with status %d",
                                  PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
-                                 srun->job_id, proc->exit_code));
-            srun_release(t2);
+                                 srun->job_id, status));
+            srun_release(srun);
             return;
         }
 
@@ -864,7 +872,7 @@ static void srun_wait_cb(int sd, short fd, void *cbdata)
          * that the daemon has failed so we exit
          */
         prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-plm-slurm.txt", "srun-failed", true,
-                       proc->exit_code);
+                       status);
         PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_DAEMONS_TERMINATED);
     } else {
         /* otherwise, check to see if this is the primary pid.
@@ -876,7 +884,7 @@ static void srun_wait_cb(int sd, short fd, void *cbdata)
          * therefore the daemons genuinely ending, so fire the trigger that
          * lets prun/the HNP exit.
          */
-        if (primary_srun_pid == proc->pid) {
+        if (primary_srun_pid == pid) {
             /* An elastic release ends the daemons this srun launched on
              * purpose, and because the prted stays attached it ends them
              * CLEANLY - so a zero exit reaches us for the same reason a
@@ -890,7 +898,7 @@ static void srun_wait_cb(int sd, short fd, void *cbdata)
                                      "%s plm:slurm: srun for elastic job %" PRIu32
                                      " exited cleanly after its daemons were released",
                                      PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), srun->job_id));
-                srun_release(t2);
+                srun_release(srun);
                 return;
             }
             PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output,
@@ -903,7 +911,84 @@ static void srun_wait_cb(int sd, short fd, void *cbdata)
     }
 
     /* done with this dummy */
-    srun_release(t2);
+    srun_release(srun);
+}
+
+/* Put dir/base ahead of what env's name holds, or make it that */
+static void srun_env_prepend(char ***env, const char *name, const char *dir, const char *base)
+{
+    char *oldenv, *newenv;
+
+    oldenv = pmix_getenv(name, *env);
+    if (NULL != oldenv) {
+        pmix_asprintf(&newenv, "%s/%s:%s", dir, base, oldenv);
+    } else {
+        pmix_asprintf(&newenv, "%s/%s", dir, base);
+    }
+    PMIx_Setenv(name, newenv, true, env);
+    PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output,
+                         "%s plm:slurm: reset %s: %s", PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), name,
+                         newenv));
+    free(newenv);
+}
+
+/* srun's environment: ours, less what srun_env_drops() says, plus the DVM
+ * key and what a prefix needs. Built here rather than after the fork: the
+ * child of a threaded process may do nothing that allocates. */
+static char **srun_env(char *prefix, char *pmix_prefix)
+{
+    char **env = NULL;
+    char *bin_base, *lib_base, *p;
+    int n;
+
+    for (n = 0; NULL != environ[n]; n++) {
+        if (!srun_env_drops(environ[n])) {
+            PMIx_Argv_append_nosize(&env, environ[n]);
+        }
+    }
+
+    /* ...except the DVM key, which goes nowhere else: srun hands its
+     * environment to every daemon it starts, and an environment is
+     * private to its own user and root - unlike the command line we
+     * put everything else on */
+    prte_dvm_key_setenv(&env);
+
+    /* Figure out the basenames for the libdir and bindir.  There
+       is a lengthy comment about this in plm_rsh_module.c
+       explaining all the rationale for how / why we're doing
+       this. */
+    lib_base = pmix_basename(prte_install_dirs.libdir);
+    bin_base = pmix_basename(prte_install_dirs.bindir);
+
+    /* If we have a prefix, then modify the PATH and
+       LD_LIBRARY_PATH environment variables.  */
+    if (NULL != prefix) {
+        srun_env_prepend(&env, "PATH", prefix, bin_base);
+        srun_env_prepend(&env, "LD_LIBRARY_PATH", prefix, lib_base);
+        // need to export it as well so srun will propagate it
+        PMIx_Setenv("PRTE_PREFIX", prefix, true, &env);
+    }
+
+    /* for pmix_prefix, we only have to modify the library path.
+     * NOTE: obviously, we cannot know the lib_base used for the
+     * PMIx library. All we can do is hope they used the same one
+     * for PMIx as they did for the one they linked to PRRTE */
+    if (NULL != pmix_prefix) {
+        p = pmix_basename(pmix_pinstall_dirs.libdir);
+        srun_env_prepend(&env, "LD_LIBRARY_PATH", pmix_prefix, p);
+        free(p);
+        // need to export it as well so srun will propagate it
+        PMIx_Setenv("PMIX_PREFIX", pmix_prefix, true, &env);
+    }
+    free(lib_base);
+    free(bin_base);
+    return env;
+}
+
+/* An srun has been reaped */
+static void srun_ended(prte_child_t *child, void *cbdata)
+{
+    srun_wait_cb(child->pid, child->status, (plm_slurm_srun_t *) cbdata);
 }
 
 static int plm_slurm_start_proc(int argc, char **argv,
@@ -911,14 +996,13 @@ static int plm_slurm_start_proc(int argc, char **argv,
                                 uint32_t job_id, char *nodefile,
                                 pmix_rank_t vpid_start, pmix_rank_t ndaemons)
 {
-    int fd;
-    int srun_pid;
-    int n;
-    char **tmp = NULL, *p;
     char *exec_argv = pmix_path_findv(argv[0], 0, environ, NULL);
-    prte_proc_t *dummy;
-    char *oldenv, *newenv;
     plm_slurm_srun_t *tracked;
+    prte_child_opts_t opts;
+    prte_child_t *child;
+    struct sigaction hup;
+    char **env;
+    int rc;
     PRTE_HIDE_UNUSED_PARAMS(argc);
 
     if (NULL == exec_argv) {
@@ -926,188 +1010,66 @@ static int plm_slurm_start_proc(int argc, char **argv,
         return PRTE_ERR_SILENT;
     }
 
-    srun_pid = fork();
-    if (-1 == srun_pid) {
-        PRTE_ERROR_LOG(PRTE_ERR_SYS_LIMITS_CHILDREN);
+    tracked = malloc(sizeof(*tracked));
+    if (NULL == tracked) {
         free(exec_argv);
-        return PRTE_ERR_SYS_LIMITS_CHILDREN;
+        return PRTE_ERR_OUT_OF_RESOURCE;
     }
+    tracked->job_id = job_id;
+    tracked->nodefile = nodefile;
+    tracked->vpid_start = vpid_start;
+    tracked->ndaemons = ndaemons;
+
+    env = srun_env(prefix, pmix_prefix);
+
+    memset(&opts, 0, sizeof(opts));
+    opts.argv = argv;
+    opts.path = exec_argv;
+    opts.env = env;
+    /* When not in debug mode and --debug-daemons was not passed, tie
+     * stdout/stderr to dev null so we don't see messages from orted EXCEPT
+     * if the user has requested that we leave sessions attached */
+    if (0 > pmix_output_get_verbosity(prte_plm_base_framework.framework_output) &&
+        !prte_debug_daemons_flag && !prte_leave_session_attached) {
+        opts.output = PRTE_CHILD_OUTPUT_NONE;
+        opts.stderr_to = PRTE_CHILD_STDERR_NULL;
+    } else {
+        opts.output = PRTE_CHILD_OUTPUT_INHERIT;
+        opts.stderr_to = PRTE_CHILD_STDERR_INHERIT;
+    }
+    /* get the srun process out of prun's process group so that signals
+     * sent from the shell (like those resulting from cntl-c) don't get sent
+     * to srun */
+    opts.own_pgrp = true;
+    /* srun lives as long as the daemons it launched, and used to inherit
+     * whether we ignore a hangup - keep that */
+    opts.ignore_hup = (0 == sigaction(SIGHUP, NULL, &hup) && SIG_IGN == hup.sa_handler);
+    opts.exit_fn = srun_ended;
+    opts.cbdata = tracked;
+    rc = prte_child_start(&opts, &child);
+    PMIx_Argv_free(env);
+    if (PRTE_SUCCESS != rc) {
+        if (PRTE_ERR_NOT_FOUND == rc) {
+            prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-plm-slurm.txt", "no-srun", true);
+            rc = PRTE_ERR_SILENT;
+        } else {
+            PRTE_ERROR_LOG(rc);
+        }
+        /* the caller still owns the node file */
+        free(tracked);
+        free(exec_argv);
+        return rc;
+    }
+    free(exec_argv);
+
     /* if this is the primary launch - i.e., not a comm_spawn of a
      * child job - then save the pid
      */
-    if (0 < srun_pid && !primary_pid_set) {
-        primary_srun_pid = srun_pid;
+    if (!primary_pid_set) {
+        primary_srun_pid = child->pid;
         primary_pid_set = true;
     }
-
-    if (0 < srun_pid) {
-        /* setup a dummy proc object to track the srun */
-        dummy = PMIX_NEW(prte_proc_t);
-        if (NULL == dummy) {
-            kill(srun_pid, SIGTERM);
-            free(exec_argv);
-            return PRTE_ERR_OUT_OF_RESOURCE;
-        }
-        tracked = malloc(sizeof(*tracked));
-        if (NULL == tracked) {
-            kill(srun_pid, SIGTERM);
-            PMIX_RELEASE(dummy);
-            free(exec_argv);
-            return PRTE_ERR_OUT_OF_RESOURCE;
-        }
-        tracked->job_id = job_id;
-        tracked->nodefile = nodefile;
-        tracked->vpid_start = vpid_start;
-        tracked->ndaemons = ndaemons;
-        dummy->pid = srun_pid;
-        /* be sure to mark it as alive so we don't instantly fire */
-        PRTE_FLAG_SET(dummy, PRTE_PROC_FLAG_ALIVE);
-        /* setup the waitpid so we can find out if srun succeeds! */
-        prte_wait_cb(dummy, srun_wait_cb, tracked);
-    }
-
-    if (0 == srun_pid) { /* child */
-        char *bin_base = NULL, *lib_base = NULL;
-
-        clear_parent_slurm_allocation_env();
-
-        /* Slurm forwards the entire environment, which we
-         * REALLY don't want them to do as it might contain
-         * envars pertaining to tool connections. So purge
-         * the environment of anything PMIx/PRRTE related -
-         * we will have put anything we need on the cmd line */
-        for (n=0; NULL != environ[n]; n++) {
-            if (0 == strncmp(environ[n], "PMIX_", 5) ||
-                0 == strncmp(environ[n], "PRTE_", 5)) {
-                PMIx_Argv_append_nosize(&tmp, environ[n]);
-            }
-        }
-        if (NULL != tmp) {
-            for (n=0; NULL != tmp[n]; n++) {
-                p = strchr(tmp[n], '=');
-                if (NULL == p) {
-                    /* not an assignment - nothing to unset */
-                    continue;
-                }
-                *p = '\0';
-                unsetenv(tmp[n]);
-            }
-            PMIx_Argv_free(tmp);
-        }
-
-        /* ...except the DVM key, which goes nowhere else: srun hands its
-         * environment to every daemon it starts, and an environment is
-         * private to its own user and root - unlike the command line we
-         * put everything else on */
-        prte_dvm_key_setenv(&environ);
-
-        /* Figure out the basenames for the libdir and bindir.  There
-           is a lengthy comment about this in plm_rsh_module.c
-           explaining all the rationale for how / why we're doing
-           this. */
-
-        lib_base = pmix_basename(prte_install_dirs.libdir);
-        bin_base = pmix_basename(prte_install_dirs.bindir);
-
-        /* If we have a prefix, then modify the PATH and
-           LD_LIBRARY_PATH environment variables.  */
-        if (NULL != prefix) {
-
-            /* Reset PATH */
-            oldenv = getenv("PATH");
-            if (NULL != oldenv) {
-                pmix_asprintf(&newenv, "%s/%s:%s", prefix, bin_base, oldenv);
-            } else {
-                pmix_asprintf(&newenv, "%s/%s", prefix, bin_base);
-            }
-            PMIx_Setenv("PATH", newenv, true, &environ);
-            PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output,
-                                 "%s plm:slurm: reset PATH: %s", PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
-                                 newenv));
-            free(newenv);
-
-            /* Reset LD_LIBRARY_PATH */
-            oldenv = getenv("LD_LIBRARY_PATH");
-            if (NULL != oldenv) {
-                pmix_asprintf(&newenv, "%s/%s:%s", prefix, lib_base, oldenv);
-            } else {
-                pmix_asprintf(&newenv, "%s/%s", prefix, lib_base);
-            }
-            PMIx_Setenv("LD_LIBRARY_PATH", newenv, true, &environ);
-            PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output,
-                                 "%s plm:slurm: reset LD_LIBRARY_PATH: %s",
-                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), newenv));
-            free(newenv);
-
-            // need to export it as well so srun will propagate it
-            PMIx_Setenv("PRTE_PREFIX", prefix, true, &environ);
-        }
-
-        /* for pmix_prefix, we only have to modify the library path.
-         * NOTE: obviously, we cannot know the lib_base used for the
-         * PMIx library. All we can do is hope they used the same one
-         * for PMIx as they did for the one they linked to PRRTE */
-        if (NULL != pmix_prefix) {
-            oldenv = getenv("LD_LIBRARY_PATH");
-            p = pmix_basename(pmix_pinstall_dirs.libdir);
-            if (NULL != oldenv) {
-                pmix_asprintf(&newenv, "%s/%s:%s", pmix_prefix, p, oldenv);
-            } else {
-                pmix_asprintf(&newenv, "%s/%s", pmix_prefix, p);
-            }
-            free(p);
-            PMIx_Setenv("LD_LIBRARY_PATH", newenv, true, &environ);
-            PMIX_OUTPUT_VERBOSE((1, prte_plm_base_framework.framework_output,
-                                 "%s plm:slurm: reset LD_LIBRARY_PATH: %s",
-                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), newenv));
-            free(newenv);
-             // need to export it as well so srun will propagate it
-            PMIx_Setenv("PMIX_PREFIX", pmix_prefix, true, &environ);
-       }
-
-        fd = open("/dev/null", O_CREAT | O_RDWR | O_TRUNC, 0666);
-        if (fd >= 0) {
-            dup2(fd, 0);
-            /* When not in debug mode and --debug-daemons was not passed,
-             * tie stdout/stderr to dev null so we don't see messages from orted
-             * EXCEPT if the user has requested that we leave sessions attached
-             */
-            if (0 > pmix_output_get_verbosity(prte_plm_base_framework.framework_output)
-                && !prte_debug_daemons_flag && !prte_leave_session_attached) {
-                dup2(fd, 1);
-                dup2(fd, 2);
-            }
-
-            /* Don't leave the extra fd to /dev/null open */
-            if (fd > 2) {
-                close(fd);
-            }
-        }
-
-        /* srun lives as long as the daemons it launched, so anything
-         * else it inherited - our sockets to other daemons among them -
-         * would stay open on its account until the job ended */
-        pmix_close_open_file_descriptors(-1);
-
-        /* get the srun process out of prun's process group so that
-           signals sent from the shell (like those resulting from
-           cntl-c) don't get sent to srun */
-        setpgid(0, 0);
-
-        execvp(exec_argv, argv);
-
-        pmix_output(0, "plm:slurm:start_proc: exec failed");
-        /* don't return - need to exit - returning would be bad -
-           we're not in the calling process anymore */
-        exit(1);
-    } else { /* parent */
-        /* just in case, make sure that the srun process is not in our
-           process group any more.  Stevens says always do this on both
-           sides of the fork... */
-        setpgid(srun_pid, srun_pid);
-
-        free(exec_argv);
-    }
+    PMIX_RELEASE(child);
 
     return PRTE_SUCCESS;
 }

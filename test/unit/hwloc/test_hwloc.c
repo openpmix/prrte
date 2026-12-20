@@ -126,6 +126,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -387,6 +388,78 @@ static int test_numa_summary(void)
         free_topo(topo);
     }
 
+    return failures;
+}
+
+/* Two NUMA nodes whose OS indices are far apart - 0 and 0xFFFFFFFE. Their
+ * cpusets do not overlap, so both are CPU NUMAs and the cutoff lies past
+ * the second. The summary and every NUMA lookup used to scan OS-index space
+ * up to the cutoff, about four billion steps each time. */
+static const char *sparse_numa_xml =
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    "<!DOCTYPE topology SYSTEM \"hwloc2.dtd\">\n"
+    "<topology version=\"2.0\">\n"
+    "  <object type=\"Machine\" os_index=\"0\" cpuset=\"0x00000003\" complete_cpuset=\"0x00000003\" allowed_cpuset=\"0x00000003\" nodeset=\"0x00000003\" complete_nodeset=\"0x00000003\" allowed_nodeset=\"0x00000003\" gp_index=\"1\">\n"
+    "    <object type=\"Package\" os_index=\"0\" cpuset=\"0x00000001\" complete_cpuset=\"0x00000001\" nodeset=\"0x00000001\" complete_nodeset=\"0x00000001\" gp_index=\"2\">\n"
+    "      <object type=\"NUMANode\" os_index=\"0\" cpuset=\"0x00000001\" complete_cpuset=\"0x00000001\" nodeset=\"0x00000001\" complete_nodeset=\"0x00000001\" gp_index=\"3\" local_memory=\"1073741824\"/>\n"
+    "      <object type=\"Core\" os_index=\"0\" cpuset=\"0x00000001\" complete_cpuset=\"0x00000001\" nodeset=\"0x00000001\" complete_nodeset=\"0x00000001\" gp_index=\"4\">\n"
+    "        <object type=\"PU\" os_index=\"0\" cpuset=\"0x00000001\" complete_cpuset=\"0x00000001\" nodeset=\"0x00000001\" complete_nodeset=\"0x00000001\" gp_index=\"5\"/>\n"
+    "      </object>\n"
+    "    </object>\n"
+    "    <object type=\"Package\" os_index=\"1\" cpuset=\"0x00000002\" complete_cpuset=\"0x00000002\" nodeset=\"0x00000002\" complete_nodeset=\"0x00000002\" gp_index=\"6\">\n"
+    "      <object type=\"NUMANode\" os_index=\"4294967294\" cpuset=\"0x00000002\" complete_cpuset=\"0x00000002\" nodeset=\"0x00000002\" complete_nodeset=\"0x00000002\" gp_index=\"7\" local_memory=\"1073741824\"/>\n"
+    "      <object type=\"Core\" os_index=\"1\" cpuset=\"0x00000002\" complete_cpuset=\"0x00000002\" nodeset=\"0x00000002\" complete_nodeset=\"0x00000002\" gp_index=\"8\">\n"
+    "        <object type=\"PU\" os_index=\"1\" cpuset=\"0x00000002\" complete_cpuset=\"0x00000002\" nodeset=\"0x00000002\" complete_nodeset=\"0x00000002\" gp_index=\"9\"/>\n"
+    "      </object>\n"
+    "    </object>\n"
+    "  </object>\n"
+    "</topology>\n";
+
+static int test_sparse_numa_index(void)
+{
+    int failures = 0;
+    hwloc_topology_t topo;
+    hwloc_obj_t obj;
+    prte_hwloc_topo_data_t *sum;
+    struct timespec t0, t1;
+    double secs;
+    unsigned n;
+
+    if (0 != hwloc_topology_init(&topo)) {
+        fprintf(stdout, "  SKIP sparse numa index (no topology)\n");
+        return 0;
+    }
+    if (0 != hwloc_topology_set_xmlbuffer(topo, sparse_numa_xml, (int) strlen(sparse_numa_xml) + 1) ||
+        0 != hwloc_topology_load(topo)) {
+        fprintf(stdout, "  SKIP sparse numa index (XML not loaded)\n");
+        hwloc_topology_destroy(topo);
+        return 0;
+    }
+    if (2 != hwloc_get_nbobjs_by_type(topo, HWLOC_OBJ_NUMANODE)) {
+        fprintf(stdout, "  SKIP sparse numa index (hwloc did not keep both NUMA nodes)\n");
+        free_topo(topo);
+        return 0;
+    }
+
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    prte_hwloc_base_setup_summary(topo);
+    n = prte_hwloc_base_get_nbobjs_by_type(topo, HWLOC_OBJ_NUMANODE);
+    CHECK("sparse numa: both are counted", 2 == n);
+    obj = prte_hwloc_base_get_obj_by_type(topo, HWLOC_OBJ_NUMANODE, 0);
+    CHECK("sparse numa: the first is os index 0", NULL != obj && 0 == obj->os_index);
+    obj = prte_hwloc_base_get_obj_by_type(topo, HWLOC_OBJ_NUMANODE, 1);
+    CHECK("sparse numa: the second is the far one",
+          NULL != obj && 4294967294u == obj->os_index);
+    CHECK("sparse numa: one past the end is NULL",
+          NULL == prte_hwloc_base_get_obj_by_type(topo, HWLOC_OBJ_NUMANODE, 2));
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    secs = (double) (t1.tv_sec - t0.tv_sec) + (double) (t1.tv_nsec - t0.tv_nsec) / 1e9;
+    CHECK("sparse numa: answered without walking the index space", 1.0 > secs);
+
+    sum = (prte_hwloc_topo_data_t *) hwloc_get_root_obj(topo)->userdata;
+    CHECK("sparse numa: the cutoff lies past the far one",
+          NULL != sum && 4294967295u == sum->numa_cutoff);
+    free_topo(topo);
     return failures;
 }
 
@@ -2229,6 +2302,7 @@ int main(void)
     }
 
     failures += test_numa_summary();
+    failures += test_sparse_numa_index();
     failures += test_npus();
     failures += test_generate_cpuset();
     failures += test_cpu_list_parse();

@@ -66,6 +66,7 @@
 #include "src/util/pmix_environ.h"
 #include "src/util/pmix_fd.h"
 #include "src/util/prte_dvm_key.h"
+#include "src/util/prte_child.h"
 
 #include "src/mca/errmgr/errmgr.h"
 #include "src/mca/rmaps/rmaps.h"
@@ -112,7 +113,9 @@ prte_plm_base_module_t prte_plm_pals_module = {
 /*
  * Local variables
  */
-static prte_proc_t *palsrun = NULL;
+/* the aprun the daemons were launched with, until it has ended */
+static prte_child_t *palsrun = NULL;
+static bool palsrun_ended = false;
 static bool failed_launch;
 static void launch_daemons(int fd, short args, void *cbdata);
 
@@ -449,7 +452,7 @@ static int plm_pals_terminate_prteds(void)
      * messages
      */
     if (NULL != palsrun) {
-        prte_wait_cb_cancel(palsrun);
+        prte_child_disown(palsrun);
     }
 
     /* now tell them to die */
@@ -469,7 +472,9 @@ static int plm_pals_signal_job(pmix_nspace_t jobid, int32_t signal)
 {
     PRTE_HIDE_UNUSED_PARAMS(jobid);
 
-    if (NULL != palsrun && 0 != palsrun->pid) {
+    /* to aprun itself, and never once it has been reaped: its pid may be
+     * someone else's by then */
+    if (NULL != palsrun && !palsrun_ended && 1 < palsrun->pid) {
         kill(palsrun->pid, (int) signal);
     }
     return PRTE_SUCCESS;
@@ -491,12 +496,14 @@ static int plm_pals_finalize(void)
     return PRTE_SUCCESS;
 }
 
-static void pals_wait_cb(int sd, short args, void *cbdata)
+static void pals_wait_cb(prte_child_t *child, void *cbdata)
 {
-    prte_wait_tracker_t *t2 = (prte_wait_tracker_t *) cbdata;
-    prte_proc_t *proc = t2->child;
     prte_job_t *jdata;
-    PRTE_HIDE_UNUSED_PARAMS(sd, args);
+    PRTE_HIDE_UNUSED_PARAMS(cbdata);
+
+    if (child == palsrun) {
+        palsrun_ended = true;
+    }
 
     /* According to the ALPS folks, pals always returns the highest exit
        code of our remote processes. Thus, a non-zero exit status doesn't
@@ -515,7 +522,7 @@ static void pals_wait_cb(int sd, short args, void *cbdata)
     */
     jdata = prte_get_job_data_object(PRTE_PROC_MY_NAME->nspace);
 
-    if (0 != proc->exit_code) {
+    if (0 != child->status) {
         if (failed_launch) {
             /* report that the daemon has failed so we break out of the daemon
              * callback receive and exit
@@ -528,156 +535,115 @@ static void pals_wait_cb(int sd, short args, void *cbdata)
             PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_ABORTED);
         }
     }
-    PMIX_RELEASE(t2);
 }
 
-static int plm_pals_start_proc(int argc, char **argv, char **env,
+/* Put dir/base ahead of what env's name holds, or make it that */
+static void pals_env_prepend(char ***env, const char *name, const char *dir, const char *base)
+{
+    char *oldenv, *newenv;
+
+    oldenv = pmix_getenv(name, *env);
+    if (NULL != oldenv) {
+        pmix_asprintf(&newenv, "%s/%s:%s", dir, base, oldenv);
+    } else {
+        pmix_asprintf(&newenv, "%s/%s", dir, base);
+    }
+    PMIx_Setenv(name, newenv, true, env);
+    if (prte_mca_plm_pals_component.debug) {
+        pmix_output(0, "plm:pals: reset %s: %s", name, newenv);
+    }
+    free(newenv);
+}
+
+static int plm_pals_start_proc(int argc, char **argv, char **penv,
                                char *prefix, char *pmix_prefix)
 {
-    int fd;
-    pid_t pals_pid;
-    char *exec_argv = pmix_path_findv(argv[0], 0, env, NULL);
-    char *p;
-    char *oldenv, *newenv;
+    char *exec_argv = pmix_path_findv(argv[0], 0, penv, NULL);
+    char **env;
+    char *bin_base, *lib_base, *p;
+    prte_child_opts_t opts;
+    prte_child_t *child;
+    struct sigaction hup;
+    int rc;
     PRTE_HIDE_UNUSED_PARAMS(argc);
 
     if (NULL == exec_argv) {
         return PRTE_ERR_NOT_FOUND;
     }
 
-    pals_pid = fork();
-    if (-1 == pals_pid) {
-        PRTE_ERROR_LOG(PRTE_ERR_SYS_LIMITS_CHILDREN);
-        return PRTE_ERR_SYS_LIMITS_CHILDREN;
+    /* The environment is finished here, not after the fork: the child of a
+     * threaded process may do nothing that allocates. It is the caller's,
+     * so the additions go on a copy. */
+    env = PMIx_Argv_copy(penv);
+
+    /* Figure out the basenames for the libdir and bindir.  There
+       is a lengthy comment about this in plm_rsh_module.c
+       explaining all the rationale for how / why we're doing
+       this. */
+    lib_base = pmix_basename(prte_install_dirs.libdir);
+    bin_base = pmix_basename(prte_install_dirs.bindir);
+
+    /* If we have a prefix, then modify the PATH and
+       LD_LIBRARY_PATH environment variables.  */
+    if (NULL != prefix) {
+        pals_env_prepend(&env, "PATH", prefix, bin_base);
+        pals_env_prepend(&env, "LD_LIBRARY_PATH", prefix, lib_base);
+        // add the prefix itself to the environment
+        PMIx_Setenv("PRTE_PREFIX", prefix, true, &env);
     }
 
-    if (0 < pals_pid) { /* parent */
-        /* track the launcher process - do this ONLY in the parent: in the
-         * child pals_pid is 0, so we would register a waitpid callback on
-         * a bogus proc moments before execve replaces us anyway */
-        palsrun = PMIX_NEW(prte_proc_t);
-        palsrun->pid = pals_pid;
-        /* be sure to mark it as alive so we don't instantly fire */
-        PRTE_FLAG_SET(palsrun, PRTE_PROC_FLAG_ALIVE);
-        /* setup the waitpid so we can find out if pals succeeds! */
-        prte_wait_cb(palsrun, pals_wait_cb, NULL);
+    /* for pmix_prefix, we only have to modify the library path.
+     * NOTE: obviously, we cannot know the lib_base used for the
+     * PMIx library. All we can do is hope they used the same one
+     * for PMIx as they did for the one they linked to PRRTE */
+    if (NULL != pmix_prefix) {
+        p = pmix_basename(pmix_pinstall_dirs.libdir);
+        pals_env_prepend(&env, "LD_LIBRARY_PATH", pmix_prefix, p);
+        free(p);
+        // add the prefix itself to the environment
+        PMIx_Setenv("PMIX_PREFIX", pmix_prefix, true, &env);
+    }
+    free(lib_base);
+    free(bin_base);
+
+    /* the DVM key rides in the daemons' environment, the one channel
+     * to them that is private to the DVM's user - unlike the command line */
+    prte_dvm_key_setenv(&env);
+
+    memset(&opts, 0, sizeof(opts));
+    opts.argv = argv;
+    opts.path = exec_argv;
+    opts.env = env;
+    /* When not in debug mode and --debug-daemons was not passed,
+     * tie stdout/stderr to dev null so we don't see messages from orted */
+    if (0 == prte_mca_plm_pals_component.debug && !prte_debug_daemons_flag) {
+        opts.output = PRTE_CHILD_OUTPUT_NONE;
+        opts.stderr_to = PRTE_CHILD_STDERR_NULL;
+    } else {
+        opts.output = PRTE_CHILD_OUTPUT_INHERIT;
+        opts.stderr_to = PRTE_CHILD_STDERR_INHERIT;
+    }
+    /* get the pals process out of prun's process group so that
+       signals sent from the shell (like those resulting from
+       cntl-c) don't get sent to pals */
+    opts.own_pgrp = true;
+    /* the launcher lives as long as the daemons it launched, and used to
+     * inherit whether we ignore a hangup - keep that */
+    opts.ignore_hup = (0 == sigaction(SIGHUP, NULL, &hup) && SIG_IGN == hup.sa_handler);
+    opts.exit_fn = pals_wait_cb;
+    rc = prte_child_start(&opts, &child);
+    free(exec_argv);
+    PMIx_Argv_free(env);
+    if (PRTE_SUCCESS != rc) {
+        return rc;
     }
 
-    if (0 == pals_pid) { /* child */
-        char *bin_base = NULL, *lib_base = NULL;
-
-        /* Figure out the basenames for the libdir and bindir.  There
-           is a lengthy comment about this in plm_rsh_module.c
-           explaining all the rationale for how / why we're doing
-           this. */
-
-        lib_base = pmix_basename(prte_install_dirs.libdir);
-        bin_base = pmix_basename(prte_install_dirs.bindir);
-
-        /* If we have a prefix, then modify the PATH and
-           LD_LIBRARY_PATH environment variables.  */
-        if (NULL != prefix) {
-            /* Reset PATH */
-            oldenv = getenv("PATH");
-            if (NULL != oldenv) {
-                pmix_asprintf(&newenv, "%s/%s:%s", prefix, bin_base, oldenv);
-            } else {
-                pmix_asprintf(&newenv, "%s/%s", prefix, bin_base);
-            }
-            PMIx_Setenv("PATH", newenv, true, &env);
-            if (prte_mca_plm_pals_component.debug) {
-                pmix_output(0, "plm:pals: reset PATH: %s", newenv);
-            }
-            free(newenv);
-
-            /* Reset LD_LIBRARY_PATH */
-            oldenv = getenv("LD_LIBRARY_PATH");
-            if (NULL != oldenv) {
-                pmix_asprintf(&newenv, "%s/%s:%s", prefix, lib_base, oldenv);
-            } else {
-                pmix_asprintf(&newenv, "%s/%s", prefix, lib_base);
-            }
-            PMIx_Setenv("LD_LIBRARY_PATH", newenv, true, &env);
-            if (prte_mca_plm_pals_component.debug) {
-                pmix_output(0, "plm:pals: reset LD_LIBRARY_PATH: %s", newenv);
-            }
-            free(newenv);
-            // add the prefix itself to the environment
-            PMIx_Setenv("PRTE_PREFIX", prefix, true, &env);
-        }
-
-        /* for pmix_prefix, we only have to modify the library path.
-         * NOTE: obviously, we cannot know the lib_base used for the
-         * PMIx library. All we can do is hope they used the same one
-         * for PMIx as they did for the one they linked to PRRTE */
-        if (NULL != pmix_prefix) {
-            oldenv = getenv("LD_LIBRARY_PATH");
-            p = pmix_basename(pmix_pinstall_dirs.libdir);
-            if (NULL != oldenv) {
-                pmix_asprintf(&newenv, "%s/%s:%s", pmix_prefix, p, oldenv);
-            } else {
-                pmix_asprintf(&newenv, "%s/%s", pmix_prefix, p);
-            }
-            free(p);
-            PMIx_Setenv("LD_LIBRARY_PATH", newenv, true, &env);
-            if (prte_mca_plm_pals_component.debug) {
-                pmix_output(0, "plm:pals: reset LD_LIBRARY_PATH: %s", newenv);
-            }
-            free(newenv);
-            // add the prefix itself to the environment
-            PMIx_Setenv("PMIX_PREFIX", pmix_prefix, true, &env);
-        }
-
-        fd = open("/dev/null", O_CREAT | O_WRONLY | O_TRUNC, 0666);
-        if (fd > 0) {
-            dup2(fd, 0);
-        }
-
-        /* When not in debug mode and --debug-daemons was not passed,
-         * tie stdout/stderr to dev null so we don't see messages from orted */
-        if (0 == prte_mca_plm_pals_component.debug && !prte_debug_daemons_flag) {
-            if (fd >= 0) {
-                if (fd != 1) {
-                    dup2(fd, 1);
-                }
-                if (fd != 2) {
-                    dup2(fd, 2);
-                }
-            }
-        }
-
-        if (fd > 2) {
-            close(fd);
-        }
-
-        /* the launcher lives as long as the daemons it launched, so
-         * anything else it inherited - our sockets to other daemons among
-         * them - would stay open on its account until the job ended */
-        pmix_close_open_file_descriptors(-1);
-
-        /* the DVM key rides in the daemons' environment, the one channel
-         * to them that is private to the DVM's user - unlike the command line */
-        prte_dvm_key_setenv(&env);
-
-        /* get the pals process out of prun's process group so that
-           signals sent from the shell (like those resulting from
-           cntl-c) don't get sent to pals */
-        setpgid(0, 0);
-
-        execve(exec_argv, argv, env);
-
-        pmix_output(0, "plm:pals:start_proc: exec failed");
-        /* don't return - need to exit - returning would be bad -
-           we're not in the calling process anymore */
-        exit(1);
-    } else { /* parent */
-        /* just in case, make sure that the pals process is not in our
-        process group any more.  Stevens says always do this on both
-        sides of the fork... */
-        setpgid(pals_pid, pals_pid);
-
-        free(exec_argv);
+    /* track the launcher process */
+    if (NULL != palsrun) {
+        PMIX_RELEASE(palsrun);
     }
+    palsrun = child;
+    palsrun_ended = false;
 
     return PRTE_SUCCESS;
 }
