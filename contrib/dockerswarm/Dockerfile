@@ -26,8 +26,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libjansson-dev \
         openssh-server openssh-client \
         iproute2 iputils-ping procps less vim ca-certificates \
-        valgrind \
+        valgrind gdb \
     && rm -rf /var/lib/apt/lists/*
+
+# ---- gstack, for --get-stack-traces ----
+# Each daemon runs "gstack <pid>" against its procs. Fedora's gdb and gdb 16
+# on ship one; the gdb in this image predates it, so this is the same thing:
+# every thread's backtrace, and nothing from anyone's .gdbinit.
+RUN printf '#!/bin/sh\nexec gdb -q -nx -batch -iex "set debuginfod enabled off" -p "$1" -ex "thread apply all bt"\n' \
+        > /usr/local/bin/gstack \
+    && chmod +x /usr/local/bin/gstack
 
 # ---- baked PMIx (fallback only) ----
 # This copy is frozen at image-build time, so build.sh does NOT use it by

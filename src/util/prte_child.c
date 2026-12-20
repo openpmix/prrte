@@ -266,7 +266,12 @@ static int launch(prte_child_t *c, const prte_child_opts_t *opts, bool always_pi
     }
 
     /* found here, not by the child: a PATH search allocates */
-    if (NULL != strchr(opts->argv[0], '/')) {
+    if (NULL != opts->path) {
+        if (0 != access(opts->path, X_OK)) {
+            return PRTE_ERR_NOT_FOUND;
+        }
+        c->path = strdup(opts->path);
+    } else if (NULL != strchr(opts->argv[0], '/')) {
         if (0 != access(opts->argv[0], X_OK)) {
             return PRTE_ERR_NOT_FOUND;
         }
@@ -307,7 +312,8 @@ static int launch(prte_child_t *c, const prte_child_opts_t *opts, bool always_pi
     if (NULL != opts->input && PRTE_SUCCESS != (rc = make_pipe(inpipe))) {
         goto fail;
     }
-    if ((always_pipe || PRTE_CHILD_OUTPUT_NONE != opts->output) &&
+    if ((always_pipe || (PRTE_CHILD_OUTPUT_NONE != opts->output &&
+                         PRTE_CHILD_OUTPUT_INHERIT != opts->output)) &&
         PRTE_SUCCESS != (rc = make_pipe(outpipe))) {
         goto fail;
     }
@@ -320,13 +326,20 @@ static int launch(prte_child_t *c, const prte_child_opts_t *opts, bool always_pi
     /* a pipe made only so a waiter sees the end gets the output too, which
      * is then read and dropped: the command holds the pipe open by
      * holding its standard output */
-    plan.out = (0 <= outpipe[1]) ? outpipe[1] : devnull;
+    if (0 <= outpipe[1]) {
+        plan.out = outpipe[1];
+    } else if (PRTE_CHILD_OUTPUT_INHERIT == opts->output && 0 <= fcntl(STDOUT_FILENO, F_GETFD)) {
+        /* ours, if we have one: run with it closed, we give it /dev/null */
+        plan.out = STDOUT_FILENO;
+    } else {
+        plan.out = devnull;
+    }
     switch (opts->stderr_to) {
     case PRTE_CHILD_STDERR_OUTPUT:
         plan.err = plan.out;
         break;
     case PRTE_CHILD_STDERR_INHERIT:
-        plan.err = STDERR_FILENO;
+        plan.err = (0 <= fcntl(STDERR_FILENO, F_GETFD)) ? STDERR_FILENO : devnull;
         break;
     default:
         plan.err = devnull;

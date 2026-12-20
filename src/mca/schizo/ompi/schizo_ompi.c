@@ -1307,7 +1307,9 @@ static int process_tune_files(char *filename, char ***dstenv, char sep)
                         free(p1);
                         free(p2);
                         p1 = param;
-                        ++n; // need an extra step
+                        /* the "=" and the value are both used up - with the
+                         * name, skipped below, that is three options */
+                        n += 2;
                     }
                     rc = process_envar(p1, &xparams, &xvals);
                     free(p1);

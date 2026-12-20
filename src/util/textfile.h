@@ -75,11 +75,20 @@ BEGIN_C_DECLS
 #define PRTE_TEXTFILE_MAX_BYTES (64 * 1024 * 1024)
 #define PRTE_TEXTFILE_MAX_LINE  (1024 * 1024)
 
+/*
+ * And how many entries - lines with anything on them - it may hold. The
+ * byte limit alone admits tens of millions of one-character lines, each of
+ * which becomes a node or a rank; a million is more than any machine has
+ * nodes or a rankfile has lines worth writing.
+ */
+#define PRTE_TEXTFILE_MAX_ENTRIES 1000000
+
 typedef enum {
     PRTE_TEXTFILE_LIMIT_NONE = 0,
     PRTE_TEXTFILE_LIMIT_SIZE, /* the file is larger than PRTE_TEXTFILE_MAX_BYTES */
     PRTE_TEXTFILE_LIMIT_LINE, /* line "lineno" is longer than PRTE_TEXTFILE_MAX_LINE */
-    PRTE_TEXTFILE_LIMIT_TIME  /* the file was not read within PMIx's pmix_runas_timeout */
+    PRTE_TEXTFILE_LIMIT_TIME,   /* the file was not read within PMIx's pmix_runas_timeout */
+    PRTE_TEXTFILE_LIMIT_ENTRIES /* line "lineno" is past PRTE_TEXTFILE_MAX_ENTRIES entries */
 } prte_textfile_limit_t;
 
 typedef struct {
@@ -92,6 +101,7 @@ typedef struct {
     bool in_comment; /* a block comment is open across this line break */
     bool failed;     /* reading stopped short of the end of the file */
     size_t bytes;    /* read so far, held to PRTE_TEXTFILE_MAX_BYTES */
+    size_t entries;  /* counted so far, held to PRTE_TEXTFILE_MAX_ENTRIES */
     prte_textfile_limit_t limit; /* which bound stopped the read, if one did */
 } prte_textfile_t;
 
@@ -132,6 +142,16 @@ PRTE_EXPORT char **prte_textfile_next(prte_textfile_t *tf);
  * a reader with a syntax of its own; it is held to the same limits.
  */
 PRTE_EXPORT char *prte_textfile_getline(prte_textfile_t *tf);
+
+/*
+ * Count one entry of the file, and return false - with "failed" set and
+ * "limit" PRTE_TEXTFILE_LIMIT_ENTRIES - if that is one more than
+ * PRTE_TEXTFILE_MAX_ENTRIES. prte_textfile_next() counts each line it
+ * returns; a reader of prte_textfile_getline() lines calls this for each
+ * one that is an entry rather than a blank line or a comment, and stops
+ * reading when it returns false.
+ */
+PRTE_EXPORT bool prte_textfile_count_entry(prte_textfile_t *tf);
 
 /*
  * If the read stopped at one of the limits above, say so for the file at

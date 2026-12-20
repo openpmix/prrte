@@ -193,3 +193,32 @@ asked for something that cannot be combined with adding processes:
 
 The processes added to a job are placed within that job's session. Ask
 for them without the directive, or spawn them as a job of their own.
+#
+[base-nspace-too-long]
+The namespace PRRTE names the DVM and its jobs from is too long:
+
+  Taken from:  %s
+  Namespace:   %s
+  Length:      %d characters, at most %d
+
+Each job is named this namespace followed by "@" and a number, and the
+whole must fit in a PMIx namespace. Use a shorter one.
+#
+[bad-server-rank]
+PMIX_SERVER_RANK holds something that is not a rank:
+
+  PMIX_SERVER_RANK:  %s
+
+It must be a non-negative whole number, written in digits alone.
+#
+[bad-reported-name]
+
+A daemon reported a name for its node that PRRTE cannot use:
+
+   Daemon:  %s
+   Node:    %s
+   Name:    "%s"
+
+A node's name, and each of its aliases, may not be empty, longer than %d
+bytes, hold a space or control character, or begin with "-". The daemon
+was treated as having failed to start.

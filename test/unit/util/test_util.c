@@ -894,6 +894,48 @@ static int test_dash_host_names(void)
         PMIX_LIST_DESTRUCT(&nodes);
     }
 
+    /* "*N" selects N empty nodes, and N is a whole number: "*x" was read
+     * as zero nodes and "*2x" as two */
+    {
+        static const struct {
+            const char *spec;
+            int marked;     /* -1: refused */
+        } star[] = {{"*2", 2}, {"*1", 1}, {"*x", -1}, {"*2x", -1}, {"*-1", -1}};
+        pmix_list_t *list;
+        size_t b;
+        int i, rc, marked;
+        char name[32];
+
+        for (b = 0; b < sizeof(star) / sizeof(star[0]); b++) {
+            char label[96];
+
+            list = PMIX_NEW(pmix_list_t);
+            for (i = 0; i < 3; i++) {
+                nd = PMIX_NEW(prte_node_t);
+                snprintf(name, sizeof(name), "starnode%d", i);
+                nd->name = strdup(name);
+                nd->slots = 2;
+                pmix_list_append(list, &nd->super);
+            }
+            spec = strdup(star[b].spec);
+            rc = prte_util_filter_dash_host_nodes(list, spec, false, NULL, 0);
+            free(spec);
+            marked = 0;
+            PMIX_LIST_FOREACH(nd, list, prte_node_t) {
+                if (PRTE_FLAG_TEST(nd, PRTE_NODE_FLAG_MAPPED)) {
+                    marked++;
+                }
+            }
+            snprintf(label, sizeof(label), "names: --host %s", star[b].spec);
+            if (0 > star[b].marked) {
+                CHECK(label, PRTE_ERR_SILENT == rc && 0 == marked);
+            } else {
+                CHECK(label, PRTE_SUCCESS == rc && star[b].marked == marked);
+            }
+            PMIX_LIST_RELEASE(list);
+        }
+    }
+
     if (0 == failures) {
         fprintf(stdout, "PASSED test_dash_host_names\n");
     }
@@ -2366,6 +2408,68 @@ static int test_json_window_resizes(void)
     return failures;
 }
 
+/*
+ * A node's name as a resource manager or a daemon gives it is taken unless
+ * it is empty, over 255 bytes, holds a space or control character, or
+ * begins with '-' - and so may hold any of the characters XML gives a
+ * meaning, which the parseable displays escape.
+ */
+static int test_node_names_and_xml(void)
+{
+    int failures = 0;
+    char name[300];
+    char *x;
+    size_t k;
+    const char *ok[] = {"n1", "node-01.cluster", "n@1", "a+b:c%d=e", "a&b<c>d\"e'f", "UPPER_x",
+                        "\xc3\xa9t\xc3\xa9", NULL};
+    const char *bad[] = {"", "-n1", "n 1", "n\t1", "n\n1", "n\r1", "n\x7f" "1", "n\x01" "1", NULL};
+    const struct {
+        const char *in, *out;
+    } esc[] = {{"plain", "plain"},
+               {"a&b", "a&amp;b"},
+               {"<n>", "&lt;n&gt;"},
+               {"q\"q'q", "q&quot;q&apos;q"},
+               {"&&", "&amp;&amp;"},
+               {"", ""}};
+
+    for (k = 0; NULL != ok[k]; k++) {
+        char label[96];
+
+        snprintf(label, sizeof(label), "nodename: \"%s\" is taken", ok[k]);
+        CHECK(label, prte_util_node_name_ok(ok[k]));
+    }
+    for (k = 0; NULL != bad[k]; k++) {
+        char label[96];
+
+        snprintf(label, sizeof(label), "nodename: bad case %zu is refused", k);
+        CHECK(label, !prte_util_node_name_ok(bad[k]));
+    }
+    CHECK("nodename: NULL is refused", !prte_util_node_name_ok(NULL));
+    memset(name, 'a', sizeof(name));
+    name[255] = '\0';
+    CHECK("nodename: 255 bytes is taken", prte_util_node_name_ok(name));
+    name[255] = 'a';
+    name[256] = '\0';
+    CHECK("nodename: 256 bytes is refused", !prte_util_node_name_ok(name));
+
+    for (k = 0; k < sizeof(esc) / sizeof(esc[0]); k++) {
+        char label[96];
+
+        x = prte_xml_escape(esc[k].in);
+        snprintf(label, sizeof(label), "xml: \"%s\" escapes", esc[k].in);
+        CHECK(label, NULL != x && 0 == strcmp(x, esc[k].out));
+        free(x);
+    }
+    x = prte_xml_escape(NULL);
+    CHECK("xml: NULL is an empty string", NULL != x && '\0' == x[0]);
+    free(x);
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_node_names_and_xml\n");
+    }
+    return failures;
+}
+
 int main(void)
 {
     int rc, failures = 0;
@@ -2398,6 +2502,7 @@ int main(void)
     failures += test_attr_round_trip();
     failures += test_dash_host();
     failures += test_dash_host_names();
+    failures += test_node_names_and_xml();
     failures += test_hostfile();
     failures += test_filter_empty();
     failures += test_hostname_domain();

@@ -406,3 +406,13 @@ and PRRTE can only give a session whole nodes:
 The grant was refused. A scheduler that allocates parts of nodes says what
 it granted on each one in PMIX_ALLOC_NODE_RESOURCES; PRRTE accepts that
 description when every node in it is granted whole.
+#
+[ras-base:bad-node-name]
+
+The resource manager named a node by a name PRRTE cannot use:
+
+   Node:   "%s"
+
+A node's name may not be empty, longer than %d bytes, hold a space or
+control character, or begin with "-". The allocation was not used.
+

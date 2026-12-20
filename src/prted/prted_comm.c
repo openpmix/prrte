@@ -57,6 +57,7 @@
 #include "src/util/pmix_environ.h"
 
 #include "src/util/name_fns.h"
+#include "src/util/prte_child.h"
 #include "src/util/nidmap.h"
 #include "src/util/pmix_string_copy.h"
 #include "src/util/proc_info.h"
@@ -293,6 +294,276 @@ static prte_daemon_caddy_t *notify_job_end(prte_daemon_cont_t what)
     return cd;
 }
 
+/* A request for the stack traces of a job's local procs, taken one proc at
+ * a time with gstack and sent to the master as one reply. gstack is run as
+ * we run - it has to be able to attach to the procs - with no shell, from
+ * our own environment and from "/", and its output is read by event rather
+ * than by the progress thread waiting for it. The master stops waiting
+ * after prte_timeout_for_stack_trace and prints nothing it has not been
+ * sent by then, so what is collected is sent before that: a gstack still
+ * running then is stopped, and the procs not yet reached are named. */
+typedef struct {
+    pmix_object_t super;
+    /* the reply: the job's nspace, then a byte object per proc */
+    pmix_data_buffer_t *answer;
+    /* the procs, retained, and the next to trace */
+    pmix_pointer_array_t procs;
+    int next;
+    /* what is collected for the proc being traced */
+    pmix_data_buffer_t data;
+    char *gstack;
+    /* the gstack running, if one is */
+    prte_child_t *running;
+    prte_event_t timer;
+    bool timer_set;
+    /* the time for traces is up, and whether the gstack running then was
+     * stopped for it */
+    bool expired;
+    bool killed;
+} prted_traces_t;
+
+static void traces_con(prted_traces_t *t)
+{
+    t->answer = NULL;
+    PMIX_CONSTRUCT(&t->procs, pmix_pointer_array_t);
+    pmix_pointer_array_init(&t->procs, 8, INT_MAX, 8);
+    t->next = 0;
+    PMIX_DATA_BUFFER_CONSTRUCT(&t->data);
+    t->gstack = NULL;
+    t->running = NULL;
+    /* set up when it is armed, which timer_set records */
+    memset(&t->timer, 0, sizeof(t->timer));
+    t->timer_set = false;
+    t->expired = false;
+    t->killed = false;
+}
+static void traces_des(prted_traces_t *t)
+{
+    prte_proc_t *p;
+    int i;
+
+    if (t->timer_set) {
+        prte_event_evtimer_del(&t->timer);
+    }
+    for (i = 0; i < t->procs.size; i++) {
+        if (NULL != (p = (prte_proc_t *) pmix_pointer_array_get_item(&t->procs, i))) {
+            PMIX_RELEASE(p);
+        }
+    }
+    PMIX_DESTRUCT(&t->procs);
+    PMIX_DATA_BUFFER_DESTRUCT(&t->data);
+    if (NULL != t->answer) {
+        PMIX_DATA_BUFFER_RELEASE(t->answer);
+    }
+    free(t->gstack);
+}
+static PMIX_CLASS_INSTANCE(prted_traces_t, pmix_object_t, traces_con, traces_des);
+
+static void traces_next(prted_traces_t *t);
+
+/* Put what was collected for one proc into the reply */
+static int traces_add(prted_traces_t *t)
+{
+    pmix_byte_object_t pbo;
+    pmix_status_t ret;
+
+    /* PMIx_Data_unload hands us the payload, which the pack copies */
+    ret = PMIx_Data_unload(&t->data, &pbo);
+    PMIX_DATA_BUFFER_DESTRUCT(&t->data);
+    PMIX_DATA_BUFFER_CONSTRUCT(&t->data);
+    if (PMIX_SUCCESS != ret) {
+        PMIX_ERROR_LOG(ret);
+        return prte_pmix_convert_status(ret);
+    }
+    ret = PMIx_Data_pack(NULL, t->answer, &pbo, 1, PMIX_BYTE_OBJECT);
+    PMIX_BYTE_OBJECT_DESTRUCT(&pbo);
+    if (PMIX_SUCCESS != ret) {
+        PMIX_ERROR_LOG(ret);
+        return prte_pmix_convert_status(ret);
+    }
+    return PRTE_SUCCESS;
+}
+
+/* A line of the trace for the proc, sent as one */
+static int traces_say(prted_traces_t *t, const char *line)
+{
+    pmix_status_t ret;
+
+    ret = PMIx_Data_pack(NULL, &t->data, (void *) &line, 1, PMIX_STRING);
+    if (PMIX_SUCCESS != ret) {
+        PMIX_ERROR_LOG(ret);
+        return prte_pmix_convert_status(ret);
+    }
+    return PRTE_SUCCESS;
+}
+
+/* One line of gstack's output, without its newline - the master puts it
+ * back as it prints them */
+static void traces_line(prte_child_t *child, const char *line, void *cbdata)
+{
+    PRTE_HIDE_UNUSED_PARAMS(child);
+    (void) traces_say((prted_traces_t *) cbdata, line);
+}
+
+static void traces_ended(prte_child_t *child, void *cbdata)
+{
+    prted_traces_t *t = (prted_traces_t *) cbdata;
+    char *msg = NULL;
+    PRTE_HIDE_UNUSED_PARAMS(child);
+
+    /* the helper holds its own reference until we return */
+    PMIX_RELEASE(t->running);
+    t->running = NULL;
+    if (t->killed) {
+        pmix_asprintf(&msg, "gstack was stopped, so that the traces taken reach the DVM"
+                            " controller within prte_timeout_for_stack_trace (%d seconds)",
+                      prte_stack_trace_wait_timeout);
+        if (NULL != msg) {
+            (void) traces_say(t, msg);
+            free(msg);
+        }
+    }
+    if (PRTE_SUCCESS != traces_add(t)) {
+        /* nothing more can go into this reply: send what it has */
+        t->next = t->procs.size;
+    }
+    traces_next(t);
+}
+
+static void traces_expired(int fd, short args, void *cbdata)
+{
+    prted_traces_t *t = (prted_traces_t *) cbdata;
+    PRTE_HIDE_UNUSED_PARAMS(fd, args);
+
+    t->timer_set = false;
+    t->expired = true;
+    if (NULL != t->running) {
+        /* gdb is in gstack's process group, so it goes too; what they
+         * printed is sent, and the rest of the procs are named as not
+         * reached when traces_ended moves on */
+        t->killed = true;
+        prte_child_signal(t->running, SIGKILL);
+    }
+}
+
+/* Take the trace of the next proc, or send the reply when there is none */
+static void traces_next(prted_traces_t *t)
+{
+    prte_child_opts_t opts;
+    prte_proc_t *proct;
+    char pidstr[32], *argv[3], *msg;
+    bool stop;
+    int rc;
+
+    while (t->next < t->procs.size) {
+        proct = (prte_proc_t *) pmix_pointer_array_get_item(&t->procs, t->next++);
+        if (NULL == proct) {
+            continue;
+        }
+        /* the receiver expects the proc's name, node and pid before any
+         * line of its trace, a message saying why there is none included */
+        if (PMIX_SUCCESS != PMIx_Data_pack(NULL, &t->data, &proct->name, 1, PMIX_PROC) ||
+            PMIX_SUCCESS != PMIx_Data_pack(NULL, &t->data, &proct->node->name, 1, PMIX_STRING) ||
+            PMIX_SUCCESS != PMIx_Data_pack(NULL, &t->data, &proct->pid, 1, PMIX_PID)) {
+            PMIX_ERROR_LOG(PMIX_ERR_PACK_FAILURE);
+            break;
+        }
+        msg = NULL;
+        stop = false;
+        if (t->expired) {
+            pmix_asprintf(&msg, "No stack trace taken on %s: no time was left to take it"
+                                " within prte_timeout_for_stack_trace (%d seconds)",
+                          proct->node->name, prte_stack_trace_wait_timeout);
+        } else if (NULL == t->gstack) {
+            pmix_asprintf(&msg, "Failed to find \"gstack\" on %s to obtain stack traces",
+                          proct->node->name);
+            stop = true;
+        } else {
+            snprintf(pidstr, sizeof(pidstr), "%lu", (unsigned long) proct->pid);
+            argv[0] = t->gstack;
+            argv[1] = pidstr;
+            argv[2] = NULL;
+            memset(&opts, 0, sizeof(opts));
+            opts.argv = argv;
+            opts.cwd = "/";
+            opts.output = PRTE_CHILD_OUTPUT_LINES;
+            opts.max_output = 16384;
+            /* its complaints are ours to show, as they always were */
+            opts.stderr_to = PRTE_CHILD_STDERR_INHERIT;
+            /* so that stopping it stops the gdb it runs */
+            opts.own_pgrp = true;
+            opts.line_fn = traces_line;
+            opts.exit_fn = traces_ended;
+            opts.cbdata = t;
+            rc = prte_child_start(&opts, &t->running);
+            if (PRTE_SUCCESS == rc) {
+                return;
+            }
+            t->running = NULL;
+            pmix_asprintf(&msg, "Failed to run \"%s\" on %s to obtain stack traces",
+                          t->gstack, proct->node->name);
+            stop = true;
+        }
+        if (NULL != msg) {
+            (void) traces_say(t, msg);
+            free(msg);
+        }
+        if (PRTE_SUCCESS != traces_add(t) || stop) {
+            break;
+        }
+    }
+
+    /* always send our response */
+    PRTE_RML_RELIABLE_SEND(rc, PRTE_PROC_MY_HNP->rank, t->answer, PRTE_RML_TAG_STACK_TRACE);
+    if (PRTE_SUCCESS != rc) {
+        PRTE_ERROR_LOG(rc);
+    } else {
+        /* the send has it now */
+        t->answer = NULL;
+    }
+    PMIX_RELEASE(t);
+}
+
+/* Begin collecting the stack traces of job's local procs */
+static void traces_start(const pmix_nspace_t job)
+{
+    prted_traces_t *t;
+    prte_proc_t *proct;
+    struct timeval tv;
+    char *tmp;
+    int i, rc;
+
+    t = PMIX_NEW(prted_traces_t);
+    PMIX_DATA_BUFFER_CREATE(t->answer);
+    /* the reply names the job, so the master knows which it is about */
+    tmp = (char *) job;
+    if (PMIX_SUCCESS != PMIx_Data_pack(NULL, t->answer, &tmp, 1, PMIX_STRING)) {
+        PMIX_ERROR_LOG(PMIX_ERR_PACK_FAILURE);
+        PMIX_RELEASE(t);
+        return;
+    }
+    for (i = 0; i < prte_local_children->size; i++) {
+        proct = (prte_proc_t *) pmix_pointer_array_get_item(prte_local_children, i);
+        if (NULL != proct && PRTE_FLAG_TEST(proct, PRTE_PROC_FLAG_ALIVE) &&
+            PMIX_CHECK_NSPACE(proct->name.nspace, job)) {
+            PMIX_RETAIN(proct);
+            pmix_pointer_array_add(&t->procs, proct);
+        }
+    }
+    /* found in the parent, on our own PATH: the child may not search */
+    t->gstack = pmix_find_absolute_path("gstack");
+    if (0 < prte_stack_trace_wait_timeout) {
+        /* sent in three quarters of the master's wait, to reach it within
+         * the wait */
+        tv.tv_sec = (prte_stack_trace_wait_timeout * 3) / 4;
+        tv.tv_usec = (((long) prte_stack_trace_wait_timeout * 3) % 4) * 250000;
+        prte_event_evtimer_set(prte_event_base, &t->timer, traces_expired, t);
+        rc = prte_event_evtimer_add(&t->timer, &tv);
+        t->timer_set = (0 == rc);
+    }
+    traces_next(t);
+}
+
 void prte_daemon_recv(int status, pmix_proc_t *sender,
                       pmix_data_buffer_t *buffer,
                       prte_rml_tag_t tag, void *cbdata)
@@ -302,7 +573,6 @@ void prte_daemon_recv(int status, pmix_proc_t *sender,
     int32_t n;
     int32_t signal;
     pmix_nspace_t job;
-    pmix_data_buffer_t data, *answer;
     prte_job_t *jdata;
     pmix_proc_t proc, *pptr;
     int32_t i, num_replies;
@@ -310,11 +580,6 @@ void prte_daemon_recv(int status, pmix_proc_t *sender,
     prte_proc_t *proct;
     char *cmd_str = NULL;
     int32_t num_procs;
-    FILE *fp;
-    char gscmd[256], *pathptr;
-    char string[256], *string_ptr = string;
-    pmix_byte_object_t pbo;
-    char *tmp;
     pmix_rank_t *ranks;
     prte_daemon_caddy_t *cd;
     PRTE_HIDE_UNUSED_PARAMS(status, tag, cbdata);
@@ -765,129 +1030,15 @@ void prte_daemon_recv(int status, pmix_proc_t *sender,
         break;
 
     case PRTE_DAEMON_GET_STACK_TRACES:
-        /* prep the response */
-        PMIX_DATA_BUFFER_CREATE(answer);
-
-        /* unpack the jobid */
         n = 1;
         ret = PMIx_Data_unpack(NULL, buffer, &job, &n, PMIX_PROC_NSPACE);
         if (PMIX_SUCCESS != ret) {
             PMIX_ERROR_LOG(ret);
-            PMIX_DATA_BUFFER_RELEASE(answer);
             goto CLEANUP;
         }
-
-        // Try to find the "gstack" executable.  Failure to find the
-        // executable will be handled below, because the receiver
-        // expects to have the process name, hostname, and PID in the
-        // buffer before finding an error message.
-        char *gstack_exec;
-        gstack_exec = pmix_find_absolute_path("gstack");
-
-        /* we have to at least include the nspace of this job
-         * in the reply to ensure the DVM master knows which
-         * job we are talking about */
-        tmp = (char *) job;
-        if (PMIX_SUCCESS != PMIx_Data_pack(NULL, answer, &tmp, 1, PMIX_STRING)) {
-            if (NULL != gstack_exec) {
-                free(gstack_exec);
-            }
-            PMIX_DATA_BUFFER_RELEASE(answer);
-            break;
-        }
-
-        /* hit each local process with a gstack command */
-        for (i = 0; i < prte_local_children->size; i++) {
-            proct = (prte_proc_t *) pmix_pointer_array_get_item(prte_local_children, i);
-            if (NULL != proct &&
-                PRTE_FLAG_TEST(proct, PRTE_PROC_FLAG_ALIVE) &&
-                PMIX_CHECK_NSPACE(proct->name.nspace, job)) {
-                PMIX_DATA_BUFFER_CONSTRUCT(&data);
-                if (PMIX_SUCCESS != PMIx_Data_pack(NULL, &data, &proct->name, 1, PMIX_PROC) ||
-                    PMIX_SUCCESS != PMIx_Data_pack(NULL, &data, &proct->node->name, 1, PMIX_STRING) ||
-                    PMIX_SUCCESS != PMIx_Data_pack(NULL, &data, &proct->pid, 1, PMIX_PID)) {
-                    PMIX_DATA_BUFFER_DESTRUCT(&data);
-                    break;
-                }
-
-                // If we were able to find the gstack executable,
-                // above, then run the command here.
-                fp = NULL;
-                if (NULL != gstack_exec) {
-                    (void) snprintf(gscmd, sizeof(gscmd), "%s %lu", gstack_exec,
-                                    (unsigned long) proct->pid);
-                    fp = popen(gscmd, "r");
-                }
-
-                // If either we weren't able to find or run the gstack
-                // exectuable, send back a nice error message here.
-                if (NULL == gstack_exec || NULL == fp) {
-                    (void) snprintf(string, sizeof(string),
-                                    "Failed to %s \"%s\" on %s to obtain stack traces",
-                                    (NULL == gstack_exec) ? "find" : "run",
-                                    (NULL == gstack_exec) ? "gstack" : gstack_exec,
-                                    proct->node->name);
-                    if (PMIX_SUCCESS == PMIx_Data_pack(NULL, &data, &string_ptr, 1, PMIX_STRING)) {
-                        ret = PMIx_Data_unload(&data, &pbo);
-                        if (PMIX_SUCCESS != ret) {
-                            PMIX_ERROR_LOG(ret);
-                            PMIX_DATA_BUFFER_DESTRUCT(&data);
-                            break;
-                        }
-                        ret = PMIx_Data_pack(NULL, answer, &pbo, 1, PMIX_BYTE_OBJECT);
-                        if (PMIX_SUCCESS != ret) {
-                            PMIX_ERROR_LOG(ret);
-                            PMIX_DATA_BUFFER_DESTRUCT(&data);
-                            PMIX_BYTE_OBJECT_DESTRUCT(&pbo);
-                            break;
-                        }
-                        PMIX_BYTE_OBJECT_DESTRUCT(&pbo);
-                    }
-                    PMIX_DATA_BUFFER_DESTRUCT(&data);
-                    break;
-                }
-                /* Read the output a line at a time, however long, and pack
-                 * each for transmission - without its newline, which the
-                 * master puts back as it prints them */
-                while (NULL != (pathptr = pmix_getline(fp, NULL))) {
-                    ret = PMIx_Data_pack(NULL, &data, &pathptr, 1, PMIX_STRING);
-                    free(pathptr);
-                    if (PMIX_SUCCESS != ret) {
-                        PMIX_DATA_BUFFER_DESTRUCT(&data);
-                        break;
-                    }
-                }
-                /* close */
-                pclose(fp);
-                /* Transfer this load.  PMIx_Data_unload hands us ownership
-                 * of the payload and PMIx_Data_pack copies it into the
-                 * answer, so the byte object is ours to release either way -
-                 * the error arm above does exactly that, and this one used
-                 * to leak one process's entire stack trace per process per
-                 * request. */
-                ret = PMIx_Data_unload(&data, &pbo);
-                if (PMIX_SUCCESS != ret) {
-                    PMIX_ERROR_LOG(ret);
-                    PMIX_DATA_BUFFER_DESTRUCT(&data);
-                    break;
-                }
-                ret = PMIx_Data_pack(NULL, answer, &pbo, 1, PMIX_BYTE_OBJECT);
-                PMIX_BYTE_OBJECT_DESTRUCT(&pbo);
-                PMIX_DATA_BUFFER_DESTRUCT(&data);
-                if (PMIX_SUCCESS != ret) {
-                    break;
-                }
-            }
-        }
-        if (NULL != gstack_exec) {
-            free(gstack_exec);
-        }
-        /* always send our response */
-        PRTE_RML_RELIABLE_SEND(ret, PRTE_PROC_MY_HNP->rank, answer, PRTE_RML_TAG_STACK_TRACE);
-        if (PRTE_SUCCESS != ret) {
-            PRTE_ERROR_LOG(ret);
-            PMIX_DATA_BUFFER_RELEASE(answer);
-        }
+        /* answered once every local proc of the job has been traced - see
+         * traces_next() */
+        traces_start(job);
         break;
 
     default:

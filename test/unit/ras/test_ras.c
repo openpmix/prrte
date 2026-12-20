@@ -330,6 +330,46 @@ static int test_node_insert(void)
               found == prte_node_match(NULL, "unittest-n03.example.com"));
     }
 
+    /* --- every resource manager's names are checked here, all before any
+     * goes in: a name that is empty, over 255 bytes, holds a space or a
+     * control character, or begins with '-' refuses the whole list, and
+     * anything else is taken as the resource manager gives it --- */
+    {
+        char longname[300];
+        const char *bad[] = {"", "unittest bad", "unittest\tbad", "unittest\nbad",
+                             "-unittest-bad", "unittest\x01" "bad", longname};
+        const char *odd[] = {"unittest-odd&<>\"'", "unittest-odd+x:y@z%w"};
+        size_t b;
+
+        memset(longname, 'a', 256);
+        longname[256] = '\0';
+        fprintf(stdout, "-- the next cases are refused; the messages they print are expected --\n");
+        for (b = 0; b < sizeof(bad) / sizeof(bad[0]); b++) {
+            before = pool_count();
+            PMIX_CONSTRUCT(&nodes, pmix_list_t);
+            mknode(&nodes, "unittest-goodfirst", 1);
+            mknode(&nodes, bad[b], 1);
+            rc = prte_ras_base_node_insert(&nodes, NULL);
+            PMIX_LIST_DESTRUCT(&nodes);
+            CHECK("badname: refused", PRTE_ERR_SILENT == rc);
+            CHECK("badname: nothing inserted", pool_count() == before);
+            CHECK("badname: not even the good one before it",
+                  NULL == prte_node_match(NULL, "unittest-goodfirst"));
+        }
+        /* 255 bytes is a name a host may have */
+        longname[255] = '\0';
+        before = pool_count();
+        PMIX_CONSTRUCT(&nodes, pmix_list_t);
+        mknode(&nodes, longname, 1);
+        for (b = 0; b < sizeof(odd) / sizeof(odd[0]); b++) {
+            mknode(&nodes, odd[b], 1);
+        }
+        rc = prte_ras_base_node_insert(&nodes, NULL);
+        PMIX_LIST_DESTRUCT(&nodes);
+        CHECK("oddname: taken", PRTE_SUCCESS == rc);
+        CHECK("oddname: all three inserted", pool_count() == before + 3);
+    }
+
     /* --- an empty list is a no-op, not an error --- */
     PMIX_CONSTRUCT(&nodes, pmix_list_t);
     before = pool_count();
@@ -1759,6 +1799,7 @@ static int test_slurm_allocation(void)
     setenv("SLURM_NODELIST", "node[01-04]", 1);
     setenv("SLURM_TASKS_PER_NODE", "4(x4)", 1);
     unsetenv("SLURM_CPUS_PER_TASK");
+    unsetenv("SLURM_NNODES");
     PMIX_CONSTRUCT(&nodes, pmix_list_t);
     rc = mod->allocate(jdata, &nodes);
     CHECK("slurm allocate: rc", PRTE_SUCCESS == rc);
@@ -1838,6 +1879,67 @@ static int test_slurm_allocation(void)
                   NULL != ss && prte_process_info.euid == ss->owner_uid &&
                   prte_process_info.egid == ss->owner_gid);
         }
+    }
+
+    /* SLURM_CPUS_PER_TASK changes nothing PRRTE does with an allocation,
+     * so a value of it is no reason to refuse one - "0" and "2x" each did */
+    {
+        static const char *cpt[] = {"0", "2x", "2"};
+        static const char *ids[] = {"20021", "20022", "20023"};
+        size_t c;
+
+        for (c = 0; c < sizeof(cpt) / sizeof(cpt[0]); c++) {
+            setenv("SLURM_JOBID", ids[c], 1);
+            setenv("SLURM_NODELIST", "c[1-2]", 1);
+            setenv("SLURM_TASKS_PER_NODE", "2(x2)", 1);
+            setenv("SLURM_CPUS_PER_TASK", cpt[c], 1);
+            PMIX_CONSTRUCT(&nodes, pmix_list_t);
+            rc = mod->allocate(jdata, &nodes);
+            if (PRTE_SUCCESS != rc) {
+                fprintf(stderr, "  refused SLURM_CPUS_PER_TASK=%s\n", cpt[c]);
+            }
+            CHECK("slurm allocate: SLURM_CPUS_PER_TASK does not refuse it",
+                  PRTE_SUCCESS == rc && 2 == pmix_list_get_size(&nodes));
+            PMIX_LIST_DESTRUCT(&nodes);
+        }
+        unsetenv("SLURM_CPUS_PER_TASK");
+    }
+
+    /* SLURM_NNODES bounds how many names SLURM_NODELIST may expand to; a
+     * range was otherwise held only at INT_MAX, and expanded name by name */
+    {
+        static const struct {
+            const char *jobid, *nodelist, *tasks, *nnodes;
+            bool good;
+            const char *what;
+        } nn[] = {
+            {"20031", "q[1-4]", "1(x4)", "4", true, "exactly the job's nodes"},
+            {"20032", "q[1-4]", "1(x4)", "3", false, "a range past the node count"},
+            {"20033", "q[1-2],r1", "1(x3)", "2", false, "a name past the node count"},
+            {"20034", "q[1-2],q[5-6]", "1(x4)", "3", false, "a second range past it"},
+            {"20035", "q[0-2147483647]", "1", "4", false, "a huge range"},
+            {"20036", "q[1-2]", "1(x2)", "2x", false, "a malformed SLURM_NNODES"},
+            {"20037", "q[1-2]", "1(x2)", "0", false, "a zero SLURM_NNODES"},
+            {"20038", "q1", "4", "30", true, "fewer names than nodes"},
+        };
+        size_t b;
+
+        for (b = 0; b < sizeof(nn) / sizeof(nn[0]); b++) {
+            setenv("SLURM_JOBID", nn[b].jobid, 1);
+            setenv("SLURM_NODELIST", nn[b].nodelist, 1);
+            setenv("SLURM_TASKS_PER_NODE", nn[b].tasks, 1);
+            setenv("SLURM_NNODES", nn[b].nnodes, 1);
+            PMIX_CONSTRUCT(&nodes, pmix_list_t);
+            rc = mod->allocate(jdata, &nodes);
+            if (nn[b].good != (PRTE_SUCCESS == rc)) {
+                fprintf(stderr, "  %s %s\n", (PRTE_SUCCESS == rc) ? "accepted" : "refused",
+                        nn[b].what);
+            }
+            CHECK("slurm allocate: SLURM_NNODES bounds the nodelist",
+                  nn[b].good == (PRTE_SUCCESS == rc));
+            PMIX_LIST_DESTRUCT(&nodes);
+        }
+        unsetenv("SLURM_NNODES");
     }
 
     /* The jobid reaches scontrol/sbatch command lines, so it is a taint
@@ -3829,6 +3931,163 @@ static int test_adopt_session(void)
     return failures;
 }
 
+/*
+ * The numeric keys of prte.conf are whole decimal numbers in range. They
+ * were read with strtoul() and no end check, so "abc" was 0, "80x" was 80
+ * and "-1" a huge number, and DVMPort went on to a 16-bit port unchecked.
+ * Each case is one extra line; it holds either the value it must yield or
+ * nothing, when the file must be refused.
+ */
+/*
+ * --display alloc:parseable: each <host> closes itself - no </host> ever
+ * followed it, so the document did not parse - and a node's name is
+ * escaped, since a resource manager's may hold any of & < > " '. The pool
+ * holds such a name from test_node_insert.
+ */
+static int test_display_alloc_xml(void)
+{
+    int failures = 0;
+    char path[] = "/tmp/prte_alloc_xml_XXXXXX";
+    char *line = NULL;
+    size_t cap = 0;
+    int fd, saved;
+    bool save_persistent = prte_persistent, found = false, open_host = false;
+    prte_job_t *jdata = prte_get_job_data_object(PRTE_PROC_MY_NAME->nspace);
+    FILE *fp;
+
+    if (NULL == jdata || 0 > (fd = mkstemp(path))) {
+        fprintf(stderr, "FAIL [alloc xml]: setup\n");
+        return 1;
+    }
+    prte_set_bool_attribute(&jdata->attributes, PRTE_JOB_DISPLAY_PARSEABLE_OUTPUT,
+                            PRTE_ATTR_LOCAL, true);
+    prte_remove_attribute(&jdata->attributes, PRTE_JOB_ALLOC_DISPLAYED);
+    /* the persistent DVM writes it to stdout itself */
+    prte_persistent = true;
+    fflush(stdout);
+    saved = dup(STDOUT_FILENO);
+    dup2(fd, STDOUT_FILENO);
+    prte_ras_base_display_alloc(jdata);
+    fflush(stdout);
+    dup2(saved, STDOUT_FILENO);
+    close(saved);
+    close(fd);
+    prte_persistent = save_persistent;
+    prte_remove_attribute(&jdata->attributes, PRTE_JOB_DISPLAY_PARSEABLE_OUTPUT);
+    prte_remove_attribute(&jdata->attributes, PRTE_JOB_ALLOC_DISPLAYED);
+
+    fp = fopen(path, "r");
+    while (NULL != fp && 0 < getline(&line, &cap, fp)) {
+        if (NULL != strstr(line, "<host ")) {
+            size_t n = strlen(line);
+
+            while (0 < n && ('\n' == line[n - 1] || '\r' == line[n - 1])) {
+                line[--n] = '\0';
+            }
+            if (2 > n || 0 != strcmp(line + n - 2, "/>")) {
+                open_host = true;
+                fprintf(stderr, "  not closed: %s\n", line);
+            }
+            if (NULL != strstr(line, "name=\"unittest-odd&amp;&lt;&gt;&quot;&apos;\"")) {
+                found = true;
+            }
+        }
+    }
+    if (NULL != fp) {
+        fclose(fp);
+    }
+    free(line);
+    unlink(path);
+    CHECK("alloc xml: every <host> closes itself", !open_host);
+    CHECK("alloc xml: a name's & < > \" ' are escaped", found);
+    return failures;
+}
+
+static int test_bootstrap_values(void)
+{
+    int failures = 0;
+    char dir[] = "/tmp/prte_bootval_test_XXXXXX";
+    char *savedir = prte_install_dirs.sysconfdir, *conf = NULL;
+    prte_bootstrap_config_t cfg;
+    const struct {
+        const char *line;
+        bool good;
+    } cases[] = {
+        {"DVMPort=7000", true},
+        {"DVMPort=1", true},
+        {"DVMPort=65535", true},
+        {"DVMPort=65536", false},
+        {"DVMPort=0", false},
+        {"DVMPort=abc", false},
+        {"DVMPort=80x", false},
+        {"DVMPort=-1", false},
+        {"DVMPort=+80", false},
+        {"DVMPort= 80", false},
+        {"DVMIPVersion=6", true},
+        {"DVMIPVersion=6x", false},
+        {"DVMIPVersion=5", false},
+        {"DVMRadix=16", true},
+        {"DVMRadix=1.5", false},
+        {"DVMConnectMaxTime=0", true},
+        {"DVMConnectMaxTime=2147483647", true},
+        {"DVMConnectMaxTime=2147483648", false},
+        {"DVMRetryMaxDelay=10", true},
+        {"DVMRetryMaxDelay=10s", false},
+    };
+    size_t n;
+
+    if (NULL == mkdtemp(dir)) {
+        fprintf(stderr, "FAIL [bootvalues]: mkdtemp\n");
+        return 1;
+    }
+    prte_install_dirs.sysconfdir = dir;
+    if (0 > pmix_asprintf(&conf, "%s/prte.conf", dir) || NULL == conf) {
+        prte_install_dirs.sysconfdir = savedir;
+        rmdir(dir);
+        fprintf(stderr, "FAIL [bootvalues]: asprintf\n");
+        return 1;
+    }
+    for (n = 0; n < sizeof(cases) / sizeof(cases[0]); n++) {
+        char label[96];
+        FILE *fp = fopen(conf, "w");
+        int rc;
+
+        snprintf(label, sizeof(label), "bootvalues: %s", cases[n].line);
+        if (NULL == fp) {
+            CHECK(label, false);
+            continue;
+        }
+        fprintf(fp, "DVMControllerHost=ctrl\nDVMNodes=ctrl\n%s\n", cases[n].line);
+        fclose(fp);
+        chmod(conf, 0644);
+        rc = prte_bootstrap_parse(&cfg);
+        CHECK(label, cases[n].good == (PRTE_SUCCESS == rc));
+        prte_bootstrap_config_free(&cfg);
+    }
+    /* and a value read is the value written */
+    {
+        FILE *fp = fopen(conf, "w");
+
+        if (NULL != fp) {
+            fprintf(fp, "DVMControllerHost=ctrl\nDVMNodes=ctrl\nDVMPort=65535\n"
+                        "DVMIPVersion=6\nDVMRadix=16\nDVMConnectMaxTime=7\n"
+                        "DVMRetryMaxDelay=9\n");
+            fclose(fp);
+            chmod(conf, 0644);
+        }
+        CHECK("bootvalues: values read as written",
+              NULL != fp && PRTE_SUCCESS == prte_bootstrap_parse(&cfg) &&
+              65535 == cfg.port && 6 == cfg.ip_version && 16 == cfg.radix &&
+              7 == cfg.connect_max_time && 9 == cfg.retry_max_delay);
+        prte_bootstrap_config_free(&cfg);
+    }
+    prte_install_dirs.sysconfdir = savedir;
+    unlink(conf);
+    free(conf);
+    rmdir(dir);
+    return failures;
+}
+
 int main(void)
 {
     int rc, failures = 0;
@@ -3872,8 +4131,10 @@ int main(void)
     failures += test_module_contract();
     failures += test_select();
     failures += test_node_insert();
+    failures += test_display_alloc_xml();
     failures += test_bootstrap_ranks();
     failures += test_bootstrap_nodelist();
+    failures += test_bootstrap_values();
     failures += test_bootstrap_file_refused();
     failures += test_preassigned_index();
     failures += test_hnp_dedup();

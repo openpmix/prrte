@@ -25,7 +25,7 @@ Files:
 | File | Contents |
 |------|----------|
 | `plm_slurm_component.c` | Registration (`plm_slurm_args`), `query` (SLURM detection + version check via [`common/slurm`](../../common/slurm/AGENTS.md) → priority 75). |
-| `plm_slurm_module.c` | `plm_slurm_init`, `plm_slurm_launch_job` (spawn), `launch_daemons` (build & exec srun), `plm_slurm_start_proc` (fork/exec), `srun_wait_cb`, terminate/signal/finalize. |
+| `plm_slurm_module.c` | `plm_slurm_init`, `plm_slurm_launch_job` (spawn), `launch_daemons` (build & exec srun), `plm_slurm_start_proc` + `srun_env` (start srun through `prte_child`), `srun_wait_cb`, terminate/signal/finalize. |
 | `plm_slurm.h` | `prte_mca_plm_slurm_component_t` (`custom_args` — the version state lives in `common/slurm`, not here). |
 | `help-plm-slurm.txt` | Error text (no-srun, srun-failed, ancient-version). |
 
@@ -130,25 +130,36 @@ inherited `SLURM_HOSTFILE`.
   list is logged at the verbosity the command line is (`plm_base_verbose`
   1 and up).
 
-### `plm_slurm_start_proc` — fork/exec srun
+### `plm_slurm_start_proc` — starting srun
 
-`fork()`s; the parent records the srun pid (the first one becomes the
-`primary_srun_pid`) and registers a `prte_wait_cb` (`srun_wait_cb`) on a
-dummy proc so it notices srun's exit. The wait callback's data is a
-`plm_slurm_srun_t` (the Slurm job id, the node file, and the consecutive
-daemon vpids the srun launched), freed by
-`srun_release` on every path. The child:
+srun is started with `prte_child_start()`
+([`src/util/prte_child.h`](../../../util/prte_child.h)), which does
+nothing between `fork()` and `execve()` that is not async-signal-safe -
+the HNP is threaded, and a child that allocates can deadlock on a lock
+another thread held at the fork. So everything is ready before it: srun's
+path (`pmix_path_findv` over our `PATH`), its argv, and its environment,
+which `srun_env()` builds as a new array:
 
-- **Purges `PMIX_*`/`PRTE_*` from the environment** — SLURM forwards the
+- **Our environment without `PMIX_*`/`PRTE_*`** — SLURM forwards the
   whole environment to the daemons, which we must not do (it could carry
-  tool-connection envars); everything needed is on the command line.
-- Rewrites `PATH`/`LD_LIBRARY_PATH` and exports `PRTE_PREFIX`/
-  `PMIX_PREFIX` if a prefix was set (so srun propagates them).
-- Ties stdout/stderr to `/dev/null` unless debugging, closes every other
-  inherited descriptor (`pmix_close_open_file_descriptors`) - srun lives as
-  long as the daemons, so a socket it inherited would stay open until the
-  job ended - `setpgid`s out of prun's process group (so shell `Ctrl-C`
-  doesn't hit srun), and `execvp`s srun.
+  tool-connection envars); everything needed is on the command line. The
+  allocation-shape values inherited from the DVM's own job go too
+  (`srun_env_drops()`, see the comment there).
+- **The DVM key**, which goes nowhere else.
+- `PATH`/`LD_LIBRARY_PATH` rewritten and `PRTE_PREFIX`/`PMIX_PREFIX`
+  exported if a prefix was set (so srun propagates them).
+
+srun's stdout/stderr are `/dev/null` unless debugging or verbose, and
+ours then. It gets a process group of its own (so shell `Ctrl-C` doesn't
+hit srun), keeps ignoring SIGHUP if we do, and has every other signal
+reset and every other descriptor closed - srun lives as long as the
+daemons, so a socket it inherited would stay open until the job ended.
+The first srun's pid becomes `primary_srun_pid`. The helper's exit
+callback (`srun_ended`) hands srun's pid and raw wait status to
+`srun_wait_cb`, with the `plm_slurm_srun_t` (the Slurm job id, the node
+file, and the consecutive daemon vpids the srun launched), freed by
+`srun_release` on every path. An srun that cannot be started is the
+`no-srun` diagnostic; the node file then stays the caller's.
 
 ---
 
