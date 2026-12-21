@@ -3745,7 +3745,13 @@ static int create_dmns(prte_grpcomm_group_signature_t *sig,
             break;
         }
         map = (prte_job_map_t*)jdata->map;
-        if (NULL == map || 0 == map->num_nodes) {
+        /* Only a whole-job member needs the map: a named rank is found
+         * through its proc. A daemon whose own procs of the job are all
+         * done has released its map of the job (state_prted's
+         * job_teardown) while the job goes on elsewhere, and its procs
+         * may still join a group with procs of another job hosted here */
+        if (PMIX_RANK_WILDCARD == sig->members[n].rank &&
+            (NULL == map || 0 == map->num_nodes)) {
             /* we haven't generated a job map yet - if we are the HNP,
              * then we should only involve ourselves. Otherwise, we have
              * no choice but to abort to avoid hangs */
