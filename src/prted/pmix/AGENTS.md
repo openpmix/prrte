@@ -733,7 +733,10 @@ in there with a *side effect* has to be idempotent, or it repeats at that
 rate. The process sets are the case: appending the registry entry again
 duplicated the pset in every query answer and took a reference on the job
 object that nothing would give back, so that append is now guarded by a
-lookup.
+lookup. The entry, and its reference, go when the job does:
+`prte_pmix_server_psets_drop()`, called by the master as the job ends and
+by every other daemon as the DVM declares it complete
+(`prte_daemon_job_done()`; see `src/prted/AGENTS.md`).
 
 ### A daemon registers a namespace exactly once
 
