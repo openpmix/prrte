@@ -222,6 +222,10 @@ static size_t count_duplicates(prte_data_req_t *rq, prte_data_object_t *data,
         if (!prte_data_server_same_range(rq, dptr, data->range)) {
             continue;
         }
+        /* DPP: PSet-scoped data only collides within its PSet */
+        if (!prte_ds_same_pset(data->pset_name, dptr->pset_name)) {
+            continue;
+        }
         PMIX_LIST_FOREACH(mine, &data->info, prte_info_item_t) {
             PMIX_LIST_FOREACH(theirs, &dptr->info, prte_info_item_t) {
                 if (!PMIx_Check_key(mine->info.key, theirs->info.key)) {
@@ -270,6 +274,9 @@ static void drop_prior(prte_data_req_t *rq, prte_data_object_t *data)
         if (!prte_data_server_same_range(rq, dptr, data->range)) {
             continue;
         }
+        if (!prte_ds_same_pset(data->pset_name, dptr->pset_name)) {
+            continue;
+        }
         PMIX_LIST_FOREACH(mine, &data->info, prte_info_item_t) {
             PMIX_LIST_FOREACH_SAFE(theirs, tnext, &dptr->info, prte_info_item_t) {
                 if (PMIx_Check_key(mine->info.key, theirs->info.key)) {
@@ -302,7 +309,14 @@ static bool answers_request(prte_data_req_t *req, prte_data_object_t *data)
         PMIX_SUCCESS != prte_data_server_check_search_range(req, data)) {
         return false;
     }
+    if (!prte_ds_same_pset(req->pset_name, data->pset_name)) {
+        return false;
+    }
     for (i = 0; NULL != req->keys[i]; i++) {
+        /* DPP: PMIX_PSET_INFO asks for everything published for the PSet */
+        if (PMIx_Check_key(req->keys[i], PMIX_PSET_INFO) && NULL != data->pset_name) {
+            return true;
+        }
         PMIX_LIST_FOREACH(item, &data->info, prte_info_item_t) {
             if (PMIx_Check_key(item->info.key, req->keys[i])) {
                 return true;
@@ -416,6 +430,18 @@ pmix_status_t prte_ds_publish(pmix_proc_t *sender,
             /* a group to charge the work to - nothing to charge here, and
              * not the publisher's data */
             continue;
+        } else if (PMIx_Check_key(info[n].key, PMIX_PSET_NAME)) {
+            /* DPP: data published for a PSet (MPI_Session_set_pset_data).
+             * It is scoped to that PSet, and a later publish of the same
+             * key for the same PSet updates the value rather than being
+             * refused as a duplicate */
+            if (PMIX_STRING != info[n].value.type || NULL == info[n].value.data.string) {
+                ret = PMIX_ERR_BAD_PARAM;
+            } else {
+                free(data->pset_name);
+                data->pset_name = strdup(info[n].value.data.string);
+                replace = true;
+            }
         } else if (PMIx_Check_key(info[n].key, PRTE_PUBLISH_REPLACE)) {
             /* the publisher is updating something it published itself */
             replace = PMIX_INFO_TRUE(&info[n]);

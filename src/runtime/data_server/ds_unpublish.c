@@ -180,6 +180,12 @@ pmix_status_t prte_ds_unpublish(pmix_proc_t *sender,
                 rq.uid = info[n].value.data.uint32;
             } else if (PMIx_Check_key(info[n].key, PMIX_GRPID)) {
                 rq.gid = info[n].value.data.uint32;
+            } else if (PMIx_Check_key(info[n].key, PMIX_PSET_NAME) &&
+                       PMIX_STRING == info[n].value.type &&
+                       NULL != info[n].value.data.string) {
+                /* DPP: remove data published for this PSet */
+                free(rq.pset_name);
+                rq.pset_name = strdup(info[n].value.data.string);
             }
         }
         /* a relay unpublishing on behalf of a process in its own DVM.
@@ -224,6 +230,10 @@ pmix_status_t prte_ds_unpublish(pmix_proc_t *sender,
              * which of the user's same-keyed items is this requestor's:
              * see reaches(). */
             if (!reaches(&rq, data)) {
+                continue;
+            }
+            /* DPP: PSet-scoped data is only removed by requests for its PSet */
+            if (!prte_ds_same_pset(rq.pset_name, data->pset_name)) {
                 continue;
             }
             /* see if we have this key */
