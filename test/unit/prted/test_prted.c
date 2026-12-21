@@ -5593,6 +5593,30 @@ static int test_access(void)
     CHECK("owner/listed", !prte_pmix_server_job_owner_permitted(ACC_LISTED, jdata));
     CHECK("owner/stranger", !prte_pmix_server_job_owner_permitted(ACC_STRANGER, jdata));
     CHECK("owner/no-uid", !prte_pmix_server_job_owner_permitted(PRTE_INVALID_UID, jdata));
+    /* the owner's group goes with its uid wherever the DVM speaks for the
+     * owner - recorded, or else the owner's primary group */
+    {
+        prte_job_t *gj = PMIX_NEW(prte_job_t);
+        uint32_t g = 4343;
+        /* a user that exists and is not the one the DVM runs as */
+        uid_t pu = (0 == prte_process_info.euid) ? geteuid() : 0;
+        struct passwd *ppw = getpwuid(pu);
+
+        gj->uid = pu;
+        gj->gid = 4444;
+        prte_set_attribute(&gj->attributes, PRTE_JOB_OWNER_GID, PRTE_ATTR_GLOBAL, &g,
+                           PMIX_UINT32);
+        CHECK("owner-gid/recorded", 4343 == prte_pmix_server_job_owner_gid(gj));
+        prte_remove_attribute(&gj->attributes, PRTE_JOB_OWNER_GID);
+        CHECK("owner-gid/job", 4444 == prte_pmix_server_job_owner_gid(gj));
+        gj->gid = PRTE_INVALID_GID;
+        if (pu != prte_process_info.euid && NULL != ppw) {
+            CHECK("owner-gid/primary", ppw->pw_gid == prte_pmix_server_job_owner_gid(gj));
+        }
+        gj->uid = prte_process_info.euid;
+        CHECK("owner-gid/ours", prte_process_info.egid == prte_pmix_server_job_owner_gid(gj));
+        PMIX_RELEASE(gj);
+    }
     {
         pmix_proc_t parent;
         bool made = false;
@@ -6008,14 +6032,13 @@ static int test_access(void)
         PMIX_RELEASE(prte_job_data);
         prte_job_data = NULL;
     }
-    /* relaying a request: whom a relay may speak for, whom we attribute
-     * its request to, and whom we say we act for when we pass it on */
+    /* relaying a request: whom a relay may act for, whom we attribute
+     * its request to, and what we pass on */
     {
-        pmix_info_t rel[4], out[4 + PRTE_PMIX_ORIGIN_MAX];
-        uint32_t ruid = ACC_LISTED, rgid = ACC_OWNGRP, claim = 4242, reqg = 77;
-        uint32_t myuid = (uint32_t) prte_process_info.euid, v = 0;
+        pmix_info_t rel[4], out[4];
+        uint32_t ruid = ACC_LISTED, rgid = ACC_OWNGRP, reqg = 77, v = 0;
         uid_t got = 0;
-        size_t nout, k, nuid, norig, nreq;
+        size_t nout, k, nuid, ngid, nreq;
 
         CHECK("relay/same-user-permitted",
               prte_pmix_server_relay_permitted(ACC_LISTED, ACC_LISTED));
@@ -6023,88 +6046,42 @@ static int test_access(void)
               prte_pmix_server_relay_permitted(prte_process_info.euid, 4242));
         CHECK("relay/other-user-refused", !prte_pmix_server_relay_permitted(ACC_LISTED, 4242));
 
-        /* a claim from a relay that may not make it is not believed */
-        PMIX_INFO_LOAD(&rel[0], PMIX_USERID, &ruid, PMIX_UINT32);
-        PMIX_INFO_LOAD(&rel[1], PMIX_ORIGIN_USERID, &claim, PMIX_UINT32);
-        CHECK("relay/unpermitted-claim-is-the-relays",
-              prte_pmix_server_requester_uid(rel, 2, &got) && ACC_LISTED == got);
-        PMIX_INFO_DESTRUCT(&rel[0]);
-        PMIX_INFO_LOAD(&rel[0], PMIX_USERID, &myuid, PMIX_UINT32);
-        CHECK("relay/trusted-claim-believed",
-              prte_pmix_server_requester_uid(rel, 2, &got) && 4242 == got);
-        PMIX_INFO_DESTRUCT(&rel[0]);
-        PMIX_INFO_DESTRUCT(&rel[1]);
-
-        /* the group is always that of the process the request is
-         * attributed to - never one process's user with another's group */
+        /* the request is the uid and gid PMIx gave us - the first of each,
+         * as PMIx gives only one */
         PMIX_INFO_LOAD(&rel[0], PMIX_USERID, &ruid, PMIX_UINT32);
         PMIX_INFO_LOAD(&rel[1], PMIX_GRPID, &rgid, PMIX_UINT32);
-        PMIX_INFO_LOAD(&rel[2], PMIX_ORIGIN_USERID, &claim, PMIX_UINT32);
-        PMIX_INFO_LOAD(&rel[3], PMIX_ORIGIN_GRPID, &reqg, PMIX_UINT32);
-        CHECK("relay/unpermitted-claim-group-is-the-relays",
-              (gid_t) ACC_OWNGRP == prte_pmix_server_requester_gid(rel, 4));
-        PMIX_INFO_DESTRUCT(&rel[0]);
-        PMIX_INFO_LOAD(&rel[0], PMIX_USERID, &myuid, PMIX_UINT32);
-        CHECK("relay/trusted-claim-group-believed",
-              (gid_t) 77 == prte_pmix_server_requester_gid(rel, 4));
-        CHECK("relay/trusted-claim-without-group-has-none",
-              PRTE_INVALID_GID == prte_pmix_server_requester_gid(rel, 3));
-        CHECK("relay/no-group-given",
-              PRTE_INVALID_GID == prte_pmix_server_requester_gid(rel, 1));
-        /* a relay speaking for its own user speaks in its own group: its
-         * uid claims nothing, but the group it names would */
-        PMIX_INFO_DESTRUCT(&rel[0]);
+        PMIX_INFO_LOAD(&rel[2], PMIX_REQUESTED_GRPID, &reqg, PMIX_UINT32);
+        CHECK("relay/requester-is-the-stamped-uid",
+              prte_pmix_server_requester_uid(rel, 3, &got) && ACC_LISTED == got);
+        CHECK("relay/requester-group-is-the-stamped-gid",
+              (gid_t) ACC_OWNGRP == prte_pmix_server_requester_gid(rel, 3));
+        CHECK("relay/requested-group-is-not-the-requesters",
+              PRTE_INVALID_GID == prte_pmix_server_requester_gid(&rel[2], 1));
+        CHECK("relay/no-uid-no-requester", !prte_pmix_server_requester_uid(&rel[1], 2, &got));
+        CHECK("relay/no-group-given", PRTE_INVALID_GID == prte_pmix_server_requester_gid(rel, 1));
         PMIX_INFO_DESTRUCT(&rel[2]);
-        PMIX_INFO_LOAD(&rel[0], PMIX_USERID, &ruid, PMIX_UINT32);
-        PMIX_INFO_LOAD(&rel[2], PMIX_ORIGIN_USERID, &ruid, PMIX_UINT32);
-        CHECK("relay/self-claim-group-is-its-own",
-              (gid_t) rgid == prte_pmix_server_requester_gid(rel, 4));
-        PMIX_INFO_DESTRUCT(&rel[0]);
-        PMIX_INFO_DESTRUCT(&rel[1]);
-        PMIX_INFO_DESTRUCT(&rel[2]);
-        PMIX_INFO_DESTRUCT(&rel[3]);
 
-        /* passing one on: our own stamped identity does not travel, the
-         * process we heard from goes as the origin, the rest as it was */
-        PMIX_INFO_LOAD(&rel[0], PMIX_USERID, &ruid, PMIX_UINT32);
-        PMIX_INFO_LOAD(&rel[1], "prte.unit.other", "x", PMIX_STRING);
-        PMIX_INFO_LOAD(&rel[2], PMIX_GRPID, &rgid, PMIX_UINT32);
+        /* passing one on: the identity PMIx gave us travels as it is, and
+         * the rest with it */
+        PMIX_INFO_LOAD(&rel[2], "prte.unit.data", "x", PMIX_STRING);
         PMIX_INFO_LOAD(&rel[3], PMIX_REQUESTED_GRPID, &reqg, PMIX_UINT32);
-        PMIX_INFO_CONSTRUCT(&out[0]);
         nout = prte_pmix_server_relay_copy(out, rel, 4);
-        nuid = norig = nreq = 0;
+        nuid = ngid = nreq = 0;
         for (k = 0; k < nout; k++) {
-            if (PMIX_CHECK_KEY(&out[k], PMIX_USERID) || PMIX_CHECK_KEY(&out[k], PMIX_GRPID)) {
+            if (PMIX_CHECK_KEY(&out[k], PMIX_USERID)) {
                 ++nuid;
-            } else if (PMIX_CHECK_KEY(&out[k], PMIX_ORIGIN_USERID)) {
-                ++norig;
                 v = out[k].value.data.uint32;
+            } else if (PMIX_CHECK_KEY(&out[k], PMIX_GRPID)) {
+                ++ngid;
+                CHECK("relay/stamped-gid-copied-unchanged", ACC_OWNGRP == out[k].value.data.uint32);
             } else if (PMIX_CHECK_KEY(&out[k], PMIX_REQUESTED_GRPID)) {
                 ++nreq;
             }
         }
-        CHECK("relay/stamped-identity-not-copied", 0 == nuid);
-        CHECK("relay/requester-goes-as-origin", 1 == norig && ACC_LISTED == v);
+        CHECK("relay/stamped-uid-copied-unchanged", 1 == nuid && ACC_LISTED == v);
+        CHECK("relay/stamped-gid-copied-once", 1 == ngid);
         CHECK("relay/requested-group-copied", 1 == nreq);
-        CHECK("relay/origin-uid-and-gid-added", 4 == nout);
-        for (k = 0; k < nout; k++) {
-            PMIX_INFO_DESTRUCT(&out[k]);
-        }
-        PMIX_INFO_DESTRUCT(&rel[0]);
-
-        /* a trusted relay's claim is what we pass on */
-        PMIX_INFO_LOAD(&rel[0], PMIX_ORIGIN_USERID, &claim, PMIX_UINT32);
-        PMIX_INFO_DESTRUCT(&rel[2]);
-        PMIX_INFO_LOAD(&rel[2], PMIX_USERID, &myuid, PMIX_UINT32);
-        nout = prte_pmix_server_relay_copy(out, rel, 4);
-        norig = 0;
-        for (k = 0; k < nout; k++) {
-            if (PMIX_CHECK_KEY(&out[k], PMIX_ORIGIN_USERID)) {
-                ++norig;
-                v = out[k].value.data.uint32;
-            }
-        }
-        CHECK("relay/trusted-claim-passed-on", 1 == norig && 4242 == v);
+        CHECK("relay/nothing-added", 4 == nout);
         for (k = 0; k < nout; k++) {
             PMIX_INFO_DESTRUCT(&out[k]);
         }

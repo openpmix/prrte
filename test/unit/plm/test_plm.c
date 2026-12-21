@@ -1091,6 +1091,161 @@ static prte_node_t *pool_node(const char *name, prte_node_state_t state)
     return nd;
 }
 
+/*
+ * A job to be placed with another job's processes - debugger daemons for a
+ * target, or colocated with a job's procs - goes on the nodes of the
+ * session holding them, and only where its user may use that session.
+ */
+static int test_target_session(void)
+{
+    int failures = 0;
+    uid_t me = geteuid();
+    uid_t stranger = (0 == me) ? 4242 : me + 1;
+    uid_t sowner = stranger + 1;
+    prte_session_t *session;
+    prte_job_t *held, *open, *jdata;
+    pmix_proc_t target, *procs;
+    pmix_data_array_t darray;
+    pmix_nspace_t ns;
+
+    /* the users the access rule records, as the server keeps them */
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.users, pmix_list_t);
+    session = PMIX_NEW(prte_session_t);
+    session->owner_uid = sowner;
+    session->owner_gid = sowner;
+    held = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(held->nspace, "target.held");
+    held->session = session;
+    open = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(open->nspace, "target.open");
+    open->session = prte_default_session;
+    CHECK("target: register the held job", PRTE_SUCCESS == prte_set_job_data_object(held));
+    CHECK("target: register the open job", PRTE_SUCCESS == prte_set_job_data_object(open));
+
+    /* debugger daemons for a process of a job in another user's session */
+    jdata = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(jdata->nspace, "target.new");
+    jdata->uid = stranger;
+    PMIX_LOAD_PROCID(&target, "target.held", 0);
+    prte_set_attribute(&jdata->attributes, PRTE_JOB_DEBUG_TARGET, PRTE_ATTR_GLOBAL, &target,
+                       PMIX_PROC);
+    memset(ns, 0, sizeof(ns));
+    CHECK("target: a debug target in a session its user may not use is refused",
+          PRTE_ERR_PERM == prte_plm_base_check_targets(jdata, NULL, ns) &&
+          PMIX_CHECK_NSPACE(ns, "target.held"));
+    jdata->uid = sowner;
+    CHECK("target: ...and accepted for the session's owner",
+          PRTE_SUCCESS == prte_plm_base_check_targets(jdata, NULL, ns));
+    jdata->uid = me;
+    CHECK("target: ...and for the DVM's own user",
+          PRTE_SUCCESS == prte_plm_base_check_targets(jdata, NULL, ns));
+    PMIX_RELEASE(jdata);
+
+    /* a job spread across sessions is judged by every one of them, not only
+     * the first */
+    {
+        prte_session_t *spans[2] = {prte_default_session, session};
+
+        open->target_sessions = spans;
+        open->num_target_sessions = 2;
+        jdata = PMIX_NEW(prte_job_t);
+        PMIX_LOAD_NSPACE(jdata->nspace, "target.new");
+        jdata->uid = stranger;
+        PMIX_LOAD_PROCID(&target, "target.open", 0);
+        prte_set_attribute(&jdata->attributes, PRTE_JOB_DEBUG_TARGET, PRTE_ATTR_GLOBAL, &target,
+                           PMIX_PROC);
+        memset(ns, 0, sizeof(ns));
+        CHECK("target: a job also spawned across a session its user may not use is refused",
+              PRTE_ERR_PERM == prte_plm_base_check_targets(jdata, NULL, ns) &&
+              PMIX_CHECK_NSPACE(ns, "target.open"));
+        PMIX_RELEASE(jdata);
+        open->target_sessions = NULL;
+        open->num_target_sessions = 0;
+    }
+
+    /* colocating with procs, one of them in another user's session */
+    jdata = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(jdata->nspace, "target.new");
+    jdata->uid = stranger;
+    PMIX_PROC_CREATE(procs, 2);
+    PMIX_LOAD_PROCID(&procs[0], "target.open", 0);
+    PMIX_LOAD_PROCID(&procs[1], "target.held", 1);
+    darray.type = PMIX_PROC;
+    darray.size = 2;
+    darray.array = procs;
+    prte_set_attribute(&jdata->attributes, PRTE_JOB_COLOCATE_PROCS, PRTE_ATTR_GLOBAL, &darray,
+                       PMIX_DATA_ARRAY);
+    memset(ns, 0, sizeof(ns));
+    CHECK("target: colocating with a proc in a session its user may not use is refused",
+          PRTE_ERR_PERM == prte_plm_base_check_targets(jdata, NULL, ns) &&
+          PMIX_CHECK_NSPACE(ns, "target.held"));
+    PMIX_RELEASE(jdata);
+
+    /* colocating with procs of a job we do not hold: it could only be one
+     * created later under that name */
+    jdata = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(jdata->nspace, "target.new");
+    jdata->uid = stranger;
+    PMIX_LOAD_PROCID(&procs[1], "target.unknown", 1);
+    prte_set_attribute(&jdata->attributes, PRTE_JOB_COLOCATE_PROCS, PRTE_ATTR_GLOBAL, &darray,
+                       PMIX_DATA_ARRAY);
+    memset(ns, 0, sizeof(ns));
+    CHECK("target: colocating with a job not yet held is refused",
+          PRTE_ERR_NOT_FOUND == prte_plm_base_check_targets(jdata, NULL, ns) &&
+          PMIX_CHECK_NSPACE(ns, "target.unknown"));
+    PMIX_RELEASE(jdata);
+
+    /* a debug target daemons are colocated with must be held too; one that
+     * only names the job being debugged need not */
+    jdata = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(jdata->nspace, "target.new");
+    jdata->uid = stranger;
+    PMIX_LOAD_PROCID(&target, "target.unknown", 0);
+    prte_set_attribute(&jdata->attributes, PRTE_JOB_DEBUG_TARGET, PRTE_ATTR_GLOBAL, &target,
+                       PMIX_PROC);
+    CHECK("target: an unknown debug target that places nothing is not refused",
+          PRTE_SUCCESS == prte_plm_base_check_targets(jdata, NULL, ns));
+    {
+        uint16_t one = 1;
+
+        prte_set_attribute(&jdata->attributes, PRTE_JOB_DEBUG_DAEMONS_PER_NODE,
+                           PRTE_ATTR_GLOBAL, &one, PMIX_UINT16);
+    }
+    memset(ns, 0, sizeof(ns));
+    CHECK("target: an unknown debug target daemons are placed beside is refused",
+          PRTE_ERR_NOT_FOUND == prte_plm_base_check_targets(jdata, NULL, ns) &&
+          PMIX_CHECK_NSPACE(ns, "target.unknown"));
+    PMIX_RELEASE(jdata);
+
+    /* only the default session's */
+    jdata = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(jdata->nspace, "target.new");
+    jdata->uid = stranger;
+    PMIX_LOAD_PROCID(&procs[1], "target.open", 1);
+    prte_set_attribute(&jdata->attributes, PRTE_JOB_COLOCATE_PROCS, PRTE_ATTR_GLOBAL, &darray,
+                       PMIX_DATA_ARRAY);
+    PMIX_LOAD_PROCID(&target, "target.open", 0);
+    prte_set_attribute(&jdata->attributes, PRTE_JOB_DEBUG_TARGET, PRTE_ATTR_GLOBAL, &target,
+                       PMIX_PROC);
+    CHECK("target: the default session's procs are not refused",
+          PRTE_SUCCESS == prte_plm_base_check_targets(jdata, NULL, ns));
+    PMIX_RELEASE(jdata);
+    PMIX_PROC_FREE(procs, 2);
+
+    pmix_pointer_array_set_item(prte_job_data, held->index, NULL);
+    pmix_pointer_array_set_item(prte_job_data, open->index, NULL);
+    held->session = NULL;
+    open->session = NULL;
+    PMIX_RELEASE(held);
+    PMIX_RELEASE(open);
+    PMIX_RELEASE(session);
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.users);
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_target_session\n");
+    }
+    return failures;
+}
+
 /* a job that looks like a dynamic spawn: it has an originator, which is what
  * routes setup_virtual_machine down the "only absorb nodes this request
  * added" branch */
@@ -1979,6 +2134,7 @@ int main(void)
     failures += test_append_basic_args();
     failures += test_naming();
     failures += test_job_owner();
+    failures += test_target_session();
     failures += test_state_update_wire();
     failures += test_remote_launch_wire();
     failures += test_launch_answered_without_job();

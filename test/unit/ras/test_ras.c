@@ -1388,9 +1388,9 @@ static int test_pmix_gate(void)
         }
 
         /* With a scheduler, modify() sends it a relay copy of the request -
-         * the requester's PMIX_USERID and PMIX_GRPID renamed to their
-         * PMIX_ORIGIN_ forms, and PMIX_REQUESTOR added - and the request
-         * itself must keep its own info. The request is completed here once
+         * the requester's PMIX_USERID and PMIX_GRPID as PMIx gave them, and
+         * PMIX_REQUESTOR added - and the request itself must keep its own
+         * info. The request is completed here once
          * the scheduler answers, and a release by allocation id checks the
          * requester's PMIX_USERID there: when modify() pointed the request
          * at the copy, that check found none, and the release was refused

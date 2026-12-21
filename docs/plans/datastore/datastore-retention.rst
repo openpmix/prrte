@@ -119,9 +119,9 @@ Publish
    object, and the specification's answer for an item with no
    application is that no application horizon takes it.
 #. **Take the identity from the right place.**  ``uid`` and ``gid``
-   continue to come from the ``PMIX_USERID`` / ``PMIX_GRPID`` that PMIx
-   appends — except for a relayed request, which must present the
-   *originating* process's identity.  See `Relayed identity`_.
+   come from the ``PMIX_USERID`` / ``PMIX_GRPID`` that PMIx appends,
+   which for a relayed request are already the *originating* process's.
+   See `Relayed identity`_.
 #. **Apply the cap.**  Compute ``nbytes``; find or create the uid's
    usage record; if ``usage->bytes + nbytes`` exceeds the cap, evict
    that uid's oldest items until it does not.  If ``nbytes`` alone
@@ -197,20 +197,16 @@ removal is decided by uid, the same is true of the uid: today a relayed
 publish is stored with the relaying daemon's uid and gid, because those
 are what PMIx appended.
 
-``ds_relay.c`` therefore packs two more directives beside
-``PMIX_REQUESTOR``:
-
-.. code-block:: c
-
-   #define PRTE_PUBLISH_REQ_UID  "prte.pub.ruid"   /* PMIX_UINT32 */
-   #define PRTE_PUBLISH_REQ_GID  "prte.pub.rgid"   /* PMIX_UINT32 */
-
-They are PRRTE-private keys rather than a second ``PMIX_USERID``,
-because PMIx appends its own and the reader must not have to reason
-about which of two identically-keyed entries came from where.  They are
-honored under exactly the rule ``check_requestor`` applies — **only from
-a tool** — since an application process claiming another uid is claiming
-another identity.
+That is no longer so.  ``ds_relay.c`` passes on, beside
+``PMIX_REQUESTOR``, the ``PMIX_USERID`` and ``PMIX_GRPID`` its own
+up-call carried, and PMIx at the data server keeps them when the relaying
+daemon runs as root or as the data server's own user, by the uid its
+connection established; from any other daemon it stamps the daemon's
+own.  So the uid and gid the data server reads are the originating
+process's, and ``check_requestor`` judges only the ``PMIX_REQUESTOR``
+proc, honored only from a tool.  (An earlier version of this design
+carried them as PRRTE-private keys, ``prte.pub.ruid`` and
+``prte.pub.rgid``; nothing uses those now.)
 
 Purge and the horizons
 ----------------------
