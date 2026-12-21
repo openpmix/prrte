@@ -57,6 +57,13 @@ PRTE_EXPORT void prte_pmix_server_clear(pmix_proc_t *pname);
 PRTE_EXPORT void prte_pmix_server_job_departed(const pmix_nspace_t nspace);
 PRTE_EXPORT bool prte_pmix_server_job_has_departed(const pmix_nspace_t nspace);
 
+/* Drop the process sets this job's apps named - every daemon that
+ * registered the job holds an entry for each, and a reference to the job
+ * with it - so the job can go, and a later job of the same pset name does
+ * not answer with its members. Call it as the job is let go: the master
+ * as its job ends, a daemon as the DVM declares the job complete */
+PRTE_EXPORT void prte_pmix_server_psets_drop(prte_job_t *jdata);
+
 PRTE_EXPORT void pmix_server_notify_spawn(pmix_nspace_t jobid, int room, pmix_status_t ret);
 
 END_C_DECLS

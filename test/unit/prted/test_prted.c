@@ -5971,6 +5971,100 @@ static int test_daemon_commands_from_master(void)
     return failures;
 }
 
+/* a process-set entry for jdata, as registering the job makes one */
+static void add_pset(const char *name, prte_job_t *jdata)
+{
+    prte_pmix_server_pset_t *pset = PMIX_NEW(prte_pmix_server_pset_t);
+
+    pset->name = strdup(name);
+    PMIX_RETAIN(jdata);
+    pset->jdata = jdata;
+    pmix_list_append(&prte_pmix_server_globals.psets, &pset->super);
+}
+
+/*
+ * When the DVM declares a job complete, a daemon other than the master lets
+ * the job object go - and with it the process-set entries its apps named,
+ * each of which holds a reference to the job.  Only the master used to drop
+ * those, so on every other daemon the job lived on for the life of the DVM
+ * and answered for its pset's members.  Another job's entries stay.
+ */
+static int test_daemon_job_done(void)
+{
+    int failures = 0;
+    prte_proc_type_t save_type = prte_process_info.proc_type;
+    pmix_pointer_array_t *save_jobs = prte_job_data;
+    prte_job_t *gone, *stays;
+    prte_pmix_server_pset_t *ps;
+    pmix_nspace_t ns_gone, ns_stays;
+    size_t nstays = 0, ngone = 0;
+
+    prte_job_data = PMIX_NEW(pmix_pointer_array_t);
+    pmix_pointer_array_init(prte_job_data, 2, INT_MAX, 2);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.psets, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.departed_jobs, pmix_list_t);
+
+    PMIX_LOAD_NSPACE(ns_gone, "prted-test-pset-gone");
+    PMIX_LOAD_NSPACE(ns_stays, "prted-test-pset-stays");
+    gone = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(gone->nspace, ns_gone);
+    prte_set_job_data_object(gone);
+    stays = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(stays->nspace, ns_stays);
+    prte_set_job_data_object(stays);
+    /* one job's two apps naming two sets, and the other's one */
+    add_pset("prted-test-set-a", gone);
+    add_pset("prted-test-set-b", gone);
+    add_pset("prted-test-set-c", stays);
+
+    /* the master runs its own job lifecycle: nothing here is its */
+    prte_process_info.proc_type = PRTE_PROC_MASTER;
+    prte_daemon_job_done(ns_gone);
+    CHECK("job done: the master's job is not let go here",
+          gone == prte_get_job_data_object(ns_gone));
+    CHECK("job done: ...nor its psets",
+          3 == pmix_list_get_size(&prte_pmix_server_globals.psets));
+
+    prte_process_info.proc_type = PRTE_PROC_DAEMON;
+    prte_daemon_job_done(ns_gone);
+    PMIX_LIST_FOREACH (ps, &prte_pmix_server_globals.psets, prte_pmix_server_pset_t) {
+        if (ps->jdata == stays) {
+            ++nstays;
+        } else {
+            ++ngone;
+        }
+    }
+    CHECK("job done: a daemon drops the ended job's psets", 0 == ngone);
+    CHECK("job done: ...and keeps another job's", 1 == nstays);
+    CHECK("job done: ...and the job object is gone",
+          NULL == prte_get_job_data_object(ns_gone));
+    CHECK("job done: ...and recorded as departed",
+          prte_pmix_server_job_has_departed(ns_gone));
+    CHECK("job done: the other job is still there",
+          stays == prte_get_job_data_object(ns_stays));
+    /* and a job the daemon never heard of is no trouble */
+    prte_daemon_job_done(ns_gone);
+    CHECK("job done: an unknown job changes nothing",
+          1 == pmix_list_get_size(&prte_pmix_server_globals.psets));
+
+    /* the other job goes the same way */
+    prte_daemon_job_done(ns_stays);
+    CHECK("job done: the last pset goes with its job",
+          0 == pmix_list_get_size(&prte_pmix_server_globals.psets));
+    CHECK("job done: ...and so does the job",
+          NULL == prte_get_job_data_object(ns_stays));
+
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.psets);
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.departed_jobs);
+    PMIX_RELEASE(prte_job_data);
+    prte_job_data = save_jobs;
+    prte_process_info.proc_type = save_type;
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_daemon_job_done\n");
+    }
+    return failures;
+}
+
 int main(void)
 {
     int rc, failures = 0, skipped = 0;
@@ -6076,6 +6170,7 @@ int main(void)
     failures += test_request_kinds();
     failures += test_nidmap_decode();
     failures += test_daemon_commands_from_master();
+    failures += test_daemon_job_done();
 
     (void) pmix_mca_base_framework_close(&prte_schizo_base_framework);
     (void) pmix_mca_base_framework_close(&prte_state_base_framework);

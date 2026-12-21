@@ -827,7 +827,6 @@ static void check_complete_resume(int fd, short args, void *cbdata)
     hwloc_obj_type_t type;
     hwloc_cpuset_t boundcpus, tgt;
     bool takeall;
-    prte_pmix_server_pset_t *pst, *pst2;
     PRTE_HIDE_UNUSED_PARAMS(fd, args);
 
     PMIX_ACQUIRE_OBJECT(caddy);
@@ -1069,12 +1068,7 @@ release:
         jdata->map = NULL;
     }
     // if this job has apps that named a pset, then remove them
-    PMIX_LIST_FOREACH_SAFE(pst, pst2, &prte_pmix_server_globals.psets, prte_pmix_server_pset_t) {
-        if (pst->jdata == jdata) {
-            pmix_list_remove_item(&prte_pmix_server_globals.psets, &pst->super);
-            PMIX_RELEASE(pst);
-        }
-    }
+    prte_pmix_server_psets_drop(jdata);
 
     /* if requested, check fd status for leaks */
     if (prte_state_base.run_fdcheck) {
