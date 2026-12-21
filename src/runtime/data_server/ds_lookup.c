@@ -321,6 +321,7 @@ pmix_status_t prte_ds_lookup(pmix_proc_t *sender, int room_number,
     pmix_status_t rc, ret;
     pmix_proc_t requestor, caller;
     uint32_t relay_uid = UINT32_MAX;
+    prte_job_t *jcaller;
     bool relayed_for = false;
     size_t n, ninfo;
     char **keys = NULL;
@@ -432,13 +433,17 @@ pmix_status_t prte_ds_lookup(pmix_proc_t *sender, int room_number,
                 range = u8;
             }
         }
-        /* a relay looking up on behalf of a process in its own DVM.  After
-         * the scan: the uid PMIx appended is the RELAY's, and the access
-         * rules have to be answered about the process actually asking. */
-        relay_uid = uid;
+        /* a relay looking up on behalf of a process in its own DVM - the
+         * process it names, under the rule check_requestor applies */
         prte_ds_check_requestor(&requestor, &uid, &gid, info, ninfo);
-        /* a relay that may act for any user reissues every process of its
-         * DVM's lookups, so each is counted as the process it is for */
+        /* a relay that may act for any user - a tool whose own connection
+         * is root's or our user's - reissues every process of its DVM's
+         * lookups, so each is counted as the process it is for. The uid
+         * PMIx gave is the one it relays, so the relay's own is its job's,
+         * recorded when it connected */
+        jcaller = prte_get_job_data_object(caller.nspace);
+        relay_uid = (NULL != jcaller && PRTE_FLAG_TEST(jcaller, PRTE_JOB_FLAG_TOOL) &&
+                     PRTE_INVALID_UID != jcaller->uid) ? (uint32_t) jcaller->uid : UINT32_MAX;
         relayed_for = (UINT32_MAX != relay_uid &&
                        prte_pmix_server_privileged((uid_t) relay_uid) &&
                        !PMIX_CHECK_PROCID_STRICT(&requestor, &caller));

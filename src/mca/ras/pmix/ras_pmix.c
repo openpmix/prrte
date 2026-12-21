@@ -822,7 +822,7 @@ static pmix_status_t modify(prte_pmix_server_req_t *req)
 
     // we need to pass the request on to the scheduler
     // need to add the requestor's ID to the info array
-    PMIX_INFO_CREATE(xfer, req->ninfo + 2 + PRTE_PMIX_ORIGIN_MAX);
+    PMIX_INFO_CREATE(xfer, req->ninfo + 2);
     if (NULL == xfer) {
         return PMIX_ERR_NOMEM;
     }
@@ -861,13 +861,10 @@ static pmix_status_t modify(prte_pmix_server_req_t *req)
     /* The copy is what the scheduler is sent, and nothing else. The request
      * keeps its own info: once the scheduler answers, the request is
      * completed here (prte_ras_base_complete_request), and that is decided
-     * on the request as PMIx handed it to us. The copy renames the
-     * requester's PMIX_USERID and PMIX_GRPID to their PMIX_ORIGIN_ forms,
-     * since to the scheduler we are the requester - so a request pointed
-     * at it carries no PMIX_USERID, and a release by allocation id, which
-     * checks that the requester may operate on the reservation, was
-     * refused PMIX_ERR_NO_PERMISSIONS after the scheduler had already
-     * released it. The caddy owns the copy, and frees it with itself. */
+     * on the request as PMIx handed it to us, whose PMIX_USERID is the
+     * requester's - a release by allocation id checks that the requester
+     * may operate on the reservation. The caddy owns the copy, and frees
+     * it with itself. */
 
     /* Build the capture buffer for the answer BEFORE the request goes out.
      * The completion callback runs on the PMIx progress thread, where it may

@@ -1811,18 +1811,20 @@ here that can fail once and be skipped forever needs the same treatment.
 
 **The rule in one place.** A request's identity is the `PMIX_USERID` and
 `PMIX_GRPID` - and `PMIX_REQUESTOR_PID`, where the kernel reported one -
-that the PMIx server's psec layer established for the requester's
-connection and stamped into the up-call's info, replacing anything the
-requester supplied. PRRTE takes that as given and judges with it; nothing
+that PMIx put in the up-call's info: those its psec layer established for
+the requester's connection, replacing anything the requester supplied, or,
+from a peer running as root or as our own user, the ones that peer relays
+for the process that made the request, as the server it connected to
+established them. PRRTE takes that as given and judges with it; nothing
 the requester writes (`PMIX_REQUESTOR`, a uid of its own) is identity. A
 daemon that passes a request to the master packs the info array as PMIx
 gave it, so the master reads the same values, and the RML header already
 says which daemon sent it. A request naming no user is one the DVM made of
-itself. `PMIX_ORIGIN_*` exists only for the hops where PRRTE is itself a
-tool of another PMIx server (the scheduler, an external data server): there
-the far server stamps the DVM's identity, so the requester's travels as the
-origin, and it is believed only from a relay that is the same user, root,
-or the receiving DVM's own user (`prte_pmix_server_relay_permitted()`).
+itself. Where PRRTE is itself a tool of another PMIx server (the scheduler,
+an external data server), it passes the identity PMIx gave it on unchanged
+(`prte_pmix_server_relay_copy()`); the far server's PMIx keeps it if the DVM
+runs as root or as the far server's own user, and stamps the DVM's
+otherwise.
 
 Every up-call, and what it is judged by:
 
@@ -1884,10 +1886,11 @@ no thread-shift, and no pointer from one side into the other.
   every up-call a client or tool makes (`PMIX_CAP_REQUESTER_ID`), replacing
   any it supplied. A request naming none is one we made of our own PMIx
   server - prterun forwarding its stdin or a signal - and is allowed when its
-  requesting process is our own name. Never use the up-call's `PMIX_GRPID`
-  (the group the requester chose to charge the work to, unverified), nor a
-  `PMIX_REQUESTOR` the request carries (PMIx passes a client's own through)
-  as an identity.
+  requesting process is our own name. The up-call's `PMIX_GRPID` is
+  identity too, as PMIx stamped or kept it; the group a requester chose to
+  charge the work to is `PMIX_REQUESTED_GRPID`, unverified. Never use that,
+  nor a `PMIX_REQUESTOR` the request carries (PMIx passes a client's own
+  through), as an identity.
 - **The access list** comes from `--rtos users=a:b,groups=c:d` (names
   resolved on the HNP, into a `PMIX_ACCESS_PERMISSIONS` in the job's info
   cache) and from a spawn's `PMIX_ACCESS_PERMISSIONS`, which is cached as it

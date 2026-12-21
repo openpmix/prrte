@@ -443,10 +443,10 @@ pmix_status_t prte_ds_publish(pmix_proc_t *sender,
             return ret;
         }
     }
-    /* Now let a relay's claimed identity override what PMIx told us about
-     * the caller, which for a relayed request is the relaying daemon's own
-     * tool identity.  After the scan, so the relay's PMIX_USERID cannot
-     * land on top of the claim. */
+    /* Now let a relay name the proc it publishes for, in place of the
+     * relaying daemon's own tool identity. The uid and gid are left as
+     * PMIx passed them: for a relayed publish they are already the
+     * originating process's (see prte_ds_check_requestor). */
     prte_ds_check_requestor(&data->owner, &data->uid, &data->gid, info, ninfo);
 
     /* A publisher that named no persistence, or named PMIX_PERSIST_INVALID,

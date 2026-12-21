@@ -261,13 +261,12 @@ pmix_status_t prte_ds_relay_directives(const pmix_info_t *info, size_t ninfo,
     size_t n, m, nclaims = 0;
     uint32_t uid = UINT32_MAX, gid = UINT32_MAX;
 
-    /* The requester's own uid and gid are in the array we were handed -
-     * its PMIx server stamped them.  The far end's PMIx stamps OUR identity
-     * on the call we are about to make, so the requester's goes across as
-     * PMIX_ORIGIN_USERID/_GRPID, which that PMIx passes to its host beside
-     * ours.  Ownership over there is decided by the publishing user, so
-     * getting this wrong stores an item under the relaying daemon and
-     * answers every later removal about it. */
+    /* The requester's uid and gid are in the array we were handed - its
+     * PMIx server stamped them, and any server relaying them since passed
+     * them on.  They go across as they are: the far end's PMIx keeps them
+     * if we run as root or as its own user, and stamps ours in their place
+     * otherwise.  Ownership over there is decided by the publishing user,
+     * so they must be the requester's. */
     for (n = 0; n < ninfo; n++) {
         if (PMIx_Check_key(info[n].key, PMIX_USERID)) {
             uid = info[n].value.data.uint32;
@@ -283,8 +282,8 @@ pmix_status_t prte_ds_relay_directives(const pmix_info_t *info, size_t ninfo,
 
     /* The requester may be a relay itself - a tool acting for a process of
      * its own DVM, which is what a DVM pointed at us that we in turn point
-     * elsewhere sends.  Its claim is honored under the same rule a local
-     * store applies, and it is what we pass on.  Relaying the tool's own
+     * elsewhere sends.  The process it names is honored under the same
+     * rule a local store applies, and it is what we pass on.  Relaying the tool's own
      * identity in place of the claim attributed every item of that other
      * DVM to one tool: a NAMESPACE-range item became visible to all of its
      * jobs, and the first job-end purge took everything any of them had
@@ -297,10 +296,9 @@ pmix_status_t prte_ds_relay_directives(const pmix_info_t *info, size_t ninfo,
         gid = (uint32_t) prte_process_info.egid;
     }
 
-    /* ...and exactly one claim goes on.  A copied claim ahead of ours would
-     * lose only because check_requestor keeps the last it sees, which is
-     * no way to decide an identity.  The identity PMIx stamped on the
-     * up-call is not copied either: the far end's PMIx stamps ours. */
+    /* ...and exactly one of each goes on, ours after the copy: two would
+     * be refused over there, and which one counted would be a question of
+     * array order, which is no way to decide an identity. */
     *nout = ninfo - nclaims + 3;
     PMIX_INFO_CREATE(*out, *nout);
     if (NULL == *out) {
@@ -317,8 +315,8 @@ pmix_status_t prte_ds_relay_directives(const pmix_info_t *info, size_t ninfo,
     /* whom we act for, which the far end's PMIx passes to its host as our
      * claim */
     PMIX_INFO_LOAD(&(*out)[m], PMIX_REQUESTOR, requestor, PMIX_PROC);
-    PMIX_INFO_LOAD(&(*out)[m + 1], PMIX_ORIGIN_USERID, &uid, PMIX_UINT32);
-    PMIX_INFO_LOAD(&(*out)[m + 2], PMIX_ORIGIN_GRPID, &gid, PMIX_UINT32);
+    PMIX_INFO_LOAD(&(*out)[m + 1], PMIX_USERID, &uid, PMIX_UINT32);
+    PMIX_INFO_LOAD(&(*out)[m + 2], PMIX_GRPID, &gid, PMIX_UINT32);
     return PMIX_SUCCESS;
 }
 

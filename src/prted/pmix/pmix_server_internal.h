@@ -906,32 +906,28 @@ PRTE_EXPORT extern prte_pmix_server_globals_t prte_pmix_server_globals;
  * pmix_server_access.c and PMIx's docs/security-plan.rst. All of these run
  * on the PRRTE progress thread.
  *
- * prte_pmix_server_requester_uid: the uid to attribute an up-call to. PMIx
- * names the process connected to it (PMIX_USERID, from the identity it
- * connected with) - a relay, if the request was relayed. A relay's claim
- * about who first asked (PMIX_ORIGIN_USERID) is taken in its place only
- * when prte_pmix_server_relay_permitted says the relay may make it.
- * false when the info names no requester at all. */
+ * prte_pmix_server_requester_uid: the uid to attribute an up-call to - the
+ * PMIX_USERID PMIx gave us. That is the process connected to us, as its
+ * connection established it, or the one a peer running as root or as our
+ * own user relays the request for, as the server that process connected
+ * to established it. false when the info names no requester at all. */
 PRTE_EXPORT bool prte_pmix_server_requester_uid(const pmix_info_t *info, size_t ninfo, uid_t *uid);
 
 /* prte_pmix_server_requester_gid: the group of the process
- * prte_pmix_server_requester_uid attributes the up-call to - PMIX_GRPID,
- * or PMIX_ORIGIN_GRPID where the relay's claim is taken. PRTE_INVALID_GID
- * when that process's group is not given. */
+ * prte_pmix_server_requester_uid attributes the up-call to - PMIX_GRPID.
+ * PRTE_INVALID_GID when that process's group is not given. */
 PRTE_EXPORT gid_t prte_pmix_server_requester_gid(const pmix_info_t *info, size_t ninfo);
 
-/* May a process running as relay speak for one running as origin? When
- * they are the same user - that claims nothing more than the relay has -
- * and when the relay is root or the user this DVM runs as. */
+/* May a process running as relay act for one of origin's - name a process
+ * of origin's as its requestor? When they are the same user - that claims
+ * nothing more than the relay has - and when the relay is root or the user
+ * this DVM runs as. */
 PRTE_EXPORT bool prte_pmix_server_relay_permitted(uid_t relay, uid_t origin);
 
 /* The session a process belongs to, if it is one of ours other than the
  * general pool - a process of the general pool, or a tool, has none. It is
  * what we tell the scheduler a requester runs in (PMIX_SESSION_ID) */
 PRTE_EXPORT prte_session_t *prte_pmix_server_requestor_session(const pmix_proc_t *proc);
-
-/* The most entries prte_pmix_server_relay_copy adds */
-#define PRTE_PMIX_ORIGIN_MAX 5
 
 /* The most namespaces this daemon has not heard of that direct-modex
  * requests may wait for at once.  A request for one more is answered as not
@@ -940,7 +936,7 @@ PRTE_EXPORT prte_session_t *prte_pmix_server_requestor_session(const pmix_proc_t
 #define PRTE_PMIX_DMDX_MAX_NSPACES 10000
 
 /* True for the keys that say who made a request - the ones PMIx stamps on
- * an up-call, and a relay's PMIX_ORIGIN_* claims */
+ * an up-call */
 PRTE_EXPORT bool prte_pmix_server_is_identity_key(const char *key);
 
 /* root, or the user this DVM runs as */
@@ -953,6 +949,10 @@ PRTE_EXPORT bool prte_pmix_server_in_group(uid_t uid, gid_t gid);
 
 /* the user jdata belongs to - our own user when none is known */
 PRTE_EXPORT uid_t prte_pmix_server_job_owner(prte_job_t *jdata);
+
+/* that user's group: the one recorded with it, else its primary group -
+ * PRTE_INVALID_GID when neither can be found */
+PRTE_EXPORT gid_t prte_pmix_server_job_owner_gid(prte_job_t *jdata);
 
 /* May uid change what the DVM consists of: root, our own user, or the users
  * and groups the DVM was started with (--rtos users=/groups=). The rule
@@ -1130,15 +1130,14 @@ PRTE_EXPORT void prte_pmix_server_access_release_job(prte_job_t *jdata);
 
 /* Copy an up-call's info into dst, to pass the request on through a PMIx
  * API (to the scheduler, to another DVM), saying whom we pass it on for.
- * The identity PMIx stamped on the up-call, and any PMIX_ORIGIN_* claim,
- * are not copied: the server it goes to stamps ours, and is told whom we
- * act for in PMIX_ORIGIN_* instead - the claim we were given, if the relay
- * that gave it may make it (prte_pmix_server_relay_permitted), and
- * otherwise the identity PMIx gave us for the process we heard from.
- * Nor is a PMIX_REQUESTOR: the caller adds the requestor it acts for after
- * the copy, and the up-call's own is only its sender's claim.
- * Everything else, a PMIX_REQUESTED_GRPID among it, is copied as is. dst
- * must have room for nsrc + PRTE_PMIX_ORIGIN_MAX entries; returns how
+ * The identity PMIx gave us for the up-call - PMIX_USERID, PMIX_GRPID,
+ * PMIX_REQUESTOR_PID, PMIX_REQUESTOR_IS_TOOL/_IS_CLIENT - is copied as it
+ * is: it is the requesting process's, and no server along the way changes
+ * it. The server it goes to keeps it if we run as root or as its own user,
+ * and stamps ours otherwise. A PMIX_REQUESTOR is not copied: the caller
+ * adds the requestor it acts for after the copy, and the up-call's own is
+ * only its sender's claim. Everything else, a PMIX_REQUESTED_GRPID among
+ * it, is copied as is. dst must have room for nsrc entries; returns how
  * many were written. */
 PRTE_EXPORT size_t prte_pmix_server_relay_copy(pmix_info_t *dst, const pmix_info_t *src,
                                                size_t nsrc);

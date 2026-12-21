@@ -411,29 +411,21 @@ void prte_ds_check_requestor(pmix_proc_t *owner, uint32_t *uid, uint32_t *gid,
                              const pmix_info_t info[], size_t ninfo)
 {
     prte_job_t *jdata;
-    const pmix_info_t *proc = NULL, *ruid = NULL, *rgid = NULL;
-    uint32_t relay, claimed;
+    const pmix_info_t *proc = NULL;
+    uint32_t relay;
     size_t n;
 
-    /* The whole claim is read in one pass, and applied after the caller's
-     * own scan, because the two overlap: PMIx appends the RELAY's
-     * PMIX_USERID and PMIX_GRPID to every request it hands us, so a claimed
-     * uid honored mid-scan would be overwritten by the relay's own a few
-     * entries later.  Which of the two won would be a question about array
-     * order, which is no way to decide an identity.
-     *
-     * A relay says whom it acts for in PMIX_ORIGIN_USERID/_GRPID, which
-     * PMIx passes us untouched beside the relay's own identity. */
+    /* The uid and gid are PMIx's: those of the process that made the
+     * request, whether it is connected to us or a peer of root or of our
+     * own user relays for it. What is left to judge is the process a relay
+     * names as the one it acts for */
+    PRTE_HIDE_UNUSED_PARAMS(gid);
     for (n = 0; n < ninfo; n++) {
         if (PMIx_Check_key(info[n].key, PMIX_REQUESTOR)) {
             proc = &info[n];
-        } else if (PMIx_Check_key(info[n].key, PMIX_ORIGIN_USERID)) {
-            ruid = &info[n];
-        } else if (PMIx_Check_key(info[n].key, PMIX_ORIGIN_GRPID)) {
-            rgid = &info[n];
         }
     }
-    if (NULL == proc && NULL == ruid && NULL == rgid) {
+    if (NULL == proc || PMIX_PROC != proc->value.type || NULL == proc->value.data.proc) {
         return;
     }
 
@@ -442,11 +434,7 @@ void prte_ds_check_requestor(pmix_proc_t *owner, uint32_t *uid, uint32_t *gid,
      * reissues the operation its own client asked for.  Anything else
      * claiming it is a process trying to publish - or unpublish - under
      * somebody else's name, so the claim is simply dropped and the
-     * operation proceeds under the caller's own identity.
-     *
-     * That covers the uid and gid as well, and has to: removal is decided
-     * by the publishing user, so a process able to assert a uid could
-     * remove anything that user published. */
+     * operation proceeds under the caller's own identity. */
     jdata = prte_get_job_data_object(owner->nspace);
     if (NULL == jdata || !PRTE_FLAG_TEST(jdata, PRTE_JOB_FLAG_TOOL)) {
         pmix_output_verbose(1, prte_data_store.output,
@@ -456,61 +444,30 @@ void prte_ds_check_requestor(pmix_proc_t *owner, uint32_t *uid, uint32_t *gid,
                             PRTE_NAME_PRINT(owner));
         return;
     }
-    /* Nor is being a tool enough to speak for another user: any user can
-     * connect one.  The tool's own uid - which PMIx established, and the
-     * caller has in *uid - has to be one that may relay for the user it
-     * names (prte_pmix_server_relay_permitted).  Naming no user names the
-     * tool's own, which claims nothing it does not have.  A process it
-     * names of a job we hold is held to the same rule against that job's
-     * owner, so a tool cannot pass a request off as one from another
-     * user's job. */
+    /* Nor is being a tool enough to act for a process of another user's:
+     * any user can connect one.  A process it names of a job we hold must
+     * be one the request's user may act for
+     * (prte_pmix_server_relay_permitted), so a tool cannot pass a request
+     * off as one from another user's job. */
     relay = (NULL == uid) ? UINT32_MAX : *uid;
-    claimed = relay;
+    jdata = prte_get_job_data_object(proc->value.data.proc->nspace);
     if (UINT32_MAX == relay ||
-        (NULL != ruid &&
-         PMIX_SUCCESS != PMIx_Value_get_number(&ruid->value, &claimed, PMIX_UINT32)) ||
-        !prte_pmix_server_relay_permitted((uid_t) relay, (uid_t) claimed)) {
+        (NULL != jdata &&
+         !prte_pmix_server_relay_permitted((uid_t) relay, prte_pmix_server_job_owner(jdata)))) {
         pmix_output_verbose(1, prte_data_store.output,
-                            "%s data server: %s may not act for another user - "
+                            "%s data server: %s may not act for %s - "
                             "ignoring its claim",
-                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
-                            PRTE_NAME_PRINT(owner));
-        return;
-    }
-    if (NULL != proc && PMIX_PROC == proc->value.type && NULL != proc->value.data.proc) {
-        jdata = prte_get_job_data_object(proc->value.data.proc->nspace);
-        if (NULL != jdata &&
-            !prte_pmix_server_relay_permitted((uid_t) relay,
-                                              prte_pmix_server_job_owner(jdata))) {
-            pmix_output_verbose(1, prte_data_store.output,
-                                "%s data server: %s may not act for %s - "
-                                "ignoring its claim",
-                                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
-                                PRTE_NAME_PRINT(owner),
-                                PMIX_NAME_PRINT(proc->value.data.proc));
-            return;
-        }
-    }
-
-    if (NULL != proc && PMIX_PROC == proc->value.type && NULL != proc->value.data.proc) {
-        pmix_output_verbose(1, prte_data_store.output,
-                            "%s data server: %s is acting for %s",
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
                             PRTE_NAME_PRINT(owner),
                             PMIX_NAME_PRINT(proc->value.data.proc));
-        PMIX_XFER_PROCID(owner, proc->value.data.proc);
+        return;
     }
-    if (NULL != uid) {
-        *uid = claimed;
-    }
-    /* the group it names is believed only from a relay that may name any:
-     * a user naming itself names its own uid, which is no claim, but could
-     * name any group - and an item published for a group is read on the
-     * group alone (prte_data_server_check_access) */
-    if (NULL != gid && NULL != rgid && PMIX_UINT32 == rgid->value.type &&
-        prte_pmix_server_privileged((uid_t) relay)) {
-        *gid = rgid->value.data.uint32;
-    }
+    pmix_output_verbose(1, prte_data_store.output,
+                        "%s data server: %s is acting for %s",
+                        PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                        PRTE_NAME_PRINT(owner),
+                        PMIX_NAME_PRINT(proc->value.data.proc));
+    PMIX_XFER_PROCID(owner, proc->value.data.proc);
 }
 
 bool prte_data_server_owns(uint32_t uid, uint32_t gid, prte_data_object_t *data)

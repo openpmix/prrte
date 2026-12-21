@@ -557,7 +557,7 @@ void prte_pmix_server_resource_block_forward(prte_pmix_server_req_t *req)
 
     /* the requester's directives, saying whom we pass them on for - plus the
      * requestor itself, and the session it belongs to */
-    PMIX_INFO_CREATE(xfer, req->ninfo + 3 + PRTE_PMIX_ORIGIN_MAX);
+    PMIX_INFO_CREATE(xfer, req->ninfo + 3);
     if (NULL == xfer) {
         resblk_complete(req, PMIX_ERR_NOMEM);
         return;

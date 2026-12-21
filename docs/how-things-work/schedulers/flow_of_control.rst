@@ -61,13 +61,13 @@ with ``PMIX_ERR_BAD_PARAM``, and the requester is told which directive was
 wrong. Whether what it asks for can be had is for whoever serves it to say.
 
 When PRRTE passes a request on - to the scheduler, or to another DVM's
-data server - the scheduler's PMIx tells it that PRRTE is asking, and
-PRRTE says whom it asks for in ``PMIX_ORIGIN_USERID``,
-``PMIX_ORIGIN_GRPID`` and the other ``PMIX_ORIGIN_*`` attributes, beside
-``PMIX_REQUESTOR``. Whether to believe that is the receiving host's
-decision. PRRTE, receiving a relayed request itself, believes it from a
-relay running as the same user it names, as root, or as the user the DVM
-runs as. Any other relay's request is taken as the relay's own.
+data server - it passes the requester's ``PMIX_USERID`` and
+``PMIX_GRPID`` on as its own PMIx server gave them, with
+``PMIX_REQUESTOR``. The receiving PMIx server keeps them when the DVM runs
+as root or as that server's own user, and otherwise takes the request as
+the DVM's own. A request relayed to PRRTE is judged the same way: by the
+identity relayed from a peer of root or of the DVM's user, and as the
+peer's own from anyone else.
 
 Every request for new or extended resources (``PMIX_ALLOC_NEW``,
 ``PMIX_ALLOC_EXTEND``) also says whom the allocation is for, as

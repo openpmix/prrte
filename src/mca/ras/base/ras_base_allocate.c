@@ -4319,15 +4319,13 @@ int prte_ras_base_spawn_alloc(prte_job_t *jdata, bool *posted)
     owner = (uint32_t) prte_pmix_server_job_owner(jdata);
     PMIX_INFO_LOAD(&info[idx++], PMIX_USERID, &owner, PMIX_UINT32);
     {
-        uint32_t ogid, *ogidptr = &ogid;
+        gid_t g = prte_pmix_server_job_owner_gid(jdata);
+        uint32_t ogid = (uint32_t) g;
 
         /* and the owner's group, which the allocation is for unless the
-         * request names another (prte_ras_base_alloc_owner) */
-        if (prte_get_attribute(&jdata->attributes, PRTE_JOB_OWNER_GID,
-                               (void **) &ogidptr, PMIX_UINT32)) {
-            PMIX_INFO_LOAD(&info[idx++], PMIX_GRPID, &ogid, PMIX_UINT32);
-        } else if (PRTE_INVALID_GID != jdata->gid) {
-            ogid = (uint32_t) jdata->gid;
+         * request names another (prte_ras_base_alloc_owner). The two go
+         * together: PMIx keeps a relayed uid only with its gid */
+        if (PRTE_INVALID_GID != g) {
             PMIX_INFO_LOAD(&info[idx++], PMIX_GRPID, &ogid, PMIX_UINT32);
         }
     }
@@ -4434,7 +4432,7 @@ int prte_ras_base_release_spawn_alloc(prte_job_t *jdata, const char *alloc_id)
     }
     req->operation = strdup("SPAWN-ALLOC-RELEASE");
     req->allocdir = PMIX_ALLOC_RELEASE;
-    req->ninfo = 2;
+    req->ninfo = 3;
     PMIX_INFO_CREATE(req->info, req->ninfo);
     if (NULL == req->info) {
         PMIX_RELEASE(req);
@@ -4445,10 +4443,18 @@ int prte_ras_base_release_spawn_alloc(prte_job_t *jdata, const char *alloc_id)
     {
         /* released as the user it was obtained for - the job's owner, as
          * prte_ras_base_spawn_alloc() requested it - or the release check
-         * refuses the owner its own allocation */
+         * refuses the owner its own allocation. The uid and gid go
+         * together: PMIx keeps a relayed uid only with its gid */
         uint32_t owner = (uint32_t) prte_pmix_server_job_owner(jdata);
+        gid_t g = prte_pmix_server_job_owner_gid(jdata);
+        uint32_t ogid = (uint32_t) g;
 
         PMIX_INFO_LOAD(&req->info[1], PMIX_USERID, &owner, PMIX_UINT32);
+        if (PRTE_INVALID_GID != g) {
+            PMIX_INFO_LOAD(&req->info[2], PMIX_GRPID, &ogid, PMIX_UINT32);
+        } else {
+            req->ninfo = 2;
+        }
     }
     /* and in the same name, which is where the outcome is reported */
     if (prte_get_attribute(&jdata->attributes, PRTE_JOB_LAUNCH_PROXY,

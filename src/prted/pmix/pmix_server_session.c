@@ -2436,7 +2436,7 @@ static void pass_request(int sd, short args, void *cbdata)
     } else {
         // we need to pass the request on to the scheduler
         // need to add the requestor's ID to the info array
-        PMIX_INFO_CREATE(xfer, req->ninfo + 1 + PRTE_PMIX_ORIGIN_MAX);
+        PMIX_INFO_CREATE(xfer, req->ninfo + 1);
         /* the request is the requester's, not ours - say whom we act for */
         n = prte_pmix_server_relay_copy(xfer, req->info, req->ninfo);
         PMIX_INFO_LOAD(&xfer[n], PMIX_REQUESTOR, &req->tproc, PMIX_PROC);

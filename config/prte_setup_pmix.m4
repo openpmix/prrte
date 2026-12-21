@@ -279,6 +279,16 @@ AC_DEFUN([PRTE_CHECK_PMIX],[
                         [AC_MSG_RESULT([no])
                          AC_MSG_ERROR([PRRTE requires a PMIx that names the requester of every up-call (PMIX_CAP_REQUESTER_ID). Please use a PMIx release of at least version $prte_pmix_min_version.])])
 
+    # A request the DVM relays to a scheduler or data server carries the
+    # PMIX_USERID and PMIX_GRPID of the user who made it, and the server it
+    # goes to keeps them only if its PMIx does: an earlier one would take
+    # every such request as the DVM's own.
+    AC_MSG_CHECKING([for PMIx relayed requester identity])
+    PRTE_CHECK_PMIX_CAP([RELAYED_ID],
+                        [AC_MSG_RESULT([yes])],
+                        [AC_MSG_RESULT([no])
+                         AC_MSG_ERROR([PRRTE requires a PMIx that keeps the identity a relayed request carries (PMIX_CAP_RELAYED_ID). Please use a PMIx release of at least version $prte_pmix_min_version.])])
+
     AC_MSG_CHECKING([for PMIx_server_dmodex_request2])
     PRTE_CHECK_PMIX_CAP([DMODEX_REQUEST2],
                         [AC_MSG_RESULT([yes])
