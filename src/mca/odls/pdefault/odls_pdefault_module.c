@@ -408,6 +408,12 @@ static void do_child(prte_odls_spawn_caddy_t *cd, int write_fd, int gate_fd)
     sigprocmask(0, 0, &sigs);
     sigprocmask(SIG_UNBLOCK, &sigs, 0);
 
+    /* Run under the limits the job's requester asked for, where they are
+     * lower than ours (prte_rlimits_lower never raises one). Lowering a
+     * limit needs no privilege, so this could come after the credentials
+     * change as well; it comes before, with the rest the parent prepared */
+    prte_rlimits_lower(cd->rlimits, cd->nrlimits);
+
     /* Become the job's owner, when that is not who we are. Here: after the
      * binding and the descriptors, which need nothing of the user, and
      * before the working directory and the exec, so the kernel judges both

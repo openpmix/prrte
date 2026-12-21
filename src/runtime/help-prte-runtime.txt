@@ -430,6 +430,19 @@ A request to start a job gave a directive a value of the wrong type:
 
 The job was not started. Correct the type of the value and try again.
 #
+[spawn-rlimits-bad]
+A request to start a job gave resource limits (PMIX_SPAWN_RLIMITS) that
+could not be read:
+
+   Limits:  %s
+
+Each entry must be "<resource>=<soft>:<hard>", the resource named as its
+RLIMIT_ constant in lower case without the prefix (for example "core" or
+"nofile"), and each value a decimal number or "unlimited", with the soft
+value no higher than the hard one. A resource may be named only once.
+
+The job was not started.
+#
 [prte_init:syslimit]
 %s
 #

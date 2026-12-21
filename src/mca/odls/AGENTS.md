@@ -682,6 +682,34 @@ anyone else that a child unable to switch reports and dies.
 `test_run_as` (`test/unit/prted`) covers the decision, and the swarm's
 `test_run_as` the whole of it on two nodes.
 
+### 6b. The limits the child runs under — `spawn_caddy_rlimits()` + `prte_rlimits_lower()`
+
+A child inherits this daemon's resource limits - on a root DVM, root's -
+and no login session is opened for its owner, so `pam_limits` never
+applies. What a job's requester sent as `PMIX_SPAWN_RLIMITS` (`prun` sends
+its own) was checked at the spawn (`prte_pmix_xfer_job_info`) and arrives
+as `PRTE_JOB_RLIMITS`. Split across the fork like the credentials:
+
+- **`spawn_caddy_rlimits()`**, on the progress thread, parses it
+  (`prte_rlimits_parse`, `src/util/sys_limits.c`) onto the prototype caddy
+  and again in the restart path; `spawn_caddy_copy()` copies the array. A
+  value that does not parse here was never sent by a master that checked
+  it, so it fails the launch rather than run the job without the limits.
+- **`prte_rlimits_lower()`**, in the child just before
+  `prte_odls_base_set_credentials()`, lowers each soft and hard limit to the
+  smaller of its value and the one asked for, and never raises one: the
+  attribute is the requester's word, so it may only tighten. Lowering needs
+  no privilege and reports nothing.
+
+macOS refuses to change `RLIMIT_STACK` (EINVAL) in a process forked from a
+thread other than the main one, and the daemon forks from its progress
+thread, so there the stack limit is left as it was; every other limit is
+lowered. Linux has no such restriction.
+
+`test_spawn_rlimits` (`test/unit/util`) covers the parser and the lowering
+rule across a real fork; `test_xfer_job_info` (`test/unit/prted`) the check
+at the spawn.
+
 ### 7. Reaping children — `prte_odls_base_default_wait_local_proc()`
 
 The `waitpid` callback, registered per child and fired by

@@ -43,6 +43,7 @@
 #include "src/mca/base/pmix_mca_base_framework.h"
 #include "src/mca/iof/base/iof_base_setup.h"
 #include "src/mca/odls/odls.h"
+#include "src/util/sys_limits.h"
 #include <errno.h>
 
 /* The errno recorded in membind_prep_errno when a memory binding by
@@ -200,6 +201,11 @@ typedef struct {
     cpu_set_t *bind_mask;               /* CPU_ALLOC'd mask for sched_setaffinity */
     size_t bind_masksize;               /* CPU_ALLOC_SIZE of bind_mask */
 #endif
+    /* the resource limits the job's requester asked for (PRTE_JOB_RLIMITS),
+     * parsed here for the child to lower its own to before it execs - it
+     * may make only async-signal-safe calls, and parsing is not one */
+    prte_rlimit_t *rlimits;
+    size_t nrlimits;
 } prte_odls_spawn_caddy_t;
 PRTE_EXPORT PMIX_CLASS_DECLARATION(prte_odls_spawn_caddy_t);
 

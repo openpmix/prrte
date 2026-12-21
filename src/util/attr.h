@@ -355,6 +355,9 @@ typedef uint16_t prte_job_flags_t;
                                                                        // only - the ones below were counted when the job started
 #define PRTE_JOB_NSPACE_UPDATE              (PRTE_JOB_START_KEY + 144) // bool - register the job with the PMIx server as an update of
                                                                        // the namespace it already holds (PMIX_NSPACE_UPDATE)
+#define PRTE_JOB_RLIMITS                    (PRTE_JOB_START_KEY + 145) // char* - the resource limits the job's requester asked its procs
+                                                                       // to run under (PMIX_SPAWN_RLIMITS), checked at the spawn. Each
+                                                                       // daemon lowers a child's limits to them before it execs
 
 #define PRTE_JOB_MAX_KEY (PRTE_JOB_START_KEY + 200)
 
