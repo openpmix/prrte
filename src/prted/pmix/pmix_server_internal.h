@@ -939,6 +939,11 @@ PRTE_EXPORT prte_session_t *prte_pmix_server_requestor_session(const pmix_proc_t
  * an up-call */
 PRTE_EXPORT bool prte_pmix_server_is_identity_key(const char *key);
 
+/* True for PMIX_REQUESTOR_IS_TOOL and PMIX_REQUESTOR_IS_CLIENT. PMIx stamps
+ * them on a spawn only; on any other request they are what the sender
+ * put there */
+PRTE_EXPORT bool prte_pmix_server_is_requester_type_key(const char *key);
+
 /* root, or the user this DVM runs as */
 PRTE_EXPORT bool prte_pmix_server_privileged(uid_t uid);
 
@@ -1131,14 +1136,16 @@ PRTE_EXPORT void prte_pmix_server_access_release_job(prte_job_t *jdata);
 /* Copy an up-call's info into dst, to pass the request on through a PMIx
  * API (to the scheduler, to another DVM), saying whom we pass it on for.
  * The identity PMIx gave us for the up-call - PMIX_USERID, PMIX_GRPID,
- * PMIX_REQUESTOR_PID, PMIX_REQUESTOR_IS_TOOL/_IS_CLIENT - is copied as it
- * is: it is the requesting process's, and no server along the way changes
- * it. The server it goes to keeps it if we run as root or as its own user,
- * and stamps ours otherwise. A PMIX_REQUESTOR is not copied: the caller
- * adds the requestor it acts for after the copy, and the up-call's own is
- * only its sender's claim. Everything else, a PMIX_REQUESTED_GRPID among
- * it, is copied as is. dst must have room for nsrc entries; returns how
- * many were written. */
+ * PMIX_REQUESTOR_PID - is copied as it is: it is the requesting process's,
+ * and no server along the way changes it. The server it goes to keeps it
+ * if we run as root or as its own user, and stamps ours otherwise. A
+ * PMIX_REQUESTOR is not copied: the caller adds the requestor it acts for
+ * after the copy, and the up-call's own is only its sender's claim. Nor
+ * are PMIX_REQUESTOR_IS_TOOL/_IS_CLIENT: every request passed on here is
+ * one PMIx stamps no type on (only a spawn gets one), so they would be the
+ * sender's own words. Everything else, a PMIX_REQUESTED_GRPID among it, is
+ * copied as is. dst must have room for nsrc entries; returns how many were
+ * written. */
 PRTE_EXPORT size_t prte_pmix_server_relay_copy(pmix_info_t *dst, const pmix_info_t *src,
                                                size_t nsrc);
 
