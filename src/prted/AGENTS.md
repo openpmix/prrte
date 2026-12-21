@@ -597,9 +597,16 @@ lookup and would otherwise wait must consult it — `dmodex_req()` (a local
 client's get), `pmix_server_dmdx_recv()` (another daemon's), and the
 retry cycle. Departures are recorded where the job object is released,
 which is in two different places: a daemon does it under
-`PRTE_DAEMON_CONT_CLEANUP_JOB`, and the master in `state_dvm.c`'s
-`cleanup_job()`, because the master runs its own job lifecycle. Adding a
-release site means adding a `prte_pmix_server_job_departed()` beside it.
+`PRTE_DAEMON_CONT_CLEANUP_JOB` (`prte_daemon_job_done()`), and the master
+in `state_dvm.c`'s `cleanup_job()`, because the master runs its own job
+lifecycle. Adding a release site means adding a
+`prte_pmix_server_job_departed()` beside it - and a
+`prte_pmix_server_psets_drop()`: every daemon that registers a job with a
+named process set keeps an entry holding a reference to the job, and only
+those two sites let it go. The daemon side once lacked it, so on every
+daemon but the master the job outlived its end for the life of the DVM,
+and its stale entry answered a pset-membership query for a later job of
+the same pset name.
 
 **Multi-node — `contrib/dockerswarm/`.** Most of what is interesting in
 this directory only exists across nodes: a daemon that hosts none of a

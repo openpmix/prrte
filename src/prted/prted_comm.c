@@ -190,7 +190,6 @@ static void _daemon_continue(int sd, short args, void *cbdata)
 {
     prte_daemon_caddy_t *cd = (prte_daemon_caddy_t *) cbdata;
     pmix_proc_t pname;
-    prte_job_t *jdata;
     PRTE_HIDE_UNUSED_PARAMS(sd, args);
 
     PMIX_ACQUIRE_OBJECT(cd);
@@ -244,25 +243,37 @@ static void _daemon_continue(int sd, short args, void *cbdata)
          * holding a reference to it */
         PMIX_LOAD_PROCID(&pname, cd->job, PMIX_RANK_WILDCARD);
         prte_pmix_server_clear(&pname);
-        /* ...and now, finally, let the job object go.  A daemon holds it
-         * from the launch message until here, through its own procs
-         * finishing, because until the DVM says the job is over somebody
-         * may still ask it where one of those procs was placed and how it
-         * was bound - it is the only copy of that.  The master runs its own
-         * job lifecycle and is not part of this. */
-        if (!PRTE_PROC_IS_MASTER) {
-            jdata = prte_get_job_data_object(cd->job);
-            if (NULL != jdata) {
-                /* from here on the answer to a question about it is "not
-                 * found" rather than "wait" - the difference is a hang */
-                prte_pmix_server_job_departed(cd->job);
-                PMIX_RELEASE(jdata);
-            }
-        }
+        /* ...and now, finally, let the job object go */
+        prte_daemon_job_done(cd->job);
         break;
     }
 
     PMIX_RELEASE(cd);
+}
+
+void prte_daemon_job_done(const pmix_nspace_t job)
+{
+    prte_job_t *jdata;
+
+    /* A daemon holds the job object from the launch message until here,
+     * through its own procs finishing, because until the DVM says the job
+     * is over somebody may still ask it where one of those procs was
+     * placed and how it was bound - it is the only copy of that.  The
+     * master runs its own job lifecycle and is not part of this. */
+    if (PRTE_PROC_IS_MASTER) {
+        return;
+    }
+    jdata = prte_get_job_data_object(job);
+    if (NULL == jdata) {
+        return;
+    }
+    /* from here on the answer to a question about it is "not found"
+     * rather than "wait" - the difference is a hang */
+    prte_pmix_server_job_departed(job);
+    /* the process sets its apps named each hold the job too, and would
+     * keep it - and answer for its members - for the life of the DVM */
+    prte_pmix_server_psets_drop(jdata);
+    PMIX_RELEASE(jdata);
 }
 
 /* PMIx invokes this on ITS progress thread: capture and post, nothing else */

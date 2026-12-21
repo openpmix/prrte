@@ -1577,6 +1577,18 @@ void prte_pmix_server_job_departed(const pmix_nspace_t nspace)
     pmix_list_append(&prte_pmix_server_globals.departed_jobs, &nm->super);
 }
 
+void prte_pmix_server_psets_drop(prte_job_t *jdata)
+{
+    prte_pmix_server_pset_t *pst, *pst2;
+
+    PMIX_LIST_FOREACH_SAFE(pst, pst2, &prte_pmix_server_globals.psets, prte_pmix_server_pset_t) {
+        if (pst->jdata == jdata) {
+            pmix_list_remove_item(&prte_pmix_server_globals.psets, &pst->super);
+            PMIX_RELEASE(pst);
+        }
+    }
+}
+
 bool prte_pmix_server_job_has_departed(const pmix_nspace_t nspace)
 {
     prte_namelist_t *nm;

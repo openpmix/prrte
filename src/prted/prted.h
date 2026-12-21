@@ -46,6 +46,12 @@ PRTE_EXPORT void prte_daemon_cmd_processor(int fd, short event, void *data);
 PRTE_EXPORT int prte_daemon_process_commands(pmix_proc_t *sender, pmix_data_buffer_t *buffer,
                                              prte_rml_tag_t tag);
 
+/* The DVM has declared this job complete and its nspace is deregistered:
+ * a daemon other than the master lets its job object go, and everything
+ * of its own that holds the job with it. Does nothing on the master, which
+ * runs the job's lifecycle itself */
+PRTE_EXPORT void prte_daemon_job_done(const pmix_nspace_t job);
+
 /**
  * Turn an application command line - with its ':'-separated app contexts -
  * into a list of prte_pmix_app_t.
