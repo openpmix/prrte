@@ -56,6 +56,7 @@
 #include "src/util/pmix_show_help.h"
 #include "src/util/prte_show_help.h"
 #include "src/util/prte_cmd_line.h"
+#include "src/util/sys_limits.h"
 
 #include "src/prted/pmix/pmix_server.h"
 #include "src/prted/pmix/pmix_server_internal.h"
@@ -297,6 +298,7 @@ static const directive_type_t job_directive_types[] = {
     {PMIX_APPEND_ENVAR, PMIX_ENVAR, PMIX_UNDEF},
 #if defined(PMIX_SPAWN_ADD_TO_NSPACE)
     {PMIX_SPAWN_ADD_TO_NSPACE, PMIX_STRING, PMIX_UNDEF},
+    {PMIX_SPAWN_RLIMITS, PMIX_STRING, PMIX_UNDEF},
 #endif
     {NULL, PMIX_UNDEF, PMIX_UNDEF}
 };
@@ -727,6 +729,28 @@ int prte_pmix_xfer_job_info(prte_job_t *jdata,
            /*** EXEC AGENT ***/
         } else if (PMIX_CHECK_KEY(info, PMIX_EXEC_AGENT)) {
             prte_set_attribute(&jdata->attributes, PRTE_JOB_EXEC_AGENT, PRTE_ATTR_GLOBAL,
+                               info->value.data.string, PMIX_STRING);
+
+            /*** RESOURCE LIMITS ***/
+        } else if (PMIX_CHECK_KEY(info, PMIX_SPAWN_RLIMITS)) {
+            prte_rlimit_t *lims = NULL;
+            size_t nlims = 0;
+
+            /* checked here, where a bad value can still be refused with
+             * the whole request; every daemon applies it to the job's
+             * children, none higher than its own */
+            rc = prte_rlimits_parse(info->value.data.string, &lims, &nlims);
+            free(lims);
+            if (PRTE_ERR_BAD_PARAM == rc) {
+                prte_show_help_job(jdata, "help-prte-runtime.txt", "spawn-rlimits-bad", true,
+                                   (NULL == info->value.data.string) ? "(none)"
+                                                                     : info->value.data.string);
+                return rc;
+            }
+            if (PRTE_SUCCESS != rc) {
+                return rc;
+            }
+            prte_set_attribute(&jdata->attributes, PRTE_JOB_RLIMITS, PRTE_ATTR_GLOBAL,
                                info->value.data.string, PMIX_STRING);
 
             /*** XTERM ***/

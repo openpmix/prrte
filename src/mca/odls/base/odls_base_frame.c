@@ -232,6 +232,8 @@ static void sccon(prte_odls_spawn_caddy_t *p)
     p->bind_mask = NULL;
     p->bind_masksize = 0;
 #endif
+    p->rlimits = NULL;
+    p->nrlimits = 0;
 }
 static void scdes(prte_odls_spawn_caddy_t *p)
 {
@@ -270,6 +272,9 @@ static void scdes(prte_odls_spawn_caddy_t *p)
         CPU_FREE(p->bind_mask);
     }
 #endif
+    if (NULL != p->rlimits) {
+        free(p->rlimits);
+    }
 }
 PMIX_CLASS_INSTANCE(prte_odls_spawn_caddy_t,
                     pmix_object_t,

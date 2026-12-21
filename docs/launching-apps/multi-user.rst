@@ -54,6 +54,39 @@ that user, with that user's groups:
 
 So a DVM meant to run several users' jobs runs as root.
 
+Resource limits a job runs under
+--------------------------------
+
+A job's processes start with the resource limits of the daemon that
+starts them - on a DVM run by root, root's - and not the limits their user
+would have at a login: the DVM opens no login session for the user, so
+``limits.conf`` and ``pam_limits`` never apply.
+
+``prun`` sends its own limits with the job it asks for, as
+``PMIX_SPAWN_RLIMITS``, and every daemon lowers the job's processes to
+them where they are lower than its own. A job started by ``prun``
+therefore runs under the lower of ``prun``'s limits and the daemon's, for
+each resource, and never above either: run ``prun`` with the limits the
+job is to have - ``ulimit -c 0``, say - and the job has them, up to what
+the daemon has. A program that is itself a PMIx tool gets the same by
+giving ``PMIX_SPAWN_RLIMITS`` to ``PMIx_Spawn``. A job started without it
+- one that a job's own process spawns, for instance - runs under the
+daemon's limits.
+
+The ``prte_set_max_sys_limits`` MCA parameter raises the daemon's own
+limits before each launch, and so the most any job it starts may have.
+A job from ``prun`` is still held to ``prun``'s limits within that.
+
+Nothing here applies limits the job's user is configured to have and the
+requester did not send. A site that needs per-user limits enforced on a
+shared DVM imposes them outside it, through the resource manager or the
+control groups the job runs in.
+
+On macOS, a daemon cannot change the stack-size limit of the processes
+it starts: the system refuses it in a process forked from a thread other
+than the main one, as a daemon's are. The other limits are lowered as
+described.
+
 Files the DVM opens for a job
 -----------------------------
 

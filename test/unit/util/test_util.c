@@ -76,6 +76,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/wait.h>
 
 #include "constants.h"
 #include "types.h"
@@ -1892,6 +1893,154 @@ static prte_json_scan_status_t scan_value_in_pieces(const char *buf, size_t len,
  * it the scanner should measure.  Whatever follows that piece belongs to the
  * caller, not to this value.
  */
+/*
+ * PMIX_SPAWN_RLIMITS: the limits a job's requester asks for.  The spawn
+ * refuses a value it cannot read; a resource this system lacks is skipped,
+ * as the attribute allows.  A tool sends its own limits, which must read
+ * back.  And a child is only ever lowered to them: never raised, and never
+ * left with a soft limit above its hard one.
+ */
+static int test_spawn_rlimits(void)
+{
+    int failures = 0, rc, status = 0;
+    prte_rlimit_t *lims = NULL;
+    size_t n = 0;
+    char *mine;
+    pid_t pid;
+    static const char *bad[] = {"core", "core=1", "core=:1", "core=1:", "core=a:b",
+                                "core=-1:4", "core=5:4", "=1:2", "core=1:2,core=0:0",
+                                ",", "core=0:0,,nofile=1:2", "core=1 :2", NULL};
+
+    rc = prte_rlimits_parse("core=0:unlimited,nofile=256:1024", &lims, &n);
+    CHECK("rlimits: a good list parses", PRTE_SUCCESS == rc && 2 == n && NULL != lims);
+    CHECK("rlimits: ...with its values",
+          2 == n && 0 == lims[0].soft && RLIM_INFINITY == lims[0].hard &&
+          256 == lims[1].soft && 1024 == lims[1].hard);
+    CHECK("rlimits: ...and its resources",
+          2 == n && RLIMIT_CORE == lims[0].resource && RLIMIT_NOFILE == lims[1].resource);
+    free(lims);
+
+    rc = prte_rlimits_parse("nosuchlimit=1:2,core=0:0", &lims, &n);
+    CHECK("rlimits: a resource this system lacks is skipped",
+          PRTE_SUCCESS == rc && 1 == n && RLIMIT_CORE == lims[0].resource);
+    free(lims);
+
+    /* two names that are one resource here - macOS makes RLIMIT_RSS
+     * RLIMIT_AS - are both kept, and each only lowers it */
+    rc = prte_rlimits_parse("rss=1:2,as=3:4", &lims, &n);
+    CHECK("rlimits: two names for one resource are both kept", PRTE_SUCCESS == rc && 2 == n);
+    free(lims);
+
+    rc = prte_rlimits_parse("nosuchlimit=1:2", &lims, &n);
+    CHECK("rlimits: nothing left is nothing asked", PRTE_SUCCESS == rc && 0 == n && NULL == lims);
+    rc = prte_rlimits_parse("", &lims, &n);
+    CHECK("rlimits: an empty list asks for nothing", PRTE_SUCCESS == rc && 0 == n && NULL == lims);
+    rc = prte_rlimits_parse("core=0:0,", &lims, &n);
+    CHECK("rlimits: a trailing comma ends the list", PRTE_SUCCESS == rc && 1 == n);
+    free(lims);
+
+    rc = prte_rlimits_parse("core=99999999999999999999999999:unlimited", &lims, &n);
+    CHECK("rlimits: a number past any limit is unlimited",
+          PRTE_SUCCESS == rc && 1 == n && RLIM_INFINITY == lims[0].soft);
+    free(lims);
+
+    CHECK("rlimits: no value is refused", PRTE_ERR_BAD_PARAM == prte_rlimits_parse(NULL, &lims, &n));
+    for (int k = 0; NULL != bad[k]; k++) {
+        lims = NULL;
+        rc = prte_rlimits_parse(bad[k], &lims, &n);
+        if (PRTE_ERR_BAD_PARAM != rc || NULL != lims) {
+            fprintf(stderr, "FAIL [rlimits: \"%s\" is refused]\n", bad[k]);
+            failures++;
+        }
+        free(lims);
+    }
+
+    /* what a tool sends is what it runs under, and reads back */
+    mine = prte_rlimits_collect();
+    CHECK("rlimits: our own limits are collected", NULL != mine);
+    CHECK("rlimits: ...naming the open-file limit",
+          NULL != mine && NULL != strstr(mine, "nofile="));
+    rc = prte_rlimits_parse(mine, &lims, &n);
+    CHECK("rlimits: ...and they read back", PRTE_SUCCESS == rc && 0 < n);
+    free(lims);
+    free(mine);
+
+    /* lowering, in a child of our own so this process keeps its limits:
+     * each failed check sets a bit of the exit status */
+    pid = fork();
+    if (0 == pid) {
+        struct rlimit before, after;
+        prte_rlimit_t ask;
+        int bits = 0;
+
+        if (0 != getrlimit(RLIMIT_NOFILE, &before) || RLIM_INFINITY == before.rlim_cur ||
+            4 > before.rlim_cur) {
+            _exit(64);
+        }
+        /* a lower soft limit, and a hard one asked unlimited: the soft
+         * limit drops, the hard one is not raised */
+        ask.resource = RLIMIT_NOFILE;
+        ask.soft = before.rlim_cur - 1;
+        ask.hard = RLIM_INFINITY;
+        prte_rlimits_lower(&ask, 1);
+        (void) getrlimit(RLIMIT_NOFILE, &after);
+        if (after.rlim_cur != before.rlim_cur - 1) {
+            bits |= 1;
+        }
+        if (after.rlim_max != before.rlim_max) {
+            bits |= 2;
+        }
+        /* a soft limit asked back up to where it was, under the hard one
+         * - which the process itself could do - is not raised */
+        ask.soft = before.rlim_cur;
+        ask.hard = after.rlim_max;
+        prte_rlimits_lower(&ask, 1);
+        (void) getrlimit(RLIMIT_NOFILE, &after);
+        if (after.rlim_cur != before.rlim_cur - 1) {
+            bits |= 32;
+        }
+        /* a soft limit asked unlimited and a hard one below the current
+         * soft: the hard limit drops, and the soft one with it */
+        ask.soft = RLIM_INFINITY;
+        ask.hard = after.rlim_cur - 1;
+        prte_rlimits_lower(&ask, 1);
+        (void) getrlimit(RLIMIT_NOFILE, &before);
+        if (before.rlim_max != ask.hard) {
+            bits |= 4;
+        }
+        if (before.rlim_cur != ask.hard) {
+            bits |= 8;
+        }
+        /* nothing asked for higher is raised */
+        ask.soft = RLIM_INFINITY;
+        ask.hard = RLIM_INFINITY;
+        prte_rlimits_lower(&ask, 1);
+        (void) getrlimit(RLIMIT_NOFILE, &after);
+        if (after.rlim_cur != before.rlim_cur || after.rlim_max != before.rlim_max) {
+            bits |= 16;
+        }
+        _exit(bits);
+    }
+    CHECK("rlimits: a child to lower limits in", 0 < pid);
+    if (0 < pid) {
+        (void) waitpid(pid, &status, 0);
+        if (WIFEXITED(status) && 64 == WEXITSTATUS(status)) {
+            fprintf(stdout, "SKIP [rlimits: lowering]: the open-file limit is too low to test\n");
+        } else {
+            CHECK("rlimits: the child ran", WIFEXITED(status));
+            CHECK("rlimits: a lower soft limit is taken", 0 == (WEXITSTATUS(status) & 1));
+            CHECK("rlimits: ...and the hard one is not raised", 0 == (WEXITSTATUS(status) & 2));
+            CHECK("rlimits: a lower hard limit is taken", 0 == (WEXITSTATUS(status) & 4));
+            CHECK("rlimits: ...and the soft one is held under it",
+                  0 == (WEXITSTATUS(status) & 8));
+            CHECK("rlimits: nothing is raised", 0 == (WEXITSTATUS(status) & 16));
+            CHECK("rlimits: ...not even a soft limit under its hard one",
+                  0 == (WEXITSTATUS(status) & 32));
+        }
+    }
+    return failures;
+}
+
 static int test_json_scan_extent(void)
 {
     static const struct {
@@ -2511,6 +2660,7 @@ int main(void)
     failures += test_hostfile_corpus();
     failures += test_rankfile_corpus();
     failures += test_sys_limits();
+    failures += test_spawn_rlimits();
     failures += test_dvm_key();
     failures += test_session_dir();
     failures += test_output_file();

@@ -2452,6 +2452,34 @@ static int spawn_caddy_credentials(prte_odls_spawn_caddy_t *cd, prte_job_t *jobd
     return PRTE_SUCCESS;
 }
 
+/* The resource limits the job's requester asked for, parsed for the child
+ * to apply (see prte_odls_spawn_caddy_t). The spawn checked them, so a
+ * value that will not parse is one no daemon should have been sent: it is
+ * refused, and the job with it, rather than run under limits nobody asked
+ * for. Progress thread only. */
+static int spawn_caddy_rlimits(prte_odls_spawn_caddy_t *cd, prte_job_t *jobdat)
+{
+    char *spec = NULL;
+    int rc;
+
+    if (NULL != cd->rlimits) {
+        free(cd->rlimits);
+        cd->rlimits = NULL;
+    }
+    cd->nrlimits = 0;
+    if (!prte_get_attribute(&jobdat->attributes, PRTE_JOB_RLIMITS, (void **) &spec, PMIX_STRING) ||
+        NULL == spec) {
+        return PRTE_SUCCESS;
+    }
+    rc = prte_rlimits_parse(spec, &cd->rlimits, &cd->nrlimits);
+    if (PRTE_ERR_BAD_PARAM == rc) {
+        prte_show_help_job(jobdat, "help-prte-runtime.txt", "spawn-rlimits-bad", true, spec);
+        rc = PRTE_ERR_SILENT;
+    }
+    free(spec);
+    return rc;
+}
+
 /* Decide whether this child is to be run inside an xterm and, if so,
  * build the command to do it.  "--xterm" is a directive of the job, not of
  * the DVM: a persistent DVM's daemons were started long before the job that
@@ -2546,6 +2574,15 @@ static int spawn_caddy_copy(prte_odls_spawn_caddy_t *dst, prte_odls_spawn_caddy_
         memcpy(dst->cred_gids, src->cred_gids, src->cred_ngids * sizeof(gid_t));
         dst->cred_ngids = src->cred_ngids;
         dst->cred_switch = true;
+    }
+    if (0 < src->nrlimits) {
+        /* nor one that cannot be held to the limits it was asked for */
+        dst->rlimits = (prte_rlimit_t *) malloc(src->nrlimits * sizeof(prte_rlimit_t));
+        if (NULL == dst->rlimits) {
+            return PRTE_ERR_OUT_OF_RESOURCE;
+        }
+        memcpy(dst->rlimits, src->rlimits, src->nrlimits * sizeof(prte_rlimit_t));
+        dst->nrlimits = src->nrlimits;
     }
     return PRTE_SUCCESS;
 }
@@ -2696,7 +2733,8 @@ void prte_odls_base_default_launch_local(int fd, short sd, void *cbdata)
      * (see prte_odls_spawn_caddy_t) - resolved here, past the retries above,
      * which return without passing the cleanup below */
     spawn_caddy_resolve(&proto, jobdat);
-    if (PRTE_SUCCESS != (rc = spawn_caddy_credentials(&proto, jobdat))) {
+    if (PRTE_SUCCESS != (rc = spawn_caddy_credentials(&proto, jobdat)) ||
+        PRTE_SUCCESS != (rc = spawn_caddy_rlimits(&proto, jobdat))) {
         PRTE_ODLS_SET_ERROR(job, rc, UINT_MAX);
         PRTE_ACTIVATE_JOB_STATE(jobdat, PRTE_JOB_STATE_FAILED_TO_LAUNCH);
         goto GETOUT;
@@ -3698,6 +3736,7 @@ int prte_odls_base_default_restart_proc(prte_proc_t *child,
     spawn_caddy_resolve(cd, jobdat);
     cd->membind_memattr = membind_resolve(jobdat, app);
     if (PRTE_SUCCESS != (rc = spawn_caddy_credentials(cd, jobdat)) ||
+        PRTE_SUCCESS != (rc = spawn_caddy_rlimits(cd, jobdat)) ||
         PRTE_SUCCESS != (rc = xterm_select(cd, jobdat, child))) {
         child->exit_code = rc;
         PMIX_RELEASE(cd);

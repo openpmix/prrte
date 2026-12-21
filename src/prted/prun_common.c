@@ -77,6 +77,7 @@
 #include "src/util/pmix_path.h"
 #include "src/util/pmix_printf.h"
 #include "src/util/pmix_environ.h"
+#include "src/util/sys_limits.h"
 #include "src/util/pmix_getcwd.h"
 #include "src/util/pmix_show_help.h"
 #include "src/util/prte_show_help.h"
@@ -964,6 +965,18 @@ int prun_common(pmix_cli_result_t *results,
      * not that process's child. A PMIx server that follows the Standard
      * says so itself, and replaces this; one that does not passes it on */
     PMIX_INFO_LIST_ADD(ret, jinfo, PMIX_REQUESTOR_IS_TOOL, &flag, PMIX_BOOL);
+
+    /* and our own resource limits, for the job to run under: a DVM's
+     * daemons may run as another user - root, serving many - whose limits
+     * are not ours. The DVM applies none higher than its own */
+    {
+        char *rlimits = prte_rlimits_collect();
+
+        if (NULL != rlimits) {
+            PMIX_INFO_LIST_ADD(ret, jinfo, PMIX_SPAWN_RLIMITS, rlimits, PMIX_STRING);
+            free(rlimits);
+        }
+    }
 
     /* pickup any relevant envars */
     ninfo = 4;

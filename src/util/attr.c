@@ -607,6 +607,8 @@ const char *prte_attr_key_to_str(prte_attribute_key_t key)
             return "JOB-DOES-NOT-INHERIT-OUTPUT-FORWARDING";
         case PRTE_JOB_XTERM:
             return "XTERM";
+        case PRTE_JOB_RLIMITS:
+            return "JOB-RLIMITS";
         case PRTE_JOB_MEMBIND:
             return "JOB-MEMBIND";
         case PRTE_JOB_NO_PARENT_PROC:

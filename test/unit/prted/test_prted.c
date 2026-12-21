@@ -468,6 +468,37 @@ static int test_xfer_job_info(void)
     PMIX_INFO_DESTRUCT(&info[0]);
     PMIX_RELEASE(jdata);
 
+    /* resource limits are checked at the spawn and kept for the daemons;
+     * a list that cannot be read refuses the job */
+    jdata = fresh_job();
+    PMIX_INFO_LOAD(&info[0], PMIX_SPAWN_RLIMITS, "core=0:unlimited,nofile=64:128", PMIX_STRING);
+    CHECK("xfer/rlimits-rc", PRTE_SUCCESS == prte_pmix_xfer_job_info(jdata, info, 1));
+    str = NULL;
+    CHECK("xfer/rlimits-set",
+          prte_get_attribute(&jdata->attributes, PRTE_JOB_RLIMITS, (void **) &str, PMIX_STRING));
+    CHECK("xfer/rlimits-value",
+          NULL != str && 0 == strcmp(str, "core=0:unlimited,nofile=64:128"));
+    free(str);
+    PMIX_INFO_DESTRUCT(&info[0]);
+    PMIX_RELEASE(jdata);
+
+    jdata = fresh_job();
+    PMIX_INFO_LOAD(&info[0], PMIX_SPAWN_RLIMITS, "core=4:2", PMIX_STRING);
+    CHECK("xfer/rlimits-bad-refused",
+          PRTE_ERR_BAD_PARAM == prte_pmix_xfer_job_info(jdata, info, 1));
+    CHECK("xfer/rlimits-bad-not-kept",
+          !prte_get_attribute(&jdata->attributes, PRTE_JOB_RLIMITS, NULL, PMIX_STRING));
+    PMIX_INFO_DESTRUCT(&info[0]);
+    PMIX_RELEASE(jdata);
+
+    jdata = fresh_job();
+    u32 = 7;
+    PMIX_INFO_LOAD(&info[0], PMIX_SPAWN_RLIMITS, &u32, PMIX_UINT32);
+    CHECK("xfer/rlimits-wrong-type-refused",
+          PRTE_SUCCESS != prte_pmix_xfer_job_info(jdata, info, 1));
+    PMIX_INFO_DESTRUCT(&info[0]);
+    PMIX_RELEASE(jdata);
+
     /* a string directive is copied, not aliased */
     jdata = fresh_job();
     PMIX_INFO_LOAD(&info[0], PMIX_CPU_LIST, "0-3", PMIX_STRING);
