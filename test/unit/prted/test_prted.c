@@ -6111,6 +6111,45 @@ static int test_access(void)
                 PMIX_INFO_DESTRUCT(&out[k]);
             }
         }
+        /* nor is a requester type: PMIx stamps one on a spawn only, and
+         * nothing passed on here is a spawn, so it is the sender's word.
+         * The pid PMIx stamped goes on with the uid and gid */
+        {
+            pmix_info_t typ[5], tout[5];
+            pid_t rpid = 4321;
+            size_t ntype = 0, npid = 0, nid = 0;
+
+            PMIX_INFO_LOAD(&typ[0], PMIX_USERID, &ruid, PMIX_UINT32);
+            PMIX_INFO_LOAD(&typ[1], PMIX_GRPID, &rgid, PMIX_UINT32);
+            PMIX_INFO_LOAD(&typ[2], PMIX_REQUESTOR_PID, &rpid, PMIX_PID);
+            PMIX_INFO_LOAD(&typ[3], PMIX_REQUESTOR_IS_TOOL, NULL, PMIX_BOOL);
+            PMIX_INFO_LOAD(&typ[4], PMIX_REQUESTOR_IS_CLIENT, NULL, PMIX_BOOL);
+            CHECK("relay/type-keys-known",
+                  prte_pmix_server_is_requester_type_key(PMIX_REQUESTOR_IS_TOOL) &&
+                  prte_pmix_server_is_requester_type_key(PMIX_REQUESTOR_IS_CLIENT) &&
+                  !prte_pmix_server_is_requester_type_key(PMIX_REQUESTOR_PID));
+            nout = prte_pmix_server_relay_copy(tout, typ, 5);
+            for (k = 0; k < nout; k++) {
+                if (prte_pmix_server_is_requester_type_key(tout[k].key)) {
+                    ++ntype;
+                } else if (PMIX_CHECK_KEY(&tout[k], PMIX_REQUESTOR_PID)) {
+                    ++npid;
+                    CHECK("relay/pid-copied-unchanged", rpid == tout[k].value.data.pid);
+                } else if (PMIX_CHECK_KEY(&tout[k], PMIX_USERID) ||
+                           PMIX_CHECK_KEY(&tout[k], PMIX_GRPID)) {
+                    ++nid;
+                }
+            }
+            CHECK("relay/requester-type-not-copied", 0 == ntype);
+            CHECK("relay/pid-copied", 1 == npid);
+            CHECK("relay/type-dropped-identity-kept", 2 == nid && 3 == nout);
+            for (k = 0; k < nout; k++) {
+                PMIX_INFO_DESTRUCT(&tout[k]);
+            }
+            for (k = 0; k < 5; k++) {
+                PMIX_INFO_DESTRUCT(&typ[k]);
+            }
+        }
         for (k = 0; k < 4; k++) {
             PMIX_INFO_DESTRUCT(&rel[k]);
         }

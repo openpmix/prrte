@@ -132,7 +132,12 @@ Three things follow, and each is load-bearing:
   at another in turn receives requests from the first DVM's master *as a
   tool*, carrying `PMIX_REQUESTOR`. `prte_ds_relay_directives()` resolves the
   requester through `prte_ds_check_requestor()` — the same rule a local store
-  applies — strips every incoming claim key, and appends exactly one. It
+  applies — strips every incoming claim key, and appends exactly one. The
+  identity goes with it as PMIx stamped it: `PMIX_USERID`, `PMIX_GRPID`
+  and, on a lookup or unpublish, `PMIX_REQUESTOR_PID` (PMIx stamps none on
+  a publish, where it would be stored as data), as the scheduler's relay
+  passes them. `PMIX_REQUESTOR_IS_TOOL`/`_IS_CLIENT` are dropped: PMIx
+  stamps them only on a spawn, so here they are the sender's own word. It
   used to relay the tool itself, so every item that first DVM published
   belonged to one tool: a `NAMESPACE`-range item was visible to all of its
   jobs, and the first job-end purge took everything any of them had

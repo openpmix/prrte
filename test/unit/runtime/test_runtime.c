@@ -3324,11 +3324,11 @@ static int test_data_server_relay_directives(void)
     int failures = 0;
     prte_job_t *toolj, *appj;
     pmix_proc_t requestor, behalf;
-    pmix_info_t in[5], *out = NULL;
+    pmix_info_t in[7], *out = NULL;
     const pmix_info_t *hit;
     size_t nout = 0, count;
     uint32_t relgid = 9, claim = 4242;
-    pid_t relpid = 1234;
+    pid_t relpid = 1234, nopid = 0;
 
     reset_globals();
     /* a tool, which may name the process it relays for */
@@ -3346,9 +3346,12 @@ static int test_data_server_relay_directives(void)
     PMIX_INFO_LOAD(&in[2], PMIX_USERID, &claim, PMIX_UINT32);
     PMIX_INFO_LOAD(&in[3], PMIX_GRPID, &relgid, PMIX_UINT32);
     PMIX_INFO_LOAD(&in[4], PMIX_REQUESTOR_PID, &relpid, PMIX_PID);
+    /* a type PMIx did not stamp - it does so on a spawn only */
+    PMIX_INFO_LOAD(&in[5], PMIX_REQUESTOR_IS_TOOL, NULL, PMIX_BOOL);
+    PMIX_INFO_LOAD(&in[6], PMIX_REQUESTOR_IS_CLIENT, NULL, PMIX_BOOL);
     PMIX_LOAD_PROCID(&requestor, "relay.tool", 0);
     CHECK("relay: a tool's directives build",
-          PMIX_SUCCESS == prte_ds_relay_directives(in, 5, &requestor, &out, &nout));
+          PMIX_SUCCESS == prte_ds_relay_directives(in, 7, &requestor, &out, &nout));
     CHECK("relay: the tool's claim is what is relayed", PMIX_CHECK_PROCID(&requestor, &behalf));
     hit = relay_find(out, nout, PMIX_REQUESTOR, &count);
     CHECK("relay: one PMIX_REQUESTOR goes out", 1 == count);
@@ -3364,10 +3367,16 @@ static int test_data_server_relay_directives(void)
     hit = relay_find(out, nout, "prte.test.relay.key", &count);
     CHECK("relay: the published data goes out", 1 == count);
     hit = relay_find(out, nout, PMIX_REQUESTOR_PID, &count);
-    CHECK("relay: the requester's pid does not go out", 0 == count);
+    CHECK("relay: one pid goes out, the one PMIx gave",
+          1 == count && NULL != hit && PMIX_PID == hit->value.type &&
+          relpid == hit->value.data.pid);
+    hit = relay_find(out, nout, PMIX_REQUESTOR_IS_TOOL, &count);
+    CHECK("relay: a requester type PMIx did not stamp does not go out (tool)", 0 == count);
+    hit = relay_find(out, nout, PMIX_REQUESTOR_IS_CLIENT, &count);
+    CHECK("relay: a requester type PMIx did not stamp does not go out (client)", 0 == count);
     /* and every entry that goes out is one that was filled: the raiser's
-     * data, the requestor, and its uid and gid, nothing left blank */
-    CHECK("relay: exactly the data and one identity go out", 4 == nout);
+     * data, the requestor, and its uid, gid and pid, nothing left blank */
+    CHECK("relay: exactly the data and one identity go out", 5 == nout);
     for (size_t e = 0; e < nout; e++) {
         CHECK("relay: no entry goes out without a key", '\0' != out[e].key[0]);
     }
@@ -3386,9 +3395,36 @@ static int test_data_server_relay_directives(void)
     hit = relay_find(out, nout, PMIX_USERID, &count);
     CHECK("relay: ...under the uid PMIx gave",
           1 == count && NULL != hit && claim == hit->value.data.uint32);
+    hit = relay_find(out, nout, PMIX_REQUESTOR_PID, &count);
+    CHECK("relay: ...and the pid PMIx gave",
+          1 == count && NULL != hit && relpid == hit->value.data.pid);
     PMIX_INFO_FREE(out, nout);
 
-    for (count = 0; count < 5; count++) {
+    /* a pid that is not a real one stays behind: the far end's PMIx
+     * refuses a relayed pid of 0 or less, and the request with it */
+    PMIX_INFO_DESTRUCT(&in[4]);
+    PMIX_INFO_LOAD(&in[4], PMIX_REQUESTOR_PID, &nopid, PMIX_PID);
+    CHECK("relay: directives with a pid of 0 build",
+          PMIX_SUCCESS == prte_ds_relay_directives(in, 7, &requestor, &out, &nout));
+    hit = relay_find(out, nout, PMIX_REQUESTOR_PID, &count);
+    CHECK("relay: a pid of 0 does not go out", 0 == count);
+    CHECK("relay: ...and nothing is left blank in its place", 4 == nout);
+    PMIX_INFO_FREE(out, nout);
+
+    /* a request naming nobody goes as ours, and a pid with no uid to go
+     * with is not ours to pass on */
+    PMIX_INFO_DESTRUCT(&in[4]);
+    PMIX_INFO_LOAD(&in[4], PMIX_REQUESTOR_PID, &relpid, PMIX_PID);
+    CHECK("relay: directives with a pid and no uid build",
+          PMIX_SUCCESS == prte_ds_relay_directives(&in[3], 4, &requestor, &out, &nout));
+    hit = relay_find(out, nout, PMIX_USERID, &count);
+    CHECK("relay: no uid given goes as our own",
+          1 == count && NULL != hit && (uint32_t) prte_process_info.euid == hit->value.data.uint32);
+    hit = relay_find(out, nout, PMIX_REQUESTOR_PID, &count);
+    CHECK("relay: ...without the pid that came alone", 0 == count);
+    PMIX_INFO_FREE(out, nout);
+
+    for (count = 0; count < 7; count++) {
         PMIX_INFO_DESTRUCT(&in[count]);
     }
     reset_globals();

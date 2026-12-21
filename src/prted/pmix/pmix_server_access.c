@@ -103,6 +103,12 @@ bool prte_pmix_server_is_identity_key(const char *key)
             PMIx_Check_key(key, PMIX_REQUESTOR_PID));
 }
 
+bool prte_pmix_server_is_requester_type_key(const char *key)
+{
+    return (PMIx_Check_key(key, PMIX_REQUESTOR_IS_TOOL) ||
+            PMIx_Check_key(key, PMIX_REQUESTOR_IS_CLIENT));
+}
+
 bool prte_pmix_server_privileged(uid_t uid)
 {
     return (0 == uid || prte_process_info.euid == uid);
@@ -1064,10 +1070,10 @@ size_t prte_pmix_server_relay_copy(pmix_info_t *dst, const pmix_info_t *src, siz
 {
     size_t n, m = 0;
 
-    /* The identity PMIx gave us for the request - PMIX_USERID, PMIX_GRPID,
-     * PMIX_REQUESTOR_PID and the requestor's type - goes on as it is: it
-     * is the requesting process's, as the server it connected to
-     * established it, and no server along the way changes it */
+    /* The identity PMIx gave us for the request - PMIX_USERID, PMIX_GRPID
+     * and PMIX_REQUESTOR_PID - goes on as it is: it is the requesting
+     * process's, as the server it connected to established it, and no
+     * server along the way changes it */
     for (n = 0; NULL != src && n < nsrc; n++) {
         if (PMIX_CHECK_KEY(&src[n], PMIX_REQUESTOR)) {
             /* whom we act for is ours to say, and every caller says it
@@ -1075,6 +1081,13 @@ size_t prte_pmix_server_relay_copy(pmix_info_t *dst, const pmix_info_t *src, siz
              * claim its sender made, and passing it on would put two
              * requestors in front of the server, of which only one is
              * the process we heard from */
+            continue;
+        }
+        if (prte_pmix_server_is_requester_type_key(src[n].key)) {
+            /* PMIx says whether the requester is a tool or a client only
+             * on a spawn, and nothing passed on here is one: a type on
+             * these requests is the sender's own word, which would reach
+             * the server looking like one PMIx gave */
             continue;
         }
         PMIX_INFO_XFER(&dst[m], (pmix_info_t *) &src[n]);

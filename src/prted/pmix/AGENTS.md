@@ -1822,9 +1822,12 @@ gave it, so the master reads the same values, and the RML header already
 says which daemon sent it. A request naming no user is one the DVM made of
 itself. Where PRRTE is itself a tool of another PMIx server (the scheduler,
 an external data server), it passes the identity PMIx gave it on unchanged
-(`prte_pmix_server_relay_copy()`); the far server's PMIx keeps it if the DVM
-runs as root or as the far server's own user, and stamps the DVM's
-otherwise.
+(`prte_pmix_server_relay_copy()`, and `prte_ds_relay_directives()` for
+the data server); the far server's PMIx keeps it if the DVM runs as root
+or as the far server's own user, and stamps the DVM's otherwise. Both
+relays drop `PMIX_REQUESTOR_IS_TOOL`/`_IS_CLIENT`: PMIx stamps the
+requester's type only on a spawn, and neither relay carries one, so on
+what they pass on the flags would be the sender's own.
 
 Every up-call, and what it is judged by:
 

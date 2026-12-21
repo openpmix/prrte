@@ -247,10 +247,13 @@ static void lkcb(pmix_status_t status, pmix_pdata_t data[], size_t ndata,
 }
 
 /* Is this one of the keys that say who made a request - the identity PMIx
- * stamped on it, or a relay's claim about whom it acts for? */
+ * stamped on it, a relay's claim about whom it acts for, or the
+ * requester's type? PMIx stamps a type on a spawn only, so on a publish,
+ * lookup or unpublish one is the sender's own word and does not travel */
 static bool is_claim(const char *key)
 {
-    return (PMIx_Check_key(key, PMIX_REQUESTOR) || prte_pmix_server_is_identity_key(key));
+    return (PMIx_Check_key(key, PMIX_REQUESTOR) || prte_pmix_server_is_identity_key(key) ||
+            prte_pmix_server_is_requester_type_key(key));
 }
 
 /* see ds.h */
@@ -258,20 +261,30 @@ pmix_status_t prte_ds_relay_directives(const pmix_info_t *info, size_t ninfo,
                                        pmix_proc_t *requestor,
                                        pmix_info_t **out, size_t *nout)
 {
-    size_t n, m, nclaims = 0;
+    size_t n, m, nclaims = 0, npids = 0;
     uint32_t uid = UINT32_MAX, gid = UINT32_MAX;
+    pid_t pid = 0;
 
     /* The requester's uid and gid are in the array we were handed - its
      * PMIx server stamped them, and any server relaying them since passed
      * them on.  They go across as they are: the far end's PMIx keeps them
      * if we run as root or as its own user, and stamps ours in their place
      * otherwise.  Ownership over there is decided by the publishing user,
-     * so they must be the requester's. */
+     * so they must be the requester's.  The pid PMIx stamped with them - a
+     * lookup's or an unpublish's; a publish carries none - goes with them,
+     * as the scheduler's relay (prte_pmix_server_relay_copy) passes it. */
     for (n = 0; n < ninfo; n++) {
         if (PMIx_Check_key(info[n].key, PMIX_USERID)) {
             uid = info[n].value.data.uint32;
         } else if (PMIx_Check_key(info[n].key, PMIX_GRPID)) {
             gid = info[n].value.data.uint32;
+        } else if (PMIx_Check_key(info[n].key, PMIX_REQUESTOR_PID)) {
+            /* the requester's pid, where its server stamped one - on a
+             * lookup or unpublish, never on a publish */
+            if (PMIX_SUCCESS != PMIx_Value_get_number(&info[n].value, &pid, PMIX_PID)) {
+                pid = 0;
+            }
+            npids++;
         }
         /* every key that says who asked is dropped below - the stamped
          * identity among them - so each is counted out of the copy */
@@ -294,12 +307,20 @@ pmix_status_t prte_ds_relay_directives(const pmix_info_t *info, size_t ninfo,
     if (UINT32_MAX == uid) {
         uid = (uint32_t) prte_process_info.euid;
         gid = (uint32_t) prte_process_info.egid;
+        npids = 0;
+    }
+    /* The pid goes on with the uid and gid it came with, as the scheduler's
+     * relay passes it: one, and a real one. The far end's PMIx refuses a
+     * relayed pid that is not, so anything else is left behind and the far
+     * end goes without */
+    if (1 != npids || 0 >= pid) {
+        npids = 0;
     }
 
     /* ...and exactly one of each goes on, ours after the copy: two would
      * be refused over there, and which one counted would be a question of
      * array order, which is no way to decide an identity. */
-    *nout = ninfo - nclaims + 3;
+    *nout = ninfo - nclaims + 3 + npids;
     PMIX_INFO_CREATE(*out, *nout);
     if (NULL == *out) {
         *nout = 0;
@@ -317,6 +338,9 @@ pmix_status_t prte_ds_relay_directives(const pmix_info_t *info, size_t ninfo,
     PMIX_INFO_LOAD(&(*out)[m], PMIX_REQUESTOR, requestor, PMIX_PROC);
     PMIX_INFO_LOAD(&(*out)[m + 1], PMIX_USERID, &uid, PMIX_UINT32);
     PMIX_INFO_LOAD(&(*out)[m + 2], PMIX_GRPID, &gid, PMIX_UINT32);
+    if (0 < npids) {
+        PMIX_INFO_LOAD(&(*out)[m + 3], PMIX_REQUESTOR_PID, &pid, PMIX_PID);
+    }
     return PMIX_SUCCESS;
 }
 
