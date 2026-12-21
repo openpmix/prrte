@@ -85,6 +85,9 @@
  *   alloc-extend-reqid  extend by PMIX_ALLOC_REQ_ID <req-id> alone, for
  *                <time>
  *
+ * Every new allocation asks for one cpu, since the DVM refuses a request that
+ * asks for no resource. With no scheduler the DVM adds no nodes for that.
+ *
  * ROLETOOL_BLANK_ARGV=1 overwrites the tool's own argument strings with
  * blanks before it connects, so the command line its PMIx reports
  * (PMIX_CMD_LINE, read from /proc/self/cmdline on Linux) is nothing but
@@ -305,6 +308,7 @@ int main(int argc, char **argv)
     size_t ninit = 0;
     const char *op;
     uint32_t sid;
+    uint64_t ncpus = 1;
     lock_t lock;
     bool flag = true;
 
@@ -516,6 +520,7 @@ int main(int argc, char **argv)
         size_t nresults = 0, ndirs = 0, n;
         uint32_t id;
 
+        PMIX_INFO_LOAD(&dirs[ndirs++], PMIX_ALLOC_NUM_CPUS, &ncpus, PMIX_UINT64);
         if (5 <= argc && 0 != strcmp(argv[3], "-")) {
             id = (uint32_t) strtoul(argv[3], NULL, 10);
             PMIX_INFO_LOAD(&dirs[ndirs++], PMIX_ALLOC_UID, &id, PMIX_UINT32);
@@ -528,8 +533,7 @@ int main(int argc, char **argv)
             /* the time the allocation is asked for, not how long we hold it */
             PMIX_INFO_LOAD(&dirs[ndirs++], PMIX_ALLOC_TIME, argv[6], PMIX_STRING);
         }
-        rc = PMIx_Allocation_request(PMIX_ALLOC_NEW, (0 < ndirs) ? dirs : NULL, ndirs,
-                                     &results, &nresults);
+        rc = PMIx_Allocation_request(PMIX_ALLOC_NEW, dirs, ndirs, &results, &nresults);
         for (n = 0; PMIX_SUCCESS == rc && n < nresults; n++) {
             if (PMIX_CHECK_KEY(&results[n], PMIX_ALLOC_ID) &&
                 PMIX_STRING == results[n].value.type) {
@@ -625,9 +629,10 @@ int main(int argc, char **argv)
 
         /* count new allocations of no nodes, each under req_id argv[3] */
         PMIX_INFO_LOAD(&dirs[0], PMIX_ALLOC_REQ_ID, argv[3], PMIX_STRING);
+        PMIX_INFO_LOAD(&dirs[1], PMIX_ALLOC_NUM_CPUS, &ncpus, PMIX_UINT64);
         rc = PMIX_SUCCESS;
         for (i = 0; PMIX_SUCCESS == rc && i < count; i++) {
-            rc = PMIx_Allocation_request(PMIX_ALLOC_NEW, dirs, 1, &results, &nresults);
+            rc = PMIx_Allocation_request(PMIX_ALLOC_NEW, dirs, 2, &results, &nresults);
             for (n = 0; PMIX_SUCCESS == rc && n < nresults; n++) {
                 if (PMIX_CHECK_KEY(&results[n], PMIX_ALLOC_ID) &&
                     PMIX_STRING == results[n].value.type) {
@@ -644,6 +649,7 @@ int main(int argc, char **argv)
         }
         printf("ROLE ALLOC %s\n", PMIx_Error_string(rc));
         PMIX_INFO_DESTRUCT(&dirs[0]);
+        PMIX_INFO_DESTRUCT(&dirs[1]);
         if (PMIX_SUCCESS == rc) {
             /* the extend names the allocation by req_id alone */
             (void) extend_by_req_id(argv[3], "600");
@@ -663,12 +669,14 @@ int main(int argc, char **argv)
         size_t nresults = 0;
 
         PMIX_INFO_LOAD(&dirs[0], PMIX_ALLOC_ID, argv[3], PMIX_STRING);
-        rc = PMIx_Allocation_request(PMIX_ALLOC_NEW, dirs, 1, &results, &nresults);
+        PMIX_INFO_LOAD(&dirs[1], PMIX_ALLOC_NUM_CPUS, &ncpus, PMIX_UINT64);
+        rc = PMIx_Allocation_request(PMIX_ALLOC_NEW, dirs, 2, &results, &nresults);
         printf("ROLE ALLOC %s\n", PMIx_Error_string(rc));
         if (NULL != results) {
             PMIX_INFO_FREE(results, nresults);
         }
         PMIX_INFO_DESTRUCT(&dirs[0]);
+        PMIX_INFO_DESTRUCT(&dirs[1]);
 
     } else if (0 == strcmp(op, "alloc-release")) {
         pmix_info_t *results = NULL;
