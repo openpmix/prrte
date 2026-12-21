@@ -824,6 +824,31 @@ void prte_daemon_recv(int status, pmix_proc_t *sender,
             PMIx_Proc_free(pptr, num_procs);
             goto CLEANUP;
         }
+        // record it with the psets we answer queries about - once, as a
+        // pset never changes
+        {
+            prte_pmix_server_pset_t *ps, *found = NULL;
+            PMIX_LIST_FOREACH (ps, &prte_pmix_server_globals.psets, prte_pmix_server_pset_t) {
+                if (NULL != ps->name && 0 == strcmp(ps->name, cmd_str)) {
+                    found = ps;
+                    break;
+                }
+            }
+            if (NULL != found) {
+                free(cmd_str);
+                cmd_str = NULL;
+                PMIx_Proc_free(pptr, num_procs);
+                break;
+            }
+            ps = PMIX_NEW(prte_pmix_server_pset_t);
+            ps->name = strdup(cmd_str);
+            ps->num_members = num_procs;
+            if (0 < num_procs) {
+                ps->members = (pmix_proc_t *) malloc(num_procs * sizeof(pmix_proc_t));
+                memcpy(ps->members, pptr, num_procs * sizeof(pmix_proc_t));
+            }
+            pmix_list_append(&prte_pmix_server_globals.psets, &ps->super);
+        }
         // define the pset
         ret = PMIx_server_define_process_set(pptr, num_procs, cmd_str);
         free(cmd_str);
