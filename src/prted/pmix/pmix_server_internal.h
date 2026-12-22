@@ -348,6 +348,8 @@ PRTE_EXPORT extern pmix_status_t pmix_server_fencenb_fn(const pmix_proc_t procs[
                                                         const pmix_info_t info[], size_t ninfo,
                                                         char *data, size_t ndata,
                                                         pmix_modex_cbfunc_t cbfunc, void *cbdata);
+/* has this proc of ours finalized or terminated? */
+bool prte_pmix_server_proc_has_left(prte_proc_t *proc);
 PRTE_EXPORT extern pmix_status_t pmix_server_dmodex_req_fn(const pmix_proc_t *proc,
                                                            const pmix_info_t info[], size_t ninfo,
                                                            pmix_modex_cbfunc_t cbfunc,
