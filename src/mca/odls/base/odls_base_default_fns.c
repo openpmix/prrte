@@ -1003,12 +1003,45 @@ static bool slice_rendezvous(prte_odls_jcaddy_t *cd)
  * and the apps they belong to, join the job object we have - which is the
  * one our local children, our PMIx registration and everything else here
  * already point at - and the copy that brought them is dropped.  The procs
- * are wired to their nodes by the caller, like those of any launch. */
-static int merge_grow(prte_job_t *jdata, prte_job_t *update, uint32_t first_rank)
+ * are wired to their nodes by the caller, like those of any launch.
+ *
+ * We may have finished with the job already: once the last of its procs here
+ * has gone, state/prted reports that to the master, releases the job's map and
+ * takes the namespace out of our PMIx server, keeping only the object. The
+ * message reaches every daemon, so this is so whether or not any of the new
+ * procs are ours. The job then starts over here, which "rejoined" tells the
+ * caller: it takes the map that came with the message, every proc is wired to
+ * its node again - our registration describes them all, those that have ended
+ * included - and the end of the procs it has here from now on is there to be
+ * reported. */
+static int merge_grow(prte_job_t *jdata, prte_job_t *update, uint32_t first_rank,
+                      bool *rejoined)
 {
     prte_app_context_t *app;
     prte_proc_t *pptr;
     int n, rc;
+
+    *rejoined = PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_TERM_NOTIFIED);
+    if (*rejoined) {
+        if (NULL == update->map) {
+            return PRTE_ERR_BAD_PARAM;
+        }
+        if (NULL != jdata->map) {
+            PMIX_RELEASE(jdata->map);
+        }
+        jdata->map = update->map;
+        update->map = NULL;
+        /* the nodes are counted as the procs are wired to them */
+        jdata->map->num_nodes = 0;
+        for (n = 0; n < jdata->procs->size; n++) {
+            pptr = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, n);
+            if (NULL != pptr) {
+                /* the backpointer is borrowed, not retained */
+                pptr->node = NULL;
+            }
+        }
+        prte_remove_attribute(&jdata->attributes, PRTE_JOB_TERM_NOTIFIED);
+    }
 
     for (n = 0; n < update->apps->size; n++) {
         app = (prte_app_context_t *) pmix_pointer_array_get_item(update->apps, n);
@@ -1064,7 +1097,7 @@ int prte_odls_base_default_construct_child_list(pmix_data_buffer_t *buffer, pmix
     prte_job_pack_mode_t mode = PRTE_JOB_PACK_ALL;
     prte_job_t *existing = NULL;
     uint32_t grow_rank, *grptr = &grow_rank;
-    bool grow;
+    bool grow, rejoined = false;
 
     PMIX_OUTPUT_VERBOSE((5, prte_odls_base_framework.framework_output,
                          "%s odls:constructing child list", PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
@@ -1130,7 +1163,7 @@ int prte_odls_base_default_construct_child_list(pmix_data_buffer_t *buffer, pmix
                prte_get_attribute(&jdata->attributes, PRTE_JOB_GROW_RANK,
                                   (void **) &grptr, PMIX_UINT32)) {
         /* procs being added to a job we already hold - see merge_grow */
-        rc = merge_grow(existing, jdata, grow_rank);
+        rc = merge_grow(existing, jdata, grow_rank, &rejoined);
         jdata->index = -1;
         PMIX_RELEASE(jdata);
         jdata = existing;
@@ -1387,8 +1420,9 @@ int prte_odls_base_default_construct_child_list(pmix_data_buffer_t *buffer, pmix
     }
 
     /* our PMIx server holds this job already, so what it is told now is
-     * an update of it */
-    if (grow && NULL != existing) {
+     * an update of it - unless we had finished with the job, and it was
+     * told to forget it */
+    if (grow && NULL != existing && !rejoined) {
         prte_set_bool_attribute(&jdata->attributes, PRTE_JOB_NSPACE_UPDATE,
                                 PRTE_ATTR_LOCAL, true);
     }

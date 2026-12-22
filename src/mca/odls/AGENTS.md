@@ -402,6 +402,16 @@ Runs **on every daemon** (including the HNP). This is the mirror image of
   (`PRTE_JOB_NSPACE_UPDATE` → `PMIX_NSPACE_UPDATE`; see
   [`src/prted/pmix/AGENTS.md`](../../prted/pmix/AGENTS.md)).
 
+  A daemon may hold the job and have **finished** with it: when the last of
+  its local procs ends, `state/prted` sets `PRTE_JOB_TERM_NOTIFIED`, frees
+  the job's map and deregisters the namespace, keeping the job object. The
+  message still reaches it, whether or not a new proc is its own.
+  `merge_grow()` then starts the job over there: it takes the map that came
+  with the message, clears every proc's node so that all of them are wired
+  again (the registration describes the whole job), and clears the flag so
+  that the end of the new local procs is reported. The registration is a
+  first one, not an update. `regrow` in the swarm harness covers it.
+
   A daemon that does **not** hold the job - one that joined the DVM while the
   grow was in flight, and so was not caught up on a job whose launch message
   was pending - builds it whole from this message, as for any launch. Either

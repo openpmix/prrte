@@ -7753,6 +7753,7 @@ test_spawn_repeat() {
 }
 
 SG=/opt/prte/prte/bin/spawn_grow
+RG=/opt/prte/prte/bin/regrow
 
 test_spawn_grow() {
     local out n hosts rc a b uri ns as1 as2 who what
@@ -7829,6 +7830,37 @@ test_spawn_grow() {
         && ok "...and asking to bind to none left them unbound, and the original ranks bound" \
         || bad "the grow's own binding was not used, or changed the originals ($n added unbound, $a original bound): $(echo "$out" | grep '^spawn_grow:' | tr '\n' ' ' | tail -c 400)"
 
+    banner "spawn: a job grows again after its processes on a node have finished"
+    # A daemon whose last process of a job has gone reports its share done,
+    # gives up the job's map and takes the namespace out of its PMIx server,
+    # though the job runs on elsewhere.  A grow reaches every daemon, so that
+    # one has to take the job up again, whether the new process is its own or
+    # another's.  It used to read the map it no longer had, and die.
+    #
+    # Rank 1 leaves at once, and rank 0 grows the job by one process at a time.
+    # Each new process has to see where every process is or was, exchange a
+    # value with rank 0, and have its own end reported, or prterun never ends.
+    if ! RUN "test -x $RG"; then
+        skp "regrow client not installed -- re-run ./build.sh"
+    else
+        # whole-job fences: node3's PMIx server must count only live processes.
+        # Three rounds, so node3 finishes with the job and is given it again
+        # more than once.
+        out=$(RUN "cd /tmp && timeout 60 prterun --host node2:1,node3:4 --map-by node -n 2 $RG 3 whole" 2>&1); rc=$?
+        n=$(echo "$out" | grep -c '^REGROW .* OK$')
+        a=$(echo "$out" | awk '$1=="REGROW" && $3>0 {print $4}' | sort -u | tr '\n' ' ')
+        [ "$rc" = 0 ] && [ "$n" = 6 ] && [ "$a" = "node3 " ] \
+            && ok "a job grew three times onto node3, where its processes had finished" \
+            || bad "the job did not grow back onto a finished node (rc=$rc, $n of 6 OK, added on '$a'): $(echo "$out" | grep -v ' OK$' | tr '\n' ' ' | tail -c 400)"
+        # node3's daemon is only a bystander to this one
+        out=$(RUN "cd /tmp && timeout 60 prterun --host node2:1,node3:1,node4:1 --map-by node -n 2 $RG 1" 2>&1); rc=$?
+        n=$(echo "$out" | grep -c '^REGROW .* OK$')
+        a=$(echo "$out" | awk '$1=="REGROW" && $3>0 {print $4}' | tr '\n' ' ')
+        [ "$rc" = 0 ] && [ "$n" = 2 ] && [ "$a" = "node4 " ] \
+            && ok "...and onto node4, with node3's daemon finished with the job" \
+            || bad "the job did not grow past a finished node (rc=$rc, $n of 2 OK, added on '$a'): $(echo "$out" | grep -v ' OK$' | tr '\n' ' ' | tail -c 400)"
+    fi
+
     banner "spawn: a grow asked for from off the master node is answered there"
     # The requester's daemon forwards the request to the master and is
     # answered with the job's own namespace, under the request's room number.
@@ -7856,6 +7888,30 @@ test_spawn_grow() {
     [ "$rc" = 0 ] && [ "$n" = 4 ] \
         && ok "...and a second job did the same" \
         || bad "the second relayed grow did not complete (rc=$rc, $n of 4 OK): $(echo "$out" | grep -v ' OK$' | tr '\n' ' ' | tail -c 400)"
+
+    if RUN "test -x $RG"; then
+        # The daemon that finished with the job is running another one, which
+        # goes down with it if the daemon does.  The job may grow onto any
+        # node of the DVM and node4 may be left with none of its processes,
+        # so this is not one for a whole-job fence.
+        PRUN_BG /tmp/regrow-other.out "--host node4:1 -n 1 sh -c 'sleep 12; echo OTHER-DONE'"
+        sleep 1
+        out=$(PRUN "--host node3:1,node4:1 --map-by node -n 2 $RG 1" 2>&1); rc=$?
+        n=$(echo "$out" | grep -c '^REGROW .* OK$')
+        [ "$rc" = 0 ] && [ "$n" = 2 ] \
+            && ok "...and a job whose process on node4 had finished grew" \
+            || bad "the job did not grow in a DVM once a node had finished with it (rc=$rc, $n of 2 OK): $(echo "$out" | grep -v ' OK$' | tr '\n' ' ' | tail -c 400)"
+        n=0
+        for a in $(seq 1 20); do
+            n=$(RUN "grep -c '^OTHER-DONE' /tmp/regrow-other.out" 2>/dev/null | tr -d '\r\n')
+            [ "$n" = 1 ] && break
+            sleep 1
+        done
+        [ "$n" = 1 ] \
+            && ok "...leaving another job on node4 to finish as it would have" \
+            || bad "another job on node4 did not finish: $(RUN 'cat /tmp/regrow-other.out' 2>&1 | tr '\n' ' ' | tail -c 300)"
+        RUN 'rm -f /tmp/regrow-other.out' >/dev/null 2>&1
+    fi
 
     banner "spawn: a grow that cannot be placed is refused and the job runs on"
     # A grow that fails before anything is launched is undone - the apps,

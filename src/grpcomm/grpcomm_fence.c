@@ -2451,7 +2451,7 @@ static int create_dmns(prte_grpcomm_fence_signature_t *sig,
                 continue;
             }
             /* A daemon gives up its map of a job when its own share of the
-             * job ends (state/prted's job_teardown) - but the job goes on
+             * job ends (state/prted's track_procs) - but the job goes on
              * elsewhere, and this daemon still relays the job's collectives
              * for its subtree for as long as it does. Refusing here dropped
              * the contribution of every daemon below one whose processes had

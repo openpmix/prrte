@@ -809,6 +809,14 @@ statuses the loop already treats as success. This needs a PMIx that has
 `PMIX_NSPACE_UPDATE`; without it (`PRTE_PMIX_NSPACE_UPDATE` is 0) the spawn
 directive is refused in `interim()` and not advertised.
 
+A daemon that had finished with the job - its last local proc ended, and
+`state/prted` deregistered the namespace - gives PMIx the grown job as a new
+namespace: `PRTE_JOB_GROW_RANK` is set and `PRTE_JOB_NSPACE_UPDATE` is not.
+`nlocalprocs` is counted as above. PMIx has forgotten the local procs that
+ended with the old registration, and would hold a request for one's data as
+though the proc were still to come, so each is registered and deregistered
+again, which records that it has gone.
+
 **None of this is the lazy-procdata derivation.** That answers a request for
 a *per-proc* placement key (`prte_pmix_server_derivable_key()` — rank,
 appnum, nodeid, hostname, cpuset, locality) out of the job object, and it is

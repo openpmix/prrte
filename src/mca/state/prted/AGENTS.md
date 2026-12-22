@@ -90,10 +90,14 @@ Keyed on `caddy->name` / `caddy->proc_state`. Per incoming proc state:
   `PRTE_JOB_STATE_DAEMONS_TERMINATED`. When all local procs of the job
   have terminated (and not already notified), pack and send
   `PRTE_PLM_UPDATE_PROC_STATE` to the HNP, then locally tear the job
-  down: deregister the nspace from the PMIx server, release the job's
-  mapped node/proc resources (decrement counters, drop procs/nodes, free
-  the map), optionally run the fd-leak check, notify a data server, and
-  release the job object.
+  down: release the job's mapped node/proc resources (`release_map()`:
+  decrement counters, drop procs/nodes, free the map), deregister the
+  nspace from the PMIx server, and optionally run the fd-leak check. The job
+  object stays until the HNP says the job is over everywhere. If the job is
+  grown before that, the launch message has us take it up again: the odls
+  gives it a map, clears `PRTE_JOB_TERM_NOTIFIED`, and this branch runs again
+  when the new local procs have gone (see `merge_grow()` in the
+  [odls guide](../../odls/AGENTS.md)).
 
   **The batch is the point — do not report each proc as it exits.** One
   message per node per job, sent once every one of that job's local procs
@@ -173,16 +177,16 @@ touch `ras`/`rmaps`/`plm` launch logic — those run on the HNP.
 - **Every handler ends with `PMIX_RELEASE(caddy)`** (via the `cleanup:`
   label). New early-outs must reach it.
 - **Clear `PRTE_NODE_FLAG_MAPPED` before releasing the node.** In
-  `track_procs`' resource-release loop the map holds a reference, so
+  `release_map()` the map holds a reference, so
   `PMIX_RELEASE(node)` may be the last one; updating the flag after it is
   a use-after-free that only shows up when the refcount happens to line
   up. The same ordering bug existed in the DVM component and in
   `prte_state_base_recover_resources`.
 - **`track_procs` hands its caddy to `job_teardown`; it must not release
-  it.** The TERMINATED path ends by issuing
+  it.** The TERMINATED path ends by releasing the job's map and issuing
   `PMIx_server_deregister_nspace` with `dereg_complete` and returning; that
   callback thread-shifts the caddy back onto `prte_event_base`, where
-  `job_teardown` releases the job's resources and the caddy. It used to
+  `job_teardown` runs the fd-leak check and releases the caddy. It used to
   block on the deregistration instead, which parked the only thread
   driving `prte_event_base` and left the daemon deaf for the duration —
   see the framework guide's *Never block a state handler on PMIx*.
