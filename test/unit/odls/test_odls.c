@@ -1030,7 +1030,7 @@ static bool was_reported(pmix_proc_t *proc, prte_proc_state_t state)
 static int test_kill_during_launch(void)
 {
     int failures = 0;
-    prte_proc_t *launching, *never;
+    prte_proc_t *launching, *never, *ran;
     pmix_pointer_array_t procs;
     prte_proc_t *req;
     prte_state_base_module_activate_proc_state_fn_t save;
@@ -1049,6 +1049,13 @@ static int test_kill_during_launch(void)
     never->pid = 0;
     never->state = PRTE_PROC_STATE_INIT;
     pmix_pointer_array_add(prte_local_children, never);
+
+    /* ...and one that ran and is gone, with its output still being read */
+    ran = PMIX_NEW(prte_proc_t);
+    PMIX_LOAD_PROCID(&ran->name, "odls-kill-test", 2);
+    ran->pid = 12345;
+    ran->state = PRTE_PROC_STATE_RUNNING;
+    pmix_pointer_array_add(prte_local_children, ran);
 
     PMIX_CONSTRUCT(&procs, pmix_pointer_array_t);
     pmix_pointer_array_init(&procs, 2, INT_MAX, 2);
@@ -1071,6 +1078,8 @@ static int test_kill_during_launch(void)
           !PRTE_FLAG_TEST(launching, PRTE_PROC_FLAG_WAITPID));
     CHECK("...and its waitpid is not reported as fired",
           !was_reported(&launching->name, PRTE_PROC_STATE_WAITPID_FIRED));
+    CHECK("...nor its IOF as complete",
+          !was_reported(&launching->name, PRTE_PROC_STATE_IOF_COMPLETE));
     CHECK("...and is still alive", PRTE_FLAG_TEST(launching, PRTE_PROC_FLAG_ALIVE));
     CHECK("a child never dispatched is not marked",
           !PRTE_FLAG_TEST(never, PRTE_PROC_FLAG_KILL_PENDING));
@@ -1080,6 +1089,14 @@ static int test_kill_during_launch(void)
      * completes - the kill does not set the flag itself */
     CHECK("...and the waitpid it will never get is reported as fired",
           was_reported(&never->name, PRTE_PROC_STATE_WAITPID_FIRED));
+    /* no pipes were ever opened for it, so nothing else will say this. The
+     * job is never complete without it, and keeps its slots */
+    CHECK("...and so is the end of the output it will never have",
+          was_reported(&never->name, PRTE_PROC_STATE_IOF_COMPLETE));
+    CHECK("a child that ran has its waitpid reported as fired",
+          was_reported(&ran->name, PRTE_PROC_STATE_WAITPID_FIRED));
+    CHECK("...but the end of its output is left for the IOF to report",
+          !was_reported(&ran->name, PRTE_PROC_STATE_IOF_COMPLETE));
 
     PMIX_RELEASE(req);
     PMIX_DESTRUCT(&procs);

@@ -3437,6 +3437,7 @@ int prte_odls_base_default_kill_local_procs(pmix_pointer_array_t *procs,
     int i, j;
     pmix_pointer_array_t procarray, *procptr;
     bool do_cleanup;
+    bool never_launched = false;
     prte_odls_quick_caddy_t *cd;
     struct timespec tp = {0, 250000000};
 
@@ -3537,8 +3538,11 @@ int prte_odls_base_default_kill_local_procs(pmix_pointer_array_t *procs,
                     PRTE_PROC_STATE_INIT == child->state ||
                     PRTE_PROC_STATE_RUNNING == child->state) {
                     /* we can't be sure what happened, but make sure we
-                     * at least have a value that will let us eventually wakeup
+                     * at least have a value that will let us eventually wakeup.
+                     * Note first whether it ran: one that did still has
+                     * output of its own to finish
                      */
+                    never_launched = (PRTE_PROC_STATE_RUNNING != child->state);
                     child->state = PRTE_PROC_STATE_TERMINATED;
                     child->pid = 0;
                     goto CLEANUP;
@@ -3576,11 +3580,17 @@ int prte_odls_base_default_kill_local_procs(pmix_pointer_array_t *procs,
 
         CLEANUP:
             /* the waitpid will never come for a proc that never started, so
-             * report it as having fired - that completes the join, and the
-             * state machine removes the child from our local list
+             * report it as having fired.  Nor will its IOF ever complete: the
+             * kill got here ahead of the launch, so no pipes were opened for
+             * anything to read to their end.  Report that half as well, or
+             * the join never completes, the proc is never counted as
+             * terminated, and its job holds its slots for the life of the DVM
              */
             if (!prte_finalizing) {
                 PRTE_ACTIVATE_PROC_STATE(&child->name, PRTE_PROC_STATE_WAITPID_FIRED);
+                if (never_launched) {
+                    PRTE_ACTIVATE_PROC_STATE(&child->name, PRTE_PROC_STATE_IOF_COMPLETE);
+                }
             }
         }
     }
