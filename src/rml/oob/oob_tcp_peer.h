@@ -127,8 +127,9 @@ typedef struct {
     prte_event_t hs_deadline;  /**< how long a connection WE opened has to finish its
                                     handshake (prte_oob_base.handshake_timeout), the outbound
                                     twin of the conn op's deadline.  Armed when the HELLO goes
-                                    out, disarmed at CONNECTED or when the socket goes.  Main
-                                    progress thread only. */
+                                    out, disarmed at CONNECTED or when the socket goes - except
+                                    to a nack, after which it bounds the wait for the far end's
+                                    own dial.  Main progress thread only. */
     bool hs_deadline_active;
     prte_oob_tcp_msgauth_t msgauth; /**< the keys and sequence numbers this connection's
                                          messages are tagged with - see the type */
