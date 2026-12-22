@@ -222,7 +222,9 @@ many of them:
   runs out; one this daemon opened is treated as a failed address, so the
   daemon moves on to the peer's next address, or reports the peer
   unreachable when none is left, instead of waiting on a port that accepted
-  the connection and never answered;
+  the connection and never answered.  It is also how long a daemon that gave
+  up its own connection in favor of one the other end was making waits for
+  that connection before it tries again;
 * ``prte_oob_max_pending`` (default: half the process's file-descriptor limit)
   bounds how many inbound connections may be part way through their handshake
   at once, counted from the moment ``accept()`` returns them, and
