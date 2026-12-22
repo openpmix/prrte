@@ -1,0 +1,166 @@
+# Build PRRTE from the pull request against PMIx v7.0, and Open MPI v6.0.x
+# against both, then run tests across the ten container "nodes" of
+# contrib/dockerswarm, each with its own prted.
+# Everything here can be run by hand: see contrib/dockerswarm/AGENTS.md.
+name: Multi-node
+
+on:
+  pull_request:
+    branches: [v5.0]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# a new push replaces the run of the one before it
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    # names bash explicitly so that pipefail is set
+    shell: bash
+
+jobs:
+  swarm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PMIX_SRC: ${{ github.workspace }}/pmix
+      OMPI_SRC: ${{ github.workspace }}/ompi
+    steps:
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends autoconf automake libtool flex
+
+    - name: Git clone PRRTE
+      uses: actions/checkout@v6
+      with:
+        submodules: recursive
+        path: prrte
+
+    - name: Git clone OpenPMIx
+      uses: actions/checkout@v6
+      with:
+        submodules: recursive
+        repository: openpmix/openpmix
+        ref: v7.0
+        path: pmix
+
+    - name: Git clone Open MPI
+      uses: actions/checkout@v6
+      with:
+        submodules: recursive
+        repository: open-mpi/ompi
+        ref: v6.0.x
+        path: ompi
+
+    # four steps that do not depend on each other
+    - name: Prepare the sources and the node image
+      run: |
+        mkdir -p logs
+        (cd prrte && ./autogen.pl) > logs/autogen-prrte.log 2>&1 & prrte=$!
+        (cd pmix && ./autogen.pl) > logs/autogen-pmix.log 2>&1 & pmix=$!
+        (cd ompi && ./autogen.pl) > logs/autogen-ompi.log 2>&1 & ompi=$!
+        docker build -t prte-swarm:latest prrte/contrib/dockerswarm > logs/image.log 2>&1 & image=$!
+        rc=0
+        wait $prrte || { rc=1; tail -50 logs/autogen-prrte.log; }
+        wait $pmix  || { rc=1; tail -50 logs/autogen-pmix.log; }
+        wait $ompi  || { rc=1; tail -50 logs/autogen-ompi.log; }
+        wait $image || { rc=1; tail -50 logs/image.log; }
+        exit $rc
+
+    # mpi_exchange belongs to the MPI tests, which live in openpmix
+    - name: Build PMIx, PRRTE and Open MPI
+      run: |
+        echo "PRRTE    $(git -C prrte log -1 --oneline)"
+        echo "PMIx     $(git -C pmix log -1 --oneline)"
+        echo "Open MPI $(git -C ompi log -1 --oneline)"
+        prrte/contrib/dockerswarm/build.sh 2>&1 | tee logs/build.log
+        docker run --rm -v "$PWD/pmix":/pmix-src:ro -v prte-build:/opt/prte prte-swarm:latest \
+            /opt/prte/ompi/bin/mpicc -O0 -g -Wall -o /opt/prte/ompi/bin/mpi_exchange \
+            /pmix-src/contrib/dockerswarm/mpi_exchange.c
+
+    # Three swarms of ten nodes, so that the test groups can run side by side.
+    # Each reads a volume of its own, which build.sh filled for the first.
+    - name: Start the nodes
+      run: |
+        for swarm in prte prte2 prte3; do
+            if [ $swarm != prte ]; then
+                docker volume create $swarm-build
+                docker run --rm -v prte-build:/from:ro -v $swarm-build:/to prte-swarm:latest sh -ec '
+                    cd /from
+                    tar cf /tmp/install.tar --exclude="./vpath-*" .
+                    tar rf /tmp/install.tar ./vpath-linux/.configure-args
+                    tar xf /tmp/install.tar -C /to'
+            fi
+            (cd prrte/contrib/dockerswarm && PRTE_SWARM=$swarm docker compose up -d)
+        done
+
+    # Groups on one line run in turn, and the lines side by side. Most of the
+    # time is spent waiting, not computing.
+    - name: Run the PRRTE tests
+      timeout-minutes: 30
+      run: |
+        suite=prrte/contrib/dockerswarm/run-tests.sh
+        run_groups() {      # swarm, then the groups to run on it
+            local swarm=$1 group rc start; shift
+            for group in "$@"; do
+                start=$SECONDS rc=0
+                # run-tests.sh passes when asked for a group it does not have
+                if grep -q "^$group()" "$suite"; then
+                    PRTE_SWARM=$swarm TEST_ONLY=$group timeout -k 30 15m \
+                        "$suite" linux > "logs/$group.log" 2>&1 || rc=$?
+                else
+                    echo "run-tests.sh has no $group" > "logs/$group.log"
+                    rc=1
+                fi
+                echo "$rc $group $((SECONDS - start))s" >> logs/groups
+            done
+        }
+        run_groups prte  test_grpcomm &
+        run_groups prte2 test_rmaps test_rml &
+        run_groups prte3 test_errmgr test_odls &
+        wait
+        failed=0
+        while read -r rc group time; do
+            echo "::group::$group: $([ "$rc" = 0 ] && echo passed || echo "FAILED (exit $rc)") in $time"
+            cat "logs/$group.log"
+            echo "::endgroup::"
+            if [ "$rc" != 0 ]; then
+                failed=1
+                echo "::error::$group failed"
+                grep -a FAIL "logs/$group.log" || tail -5 "logs/$group.log"
+            fi
+        done < logs/groups
+        [ "$(wc -l < logs/groups)" -eq 5 ] || { echo "::error::not every group ran"; failed=1; }
+        exit $failed
+
+    # reported even if the PRRTE tests failed. The names of the containers
+    # and the volume follow from PMIX_SWARM.
+    - name: Run the Open MPI tests
+      if: ${{ success() || (failure() && hashFiles('logs/groups') != '') }}
+      env:
+        PMIX_SWARM: prte
+      run: pmix/contrib/dockerswarm/run-mpi-tests.sh 2>&1 | tee logs/run-mpi-tests.log
+      timeout-minutes: 15
+
+    - name: Collect logs
+      if: ${{ failure() }}
+      run: |
+        docker run --rm -v prte-build:/opt/prte:ro -v "$PWD/logs":/logs prte-swarm:latest \
+            sh -c 'for d in /opt/prte/vpath-*; do
+                       cp $d/config.log /logs/config-${d##*/}.log
+                   done; chmod -R a+rX /logs' || true
+
+    - name: Upload logs
+      if: ${{ failure() }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: multinode-logs
+        path: logs
