@@ -1221,6 +1221,65 @@ int prte_pmix_server_tool_may_name(const char *nspace, const prte_job_t *jdata)
     return PRTE_SUCCESS;
 }
 
+/* Record a tool that joins a job we already hold. A tool's namespace may
+ * be shared by several tools of different ranks, connected through any of
+ * the DVM's daemons, and lasts until the last of them departs - so each has
+ * to be counted, or the first to go takes the job with it. One that left
+ * and is back is counted as present again. An application job's processes
+ * are its own: a tool takes the place of one (prte_pmix_server_tool_may_join)
+ * and changes nothing here. The node is where the tool connected, or NULL
+ * if that is not known. */
+int prte_pmix_server_tool_joined(prte_job_t *jdata, const pmix_proc_t *tool, pid_t pid,
+                                 prte_node_t *node)
+{
+    prte_app_context_t *app;
+    prte_proc_t *proc;
+
+    if (!PRTE_FLAG_TEST(jdata, PRTE_JOB_FLAG_TOOL)) {
+        return PRTE_SUCCESS;
+    }
+    if (0 < jdata->num_terminated && jdata->num_terminated == jdata->num_procs) {
+        /* the last of its tools has gone and the job is on its way out:
+         * leave the counts its completion is judged by alone */
+        return PRTE_SUCCESS;
+    }
+    app = (prte_app_context_t *) pmix_pointer_array_get_item(jdata->apps, 0);
+    proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, tool->rank);
+    if (NULL == proc) {
+        proc = PMIX_NEW(prte_proc_t);
+        if (NULL == proc) {
+            return PRTE_ERR_OUT_OF_RESOURCE;
+        }
+        PMIX_XFER_PROCID(&proc->name, tool);
+        if (PMIX_SUCCESS != pmix_pointer_array_set_item(jdata->procs, tool->rank, proc)) {
+            PMIX_RELEASE(proc);
+            return PRTE_ERR_OUT_OF_RESOURCE;
+        }
+        jdata->num_procs++;
+        if (NULL != app) {
+            app->num_procs++;
+            if (tool->rank < app->first_rank) {
+                app->first_rank = tool->rank;
+            }
+        }
+    } else if (PRTE_FLAG_TEST(proc, PRTE_PROC_FLAG_RECORDED)) {
+        /* its departure was counted (prte_state_base_track_procs) */
+        PRTE_FLAG_UNSET(proc, PRTE_PROC_FLAG_RECORDED);
+        jdata->num_terminated--;
+        if (NULL != app) {
+            app->num_terminated--;
+        }
+    } else {
+        /* already here */
+        return PRTE_SUCCESS;
+    }
+    proc->pid = pid;
+    proc->state = PRTE_PROC_STATE_RUNNING;
+    /* the node backpointer is borrowed, not retained */
+    proc->node = node;
+    return PRTE_SUCCESS;
+}
+
 /* Record a tool's job: the job object PRRTE tracks the tool by, and
  * retires when it departs.
  *
@@ -1245,9 +1304,25 @@ int prte_pmix_server_register_tool(prte_pmix_server_req_t *cd)
     if (PRTE_SUCCESS != rc) {
         return rc;
     }
+
+    // find the node it is on - the tool is on our node, and our node is
+    // whichever one carries our own daemon proc. Our vpid is not a subscript
+    // into the node pool: the pool is indexed by node identity, and in a DVM
+    // that has shrunk the two diverge (a departed daemon's vpid is retired,
+    // its node's pool slot is not).
+    node = NULL;
+    dmns = prte_get_job_data_object(PRTE_PROC_MY_NAME->nspace);
+    if (NULL != dmns) {
+        dproc = (prte_proc_t *) pmix_pointer_array_get_item(dmns->procs,
+                                                            PRTE_PROC_MY_NAME->rank);
+        if (NULL != dproc) {
+            node = dproc->node;
+        }
+    }
+
     if (NULL != jdata) {
-        // we did
-        return PRTE_SUCCESS;
+        // we did - but perhaps not for this rank
+        return prte_pmix_server_tool_joined(jdata, &cd->target, cd->pid, node);
     }
 
     /* The tool's rank is its own to choose, and it is not always zero - PMIx
@@ -1319,20 +1394,6 @@ int prte_pmix_server_register_tool(prte_pmix_server_req_t *cd)
         PMIX_RELEASE(proc);
         PMIX_RELEASE(jdata);
         return PRTE_ERR_OUT_OF_RESOURCE;
-    }
-    // find the node it is on - the tool is on our node, and our node is
-    // whichever one carries our own daemon proc. Our vpid is not a subscript
-    // into the node pool: the pool is indexed by node identity, and in a DVM
-    // that has shrunk the two diverge (a departed daemon's vpid is retired,
-    // its node's pool slot is not).
-    node = NULL;
-    dmns = prte_get_job_data_object(PRTE_PROC_MY_NAME->nspace);
-    if (NULL != dmns) {
-        dproc = (prte_proc_t *) pmix_pointer_array_get_item(dmns->procs,
-                                                            PRTE_PROC_MY_NAME->rank);
-        if (NULL != dproc) {
-            node = dproc->node;
-        }
     }
     if (NULL == node) {
         PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);

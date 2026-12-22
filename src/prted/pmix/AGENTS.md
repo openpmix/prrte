@@ -2076,6 +2076,14 @@ and a `PMIX_CMD_LINE` that never arrived leaves a NULL that
 `PMIx_Argv_split()` turns into a NULL `argv`. `test_tool_registration` pins
 all of it.
 
+**A tool's namespace may hold several tools, and lasts until the last
+departs.** Tools of one user may share a name under different ranks, each
+connected through any daemon. The job retires when `num_terminated` reaches
+`num_procs`, so every one has to be counted: `prte_pmix_server_tool_joined()`
+files a new rank in the job, and counts one that left and is back as present
+again. Both the master's own registration and its relay call it, so the
+daemon a tool connects through makes no difference.
+
 **A tool's namespace is not registered with PMIx.** PRRTE knows nothing of
 a tool's job beyond what the tool sends, and the tool library sets the
 well-known values (job size, local rank, hostname) for itself. PMIx treats
