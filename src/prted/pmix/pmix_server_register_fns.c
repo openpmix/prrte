@@ -997,6 +997,12 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
             devarray = NULL;
             if (prte_get_attribute(&pptr->attributes, PRTE_PROC_DEVICE_ID,
                                    (void **) &devarray, PMIX_DATA_ARRAY)) {
+                /* the mapper read the UUIDs from a topology that may be
+                 * another node's - for a proc we host, ours has the right
+                 * ones */
+                if (PRTE_PROC_MY_NAME->rank == node->daemon->name.rank) {
+                    prte_rmaps_base_devices_localize(devarray, prte_hwloc_topology, node->name);
+                }
                 PMIX_INFO_LIST_ADD(ret, pmap, PMIX_DEVICE_ID, devarray, PMIX_DATA_ARRAY);
                 PMIX_DATA_ARRAY_FREE(devarray);
             }

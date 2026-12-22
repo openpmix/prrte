@@ -1090,6 +1090,163 @@ static void check_host_bridge_not_locality(void)
     PMIX_RELEASE(t);
 }
 
+/* A NIC's uuid is the hosting node's, not the first-reporting node's.
+ *
+ * The HNP maps two like nodes against the one topology it keeps for both.
+ * Under --uniform-nodes that is all it has, so what record() publishes for a
+ * proc on the second node carries the first node's hardware address and
+ * GUIDs - unlike a GPU's uuid, which is built from the node name and comes
+ * out right - and the second node's daemon corrects it by passing it through
+ * devices_localize() with its own topology.  Otherwise the node has a diff,
+ * and the mapper reads the right ones itself.
+ *
+ * The machine has one NIC of each kind: an Ethernet port, named by hardware
+ * address, and an HCA, named by GUID. */
+#define TOPO_FILE_2NIC "test-topo2.xml"
+static void check_localize_nics(void)
+{
+    static const char *from[] = {
+        "value=\"00:1b:21:63:5f:cd\"",
+        "name=\"NodeGUID\" value=\"248a:0703:001e:3982\"",
+        "name=\"SysImageGUID\" value=\"248a:0703:001e:3982\"",
+        NULL
+    };
+    static const char *to[] = {
+        "value=\"00:1b:21:63:5f:02\"",
+        "name=\"NodeGUID\" value=\"248a:0703:001e:0002\"",
+        "name=\"SysImageGUID\" value=\"248a:0703:001e:0002\"",
+        NULL
+    };
+    static const struct {
+        const char *osname, *first, *own;
+    } nics[] = {
+        {"enp67s0", "ipv4://00:1b:21:63:5f:cd", "ipv4://00:1b:21:63:5f:02"},
+        {"mlx5_0", "fab://248a:0703:001e:3982::248a:0703:001e:3982",
+         "fab://248a:0703:001e:0002::248a:0703:001e:0002"}
+    };
+    prte_rmaps_options_t opts;
+    prte_topology_t *shared, *own;
+    prte_node_t *node;
+    prte_proc_t *proc;
+    pmix_data_array_t *darray;
+    pmix_device_t *dev;
+    void *ctx = NULL;
+    unsigned j;
+    size_t k, seen = 0;
+
+    shared = load_topo(TOPO_FILE_2NIC);
+    own = load_topo_edited(TOPO_FILE_2NIC, from, to);
+    if (NULL == shared || NULL == own) {
+        /* the file being there and the edit not applying is a broken test */
+        CHECK("edited topology loads", NULL == shared);
+        fprintf(stdout, "  SKIP test_devices localize (no %s)\n", TOPO_FILE_2NIC);
+        if (NULL != shared) {
+            PMIX_RELEASE(shared);
+        }
+        return;
+    }
+    node = build_node("node-second", shared);
+
+    memset(&opts, 0, sizeof(opts));
+    opts.app_idx = -1;
+    opts.map_device = "network";
+    opts.bind = PRTE_BIND_TO_NONE;
+    CHECK("begin", PRTE_SUCCESS == prte_rmaps_base_devices_begin(NULL, node, &opts, &ctx));
+    CHECK("two NICs", 2 == prte_rmaps_base_devices_count(node, &opts, ctx));
+
+    for (j = 0; j < prte_rmaps_base_devices_count(node, &opts, ctx); j++) {
+        proc = PMIX_NEW(prte_proc_t);
+        prte_rmaps_base_devices_record(proc, &opts, ctx, j);
+        darray = NULL;
+        if (prte_get_attribute(&proc->attributes, PRTE_PROC_DEVICE_ID,
+                               (void **) &darray, PMIX_DATA_ARRAY) && NULL != darray) {
+            dev = (pmix_device_t *) darray->array;
+            for (k = 0; k < sizeof(nics) / sizeof(nics[0]); k++) {
+                if (NULL == dev->osname || 0 != strcmp(dev->osname, nics[k].osname)) {
+                    continue;
+                }
+                ++seen;
+                CHECK(nics[k].osname, 0 == strcmp(dev->uuid, nics[k].first));
+                prte_rmaps_base_devices_localize(darray, own->topo, node->name);
+                CHECK(nics[k].osname, 0 == strcmp(dev->uuid, nics[k].own));
+                CHECK("the device itself is unchanged", 0 == strcmp(dev->osname, nics[k].osname));
+
+                /* a name this node does not have is left alone */
+                free(dev->osname);
+                dev->osname = strdup("nosuch0");
+                prte_rmaps_base_devices_localize(darray, shared->topo, node->name);
+                CHECK("unknown name keeps its uuid", 0 == strcmp(dev->uuid, nics[k].own));
+                break;
+            }
+            PMIX_DATA_ARRAY_FREE(darray);
+        }
+        PMIX_RELEASE(proc);
+    }
+    CHECK("both NICs were checked", 2 == seen);
+    prte_rmaps_base_devices_end(ctx);
+
+    /* with the diff the HNP records when the second node reports */
+    CHECK("the two differ only in attributes",
+          0 == hwloc_topology_diff_build(shared->topo, own->topo, 0, &node->topodiff)
+              && NULL != node->topodiff);
+    ctx = NULL;
+    CHECK("begin with a diff", PRTE_SUCCESS == prte_rmaps_base_devices_begin(NULL, node, &opts, &ctx));
+    CHECK("still two NICs", 2 == prte_rmaps_base_devices_count(node, &opts, ctx));
+    seen = 0;
+    for (j = 0; j < prte_rmaps_base_devices_count(node, &opts, ctx); j++) {
+        proc = PMIX_NEW(prte_proc_t);
+        prte_rmaps_base_devices_record(proc, &opts, ctx, j);
+        darray = NULL;
+        if (prte_get_attribute(&proc->attributes, PRTE_PROC_DEVICE_ID,
+                               (void **) &darray, PMIX_DATA_ARRAY) && NULL != darray) {
+            dev = (pmix_device_t *) darray->array;
+            for (k = 0; k < sizeof(nics) / sizeof(nics[0]); k++) {
+                if (NULL != dev->osname && 0 == strcmp(dev->osname, nics[k].osname)) {
+                    ++seen;
+                    CHECK("the mapper gives the node's own uuid",
+                          0 == strcmp(dev->uuid, nics[k].own));
+                }
+            }
+            PMIX_DATA_ARRAY_FREE(darray);
+        }
+        PMIX_RELEASE(proc);
+    }
+    CHECK("both NICs were checked with a diff", 2 == seen);
+    prte_rmaps_base_devices_end(ctx);
+
+    /* so a NIC named by its uuid is found on the node that has it, and only
+     * there; and the shared topology still describes the first node */
+    for (k = 0; k < sizeof(nics) / sizeof(nics[0]); k++) {
+        ctx = NULL;
+        opts.map_device = (char *) nics[k].own;
+        CHECK("named by its own uuid",
+              PRTE_SUCCESS == prte_rmaps_base_devices_begin(NULL, node, &opts, &ctx)
+                  && 1 == prte_rmaps_base_devices_count(node, &opts, ctx));
+        if (NULL != ctx) {
+            /* the object a proc is placed by belongs to the shared topology */
+            hwloc_obj_t at = prte_rmaps_base_devices_locale(node, &opts, ctx, 0);
+            CHECK("placed in the shared topology",
+                  NULL != at && at == hwloc_get_obj_by_depth(shared->topo, at->depth,
+                                                             at->logical_index));
+            prte_rmaps_base_devices_end(ctx);
+        }
+    }
+    hwloc_topology_diff_destroy(node->topodiff);
+    node->topodiff = NULL;
+    ctx = NULL;
+    opts.map_device = (char *) nics[0].first;
+    CHECK("the shared topology is unchanged",
+          PRTE_SUCCESS == prte_rmaps_base_devices_begin(NULL, node, &opts, &ctx)
+              && 1 == prte_rmaps_base_devices_count(node, &opts, ctx));
+    if (NULL != ctx) {
+        prte_rmaps_base_devices_end(ctx);
+    }
+
+    PMIX_RELEASE(node);
+    PMIX_RELEASE(shared);
+    PMIX_RELEASE(own);
+}
+
 int test_devices(bool pmix_up)
 {
     prte_topology_t *t;
@@ -1159,6 +1316,7 @@ int test_devices(bool pmix_up)
     check_nic_link_speed();
     check_mi350_gpu_nic();
     check_aws_efa_nic();
+    check_localize_nics();
 
     if (0 == failures) {
         fprintf(stdout, "  PASS test_devices\n");
