@@ -10172,9 +10172,13 @@ test_odls() {
     # is rendered on the master, which holds every proc's cpuset either way,
     # so it would show a correct binding for a slice that never arrived.
     # /proc/self/status is what the daemon actually applied.
+    #
+    # Bound to hardware threads, not cores: a core with two threads is two
+    # cpus in that file, and a small machine - a CI runner - may have four
+    # cpus and only two cores.
     cleanup_swarm
     out=$(RUN 'timeout 90 prterun --host node2:8,node3:8,node4:8 -n 12 \
-                   --map-by ppr:4:node --bind-to core --output tag \
+                   --map-by ppr:4:node:hwtcpus --bind-to hwthread --output tag \
                    grep Cpus_allowed_list /proc/self/status' 2>&1)
     rc=$?
     if [ "$rc" != 0 ]; then
@@ -10184,8 +10188,8 @@ test_odls() {
         [ "$n" = 12 ] \
             && ok "all 12 procs on three remote nodes were bound to a single cpu" \
             || bad "$n/12 procs came back bound to one cpu -- a slice that never arrived leaves the proc unbound, i.e. allowed every cpu: $(echo "$out" | grep -a Cpus_allowed | tr '\n' ' ' | tail -c 300)"
-        # ...and to the RIGHT cpu.  ppr:4:node over 8 cores puts local ranks
-        # 0-3 on cpus 0-3 of each node, so each node's four procs must hold
+        # ...and to the RIGHT cpu.  ppr:4:node puts local ranks 0-3 on the
+        # first four cpus of each node, so each node's four procs must hold
         # four DIFFERENT cpus.  A slice applied to the wrong ranks - the
         # failure that carrying the rank explicitly is there to prevent -
         # keeps the count above and fails here.
@@ -10200,7 +10204,7 @@ test_odls() {
     # that is the A/B, and it is also what keeps the off switch honest.
     out=$(RUN 'timeout 90 prterun --prtemca odls_base_scatter_cpusets 0 \
                    --host node2:8,node3:8,node4:8 -n 12 \
-                   --map-by ppr:4:node --bind-to core --output tag \
+                   --map-by ppr:4:node:hwtcpus --bind-to hwthread --output tag \
                    grep Cpus_allowed_list /proc/self/status' 2>&1)
     n=$(echo "$out" | grep -ac 'Cpus_allowed_list:[[:space:]]*[0-9]*$')
     [ "$n" = 12 ] \
@@ -10217,7 +10221,7 @@ test_odls() {
     if ! prted_dvm_start "node1:8,node2:8,node3:8,node4:8"; then
         bad "could not start a DVM for the empty-slice test"
     else
-        out=$(PRUN "--host node2:4 -n 4 --bind-to core --output tag \
+        out=$(PRUN "--host node2:4 -n 4 --map-by ppr:4:node:hwtcpus --bind-to hwthread --output tag \
                     grep Cpus_allowed_list /proc/self/status" 2>&1)
         rc=$?
         n=$(echo "$out" | grep -ac 'Cpus_allowed_list:[[:space:]]*[0-9]*$')
