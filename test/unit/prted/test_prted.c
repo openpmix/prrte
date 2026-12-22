@@ -2681,13 +2681,80 @@ static void dmdx_unfill(void)
     dmdx_nfill = 0;
 }
 
+/* Requests our own PMIx server makes for a proc we host. It makes one only
+ * when the proc is not connected to it, so if the proc has left, the request is
+ * answered; and one that had to wait, for a proc that had not left yet, is not
+ * in the way of a later one. */
+static int dmdx_own_proc(const pmix_proc_t *target)
+{
+    int failures = 0, i;
+    prte_job_t *jdata;
+    prte_node_t *node;
+    prte_proc_t *proc, *dmn;
+    prte_pmix_server_req_t *req;
+
+    memset(dmdx_calls, 0, sizeof(dmdx_calls));
+    jdata = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(jdata->nspace, target->nspace);
+    dmn = PMIX_NEW(prte_proc_t);
+    PMIX_LOAD_PROCID(&dmn->name, PRTE_PROC_MY_NAME->nspace, PRTE_PROC_MY_NAME->rank);
+    node = PMIX_NEW(prte_node_t);
+    node->daemon = dmn;
+    proc = PMIX_NEW(prte_proc_t);
+    PMIX_LOAD_PROCID(&proc->name, target->nspace, target->rank);
+    proc->parent = PRTE_PROC_MY_NAME->rank;
+    proc->node = node;
+    proc->state = PRTE_PROC_STATE_RUNNING;
+    pmix_pointer_array_set_item(jdata->procs, target->rank, proc);
+    if (PRTE_SUCCESS != prte_set_job_data_object(jdata)) {
+        fprintf(stderr, "FAIL [dmdx_own_proc]: could not register a job\n");
+        ++failures;
+        goto done;
+    }
+
+    (void) pmix_server_dmodex_req_fn(target, NULL, 0, dmdx_cbfunc, (void *) 0);
+    dmdx_spin();
+    CHECK("a request for a local proc that has not left waits",
+          0 == dmdx_calls[0] && 1 == dmdx_tracked());
+    PRTE_FLAG_SET(proc, PRTE_PROC_FLAG_HAS_DEREG);
+    (void) pmix_server_dmodex_req_fn(target, NULL, 0, dmdx_cbfunc, (void *) 1);
+    dmdx_spin();
+    CHECK("one for a local proc that has finalized is not found, though another waits",
+          1 == dmdx_calls[1] && PMIX_ERR_NOT_FOUND == dmdx_status[1]);
+    PRTE_FLAG_UNSET(proc, PRTE_PROC_FLAG_HAS_DEREG);
+    proc->state = PRTE_PROC_STATE_TERMINATED;
+    (void) pmix_server_dmodex_req_fn(target, NULL, 0, dmdx_cbfunc, (void *) 2);
+    dmdx_spin();
+    CHECK("...nor is one for a local proc that has terminated",
+          1 == dmdx_calls[2] && PMIX_ERR_NOT_FOUND == dmdx_status[2]);
+    CHECK("...and neither is kept", 1 == dmdx_tracked());
+
+    /* drop the one that waits */
+    for (i = 0; i < prte_pmix_server_globals.local_reqs.size; i++) {
+        req = (prte_pmix_server_req_t *)
+            pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs, i);
+        if (NULL != req) {
+            pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, i, NULL);
+            PMIX_RELEASE(req);
+        }
+    }
+    pmix_pointer_array_set_item(prte_job_data, jdata->index, NULL);
+
+done:
+    proc->node = NULL;
+    PMIX_RELEASE(jdata);
+    /* releases the daemon too */
+    PMIX_RELEASE(node);
+    return failures;
+}
+
 static int test_dmodex_job_wait(void)
 {
     int failures = 0;
     unsigned int saved_wait = prte_pmix_server_globals.dmdx_job_wait;
     unsigned int saved_max = prte_pmix_server_globals.dmdx_wait_max;
     bool made_array = false;
-    pmix_proc_t ghost, ghost1, other;
+    pmix_proc_t ghost, ghost1, other, own;
     prte_job_t *jdata;
     time_t start;
 
@@ -2708,6 +2775,7 @@ static int test_dmodex_job_wait(void)
     PMIX_LOAD_PROCID(&ghost, "unit-test-dmdx-ghost@1", 0);
     PMIX_LOAD_PROCID(&other, "unit-test-dmdx-ghost@2", 0);
     PMIX_LOAD_PROCID(&ghost1, "unit-test-dmdx-ghost@1", 1);
+    PMIX_LOAD_PROCID(&own, "unit-test-dmdx-own@1", 0);
 
     /* one may wait for each namespace, for one second */
     prte_pmix_server_globals.dmdx_job_wait = 1;
@@ -2813,6 +2881,8 @@ static int test_dmodex_job_wait(void)
         pmix_pointer_array_set_item(prte_job_data, jdata->index, NULL);
     }
     PMIX_RELEASE(jdata);
+
+    failures += dmdx_own_proc(&own);
 
     prte_pmix_server_globals.dmdx_job_wait = saved_wait;
     prte_pmix_server_globals.dmdx_wait_max = saved_max;

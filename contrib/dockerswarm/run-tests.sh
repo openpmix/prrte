@@ -3719,6 +3719,9 @@ test_prted() {
     # the job alive.  Ask from node4, which hosts neither, both for the key it
     # posted and for one it never did.  The first proc is asked the same way,
     # so that a daemon refusing everything does not pass.
+    #
+    # Then ask from node3 itself.  That daemon has nobody to pass the request
+    # on to, and used to keep it, whatever timeout the asker gave.
     cleanup_swarm
     if ! RUN 'command -v jobinfo >/dev/null'; then
         skp "jobinfo client not installed -- re-run ./build.sh"
@@ -3741,13 +3744,15 @@ test_prted() {
             echo "$out" | grep -qE 'FETCHKEY-DONE .*SUCCESS' \
                 && ok "a proc still running answers for its key" \
                 || bad "no answer from the proc still running: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
-            for key in rr.key prte.test.never; do
-                t0=$(date +%s)
-                out=$(PRUN "--host node4:1 -n 1 jobinfo fetchkey $ns $n $key 25" 2>&1)
-                t1=$(date +%s)
-                echo "$out" | grep -qE 'FETCHKEY-DONE .*NOT[-_ ]FOUND' && [ $((t1 - t0)) -lt 20 ] \
-                    && ok "$key of a proc that finalized is not found ($((t1 - t0))s)" \
-                    || bad "$key of a proc that finalized ($((t1 - t0))s): $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+            for a in node4 node3; do
+                for key in rr.key prte.test.never; do
+                    t0=$(date +%s)
+                    out=$(PRUN "--host $a:1 -n 1 jobinfo fetchkey $ns $n $key 25" 2>&1)
+                    t1=$(date +%s)
+                    echo "$out" | grep -qE 'FETCHKEY-DONE .*NOT[-_ ]FOUND' && [ $((t1 - t0)) -lt 20 ] \
+                        && ok "$key of a proc that finalized on node3 is not found from $a ($((t1 - t0))s)" \
+                        || bad "$key of a proc that finalized on node3, asked from $a ($((t1 - t0))s): $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+                done
             done
         fi
         RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
