@@ -1033,6 +1033,12 @@ keep a record of every group it forms, `prte_grpcomm_globals.live_groups`,
 but only to refuse a construct of a taken ID - see `src/grpcomm/AGENTS.md`;
 it is not the registry queries read.)
 
+A record goes with a destruct, or when the last job with a member in the group
+ends: nothing obliges a job to destruct its groups, so
+`prte_pmix_server_job_departed()` drops every group with no member job left -
+the rule by which the master frees the group's ID. Until then the group stays,
+however many of its other jobs have gone.
+
 ### A proc table is sized by a span, not by a count
 
 `jdata->num_procs` is the vpid **span**: `plm_base_setup_virtual_machine()`

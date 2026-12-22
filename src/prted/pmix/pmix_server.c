@@ -1552,12 +1552,46 @@ static void send_error(int status, pmix_proc_t *idreq, pmix_proc_t *remote, int 
  * and this list would otherwise grow with all of them. */
 #define PRTE_MAX_DEPARTED_JOBS 32
 
+/* Whether a job other than "except" that has a member in this group is still
+ * here. A departed job is not, even if something still holds its object. */
+static bool group_has_job(const prte_pmix_server_pset_t *grp, const pmix_nspace_t except)
+{
+    size_t n;
+
+    for (n = 0; n < grp->num_members; n++) {
+        if (!PMIX_CHECK_NSPACE_STRICT(grp->members[n].nspace, except) &&
+            NULL != prte_get_job_data_object(grp->members[n].nspace) &&
+            !prte_pmix_server_job_has_departed(grp->members[n].nspace)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* This job is ending: forget every group with no member job left. A destruct
+ * removes a group's record, but nothing obliges a job to destruct its groups
+ * before it ends. The master frees such a group's ID by the same rule
+ * (prte_grpcomm_group_id_taken). */
+static void groups_purge(const pmix_nspace_t nspace)
+{
+    prte_pmix_server_pset_t *grp, *next;
+
+    PMIX_LIST_FOREACH_SAFE(grp, next, &prte_pmix_server_globals.groups, prte_pmix_server_pset_t) {
+        if (!group_has_job(grp, nspace)) {
+            pmix_list_remove_item(&prte_pmix_server_globals.groups, &grp->super);
+            PMIX_RELEASE(grp);
+        }
+    }
+}
+
 void prte_pmix_server_job_departed(const pmix_nspace_t nspace)
 {
     prte_namelist_t *nm;
 
-    /* an assemblage this job belonged to may now have nobody left in it */
+    /* an assemblage or a group this job belonged to may now have nobody
+     * left in it */
     prte_pmix_server_connection_purge(nspace);
+    groups_purge(nspace);
 
     if (prte_pmix_server_job_has_departed(nspace)) {
         return;
