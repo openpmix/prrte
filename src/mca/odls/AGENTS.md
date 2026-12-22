@@ -709,6 +709,17 @@ computed proc state.
   odls_base_fork_publish_delay 3000000` with `prte_num_worker_threads 1`
   and a two-rank job whose rank 0 exits non-zero holds rank 1 in exactly
   that window.
+
+  **...or before it is launched at all.** The launch is an event of its own,
+  queued once the job has been set up, so a kill for a job that has already
+  failed on another node can reach a daemon first. That child is not `ALIVE`
+  and its state is still `INIT`; it is recorded as `TERMINATED`, which is
+  what makes the launch pass over it when it does run. Nothing was forked
+  and no pipes were opened, so the kill has to report **both** halves of the
+  join, `WAITPID_FIRED` and `IOF_COMPLETE`. With only the first, the proc is
+  never counted, its job never completes, and the slots are held for the
+  life of the DVM. A child that did run gets only the first: its IOF will
+  report the second when its output has been read.
 - **`prte_odls_base_default_signal_local_procs()`** — finds the target
   child (or all) and calls the component's raw `signal_local(pid, signum)`.
 - **`prte_odls_base_default_restart_proc()`** — resets a single known
