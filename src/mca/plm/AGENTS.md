@@ -472,7 +472,8 @@ The grow then:
 3. continues through `SYSTEM_PREP`, `LAUNCH_APPS` and `SEND_LAUNCH_MSG` as
    a launch does. The daemons merge the new procs into the job they hold
    (see the odls guide) and register it with their PMIx server as an
-   update;
+   update - or afresh, where a daemon had finished with the job because its
+   own procs had all ended;
 4. is answered at `RUNNING`: the job's `num_launched` reaches its new
    `num_procs` once every new proc is reported, `prte_plm_base_post_launch()`
    finds the grow (`prte_plm_base_job_grow_launched()`), and the requester is

@@ -3055,7 +3055,7 @@ cleanup:
 
 /*
  * A daemon whose own share of a job has ended still relays the job's
- * collectives for its subtree. state/prted's job_teardown gives up the job's
+ * collectives for its subtree. state/prted's track_procs gives up the job's
  * map at that point while keeping the job object, and create_dmns() used to
  * refuse any fence over a job with no map on a daemon other than the
  * controller - so the contribution of every daemon below one whose
@@ -3084,7 +3084,7 @@ static int test_fence_tracker_unmapped_daemon(void)
     /* daemon 1 of four, which grow_view leaves a plain daemon */
     grow_view(1, 4, NULL, 0);
 
-    /* every process placed, and no map - what job_teardown leaves */
+    /* every process placed, and no map - what track_procs leaves */
     build_job("unmapped-job", 4);
 
     coll = whole_job_fence("unmapped-job");

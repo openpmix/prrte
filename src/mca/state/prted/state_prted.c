@@ -366,6 +366,73 @@ static void dereg_client_done(pmix_status_t status, void *cbdata)
 }
 #endif
 
+/* Release what the job holds of our nodes: its procs' places on them, and
+ * the map that named them.
+ *
+ * Done before the job is handed to PMIx for deregistration, and not when that
+ * completes, so that nothing can find it half done. A job may be grown
+ * (PMIX_SPAWN_ADD_TO_NSPACE) after its last proc here has gone, and the
+ * launch message that does it is dispatched like any other event: either it
+ * finds the job as it was, or it finds PRTE_JOB_TERM_NOTIFIED set and the map
+ * gone, and puts back what is released here (merge_grow, in the odls). */
+static void release_map(prte_job_t *jdata)
+{
+    prte_proc_t *pptr;
+    prte_job_map_t *map;
+    prte_node_t *node;
+    prte_app_context_t *app;
+    int32_t index;
+    int i;
+
+    if (NULL != jdata->map) {
+        map = jdata->map;
+        for (index = 0; index < map->nodes->size; index++) {
+            node = (prte_node_t *) pmix_pointer_array_get_item(map->nodes, index);
+            if (NULL == node) {
+                continue;
+            }
+            PMIX_OUTPUT_VERBOSE((2, prte_state_base_framework.framework_output,
+                                 "%s state:prted releasing procs from node %s",
+                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), node->name));
+            for (i = 0; i < node->procs->size; i++) {
+                pptr = (prte_proc_t *) pmix_pointer_array_get_item(node->procs, i);
+                if (NULL == pptr) {
+                    continue;
+                }
+                if (!PMIX_CHECK_NSPACE(pptr->name.nspace, jdata->nspace)) {
+                    /* skip procs from another job */
+                    continue;
+                }
+                app = (prte_app_context_t*) pmix_pointer_array_get_item(jdata->apps, pptr->app_idx);
+                if (prte_app_is_tool(jdata, app)) {
+                    node->num_tool_procs--;
+                } else {
+                    node->slots_inuse--;
+                    node->num_procs--;
+                }
+                PMIX_OUTPUT_VERBOSE((2, prte_state_base_framework.framework_output,
+                                     "%s state:prted releasing proc %s from node %s",
+                                     PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                                     PRTE_NAME_PRINT(&pptr->name), node->name));
+                /* set the entry in the node array to NULL */
+                pmix_pointer_array_set_item(node->procs, i, NULL);
+                /* release the proc once for the map entry */
+                PMIX_RELEASE(pptr);
+            }
+            /* set the node location to NULL */
+            pmix_pointer_array_set_item(map->nodes, index, NULL);
+            /* flag that the node is no longer in a map.  This has to
+             * precede the release: the map holds a reference, and
+             * dropping it may be the last one */
+            PRTE_FLAG_UNSET(node, PRTE_NODE_FLAG_MAPPED);
+            /* maintain accounting */
+            PMIX_RELEASE(node);
+        }
+        PMIX_RELEASE(map);
+        jdata->map = NULL;
+    }
+}
+
 static void track_procs(int fd, short argc, void *cbdata)
 {
     prte_state_caddy_t *caddy = (prte_state_caddy_t *) cbdata;
@@ -640,6 +707,9 @@ static void track_procs(int fd, short argc, void *cbdata)
                 prte_iof.complete(jdata);
             }
 
+            /* release the resources */
+            release_map(jdata);
+
             /* Tell the PMIx subsystem the job is complete, and resume the
              * teardown when it says so.  The caddy carries the job across
              * the hop; a proc-state activation leaves caddy->jdata NULL, so
@@ -663,65 +733,10 @@ static void job_teardown(int fd, short argc, void *cbdata)
 {
     prte_state_caddy_t *caddy = (prte_state_caddy_t *) cbdata;
     prte_job_t *jdata;
-    prte_proc_t *pptr;
-    prte_job_map_t *map;
-    prte_node_t *node;
-    prte_app_context_t *app;
-    int32_t index;
-    int i;
     PRTE_HIDE_UNUSED_PARAMS(fd, argc);
 
     PMIX_ACQUIRE_OBJECT(caddy);
     jdata = caddy->jdata;
-
-    /* release the resources */
-    if (NULL != jdata->map) {
-        map = jdata->map;
-        for (index = 0; index < map->nodes->size; index++) {
-            node = (prte_node_t *) pmix_pointer_array_get_item(map->nodes, index);
-            if (NULL == node) {
-                continue;
-            }
-            PMIX_OUTPUT_VERBOSE((2, prte_state_base_framework.framework_output,
-                                 "%s state:prted releasing procs from node %s",
-                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), node->name));
-            for (i = 0; i < node->procs->size; i++) {
-                pptr = (prte_proc_t *) pmix_pointer_array_get_item(node->procs, i);
-                if (NULL == pptr) {
-                    continue;
-                }
-                if (!PMIX_CHECK_NSPACE(pptr->name.nspace, jdata->nspace)) {
-                    /* skip procs from another job */
-                    continue;
-                }
-                app = (prte_app_context_t*) pmix_pointer_array_get_item(jdata->apps, pptr->app_idx);
-                if (prte_app_is_tool(jdata, app)) {
-                    node->num_tool_procs--;
-                } else {
-                    node->slots_inuse--;
-                    node->num_procs--;
-                }
-                PMIX_OUTPUT_VERBOSE((2, prte_state_base_framework.framework_output,
-                                     "%s state:prted releasing proc %s from node %s",
-                                     PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
-                                     PRTE_NAME_PRINT(&pptr->name), node->name));
-                /* set the entry in the node array to NULL */
-                pmix_pointer_array_set_item(node->procs, i, NULL);
-                /* release the proc once for the map entry */
-                PMIX_RELEASE(pptr);
-            }
-            /* set the node location to NULL */
-            pmix_pointer_array_set_item(map->nodes, index, NULL);
-            /* flag that the node is no longer in a map.  This has to
-             * precede the release: the map holds a reference, and
-             * dropping it may be the last one */
-            PRTE_FLAG_UNSET(node, PRTE_NODE_FLAG_MAPPED);
-            /* maintain accounting */
-            PMIX_RELEASE(node);
-        }
-        PMIX_RELEASE(map);
-        jdata->map = NULL;
-    }
 
     /* if requested, check fd status for leaks */
     if (prte_state_base.run_fdcheck) {

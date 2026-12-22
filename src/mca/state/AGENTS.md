@@ -390,7 +390,11 @@ is unchanged since the first half ran. Re-check anything you cached, and
 keep the re-entry guards ahead of the hand-off: `state_prted.c` sets
 `PRTE_JOB_TERM_NOTIFIED` before it issues the deregistration precisely so
 a second `TERMINATED` cannot re-enter the branch while the continuation is
-pending. The job object itself is safe — the caddy holds a reference, and
+pending. State another event may need whole belongs in the first half: a
+grow of the job (`PMIX_SPAWN_ADD_TO_NSPACE`) can be dispatched while the
+deregistration is out, so `state_prted.c` releases the job's map before it
+issues it, and `job_teardown` touches nothing the grow puts back. The job
+object itself is safe — the caddy holds a reference, and
 the only other remover of a `prte_job_data` slot is the `prte_job_t`
 destructor.
 

@@ -71,6 +71,7 @@ MULTINODE_HARNESS = \
 	dockerswarm/peerinfo.c \
 	dockerswarm/pmixloop.c \
 	dockerswarm/proctable.c \
+	dockerswarm/regrow.c \
 	dockerswarm/run-tests.sh \
 	dockerswarm/scaletest.sh \
 	dockerswarm/slotinfo.c \

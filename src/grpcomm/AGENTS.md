@@ -1513,7 +1513,7 @@ application) hung every survivor in `MPI_Finalize`.
 - **A job's entry goes when the job does**, swept the next time anything is
   recorded rather than through a teardown hook.
 - **A daemon with nothing left of the job still relays for it.**
-  `state/prted`'s `job_teardown` gives up the job's map when this daemon's
+  `state/prted`'s `track_procs` gives up the job's map when this daemon's
   own share ends, and keeps the job object. `create_dmns()` used to refuse
   a fence over a job with no map on any daemon but the controller, so the
   contribution of every daemon *below* one whose processes had all
