@@ -3948,6 +3948,15 @@ static int test_tool_registration(void)
      * retire and the job could never complete.  The relay on the master asks
      * the same question, through prte_pmix_server_tool_may_join(). */
     PRTE_FLAG_UNSET(jdata, PRTE_JOB_FLAG_TOOL);
+    proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, 0);
+    CHECK("the tools that joined it were recorded, once",
+          NULL != proc && 1 == jdata->num_procs);
+    if (NULL != proc) {
+        /* an application job without that rank */
+        pmix_pointer_array_set_item(jdata->procs, 0, NULL);
+        PMIX_RELEASE(proc);
+        jdata->num_procs = 0;
+    }
     req = PMIX_NEW(prte_pmix_server_req_t);
     PMIX_LOAD_PROCID(&req->target, "unit-test-tool@2", 0);
     req->uid = prte_process_info.euid;
@@ -3958,6 +3967,7 @@ static int test_tool_registration(void)
     pmix_pointer_array_set_item(jdata->procs, 0, proc);
     CHECK("...but may take one it already has",
           PRTE_SUCCESS == prte_pmix_server_register_tool(req));
+    CHECK("...which does not add to the job", 0 == jdata->num_procs);
     req->target.rank = PMIX_RANK_UNDEF;
     CHECK("...and a sentinel rank is refused for a known namespace too",
           PRTE_ERR_BAD_PARAM == prte_pmix_server_register_tool(req));
@@ -4001,6 +4011,48 @@ static int test_tool_registration(void)
                       NULL != proc && 2 == proc->name.rank && node == proc->node);
                 CHECK("...and an app with no argv",
                       NULL != app && NULL == app->argv && NULL == app->app);
+
+                /* A second tool of the same name, under a rank of its own.
+                 * The job ends when as many have departed as it counts, so
+                 * one it does not count is one it does not wait for */
+                PMIX_LOAD_PROCID(&req->target, "unit-test-tool@3", 1);
+                req->uid = prte_process_info.euid;
+                req->pid = 4321;
+                CHECK("a second tool may join under its own rank",
+                      PRTE_SUCCESS == prte_pmix_server_register_tool(req));
+                proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, 1);
+                CHECK("...and is recorded with its pid and node",
+                      NULL != proc && 1 == proc->name.rank && 4321 == proc->pid &&
+                      node == proc->node && PRTE_PROC_STATE_RUNNING == proc->state);
+                CHECK("...and counted by the job and its app",
+                      2 == jdata->num_procs && NULL != app && 2 == app->num_procs &&
+                      1 == app->first_rank);
+                CHECK("the same rank again is not counted twice",
+                      PRTE_SUCCESS == prte_pmix_server_register_tool(req) &&
+                      2 == jdata->num_procs);
+                if (NULL != proc && NULL != app) {
+                    /* it departs, as prte_state_base_track_procs() counts
+                     * it, and comes back while the first is still here */
+                    PRTE_FLAG_SET(proc, PRTE_PROC_FLAG_RECORDED);
+                    proc->state = PRTE_PROC_STATE_TERMINATED;
+                    jdata->num_terminated = 1;
+                    app->num_terminated = 1;
+                    req->pid = 4322;
+                    CHECK("one that left may come back",
+                          PRTE_SUCCESS == prte_pmix_server_register_tool(req));
+                    CHECK("...and is counted as present",
+                          2 == jdata->num_procs && 0 == jdata->num_terminated &&
+                          0 == app->num_terminated && 4322 == proc->pid &&
+                          PRTE_PROC_STATE_RUNNING == proc->state &&
+                          !PRTE_FLAG_TEST(proc, PRTE_PROC_FLAG_RECORDED));
+                    /* once all have gone the job is ending */
+                    PRTE_FLAG_SET(proc, PRTE_PROC_FLAG_RECORDED);
+                    jdata->num_terminated = 2;
+                    app->num_terminated = 2;
+                    CHECK("a job that is ending keeps its counts",
+                          PRTE_SUCCESS == prte_pmix_server_register_tool(req) &&
+                          2 == jdata->num_terminated && 2 == jdata->num_procs);
+                }
                 pmix_pointer_array_set_item(prte_job_data, jdata->index, NULL);
                 PMIX_RELEASE(jdata);
             }

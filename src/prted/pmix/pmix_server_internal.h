@@ -533,6 +533,9 @@ PRTE_EXPORT extern void pmix_server_query_resp(int status, pmix_proc_t *sender,
 PRTE_EXPORT extern int prte_pmix_server_tool_may_join(const char *nspace, prte_job_t *jdata,
                                                       pmix_rank_t rank, uid_t uid);
 PRTE_EXPORT extern int prte_pmix_server_register_tool(prte_pmix_server_req_t *cd);
+/* Count a tool that joins a job we already hold - see the definition */
+PRTE_EXPORT extern int prte_pmix_server_tool_joined(prte_job_t *jdata, const pmix_proc_t *tool,
+                                                    pid_t pid, prte_node_t *node);
 PRTE_EXPORT extern int prte_pmix_server_tool_may_name(const char *nspace,
                                                       const prte_job_t *jdata);
 
