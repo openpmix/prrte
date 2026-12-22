@@ -2441,3 +2441,34 @@ Today: most phases need ≤4 nodes, `test_errmgr`/`test_grpcomm_ft`/
 user's daemons. It **can** reach another job of your own on the same node,
 which is why the preflight says so in plain words before the first case.
 Use `kill_stray` rather than writing a bare `pkill` into a case.
+
+## 23. What CI runs (`.github/workflows/multinode.yaml`)
+
+On every pull request to `v5.0` that changes more than documentation, the
+`Multi-node` workflow builds the pull request against PMIx `v7.0`, and Open
+MPI `v6.0.x` against both, with this directory's `build.sh`. Then it runs:
+
+- `test_rmaps`, `test_grpcomm`, `test_errmgr`, `test_odls` and `test_rml`, with
+  `TEST_ONLY`. The rest of `run-tests.sh` is **not** in CI. The five take about
+  15 minutes in turn, so they run on three swarms side by side, which takes
+  about 7: the longest, `test_grpcomm`, has one to itself.
+- openpmix's `contrib/dockerswarm/run-mpi-tests.sh`: process placement, a ring,
+  and an exchange between every pair of ranks, with and without direct modex.
+
+There is one copy of the MPI tests, in openpmix, and it runs on this harness
+because the two install to the same places and name their containers the same
+way. So the paths under `/opt/prte`, the `<swarm>-node<N>` names and
+`/opt/prte/env.sh` are an interface: change one here and that script has to
+change too. To run it by hand, with an openpmix checkout in `$PMIX_SRC`:
+
+```sh
+OMPI_SRC=/path/to/ompi ./build.sh && docker compose up -d
+docker run --rm -v "$PMIX_SRC":/pmix-src:ro -v prte-build:/opt/prte prte-swarm:latest \
+    /opt/prte/ompi/bin/mpicc -o /opt/prte/ompi/bin/mpi_exchange \
+    /pmix-src/contrib/dockerswarm/mpi_exchange.c
+PMIX_SWARM=prte "$PMIX_SRC"/contrib/dockerswarm/run-mpi-tests.sh
+```
+
+**`TEST_ONLY` accepts a name that does not exist**: the shell says `command not
+found`, no case runs, and the suite reports success. The workflow checks each
+name first, so renaming one of the five fails CI until the workflow follows.
