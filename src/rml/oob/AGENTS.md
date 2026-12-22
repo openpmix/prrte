@@ -275,6 +275,15 @@ socket is made, when `retry()` abandons our attempt for the peer's, and in
 `peer_close`'s still-connecting branch; all of those run on `prte_event_base`,
 where the timer lives.
 
+**A nack leaves that deadline running, on purpose.** The nacked end closes its
+socket, goes `UNCONNECTED` and holds its queue for the connection the far end
+is making - with no socket, so the deadline is the only thing left that can
+end the wait. On expiry in `UNCONNECTED` it dials again. It used to do nothing
+there, and a far end that exited between its nack and its dial left the peer
+waiting for good: when the HNP died, two daemons re-homing to each other at
+once could leave the lower-ranked one, and its application processes, running
+with a dead daemon as its lifeline.
+
 And when `accept()` still fails for want of descriptors or memory
 (`accept_error_is_exhaustion()`: `EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`), the
 listener **pauses and resumes** - the listen thread sleeps a second watching
@@ -822,7 +831,8 @@ challenge gets the proof and the IDENT, a listener without the key gets
 nothing), the
 pending-handshake bounds and deadline (`test_pending_handshakes_bounded`, over
 real loopback TCP), the dial guard (`test_stale_attempt_does_not_dial`),
-the outbound deadline (`test_outbound_handshake_deadline`), message tagging
+the outbound deadline (`test_outbound_handshake_deadline`) and the same clock
+after a nack (`test_nacked_dial_deadline`), message tagging
 (`test_msg_key_derivation`; `test_msg_keys_installed`: each end's keys, and a
 handshake refused when the two ends' settings differ;
 `test_send_tags_messages`: tags in sequence, an empty message, a write

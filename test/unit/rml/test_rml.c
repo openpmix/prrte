@@ -2575,6 +2575,96 @@ static int test_outbound_handshake_deadline(void)
     return failures;
 }
 
+/* A nack is a promise to connect, and the promise has a deadline.
+ *
+ * When two daemons dial each other at once the higher-ranked one answers the
+ * other's dial with a nack and finishes its own.  The nacked end closes its
+ * socket and waits.  If the far end exits before its dial arrives there is no
+ * socket left to report that, and the wait had no end: the peer sat
+ * UNCONNECTED with its messages queued.  A daemon whose lifeline that peer was
+ * outlived the DVM.
+ */
+static int test_nacked_dial_deadline(void)
+{
+    int failures = 0, sv[2], i, rc;
+    int save_tmo = prte_oob_base.handshake_timeout;
+    bool save_fin = prte_finalizing;
+    prte_event_base_t *save_base = prte_event_base;
+    prte_reachable_base_module_reachable_fn_t save = prte_reachable.reachable;
+    prte_oob_tcp_peer_t *peer;
+    prte_oob_tcp_hdr_t hdr;
+    char wire[PMIX_MAX_NSLEN + 512];
+    uint16_t nack = htons(0);
+    size_t len;
+
+    PMIX_LOAD_NSPACE(PRTE_PROC_MY_NAME->nspace, "prte-test-dvm");
+    PRTE_PROC_MY_NAME->rank = 0;
+    prte_event_base = prte_event_base_create();
+    CHECK("event base", NULL != prte_event_base);
+    prte_reachable.reachable = no_route;
+    prte_finalizing = true;
+    prte_oob_base.handshake_timeout = 1;
+
+    /* a dial that has authenticated and sent its IDENT, with a message
+     * waiting on it */
+    CHECK("socketpair", make_pair(sv));
+    peer = PMIX_NEW(prte_oob_tcp_peer_t);
+    PMIX_LOAD_PROCID(&peer->name, PRTE_PROC_MY_NAME->nspace, 6);
+    peer->sd = sv[0];
+    peer->state = MCA_OOB_TCP_CONNECT_ACK;
+    peer->hshake.auth.phase = PRTE_OOB_TCP_AUTH_DONE;
+    peer->hshake.auth.rank = 6;
+    peer->send_msg = queued_send(peer);
+    completed_sends = 0;
+    last_send_status = PRTE_SUCCESS;
+    prte_oob_tcp_peer_arm_deadline(peer);
+
+    /* the far end nacks it */
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.origin = 6;
+    hdr.dst = PRTE_PROC_MY_NAME->rank;
+    hdr.type = MCA_OOB_TCP_IDENT;
+    PRTE_OOB_TCP_HDR_LOAD_NSPACE(&hdr, PRTE_PROC_MY_NAME->nspace);
+    hdr.nbytes = sizeof(nack);
+    len = PRTE_OOB_TCP_HDR_LEN(&hdr);
+    MCA_OOB_TCP_HDR_HTON(&hdr);
+    memcpy(wire, &hdr, len);
+    memcpy(wire + len, &nack, sizeof(nack));
+    len += sizeof(nack);
+    CHECK("wrote it", (ssize_t) len == write(sv[1], wire, len));
+    rc = prte_oob_tcp_peer_recv_connect_ack(peer, sv[0], &peer->hshake, NULL);
+    CHECK("the nack is taken", PRTE_ERR_UNREACH == rc);
+    CHECK("our socket is gone", 0 > peer->sd && !fd_is_open(sv[0]));
+    CHECK("we wait for the far end's dial", MCA_OOB_TCP_UNCONNECTED == peer->state);
+    CHECK("...with the message still queued", 0 == completed_sends && NULL != peer->send_msg);
+    CHECK("...and a clock on the wait", peer->hs_deadline_active);
+
+    /* ...which never comes */
+    fprintf(stdout, "-- the next case gives up on a peer; the message it prints is expected --\n");
+    for (i = 0; i < 500 && 0 == completed_sends; i++) {
+        prte_event_loop(prte_event_base, PRTE_EVLOOP_NONBLOCK);
+        if (0 == completed_sends) {
+            usleep(10000);
+        }
+    }
+    CHECK("the wait ends, and the message is failed",
+          1 == completed_sends && PRTE_SUCCESS != last_send_status);
+    CHECK("...with the peer reported unreachable", MCA_OOB_TCP_FAILED == peer->state);
+    close(sv[1]);
+
+    prte_event_base_free(prte_event_base);
+    prte_event_base = save_base;
+    PMIX_RELEASE(peer);
+    prte_oob_base.handshake_timeout = save_tmo;
+    prte_finalizing = save_fin;
+    prte_reachable.reachable = save;
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_nacked_dial_deadline\n");
+    }
+    return failures;
+}
+
 /*
  * The interfaces prte_oob_open selects, and the sockets it listens on.
  *
@@ -3601,6 +3691,7 @@ int main(void)
     failures += test_adopted_connection_retags();
     failures += test_stale_attempt_does_not_dial();
     failures += test_outbound_handshake_deadline();
+    failures += test_nacked_dial_deadline();
 
     prte_finalize();
 
