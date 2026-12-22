@@ -160,18 +160,21 @@ hop:
   *down* toward it.
 
 All of the arithmetic — parent, child, sibling, "does this subtree contain rank
-r," "which child subtree holds r," moving up and down by depth, and "next living
-rank" traversals that skip failed daemons — lives as pure functions over rank
-numbers in ``radix.h``.  That header is deliberately self-contained and includes
-``radix_node_is_valid`` as an executable statement of the tree invariants; it is
-the first thing to read if you need to modify the routing math.
+r," "which child subtree holds r," moving up and down by depth, and "which
+daemon holds this slot" — lives as pure functions over rank numbers in
+``radix.h``. That header is deliberately self-contained and includes
+``radix_node_is_valid`` as an executable statement of the tree invariants; it
+is the first thing to read if you need to modify the routing math.
 
 Fault tolerance and reliable messaging
 --------------------------------------
 
 The routing tree is not static: daemons can fail, and (in elastic mode) the DVM
 can grow and shrink.  ``prte_rml_base`` therefore tracks which daemons have
-failed and repairs the tree in place.
+failed and repairs the tree in place.  A failed daemon's slot is held by the
+lowest living rank of its subtree that stands nowhere higher up.  Daemons added
+later take higher ranks than any already there, so a growing DVM never moves a
+daemon that is in it.
 
 When a connection is lost (``prte_rml_route_lost``) or a fault notice arrives,
 ``prte_rml_repair_routing_tree`` (``routed_radix.c``) recomputes this daemon's

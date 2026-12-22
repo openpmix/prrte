@@ -1902,7 +1902,7 @@ static void progress_daemons(prte_job_t *daemons,
 
     if (show_progress &&
         (0 == daemons->num_reported % 100 ||
-         daemons->num_reported == prte_process_info.num_daemons)) {
+         daemons->num_reported == daemons->num_procs)) {
         PRTE_ACTIVATE_JOB_STATE(daemons, PRTE_JOB_STATE_REPORT_PROGRESS);
     }
     PMIX_OUTPUT_VERBOSE((5, prte_plm_base_framework.framework_output,
@@ -2016,6 +2016,19 @@ void prte_plm_base_daemon_callback(int status, pmix_proc_t *sender, pmix_data_bu
             PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
             prted_failed_launch = true;
             goto CLEANUP;
+        }
+        if (prte_plm_base_daemon_given_up(daemon)) {
+            /* its grow was rolled back while this was on its way.  It is
+             * counted already, its node is no longer its own, and its
+             * connection has been closed (grow_rollback), on which it exits.
+             * Such a daemon reports for itself alone - only the DVM's first
+             * launch is tree-spawned - so the rest of the message is its
+             * own. */
+            PMIX_OUTPUT_VERBOSE((5, prte_plm_base_framework.framework_output,
+                                 "%s plm:base:prted_report_launch daemon %s reported after its "
+                                 "grow was rolled back - ignoring it",
+                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(&dname)));
+            return;
         }
         /* unload its contact info.  A daemon with none - an empty string,
          * which may unpack as NULL - is not one we can talk to */
@@ -2403,11 +2416,8 @@ void prte_plm_base_daemon_callback(int status, pmix_proc_t *sender, pmix_data_bu
          *
          * A returning daemon (the bootstrap unheal path): its node rebooted and
          * it is reporting in again after we recorded it COMM_FAILED and
-         * decremented num_daemons on its death. Restore the count so the nidmap
-         * span [0, num_daemons) and every daemon-count-derived computation are
-         * correct again -- otherwise the launch nidmap encodes a shorter span
-         * than the live daemon set and re-poisons the returned daemon (it decodes
-         * its own rank, or a peer beyond the truncated span, as a dead hole).
+         * decremented num_daemons on its death. Restore the count, for whoever
+         * waits to hear from that many daemons.
          * Only a daemon that had actually failed reaches this: a first launch or
          * a grow target is not COMM_FAILED here, so formation and grow are
          * unaffected, and once set RUNNING a duplicate report cannot
@@ -3583,8 +3593,12 @@ process:
      * prte_max_vm_size nodes have been counted - so release whatever is left */
     PMIX_LIST_DESTRUCT(&nodes);
 
-    if (prte_process_info.num_daemons != daemons->num_procs) {
-        prte_process_info.num_daemons = daemons->num_procs;
+    if (0 < map->num_new_daemons) {
+        /* Add the new ones to those we have.  num_procs is not the count: it
+         * is the span of ranks handed out, which goes on including every
+         * daemon that has left, and whoever waits to hear from num_daemons
+         * daemons would wait for those too. */
+        prte_process_info.num_daemons += map->num_new_daemons;
 
         /* Only the DVM's first launch moves the routing tree here.  plm/ssh
          * tree-spawns that launch, and reads who launches whom off the tree,
@@ -3594,16 +3608,18 @@ process:
          *
          * A grow must not switch here.  Every existing daemon keeps the tree
          * it has until the grow's WIREUP reaches it, and the WIREUP goes out
-         * only once every new daemon has reported (vm_ready).  A grow can
-         * place an existing daemon under a new one, so switching now has us
-         * forward anything we broadcast in the meantime to a new daemon we
-         * cannot reach yet - forward_lost then writes off its whole subtree,
-         * and the existing daemons in it never get the broadcast: a signal,
-         * a kill, a fence release.  Nothing in a grow needs the new tree
+         * only once every new daemon has reported (vm_ready).  Switching now
+         * has us forward anything we broadcast in the meantime - a signal, a
+         * kill, a fence release - to a new daemon we cannot reach yet, and
+         * forward_lost then writes off its whole subtree.  Nothing in a grow needs the new tree
          * before the WIREUP: a secondary launch is never tree-spawned, and
          * the new daemons report to us directly.  So the switch is made in
          * vm_ready, by the broadcast that tells everyone else to make it. */
         if (1 >= prte_rml_base.n_dmns) {
+            /* nobody can have left yet, so here the two are the same - save
+             * in a bootstrapped DVM, whose ranks need not be consecutive, and
+             * the tree is laid out over the span */
+            prte_process_info.num_daemons = daemons->num_procs;
             prte_rml_compute_routing_tree();
         }
     }
@@ -4025,15 +4041,23 @@ void prte_plm_base_reset_dvm_node(prte_node_t *node)
  * the grow was refused although every daemon came up (see uniform_topology).
  * Every *other* target is handled by whether a daemon actually came up:
  *
- *   - a target that started (PRTE_PROC_FLAG_ALIVE) is terminated using the same
- *     PRTE_DAEMON_SHRINK_CMD the DVM shrink path uses, sent to it directly.  It
- *     is then marked departed, as a shrink's completion marks its targets, so
- *     the comm failure its exit raises is the errmgr's harmless echo.  Left
- *     alive, that exit would be taken for an unexpected loss: reported as a
- *     node that died, the node marked down, and the departure counted then;
- *   - a target that never started has no daemon to signal, so its launch-time
- *     daemon-count bump is reverted here (no comm-failure event will arrive for
- *     it).
+ *   - a target that has reported (it has given us an address) is terminated
+ *     using the same PRTE_DAEMON_SHRINK_CMD the DVM shrink path uses, sent to
+ *     it directly.  It is then marked departed, as a shrink's completion marks
+ *     its targets, so the comm failure its exit raises is the errmgr's harmless
+ *     echo.  Left alive, that exit would be taken for an unexpected loss:
+ *     reported as a node that died, the node marked down, and the departure
+ *     counted then;
+ *   - a target that has not reported cannot be told anything, so its launch-time
+ *     daemon-count bump is reverted here (no comm-failure event need arrive for
+ *     it) and its rank is recorded as gone.  Nothing is sent to such a rank, so
+ *     should it have connected, or connect later (prte_oob_tcp_peer_accept),
+ *     the connection is closed, and it exits on that.
+ *
+ * A target that has not reported, the trigger included, is also counted in
+ * num_reported.  num_procs is the span of ranks handed out and never comes
+ * down, and progress_daemons() waits for the two to meet: left uncounted, it
+ * would hold up every later grow, waiting for a daemon given up on here.
  *
  * In all cases the node is reset out of the DVM's usable set (see
  * prte_plm_base_reset_dvm_node).  The new nodes carry no application procs — the
@@ -4075,17 +4099,26 @@ static void grow_rollback(prte_grow_campaign_t *camp, pmix_rank_t trigger)
             continue;
         }
         node = dproc->node;
+        if (NULL == dproc->rml_uri) {
+            /* never reported, and no longer expected to */
+            ++daemons->num_reported;
+        }
         if (r != trigger) {
-            if (PRTE_FLAG_TEST(dproc, PRTE_PROC_FLAG_ALIVE)) {
+            if (NULL != dproc->rml_uri) {
                 /* a started daemon — terminate it via the shrink command,
                  * and count it gone once told (see below) */
                 kill[nkill++] = r;
             } else {
-                /* never started: no comm-failure event will arrive, so revert
-                 * its launch-time daemon-count bump here */
+                /* ALIVE says only that its launch was recorded.  Marked as
+                 * the ones we tell are, so a launch failure still to come is
+                 * the errmgr's echo too */
+                PRTE_FLAG_UNSET(dproc, PRTE_PROC_FLAG_ALIVE);
+                dproc->state = PRTE_PROC_STATE_TERMINATED;
                 if (0 < prte_process_info.num_daemons) {
                     --prte_process_info.num_daemons;
                 }
+                prte_rml_route_lost(r);
+                prte_rml_hang_up(r);
             }
         }
         /* detach the node from the DVM's usable set */
@@ -4148,6 +4181,15 @@ static void grow_rollback(prte_grow_campaign_t *camp, pmix_rank_t trigger)
         }
     }
     free(kill);
+}
+
+/* Is this a daemon whose grow was rolled back before it reported?  Its node
+ * was taken from it then, and it never gave us an address.  Only the HNP can
+ * tell: no other daemon records an address here. */
+bool prte_plm_base_daemon_given_up(const prte_proc_t *daemon)
+{
+    return PRTE_PROC_IS_MASTER && NULL == daemon->rml_uri && NULL != daemon->node &&
+           daemon->node->daemon != daemon;
 }
 
 /* did this job ask for the DVM to grow before it launched? */
@@ -4303,6 +4345,7 @@ static void grow_refusal_tell(prte_grow_campaign_t *camp, bool tell_cached, cons
 bool prte_plm_base_grow_target_failed(pmix_rank_t rank)
 {
     prte_grow_campaign_t *camp;
+    prte_job_t *daemons;
 
     /* Outside elastic mode there are no grow campaigns and the daemon loss is
      * the errmgr's to handle exactly as it always has — never report it as
@@ -4331,6 +4374,14 @@ bool prte_plm_base_grow_target_failed(pmix_rank_t rank)
         return false;
     }
     grow_campaign_failed(camp, rank);
+
+    /* Another grow may have been waiting only for the daemons just given up
+     * on, its own having all reported - in which case no report is still to
+     * come that would move it along. */
+    daemons = prte_get_job_data_object(PRTE_PROC_MY_NAME->nspace);
+    if (NULL != daemons && !pmix_list_is_empty(&prte_grow_campaigns)) {
+        progress_daemons(daemons, false);
+    }
     return true;
 }
 

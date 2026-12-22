@@ -470,19 +470,19 @@ persistent ``dead_dmns`` bitmap that ``prte_rml_repair_routing_tree()`` sets
 whenever a rank departs and that ``prte_rml_compute_routing_tree()`` — unlike the
 per-event ``failed_dmns`` set — never re-initializes.  On every recompute the
 departed ranks are restored into ``failed_dmns`` and the freshly-built base tree
-is repaired around them (``prte_rml_update_ancestors`` / ``handle_promotion`` /
-``update_descendants``), so ``radix_is_living`` keeps the hole out of every
+is laid out around them (``radix_slot_holder``), which keeps the hole out of every
 survivor's ancestors, lifeline, and children.  One of the two supporting bugs is
 fixed alongside: the grow path into ``setup_vm`` now resets
 ``map->num_new_daemons`` and ``map->daemon_vpid_start`` on entry rather than
 accumulating them across successive grows.  The other — the VM-ready gate
-(``num_reported == num_procs``) after a hole — is expected to be moot with
-append-only vpids plus the routing fix and is left tracked in #2491.
+(``num_reported == num_procs``) after a hole — needs nothing for a shrunk
+daemon, which reported before it left.  One that never reported is counted when
+its grow is rolled back (:ref:`dvm-grow-campaign-label`).
 
 A brand-new daemon starts with an empty ``dead_dmns`` set, so it could not learn
 the holes from the shrink events it never saw.  That gap is closed in the nidmap.
 ``prte_util_nidmap_create`` now packs the true daemon vpid-space size
-(``prte_process_info.num_daemons``) in addition to the live daemon list, and
+(the daemon job's ``num_procs``) in addition to the live daemon list, and
 ``prte_util_decode_nidmap`` sets ``num_daemons`` from it and marks every vpid in
 ``[0, num_daemons)`` that has no live daemon entry into ``dead_dmns`` before
 (re)computing the routing tree.  A shrunk-out rank is exactly such a gap, so

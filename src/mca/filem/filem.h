@@ -110,6 +110,10 @@ struct prte_filem_base_file_set_1_0_0_t {
     /* Local file reference */
     char *local_target;
 
+    /* Directory a relative local_target is read against - NULL if it is
+     * our own working directory */
+    char *local_dir;
+
     /* Local file reference hints */
     int local_hint;
 

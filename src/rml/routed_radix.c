@@ -144,59 +144,61 @@ int prte_rml_get_subtree_index(pmix_rank_t target)
     return r < prte_rml_base.children.size ? (int)r : -1;
 }
 
-// Update list of ancestors after failures
-void prte_rml_update_ancestors(pmix_data_array_t* ancestors_arr)
+// Is this a list of holders of the slots above me - rank 0 first, then a rank
+// from the subtree of each of my slots in turn, always increasing, and all
+// below my own rank?
+static bool ancestors_ok(const radix_node_t* me, const pmix_data_array_t* arr)
 {
-    pmix_rank_t* ancestors = (pmix_rank_t*) ancestors_arr->array;
+    const pmix_rank_t* ranks = (const pmix_rank_t*) arr->array;
 
-    radix_node_t prev_anc = radix_node(0);
-    for (size_t i = 1; i < ancestors_arr->size; i++) {
-        radix_node_t anc = radix_node(ancestors[i]);
-
-        if (PMIX_RANK_INVALID == anc.rank) {
-            // If the previous ancestor was promoted up past this depth, this
-            // ancestor is prev ancestor's next inheritor.
-            anc = prev_anc;
-            radix_to_next_living(&anc);
-        } else if (!radix_is_living(&anc)) {
-            // Otherwise replace with this ancestor's next inheritor if dead
-            radix_to_next_living(&anc);
-        }
-
-        if (anc.rank == PRTE_PROC_MY_NAME->rank) {
-            // I'm next in line, so I've been promoted and have fewer ancestors
-            for (size_t j = i; j < ancestors_arr->size; j++) {
-                ancestors[j] = PMIX_RANK_INVALID;
-            }
-            break;
-        }
-        if (anc.rank == ancestors[i]) {
-            //No change to this ancestor
-            prev_anc = anc;
-            continue;
-        }
-
-        // Update ancestor to the new rank
-        ancestors[i] = anc.rank;
-        prev_anc = anc;
-
-        // If this ancestor was promoted up my tree, mark anything along its
-        // path as invalid
-        for (size_t j = i+1; j < ancestors_arr->size; j++) {
-            radix_node_t virt_anc = radix_at_depth(&prte_rml_base.cur_node, j);
-            if (!radix_subtree_contains(&virt_anc, anc.rank)) {
-                // This ancestor came from a higher depth's other subtree
-                break;
-            } else if (ancestors[j] == anc.rank) {
-                ancestors[j] = PMIX_RANK_INVALID;
-                break;
-            }
-            ancestors[j] = PMIX_RANK_INVALID;
+    if (arr->size > me->depth) {
+        return false;
+    }
+    for (size_t i = 0; i < arr->size; i++) {
+        radix_node_t slot = radix_at_depth(me, i);
+        if (ranks[i] >= me->rank || !radix_subtree_contains(&slot, ranks[i]) ||
+            (0 == i ? 0 != ranks[i] : ranks[i] <= ranks[i-1])) {
+            return false;
         }
     }
+    return true;
+}
 
-    // Shrink out any now invalid ancestors at the end of the array
+// Update list of ancestors after failures.
+//
+// Each entry is the daemon holding the slot at that depth on my own path to
+// the root, by whatever failures the list was made with. Apply the ones we
+// know: an entry that has died, or whose rank now stands higher up, gives way
+// to the next living rank of its slot's subtree. The search starts from the
+// entry rather than from the slot, because the list says that nothing lower
+// was left to hold it. Where the answer is me, I have been promoted into that
+// slot and the list ends.
+//
+// A list that is not of that form is one a peer sent, and is left as it came:
+// it must not be made to look like a lineage it did not describe.
+void prte_rml_update_ancestors(pmix_data_array_t* ancestors_arr)
+{
+    pmix_rank_t* ancestors;
+    const radix_node_t me = radix_node(PRTE_PROC_MY_NAME->rank);
+
     prte_rml_shrink_ranks(ancestors_arr);
+    ancestors = (pmix_rank_t*) ancestors_arr->array;
+
+    if (ancestors_ok(&me, ancestors_arr)) {
+        for (size_t i = 1; i < ancestors_arr->size; i++) {
+            const radix_node_t slot = radix_at_depth(&me, i);
+            pmix_rank_t above = ancestors[i-1];
+            if (above < ancestors[i] - 1) {
+                above = ancestors[i] - 1;
+            }
+            // never INVALID, as I am living and in the subtree myself
+            ancestors[i] = radix_slot_holder(&slot, above);
+            if (ancestors[i] >= PRTE_PROC_MY_NAME->rank) {
+                prte_rml_resize_ranks(ancestors_arr, i);
+                break;
+            }
+        }
+    }
 
     if (ancestors_arr == &prte_rml_base.ancestors) {
         // Update lifeline/parent only if we're updating my actual ancestors
@@ -207,75 +209,9 @@ void prte_rml_update_ancestors(pmix_data_array_t* ancestors_arr)
     }
 }
 
-// See if we need to promote ourselves after changing the ancestry list
-static void handle_promotion(void)
-{
-    pmix_rank_t depth = prte_rml_base.ancestors.size;
-    if (depth == prte_rml_base.cur_node.depth) {
-        return;
-    }
-
-    // Make sure we can fit up to our max # children
-    prte_rml_resize_ranks(&prte_rml_base.children, prte_rml_base.radix);
-    pmix_rank_t* children = prte_rml_base.children.array;
-
-    radix_to_depth(&prte_rml_base.cur_node, depth);
-    radix_node_t old_subtree = radix_at_depth(&prte_rml_base.cur_node, depth+1);
-
-    size_t idx = 0;
-    radix_node_t iter;
-    RADIX_CHILD_FOREACH(prte_rml_base.cur_node, iter) {
-        if (iter.rank == old_subtree.rank) {
-            radix_node_t me = radix_node(PRTE_PROC_MY_NAME->rank);
-            children[idx++] =
-                radix_rooted_get_next_living(&old_subtree, &me).rank;
-            // No children after my subtree, or I wouldn't have been promoted
-            break;
-        } else {
-            children[idx++] = iter.rank;
-        }
-    }
-    for (; idx < prte_rml_base.children.size; idx++) {
-        children[idx] = PMIX_RANK_INVALID;
-    }
-}
-
 uint32_t prte_rml_tree_version(void)
 {
     return prte_rml_base.tree_version;
-}
-
-static bool release_slot_taken(pmix_rank_t rank, const pmix_rank_t *taken,
-                               size_t ntaken)
-{
-    size_t i;
-
-    for (i = 0; i < ntaken; i++) {
-        if (taken[i] == rank) {
-            return true;
-        }
-    }
-    return false;
-}
-
-/* The daemon standing in a release-tree slot: the first living daemon of the
- * slot's subtree, in the tree's own depth-first order, that no slot above it
- * has already taken.  `taken` holds the occupants of the slot's ancestors.
- * Answers PMIX_RANK_INVALID when the whole subtree is dead or taken, in which
- * case every slot below it is empty too. */
-static pmix_rank_t release_slot_occupant(const radix_node_t *slot,
-                                         const pmix_rank_t *taken, size_t ntaken)
-{
-    radix_node_t cand = *slot;
-
-    if (radix_is_living(&cand) && !release_slot_taken(cand.rank, taken, ntaken)) {
-        return cand.rank;
-    }
-    do {
-        radix_rooted_to_next_living(slot, &cand);
-    } while (PMIX_RANK_INVALID != cand.rank &&
-             release_slot_taken(cand.rank, taken, ntaken));
-    return cand.rank;
 }
 
 /* This daemon's place in the *release* tree - the low-radix one a collective
@@ -283,7 +219,7 @@ static pmix_rank_t release_slot_occupant(const radix_node_t *slot,
  *
  * It is the same radix machinery at a different radix, deliberately.  Sharing
  * it means the release tree inherits the promotion the routing tree already
- * does: a dead node is replaced by the next living one in its subtree, so a
+ * does: a dead node is replaced by the lowest living rank of its subtree, so a
  * failure moves the edges below it and leaves the rest of the tree alone.
  * The alternative - renumbering over the live daemons - is simpler to write
  * and much worse to run: on 64 daemons at radix 3, losing an early daemon
@@ -300,12 +236,9 @@ static pmix_rank_t release_slot_occupant(const radix_node_t *slot,
 int prte_rml_release_tree(pmix_rank_t me, pmix_rank_t *parent,
                           pmix_rank_t **children, size_t *nchildren)
 {
-    /* one slot per level of the tree, and a radix of at least 2 cannot give a
-     * rank more levels than it has bits */
-    pmix_rank_t taken[8 * sizeof(pmix_rank_t)];
     radix_node_t node, iter, pos;
-    pmix_rank_t *kids, occ = PMIX_RANK_INVALID, d;
-    size_t ntaken = 0, n = 0;
+    pmix_rank_t *kids, occ = PMIX_RANK_INVALID, above = PMIX_RANK_INVALID, d;
+    size_t n = 0;
 
     *parent = PMIX_RANK_INVALID;
     *children = NULL;
@@ -319,21 +252,17 @@ int prte_rml_release_tree(pmix_rank_t me, pmix_rank_t *parent,
     }
 
     node = radix_node_in(me, (pmix_rank_t) prte_rml_base.radix2);
-    if (node.depth >= sizeof(taken) / sizeof(taken[0])) {
-        return PRTE_ERR_BAD_PARAM;
-    }
 
     /* Find the slot this daemon actually occupies.
      *
      * Occupancy is decided from the root down, one rule at every slot: a slot
-     * holds the first living daemon of its own subtree, in the tree's
-     * depth-first order, that no slot above it already holds.  A living slot
-     * nobody has taken holds itself, a dead one holds its next living
-     * descendant - and a slot whose daemon has been promoted out of it, to
-     * stand in a dead ancestor's place, holds that daemon's successor.  So a
-     * daemon may climb any number of levels, and the only slots on its way
-     * are the ones on its own path to the root: walk that path and stop where
-     * the answer is us.
+     * holds the lowest living rank of its own subtree that no slot above it
+     * already holds - see radix_slot_holder().  A living slot nobody has taken
+     * holds itself, a dead one holds the lowest living rank below it - and a
+     * slot whose daemon has been promoted out of it, to stand in a dead
+     * ancestor's place, holds that daemon's successor.  So a daemon may climb
+     * any number of levels, and the only slots on its way are the ones on its
+     * own path to the root: walk that path and stop where the answer is us.
      *
      * The third case is the one that is easy to lose, because the vacated slot
      * is not dead.  Climbing only into dead slots does just that: with radix 4
@@ -349,7 +278,7 @@ int prte_rml_release_tree(pmix_rank_t me, pmix_rank_t *parent,
     for (d = 0; d <= node.depth; d++) {
         pos = radix_at_depth(&node, d);
         pos.base = pos.rank;
-        occ = release_slot_occupant(&pos, taken, ntaken);
+        occ = radix_slot_holder(&pos, above);
         if (occ == me) {
             break;
         }
@@ -357,7 +286,7 @@ int prte_rml_release_tree(pmix_rank_t me, pmix_rank_t *parent,
             /* only reachable if we are not alive ourselves */
             break;
         }
-        taken[ntaken++] = occ;
+        above = occ;
     }
     if (occ != me) {
         /* a failed daemon stands nowhere in the tree */
@@ -366,10 +295,7 @@ int prte_rml_release_tree(pmix_rank_t me, pmix_rank_t *parent,
 
     /* Our parent is whoever occupies the slot above ours.  The root has no
      * parent, and is the only daemon allowed to be without one. */
-    if (0 < ntaken) {
-        *parent = taken[ntaken - 1];
-    }
-    taken[ntaken++] = me;
+    *parent = above;
 
     kids = (pmix_rank_t *) malloc((size_t) prte_rml_base.radix2 * sizeof(pmix_rank_t));
     if (NULL == kids) {
@@ -382,8 +308,8 @@ int prte_rml_release_tree(pmix_rank_t me, pmix_rank_t *parent,
     RADIX_CHILD_FOREACH(pos, iter) {
         pmix_rank_t c;
         iter.base = iter.rank;
-        c = release_slot_occupant(&iter, taken, ntaken);
-        if (PMIX_RANK_INVALID == c || c >= prte_rml_base.n_dmns) {
+        c = radix_slot_holder(&iter, me);
+        if (PMIX_RANK_INVALID == c) {
             continue;
         }
         kids[n++] = c;
@@ -398,31 +324,7 @@ int prte_rml_release_tree(pmix_rank_t me, pmix_rank_t *parent,
     return PRTE_SUCCESS;
 }
 
-// Replace failed children after promotion or failures
-static void update_descendants(void)
-{
-    pmix_rank_t* children = (pmix_rank_t*)prte_rml_base.children.array;
-    size_t size = prte_rml_base.children.size;
-
-    prte_rml_base.n_children = 0;
-    for (size_t i = 0; i < size; i++) {
-        if (PMIX_RANK_INVALID == children[i]) {
-            continue;
-        }
-        if (pmix_bitmap_is_set_bit(&prte_rml_base.failed_dmns, children[i])) {
-            radix_node_t child = radix_node(children[i]);
-            children[i] = radix_rooted_get_next_living(&child, &child).rank;
-            if (PMIX_RANK_INVALID == children[i]) {
-                continue;
-            }
-        }
-        prte_rml_base.n_children++;
-    }
-    prte_rml_shrink_ranks(&prte_rml_base.children);
-    return;
-}
-
-// Defined below, shared with prte_rml_compute_routing_tree.
+// Defined below, shared with prte_rml_compute_routing_tree and revival.
 static void build_tree_from_base(void);
 
 void prte_rml_repair_routing_tree(pmix_data_array_t* failed_ranks, bool global,
@@ -506,9 +408,14 @@ void prte_rml_repair_routing_tree(pmix_data_array_t* failed_ranks, bool global,
         prte_rml_base.tree_version += (uint32_t) status.failed_ranks.size;
         // Skip this work for global, since it will have already been done
         // in the local update
-        prte_rml_update_ancestors(&prte_rml_base.ancestors);
-        handle_promotion();
-        update_descendants();
+        /* Rebuilt from the base positions, as a grow and a revival do, rather
+         * than repaired from the arrays as they stand.  A dead daemon in a
+         * child slot is replaced from the subtree that slot holds, and the
+         * array does not record the slot once its daemon has been replaced:
+         * looking below the replacement when it died in its turn found
+         * nothing if it had come from the bottom of the slot's subtree, and
+         * dropped the living daemons still there. */
+        build_tree_from_base();
     }
 
     if (status.prev_ancestors.size != prte_rml_base.ancestors.size) {
@@ -899,35 +806,45 @@ int prte_rml_route_lost(pmix_rank_t route)
 }
 
 // Derive our placement in the routing tree from the fault-free radix positions,
-// then route around whatever is currently marked failed. Shared by the initial
-// compute and by revival: both must rebuild from the base positions rather than
-// mutate the current (already-healed) arrays. Rebuilding from base is what lets
-// revival re-insert a returned ancestor -- update_ancestors only ever walks a
-// dead ancestor forward to its next living inheritor, so it can shorten a list
-// but never grow one; starting from the full-depth base list and dropping the
-// still-failed ranks yields the correct list in either direction.
+// routing around whatever is currently marked failed. Shared by the initial
+// compute, by fault repair and by revival: all must rebuild from the base
+// positions rather than mutate the current (already-healed) arrays. Rebuilding
+// from base is what lets revival re-insert a returned ancestor --
+// update_ancestors only ever moves an entry on to a higher rank or drops it, so
+// it can shorten a list but never grow one; starting from the full-depth base
+// list and dropping the still-failed ranks yields the correct list in either
+// direction.
 static void build_tree_from_base(void)
 {
     prte_rml_base.cur_node = radix_node(PRTE_PROC_MY_NAME->rank);
 
-    // Build array of ancestors
+    // Build array of ancestors, which also settles our parent
     size_t n_ancestors = prte_rml_base.cur_node.depth;
     prte_rml_resize_ranks(&prte_rml_base.ancestors, n_ancestors);
     pmix_rank_t* ancestors = (pmix_rank_t*) prte_rml_base.ancestors.array;
     for (size_t i = 0; i < n_ancestors; i++) {
         ancestors[i] = radix_at_depth(&prte_rml_base.cur_node, i).rank;
     }
-    prte_rml_base.lifeline =
-        n_ancestors == 0 ? PMIX_RANK_INVALID : ancestors[n_ancestors-1];
-    PRTE_PROC_MY_PARENT->rank = prte_rml_base.lifeline;
+    prte_rml_update_ancestors(&prte_rml_base.ancestors);
 
-    // Build array of children
+    // The slot we hold is the one below our last ancestor, which is above our
+    // own if we have been promoted
+    radix_to_depth(&prte_rml_base.cur_node, prte_rml_base.ancestors.size);
+
+    // Build array of children: whoever holds each slot below that one. One of
+    // those is on the path we climbed, if we were promoted, and is held by
+    // whoever succeeds us there.
     prte_rml_resize_ranks(&prte_rml_base.children, prte_rml_base.radix);
     pmix_rank_t* children = (pmix_rank_t*) prte_rml_base.children.array;
-    radix_node_t child;
+    radix_node_t slot;
     size_t child_index = 0;
-    RADIX_CHILD_FOREACH(prte_rml_base.cur_node, child) {
-        children[child_index++] = child.rank;
+    prte_rml_base.n_children = 0;
+    RADIX_CHILD_FOREACH(prte_rml_base.cur_node, slot) {
+        children[child_index] = radix_slot_holder(&slot, PRTE_PROC_MY_NAME->rank);
+        if (PMIX_RANK_INVALID != children[child_index]) {
+            prte_rml_base.n_children++;
+        }
+        child_index++;
     }
     // Clear the tail. resize_ranks only fills with INVALID the slots it newly
     // creates, and it is a no-op when the array is already radix long - so
@@ -939,15 +856,6 @@ static void build_tree_from_base(void)
         children[child_index] = PMIX_RANK_INVALID;
     }
     prte_rml_shrink_ranks(&prte_rml_base.children);
-    prte_rml_base.n_children = prte_rml_base.children.size;
-
-    // Route the freshly-built base tree around any failed rank - the same
-    // ancestry/child repair a fault would perform. These helpers consult
-    // failed_dmns via radix_is_living and are no-ops when nothing is failed,
-    // so it is safe to run them unconditionally.
-    prte_rml_update_ancestors(&prte_rml_base.ancestors);
-    handle_promotion();
-    update_descendants();
 }
 
 void prte_rml_compute_routing_tree(void)

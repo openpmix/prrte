@@ -93,6 +93,10 @@ typedef struct {
                                     may not have started, or may be behind a firewall - from
                                     one that was running and has since gone away, and the two
                                     need opposite advice. */
+    bool no_direct;            /**< we gave up connecting to this peer, and it is not a
+                                    routing-tree neighbour: what would go to it directly goes
+                                    through the tree, until a connection to it comes up.  Main
+                                    progress thread only. */
     int num_retries;
     time_t first_attempt; /**< wall-clock time of the first connection attempt in the current
                                retry sequence; 0 until the first retry is scheduled.  Used to

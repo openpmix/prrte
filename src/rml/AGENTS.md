@@ -42,7 +42,7 @@ TCP. If you find such comments, they are cruft — fix them.
 
 | File | Responsibility |
 |------|----------------|
-| `routed_radix.c` | `prte_rml_get_route` (next hop toward a target), subtree indexing, and the tree (re)computation used on startup and after faults: `compute_routing_tree`, `repair_routing_tree`, `update_ancestors`, promotion/descendant fixups, `route_lost`. Also maintains `prte_rml_base.dead_dmns` — the *permanent* departed-daemon set that survives the recomputes an elastic grow triggers. |
+| `routed_radix.c` | `prte_rml_get_route` (next hop toward a target), subtree indexing, and the tree (re)computation used on startup and after faults: `compute_routing_tree`, `repair_routing_tree`, `update_ancestors`, `build_tree_from_base`, `route_lost`, and the release tree (`prte_rml_release_tree`). Also maintains `prte_rml_base.dead_dmns` — the *permanent* departed-daemon set that survives the recomputes an elastic grow triggers. |
 | `radix.h` | Header-only radix-tree math over daemon ranks: parent/child/sibling navigation, `subtree_contains`/`subtree_index`, depth motion, and "next living" traversal that skips failed ranks. Pure functions on rank numbers, no I/O. |
 
 **Fault tolerance / reliability (newer; not collapse cruft):**
@@ -96,7 +96,8 @@ deprecated synonym — note it is **not** `prte_rml_radix`, which is silently
 ignored). `prte_rml_get_route(target)` returns: `target` if it is me; my parent
 (lifeline) if `target` is outside my subtree; otherwise the child whose subtree
 contains `target`. After a daemon fault, `prte_rml_repair_routing_tree`
-recomputes ancestors, children, and possible self-promotion, packages the delta
+rebuilds ancestors, children, and possible self-promotion from the base
+positions (`build_tree_from_base`), packages the delta
 into a `prte_rml_recovery_status_t`, and notifies the RML, grpcomm, filem, and
 relm fault handlers.
 
@@ -217,18 +218,23 @@ consumer indexes the array as `pmix_rank_t[]` and `update_ancestors` writes
 through it, so an array of another element type is refused before any of them
 sees it; a list that fails is handled as one that failed to unpack.
 
-Three things here are load-bearing, and two of them were bugs:
+Several things here are load-bearing, and two of them were bugs:
 
-- **Do not pad the report out to our own length.** `update_ancestors` fills an
-  empty slot with "the previous ancestor's next inheritor", which is right for a
-  hole in the middle of a real list and nonsense for a slot invented past its
-  end. The reconciliation used to pad, and a report of `[0]` — all the HNP sends
-  when it adopts a grandchild after losing the daemon between — became `[0,2]` at
-  radix 2, rank 2 being the root's *other* child and no ancestor of the receiver
-  at any point in the DVM's life. That reconciled against nothing, and an
-  unplaceable adoption notice is a `FORCED_EXIT`. The trigger was not exotic: a
-  dead interior daemon whose parent noticed before its grandchild did. A
-  legitimately shorter report is what the tail loop handles.
+- **Do not pad the report out to our own length.** A report of `[0]` is all the
+  HNP sends when it adopts a grandchild after losing the daemon between, and it
+  says that every ancestor the receiver counts past its end is gone — which is
+  what the tail loop reads from it. The reconciliation used to pad, the
+  invented slot was filled with a daemon that was no ancestor of the receiver
+  at any point in the DVM's life, and an unplaceable adoption notice is a
+  `FORCED_EXIT`. The trigger was not exotic: a dead interior daemon whose parent
+  noticed before its grandchild did.
+
+- **A report that is not a lineage is left as it came.** `update_ancestors`
+  applies our failures only to a list that has the form of one — rank 0, then a
+  rank from the subtree of each slot on our own path in turn, always
+  increasing, all below our own. Moving the entries of any other list up to the
+  next living rank of our own slots could turn it into a lineage it never
+  described, and reconciling with that buries a living daemon.
 
 - **A rank that has RETURNED may not be inferred dead.** `revived_dmns` records
   them (set by `prte_rml_revive_routing_tree`, cleared when a death is actually
@@ -239,7 +245,7 @@ Three things here are load-bearing, and two of them were bugs:
   abandons the whole reconciliation rather than skipping the one rank.
 
 - **Nothing may be left marked.** The walk sets bits in `failed_dmns` as it
-  hypothesises, because that is what makes `update_ancestors` step past a rank;
+  hypothesises, because that is what makes `update_ancestors` pass over a rank;
   every one of them is cleared again before returning, since deciding whether any
   of it is real is the *caller's* job.
 
@@ -257,6 +263,9 @@ Three things here are load-bearing, and two of them were bugs:
 including both bugs above, by standing the two views up directly — each report
 is the ancestor list the peer's own `compute_routing_tree()` produces from the
 failures that peer knows about, so a change to the radix math moves both sides.
+`test_reconcile_all_views` then asks it of every pair of failure sets eight
+daemons can hold: honest views always reconcile, and only a daemon the sender
+knew to be gone is inferred to be.
 
 **What the container harness cannot force.** The swarm case
 (`contrib/dockerswarm/run-tests.sh`, "a re-homed daemon reports the lineage
@@ -286,23 +295,41 @@ its children are `r+W, r+2W, ..., r+(radix)W`, and its subtree is every rank
 `radix_subtree_contains` is exactly that congruence test, which is why it is a
 single modulo rather than a walk.
 
-Two traversal helpers matter for fault recovery, and both are easy to misread:
+### Who holds a slot
 
-- `radix_to_next` walks the tree **depth-first, right-first**, and
-  `radix_to_next_living` keeps walking until it lands on a rank that is not in
-  `failed_dmns`. That is how `update_ancestors` finds a dead ancestor's
-  inheritor and how `update_descendants` replaces a dead child. If this walk
-  ever ends early, live daemons silently vanish from the repaired tree — there
-  is no other signal.
+One rule, in one function, for every slot of both trees: **a slot is held by the
+lowest living rank of its subtree that stands nowhere higher up**
+(`radix_slot_holder`). A living daemon holds its own slot unless it has climbed
+out of it; a dead one's goes to the lowest living rank below it, whose own slot
+goes to the lowest living rank below *that*. A parent holds the lowest living
+rank of a subtree its children's are part of, so everybody standing above a
+slot has a lower rank than whoever holds it — comparing with the parent's
+holder alone is enough to pass over all of them, and **a parent always has a
+lower rank than its children**.
+
+- **A grow moves nobody.** Its daemons take the highest ranks there are — vpids
+  are never reused — so none of them can be the lowest living rank of a subtree
+  that has another, and they stand only in slots nobody held. That is why the
+  rule is the *lowest* rank and not, say, the first one a walk of the tree
+  meets: the walk used to be depth-first from the right, where the highest
+  ranks are, so a grown daemon took over a slot an existing one was holding. It
+  became the parent of daemons that had not heard of it and learned of the grow
+  through it; the round numbers it did not know split their fences, and the
+  reliable-messaging links it broke were not recovered, a grow not being a
+  fault. `test_grow_keeps_existing_daemons` holds it over random departures.
+- **Every daemon applies it from the same three things** — the daemon count, the
+  radix and the failed set — so nothing is agreed or negotiated. A daemon finds
+  its own slot by walking its path from the root until the answer is itself.
+  Its ancestors are the holders it passed, and its children the holders of the
+  slots below. Parent and children come from one rule, so they cannot name
+  different trees.
 - Ranks are dense in `[0, n_dmns)`. Any candidate rank equal to `n_dmns` is one
-  past the end, not the last one. This bit once: the walk stepped in from a
-  node's rightmost child slot while testing `> n_dmns`, so a node whose
-  rightmost slot landed exactly on `n_dmns` — rank 0 with the default radix 64
-  in a **64-daemon DVM**, for instance — stopped on a rank that does not exist.
+  past the end, not the last one.
 
-`test/unit/rml/test_rml_routing.c` pins both properties over a matrix of radices
-and DVM sizes: every rank has exactly one parent, and the depth-first walk from
-the root visits every rank exactly once.
+`test/unit/rml/test_rml_routing.c` holds both trees, and the route from every
+daemon to every other, to a layout made from the rule alone
+(`test_slot_rule`), and the bare tree to its shape (every rank has exactly one
+parent).
 
 ### Radix values below 2 are not valid
 
@@ -312,20 +339,29 @@ a degenerate-but-workable tree. `prte_rml_register` is the single point where a
 user value enters, and it clamps there with a warning. Do not "support" radix 1
 by special-casing the math.
 
-### Recomputing the tree is not the same as repairing it
+### Every change to the tree is a rebuild from base
 
 `prte_rml_compute_routing_tree` runs at open **and again on every DVM grow**,
-and `prte_rml_revive_routing_tree` shares its helper (`build_tree_from_base`).
-Both rebuild from the fault-free radix positions and then route around whatever
-is currently failed. Two consequences to keep in mind when editing that helper:
+and `prte_rml_repair_routing_tree` and `prte_rml_revive_routing_tree` share its
+helper (`build_tree_from_base`). All three rebuild from the fault-free radix
+positions and then route around whatever is currently failed. It costs under
+two microseconds and does not grow with the DVM: a daemon lays out only its own
+ancestors and child slots. Things to keep in mind when editing that helper:
 
+- Do not go back to repairing the arrays as they stand. The child array says who
+  holds a slot, not which slot it is; a repair that looked for a dead child's
+  replacement below the rank it found there was right only while that rank was
+  the slot's own. Once a replacement had been written in, its own death was
+  searched for below *it*, and the slot was dropped with living daemons still
+  in it. `test_repair_matches_rebuild` (`test/unit/rml`) holds a sequence of
+  losses to the tree a fresh compute gives.
 - It must **fully overwrite** the children array, not just write as many slots
   as there are children. `prte_rml_resize_ranks` fills only the slots it newly creates
   and is a no-op when the array is already `radix` long, so a partially-written
   array keeps the previous computation's children in its tail.
 - It is the only place a returned (revived) rank can reappear.
-  `prte_rml_update_ancestors` only ever walks a dead ancestor *forward* to its
-  inheritor, so it can shorten an ancestor list but never grow one — rebuilding
+  `prte_rml_update_ancestors` only ever moves an entry on to a higher rank or
+  drops it, so it can shorten an ancestor list but never grow one — rebuilding
   from base is what makes a revival possible at all.
 
 ## Lateral links — sends that deliberately bypass the tree
@@ -395,7 +431,17 @@ and `prte_rml_is_lateral_only()` is the single test the fault path uses:
   collective can end or re-plan — and does nothing else. If the peer really
   died, the daemons for which it *is* a tree neighbour will detect that and the
   global fault notice arrives the usual way. Declaring it from here would be
-  duplicative, and on a merely dropped socket simply wrong.
+  duplicative, and on a merely dropped socket simply wrong. That binds the
+  caller as well: `route_lost` answers `PRTE_SUCCESS` for a lateral loss, and
+  `prte_mca_oob_tcp_component_lost_connection` must not raise `COMM_FAILED` on
+  the strength of it - on the HNP that marks the node down and ends its jobs.
+  The one exception is a rank already in `failed_dmns` in an elastic DVM: a
+  completed shrink records its targets there while they are still leaving, and
+  waits for that event to learn that one has left.
+- **Both ends register the link**, the receiver when a message arrives along it
+  (`note_direct_sender()` in `grpcomm_xcast.c`). Registered only on its first
+  send, a daemon yet to ack took the drop for a tree fault - for the loss of
+  its lifeline, if the sender was the HNP.
 - **`lateral_links` is not re-initialised by `compute_routing_tree`**, for the
   same reason `dead_dmns` is not: a grow reshapes the tree but does not
   dissolve the exchange partners a collective is midway through talking to.
@@ -570,8 +616,8 @@ worth stating rather than re-deriving:
   *Which thread services a peer's socket*, before adding anything to those
   handlers' reach.
 - **`prte_rml_epoch_ok` runs off the progress thread.** It is called straight
-  from the OOB recv handler, so it - alone in this directory - takes a mutex
-  around the `peer_epochs` table it reallocates. Anything else a socket handler
+  from the OOB recv handler, so it takes a mutex around the `peer_epochs`
+  table it reallocates - as everything that reads or writes that table must. Anything else a socket handler
   is made to call has to be safe the same way, or has to be thread-shifted.
 - **The wire header is not an ABI.** `prte_oob_tcp_hdr_t` is exchanged only
   among daemons of the *same* DVM, which all run the same build. You may change

@@ -995,6 +995,11 @@ void prte_daemon_recv(int status, pmix_proc_t *sender,
             prte_filem.job_complete(job);
         }
 
+        /* and so are the numbers of its fences, and the operations in flight
+         * that were waiting for it, which a daemon keeps for any it relayed,
+         * whether or not it knows the job */
+        prte_grpcomm_job_done(job);
+
         /* look up job data object */
         if (NULL == (jdata = prte_get_job_data_object(job))) {
             /* we can safely ignore this request as the job

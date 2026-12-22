@@ -2929,13 +2929,13 @@ static int test_departed_jobs(void)
           1 == pmix_list_get_size(&prte_pmix_server_globals.departed_jobs));
 
     /* the bound holds, and it is the OLDEST that is dropped */
-    for (i = 2; i <= 40; i++) {
+    for (i = 2; i <= 300; i++) {
         snprintf(ns, sizeof(ns), "unit-test-dep@%d", i);
         prte_pmix_server_job_departed(ns);
     }
     CHECK("the list stays bounded",
-          32 >= pmix_list_get_size(&prte_pmix_server_globals.departed_jobs));
-    PMIX_LOAD_NSPACE(last, "unit-test-dep@40");
+          256 >= pmix_list_get_size(&prte_pmix_server_globals.departed_jobs));
+    PMIX_LOAD_NSPACE(last, "unit-test-dep@300");
     CHECK("the most recent departure is still known",
           prte_pmix_server_job_has_departed(last));
     CHECK("the oldest has aged out", !prte_pmix_server_job_has_departed(first));

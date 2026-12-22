@@ -48,6 +48,8 @@ name: ${PRTE_SWARM:-prte}swarm
 x-node: &node
   image: ${IMAGE:-prte-swarm:latest}
   networks: [dvm]
+  # so that a test can make one node unreachable from another (`ip route`)
+  cap_add: [NET_ADMIN]
   tty: true
   # Cap what the json-file log driver keeps.  Docker's default is UNBOUNDED:
   # whatever a container's main process writes to stdout/stderr is kept

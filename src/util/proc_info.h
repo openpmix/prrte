@@ -69,7 +69,10 @@ typedef struct prte_process_info_t {
     char *my_hnp_uri;           /**< Contact info for my hnp */
     pmix_proc_t my_parent;      /**< Name of my parent (or my HNP if no parent was specified) */
     pid_t hnp_pid;              /**< hnp pid - used if singleton */
-    pmix_rank_t num_daemons;    /**< number of daemons in system */
+    pmix_rank_t num_daemons;    /**< number of daemons in system.  In the HNP, those there
+                                     are now - the span of ranks handed out, which goes on
+                                     including any that left, is the daemon job's num_procs.
+                                     In any other daemon, that span (see the nidmap) */
     int num_nodes;              /**< number of nodes in the job */
     char *nodename;             /**< string name for this node */
     char **aliases;             /**< aliases for this node */

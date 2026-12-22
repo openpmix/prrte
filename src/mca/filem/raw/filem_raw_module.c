@@ -490,6 +490,18 @@ void prte_filem_raw_recv_ack(int status, pmix_proc_t *sender, pmix_data_buffer_t
     free(file);
 }
 
+/* the directory app's relative preload names are read against, or NULL */
+static char *preload_dir(prte_app_context_t *app)
+{
+    char *dir = NULL;
+
+    if (!prte_get_attribute(&app->attributes, PRTE_APP_PRELOAD_DIR, (void **) &dir,
+                            PMIX_STRING)) {
+        return NULL;
+    }
+    return dir;
+}
+
 static int raw_preposition_files(prte_job_t *jdata,
                                  prte_filem_completion_cbfunc_t cbfunc,
                                  void *cbdata)
@@ -538,6 +550,7 @@ static int raw_preposition_files(prte_job_t *jdata,
                                  PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), app->app));
             fs = PMIX_NEW(prte_filem_base_file_set_t);
             fs->local_target = strdup(app->app);
+            fs->local_dir = preload_dir(app);
             fs->target_flag = PRTE_FILEM_TYPE_EXE;
             pmix_list_append(&fsets, &fs->super);
             /* if we are preloading the binary, then the app must be in relative
@@ -578,6 +591,7 @@ static int raw_preposition_files(prte_job_t *jdata,
             for (j = 0; NULL != files[j]; j++) {
                 fs = PMIX_NEW(prte_filem_base_file_set_t);
                 fs->local_target = strdup(files[j]);
+                fs->local_dir = preload_dir(app);
                 /* the archive suffix is at the END of the name, not after
                  * its first dot - "run.v2.tar.gz" is every bit as much a
                  * gzipped tarball as "run.tar.gz", and reading from the
@@ -662,6 +676,12 @@ static int raw_preposition_files(prte_job_t *jdata,
                 cbfunc(PRTE_ERR_BAD_PARAM, cbdata);
             }
             return PRTE_SUCCESS;
+        }
+        /* from here on the name is only used to find the file */
+        if (NULL != fs->local_dir && !pmix_path_is_absolute(fs->local_target)) {
+            cptr = pmix_os_path(false, fs->local_dir, fs->local_target, NULL);
+            free(fs->local_target);
+            fs->local_target = cptr;
         }
     }
 
@@ -753,8 +773,8 @@ static int raw_preposition_files(prte_job_t *jdata,
 
         /* attempt to open the specified file */
         if (0 > (fd = open(fs->local_target, O_RDONLY))) {
-            pmix_output(0, "%s CANNOT ACCESS FILE %s", PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
-                        fs->local_target);
+            prte_show_help_job(jdata, "help-prte-filem-raw.txt", "preload-cannot-open", true,
+                               fs->local_target, prte_process_info.nodename, strerror(errno));
             PMIX_RELEASE(item);
             /* record the failure and stop queueing further files, but do NOT
              * tear down the outbound here: files already handed to send_chunk

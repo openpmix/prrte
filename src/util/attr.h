@@ -105,6 +105,7 @@ typedef uint8_t prte_app_context_flags_t;
  * memory by. Takes precedence over the job's PRTE_JOB_MEMBIND. */
 #define PRTE_APP_MEMBIND            43 /* uint16_t memory binding attribute */
 #define PRTE_APP_MAP_NIC            44 /* uint16_t: NICs from its GPU's root complex given to each proc */
+#define PRTE_APP_PRELOAD_DIR        45 /* char* directory that relative names of files to preload are read against */
 
 #define PRTE_APP_MAX_KEY 100
 
@@ -145,7 +146,8 @@ typedef uint16_t prte_job_flags_t;
 #define PRTE_JOB_FLAG_LAUNCH_PENDING    0x0002 // registered to launch, launch message not yet broadcast (master only)
 #define PRTE_JOB_FLAG_RESTARTED         0x0004 // some procs in this job are being restarted
 #define PRTE_JOB_FLAG_ABORTED           0x0008 // did this job abort?
-#define PRTE_JOB_FLAG_TERMINATING       0x0010 // check_complete has begun this job's termination (master only)
+#define PRTE_JOB_FLAG_TERMINATING       0x0010 // the job is over: on the master, check_complete has begun its termination;
+                                               // on a daemon, the master has said so
 #define PRTE_JOB_FLAG_FORWARD_OUTPUT    0x0020 // forward output from the apps
 #define PRTE_JOB_FLAG_DO_NOT_MONITOR    0x0040 // do not monitor apps for termination
 #define PRTE_JOB_FLAG_FORWARD_COMM      0x0080 //

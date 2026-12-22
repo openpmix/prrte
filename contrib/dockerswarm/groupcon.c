@@ -28,6 +28,12 @@
  *                    rank only, so everyone else blocks inside the fence
  *                    for that long and a daemon can be killed while the
  *                    allgather is genuinely in flight
+ *       --again FILE after the destruct, construct and destruct the group
+ *                    once more, the last rank waiting for FILE to exist
+ *                    before it joins: a second operation of the same name,
+ *                    held part-way for as long as the test likes
+ *       --churn <n>  construct and destruct n groups, named <groupID>-0 on,
+ *                    instead of the one
  *       --delay <s>  sleep this long before calling construct (or fence).  Staggering
  *                    the ranks is what makes the collective still be in
  *                    flight when a daemon is killed; without it the
@@ -45,6 +51,8 @@
  *   GRP <rank> GRANK0 <jobrank> MATCH|MISMATCH   (group rank 0, resolved through
  *                                    the group name, vs the membership's first)
  *   GRP <rank> DESTRUCT <status>
+ *   GRP <rank> AGAIN <status>        (construct and destruct, --again)
+ *   GRP <rank> CHURN <n>             (groups made and destructed, --churn)
  *   GRP <rank> DONE <rc>
  *
  * Why this exists, and why it cannot be a unit test:
@@ -131,6 +139,23 @@ static void reg_handler(pmix_status_t status, size_t refid, void *cbdata)
 }
 #endif
 
+/* construct a group of these procs, with no directives, and destruct it */
+static pmix_status_t make_and_end(const char *id, pmix_proc_t *procs, uint32_t nprocs)
+{
+    pmix_info_t *res = NULL;
+    size_t nres = 0;
+    pmix_status_t rc;
+
+    rc = PMIx_Group_construct(id, procs, nprocs, NULL, 0, &res, &nres);
+    if (NULL != res) {
+        PMIX_INFO_FREE(res, nres);
+    }
+    if (PMIX_SUCCESS == rc) {
+        rc = PMIx_Group_destruct(id, NULL, 0);
+    }
+    return rc;
+}
+
 int main(int argc, char **argv)
 {
     pmix_status_t rc, ret;
@@ -152,6 +177,9 @@ int main(int argc, char **argv)
     int holdlast = 0;
     int tmo = 0;
     int delayothers = 0;
+    int churn = 0;
+    const char *again = NULL;
+    char churnid[256];
 
     int failures = 0;
     int i, npos = 0;
@@ -187,8 +215,10 @@ int main(int argc, char **argv)
              * construct is in flight - its other members already in - for
              * that long */
             holdlast = atoi(argv[++i]);
-
-
+        } else if (0 == strcmp(argv[i], "--again") && (i + 1) < argc) {
+            again = argv[++i];
+        } else if (0 == strcmp(argv[i], "--churn") && (i + 1) < argc) {
+            churn = atoi(argv[++i]);
         } else if (0 == npos) {
             grpid = argv[i];
             ++npos;
@@ -200,7 +230,8 @@ int main(int argc, char **argv)
     if (NULL == grpid) {
         fprintf(stderr,
                 "usage: %s [--ft] [--fence] [--reverse] [--delay <s>] [--hold-last <s>] "
-                "[--timeout <s>] [--delay-others <s>] <groupID> [seconds]\n",
+                "[--timeout <s>] [--delay-others <s>] [--again <file>] [--churn <n>] "
+                "<groupID> [seconds]\n",
                 argv[0]);
         return 2;
     }
@@ -294,6 +325,22 @@ int main(int argc, char **argv)
         if (PMIX_SUCCESS != rc) {
             failures++;
         }
+        goto done;
+    }
+
+    /* --churn: many short groups, each of its own name */
+    if (0 < churn) {
+        for (i = 0; i < churn; i++) {
+            snprintf(churnid, sizeof(churnid), "%s-%d", grpid, i);
+            rc = make_and_end(churnid, procs, nprocs);
+            if (PMIX_SUCCESS != rc) {
+                printf("GRP %u CHURN-FAIL %d %s\n", myproc.rank, i, PMIx_Error_string(rc));
+                failures++;
+                break;
+            }
+        }
+        printf("GRP %u CHURN %d\n", myproc.rank, i);
+        fflush(stdout);
         goto done;
     }
 
@@ -501,6 +548,20 @@ int main(int argc, char **argv)
     fflush(stdout);
     if (PMIX_SUCCESS != rc) {
         failures++;
+    }
+
+    if (NULL != again) {
+        if (myproc.rank == (nprocs - 1)) {
+            while (0 != access(again, F_OK)) {
+                usleep(100000);
+            }
+        }
+        rc = make_and_end(grpid, procs, nprocs);
+        printf("GRP %u AGAIN %s\n", myproc.rank, PMIx_Error_string(rc));
+        fflush(stdout);
+        if (PMIX_SUCCESS != rc) {
+            failures++;
+        }
     }
 
 done:
