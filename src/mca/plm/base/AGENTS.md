@@ -134,12 +134,35 @@ a shrink's completion marks its targets. The comm failure each exit raises is
 then the errmgr's echo, not a node that died, and an srun whose daemons have
 all gone this way has exited as expected (see `plm/slurm`).
 
+A target that has **not reported** (`rml_uri` still NULL - `ALIVE` says only
+that its launch was recorded) has no address to be told at. `grow_rollback`
+gives up on it instead: it leaves `num_daemons`, its rank is recorded as gone,
+and it is added to `num_reported`. That last is what lets a later grow finish.
+`num_procs` is the span of ranks handed out and never comes down, so the gate
+in `progress_daemons()` is met only if every rank is accounted for - and since
+counting them can be what meets it, `prte_plm_base_grow_target_failed()` runs
+the gate again when another grow is in flight.
+`prte_plm_base_daemon_given_up()` recognizes such a daemon afterwards: the
+WIREUP packer leaves it out, plm/ssh does not start it if it was still queued,
+and the daemon callback ignores a report from it rather than counting it twice.
+What makes such a daemon exit is losing the HNP, so its connection is closed: by
+`grow_rollback` if it has one, and by `prte_oob_tcp_peer_accept()` if it dials
+in later. Waiting for its report would not do - once a later grow's WIREUP has
+gone out, its rank is a gone one inside the tree, and RELM drops what it sends.
+
 A grow whose daemons all came up can fail too: under `--uniform-nodes`,
 `uniform_topology()` refuses a node that may use different cpus, and calls
 `grow_campaign_failed()` with no trigger (`PMIX_RANK_INVALID`), so nothing is
 routed around.
 
 ### When the HNP's routing tree moves
+
+In the HNP `num_daemons` is a count of the daemons there are, and the daemon
+job's `num_procs` is the span of ranks handed out, which goes on including those
+that left. A grow therefore *adds* its new daemons to the first rather than
+copying the second into it: `filem/raw` and the stack-trace collector wait to
+hear from `num_daemons` daemons. Whatever means the span - the nidmap, the
+routing tree, a new daemon's command line - takes `num_procs`.
 
 `setup_virtual_machine` updates `num_daemons` at once, but it recomputes the
 routing tree **only on the DVM's first launch** (`prte_rml_base.n_dmns` still
@@ -148,12 +171,12 @@ be misled. A grow leaves the HNP's tree alone; `state/dvm`'s `vm_ready()`
 recomputes it immediately before the WIREUP xcast, over `num_procs` (the span
 the nidmap hands every daemon - `num_daemons` may have lost a daemon since).
 
-Switching early is a real bug, not a matter of taste. Existing daemons switch
-only when the WIREUP reaches them, and a grow can place one *under* a new
-daemon. With the grown tree in hand early, the HNP forwarded every broadcast
-of the window to new children it could not reach yet, `forward_lost` wrote off
-their subtrees, and the existing daemons in them never got the broadcast - a
-session signal was accepted and never delivered. Nothing in a grow needs the
+Existing daemons switch only when the WIREUP reaches them, and the HNP switches
+with them. With the grown tree in hand early, it forwarded every broadcast of
+the window to new children it could not reach yet, and `forward_lost` wrote off
+their subtrees. A grow could then place an existing daemon *under* a new one -
+it no longer can, see `src/rml/AGENTS.md` - and a session signal to such a
+daemon was accepted and never delivered. Nothing in a grow needs the
 tree early: secondary launches are never tree-spawned, and new daemons report
 to the HNP directly. For the same reason `grow_rollback` sends its
 `PRTE_DAEMON_SHRINK_CMD` **directly** to each started target - a failed grow

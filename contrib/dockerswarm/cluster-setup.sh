@@ -125,6 +125,7 @@ groupcon   contrib/dockerswarm/groupcon.c
 connector  contrib/dockerswarm/connector.c
 groupinv   contrib/dockerswarm/groupinv.c
 fencer     contrib/dockerswarm/fencer.c
+jobend     contrib/dockerswarm/jobend.c
 pmixloop   contrib/dockerswarm/pmixloop.c
 faulty     contrib/dockerswarm/faulty.c
 envspawn   contrib/dockerswarm/envspawn.c

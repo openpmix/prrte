@@ -1081,6 +1081,11 @@ static void process_launch_list(int fd, short args, void *cbdata)
             break;
         }
         caddy = (prte_plm_ssh_caddy_t *) item;
+        if (prte_plm_base_daemon_given_up(caddy->daemon)) {
+            /* its grow was rolled back while it waited its turn */
+            PMIX_RELEASE(caddy);
+            continue;
+        }
         PRTE_FLAG_SET(caddy->daemon, PRTE_PROC_FLAG_ALIVE);
 
         if (0 < pmix_output_get_verbosity(prte_plm_base_framework.framework_output)) {

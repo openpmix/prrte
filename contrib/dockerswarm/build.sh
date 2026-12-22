@@ -769,6 +769,13 @@ build_linux() {
                 /prrte-src/contrib/dockerswarm/fencer.c \
                 -I"$PMIX_PREFIX/include" -L"$PMIX_PREFIX/lib" -Wl,-rpath,"$PMIX_PREFIX/lib" -lpmix
 
+            # jobend: operations between two jobs, one of which ends without
+            # taking part.
+            echo ">>>> jobend (a job that ends in an operation) test client"
+            gcc ${asan_cflags:-} -O0 -g -o /opt/prte/prte/bin/jobend \
+                /prrte-src/contrib/dockerswarm/jobend.c \
+                -I"$PMIX_PREFIX/include" -L"$PMIX_PREFIX/lib" -Wl,-rpath,"$PMIX_PREFIX/lib" -lpmix
+
             # pmixloop: the reproducer from openpmix issue #4113 -- ranks
             # cycling Init / collecting fence / bare fence / Finalize with a
             # per-rank skew, so one rank opens the next cycle while its peers

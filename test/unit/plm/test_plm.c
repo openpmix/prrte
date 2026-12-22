@@ -63,6 +63,7 @@
 #include "src/util/proc_info.h"
 
 #include "src/rml/rml.h"
+#include "src/rml/oob/oob.h"
 #include "src/mca/rmaps/rmaps_types.h"
 #include "src/mca/state/state.h"
 
@@ -1256,6 +1257,10 @@ static int test_setup_vm(void)
      * started the new daemon as vpid 1 - a rank a live daemon already owns. */
     n3 = pool_node("plm-test-n3", PRTE_NODE_STATE_ADDED);
     jdata = spawn_job("plm-test-job2");
+    CHECK("first pass counted every daemon", 3 == prte_process_info.num_daemons);
+    /* and one of the first two has left meanwhile: the span of vpids does not
+     * shrink for it, but the count of daemons has */
+    --prte_process_info.num_daemons;
     CHECK("setup_vm second pass succeeds",
           PRTE_SUCCESS == prte_plm_base_setup_virtual_machine(jdata));
     CHECK("second pass launches only the added node", 1 == map->num_new_daemons);
@@ -1265,6 +1270,8 @@ static int test_setup_vm(void)
     CHECK("second pass start vpid is not the first pass's",
           map->daemon_vpid_start != first_start);
     CHECK("daemon job spans the new vpid", 4 == daemons->num_procs);
+    CHECK("the count took in the new daemon, not the one that left",
+          3 == prte_process_info.num_daemons);
     PMIX_RELEASE(jdata);
 
     /* A third pass with nothing new: the fast path every component keys off.
@@ -1274,6 +1281,7 @@ static int test_setup_vm(void)
     CHECK("setup_vm third pass succeeds",
           PRTE_SUCCESS == prte_plm_base_setup_virtual_machine(jdata));
     CHECK("third pass launches nothing", 0 == map->num_new_daemons);
+    CHECK("...and counts nothing", 3 == prte_process_info.num_daemons);
     CHECK("third pass start vpid is cleared", PMIX_RANK_INVALID == map->daemon_vpid_start);
     CHECK("third pass marks the daemons reported",
           PRTE_JOB_STATE_DAEMONS_REPORTED == daemons->state);
@@ -1926,6 +1934,136 @@ static int test_malformed_daemon_report(void)
     return failures;
 }
 
+static int daemons_reported = 0;
+static void count_daemons_reported(prte_job_t *jdata, prte_job_state_t state)
+{
+    PRTE_HIDE_UNUSED_PARAMS(jdata);
+    if (PRTE_JOB_STATE_DAEMONS_REPORTED == state) {
+        daemons_reported++;
+    }
+}
+
+/*
+ * progress_daemons() moves a launch along once num_reported meets num_procs,
+ * the span of ranks handed out - which a failed grow leaves where it was.  A
+ * daemon the failed grow gave up on has to be counted all the same, or no
+ * later grow gets past its own daemons reporting.  And should it report after
+ * all, that must not count it twice, nor touch the node it was taken off.
+ */
+static int test_grow_after_failed_grow(void)
+{
+    int failures = 0;
+    pmix_proc_t save_me, dname;
+    prte_job_t *daemons;
+    prte_proc_t *dmn[5];
+    prte_node_t *nd[5];
+    prte_grow_campaign_t *camp;
+    pmix_data_buffer_t *buf;
+    bool save_elastic = prte_elastic_mode, save_started = prte_dvm_started;
+    int save_fence = prte_dvm_launch_fence;
+    pmix_rank_t save_num = prte_process_info.num_daemons;
+    void (*save_job)(prte_job_t *, prte_job_state_t) = prte_state.activate_job_state;
+    void (*save_proc)(pmix_proc_t *, prte_proc_state_t) = prte_state.activate_proc_state;
+
+    memcpy(&save_me, PRTE_PROC_MY_NAME, sizeof(pmix_proc_t));
+    if (PRTE_SUCCESS != setup_vm_globals("plm-test-regrow")) {
+        fprintf(stderr, "FAIL [regrow]: could not build globals\n");
+        memcpy(PRTE_PROC_MY_NAME, &save_me, sizeof(pmix_proc_t));
+        return 1;
+    }
+    prte_state.activate_job_state = count_daemons_reported;
+    prte_state.activate_proc_state = record_proc_state;
+    prte_elastic_mode = true;
+    prte_dvm_started = true;
+    /* the tree repair runs every subsystem's fault handler, and none of them
+     * is up here - a teardown repairs nothing.  That the ranks are recorded
+     * as gone is the dockerswarm case's to check */
+    prte_abnormal_term_ordered = true;
+    PMIX_CONSTRUCT(&prte_grow_campaigns, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_oob_base.peers, pmix_list_t);
+    prte_held_jobs = PMIX_NEW(pmix_pointer_array_t);
+    pmix_pointer_array_init(prte_held_jobs, 1, INT_MAX, 1);
+    daemons = prte_get_job_data_object(PRTE_PROC_MY_NAME->nspace);
+    daemons->num_reported = 1;
+    for (int n = 1; n < 5; n++) {
+        char name[32];
+
+        snprintf(name, sizeof(name), "plm-test-n%d", n);
+        nd[n] = pool_node(name, PRTE_NODE_STATE_ADDED);
+        dmn[n] = PMIX_NEW(prte_proc_t);
+        PMIX_LOAD_PROCID(&dmn[n]->name, PRTE_PROC_MY_NAME->nspace, n);
+        dmn[n]->state = PRTE_PROC_STATE_RUNNING;
+        PRTE_FLAG_SET(dmn[n], PRTE_PROC_FLAG_ALIVE);
+        dmn[n]->node = nd[n];
+        PMIX_RETAIN(dmn[n]);
+        nd[n]->daemon = dmn[n];
+        pmix_pointer_array_set_item(daemons->procs, n, dmn[n]);
+    }
+    /* two grows in flight: 1 and 2, neither of which has reported, and 3,
+     * which has */
+    daemons->num_procs = 4;
+    prte_process_info.num_daemons = 4;
+    for (int c = 0; c < 2; c++) {
+        camp = PMIX_NEW(prte_grow_campaign_t);
+        camp->ntargets = (0 == c) ? 2 : 1;
+        camp->targets = (pmix_rank_t *) malloc(camp->ntargets * sizeof(pmix_rank_t));
+        camp->targets[0] = (0 == c) ? 1 : 3;
+        if (0 == c) {
+            camp->targets[1] = 2;
+        }
+        prte_dvm_launch_fence += camp->ntargets;
+        pmix_list_append(&prte_grow_campaigns, &camp->super);
+    }
+    dmn[3]->rml_uri = strdup("prte-test-uri");
+    daemons->num_reported++;
+
+    /* 1 fails, as the errmgr leaves it */
+    PRTE_FLAG_UNSET(dmn[1], PRTE_PROC_FLAG_ALIVE);
+    dmn[1]->state = PRTE_PROC_STATE_FAILED_TO_START;
+    --prte_process_info.num_daemons;
+    daemons_reported = 0;
+    CHECK("regrow: the failure is the grow's", prte_plm_base_grow_target_failed(1));
+    CHECK("regrow: both its daemons are given up", prte_plm_base_daemon_given_up(dmn[1]) &&
+                                                       prte_plm_base_daemon_given_up(dmn[2]));
+    CHECK("regrow: and counted", 4 == daemons->num_reported && 4 == daemons->num_procs);
+    CHECK("regrow: and out of the daemon count", 2 == prte_process_info.num_daemons);
+    CHECK("regrow: the other grow's daemon is not", !prte_plm_base_daemon_given_up(dmn[3]) &&
+                                                        nd[3]->daemon == dmn[3]);
+    CHECK("regrow: and that grow, which waited for no other, goes on", 1 == daemons_reported);
+
+    /* 2 reports after all */
+    PMIX_LOAD_PROCID(&dname, PRTE_PROC_MY_NAME->nspace, 2);
+    daemons_reported = 0;
+    buf = daemon_report(&dname, REPORT_NO_URI);
+    prte_plm_base_daemon_callback(PRTE_SUCCESS, &dname, buf, PRTE_RML_TAG_PRTED_CALLBACK, NULL);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+    CHECK("regrow: a late report is not counted again",
+          4 == daemons->num_reported && 0 == daemons_reported);
+    CHECK("regrow: nor makes a daemon of it", !PRTE_FLAG_TEST(dmn[2], PRTE_PROC_FLAG_ALIVE) &&
+                                                  prte_plm_base_daemon_given_up(dmn[2]));
+    CHECK("regrow: nor touches its old node", NULL == nd[2]->daemon &&
+              !PRTE_FLAG_TEST(nd[2], PRTE_NODE_FLAG_DAEMON_LAUNCHED));
+
+    PMIX_LIST_DESTRUCT(&prte_grow_campaigns);
+    PMIX_LIST_DESTRUCT(&prte_oob_base.peers);
+    PMIX_RELEASE(prte_held_jobs);
+    prte_held_jobs = NULL;
+    prte_abnormal_term_ordered = false;
+    prte_dvm_launch_fence = save_fence;
+    prte_elastic_mode = save_elastic;
+    prte_dvm_started = save_started;
+    prte_process_info.num_daemons = save_num;
+    prte_state.activate_job_state = save_job;
+    prte_state.activate_proc_state = save_proc;
+    fresh_array(&prte_job_data);
+    fresh_array(&prte_node_pool);
+    memcpy(PRTE_PROC_MY_NAME, &save_me, sizeof(pmix_proc_t));
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_grow_after_failed_grow\n");
+    }
+    return failures;
+}
+
 #if PRTE_TEST_PLM_SSH
 /*
  * What plm/ssh reads from Grid Engine to decide whether to warn that
@@ -2074,6 +2212,7 @@ int main(void)
     failures += test_launch_answered_without_job();
     failures += test_late_report_keeps_termination();
     failures += test_malformed_daemon_report();
+    failures += test_grow_after_failed_grow();
     failures += test_reports_from_host_daemon();
 #if PRTE_TEST_PLM_SSH
     failures += test_ge_transport();

@@ -15,6 +15,8 @@ MPMD command line can name its own.
    # stage the executable and two input files out to every node
    shell$ prun -n 4 --preload-binary --preload-files inputs/mesh.dat,params.cfg ./solver
 
+A relative name is taken from the directory the command was run in, whatever
+directory the DVM was started from, and whether or not ``--wdir`` is given.
 The files are read on the DVM master, broadcast to every daemon, and
 written into a staging directory of the job's own on each node, which is
 removed when the job ends.  Just before a daemon forks the application

@@ -160,7 +160,16 @@ resolve_hop:
         return;
     }
     /* do we know this hop? */
-    if (NULL == (peer = prte_oob_tcp_peer_lookup(&hop))) {
+    peer = prte_oob_tcp_peer_lookup(&hop);
+    if (NULL != peer && msg->direct && peer->no_direct && MCA_OOB_TCP_CONNECTED != peer->state) {
+        /* we have tried to reach it directly and could not, and every attempt
+         * costs what the last one did - so take the tree, as below for a
+         * target we have no address for */
+        msg->direct = false;
+        hop.rank = prte_rml_get_route(msg->dst.rank);
+        goto resolve_hop;
+    }
+    if (NULL == peer) {
         /* if this message is going to the HNP, send it direct */
         if (PRTE_PROC_MY_HNP->rank == msg->dst.rank) {
             hop.rank = PRTE_PROC_MY_HNP->rank;

@@ -97,6 +97,7 @@
 void prte_mca_oob_tcp_component_lost_connection(int fd, short args, void *cbdata)
 {
     prte_oob_tcp_peer_op_t *pop = (prte_oob_tcp_peer_op_t *) cbdata;
+    bool lateral;
     PRTE_HIDE_UNUSED_PARAMS(fd, args);
 
     PMIX_ACQUIRE_OBJECT(pop);
@@ -106,10 +107,19 @@ void prte_mca_oob_tcp_component_lost_connection(int fd, short args, void *cbdata
                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(&pop->peer));
 
     if (!prte_finalizing) {
+        /* Asked first: route_lost() forgets a lateral link once it has told
+         * the collective using it. */
+        lateral = prte_rml_is_lateral_only(pop->peer.rank);
         /* activate the proc state */
         if (PRTE_SUCCESS != prte_rml_route_lost(pop->peer.rank)) {
             PRTE_ACTIVATE_PROC_STATE(&pop->peer, PRTE_PROC_STATE_LIFELINE_LOST);
-        } else {
+        } else if (!lateral ||
+                   (prte_elastic_mode && !prte_rml_is_node_up(pop->peer.rank))) {
+            /* A lateral link that drops does not make the daemon at the other
+             * end dead: if it is, its neighbours in the routing tree say so.
+             * The exception is one already recorded as gone.  A completed
+             * shrink records its targets that way while they are still
+             * leaving, and waits for this to tell it that one has left. */
             PRTE_ACTIVATE_PROC_STATE(&pop->peer, PRTE_PROC_STATE_COMM_FAILED);
         }
     }
@@ -137,6 +147,15 @@ void prte_mca_oob_tcp_component_failed_to_connect(int fd, short args, void *cbda
     pmix_output_verbose(OOB_TCP_DEBUG_CONNECT, prte_oob_base.output,
                         "%s tcp:failed_to_connect unable to reach peer %s",
                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(&pop->peer));
+
+    /* A daemon we only wanted a lateral link to is not a routing-tree fault,
+     * and not being able to reach it directly does not make it dead: what was
+     * queued to it is on its way through the tree (tcp_peer_give_up()).  It
+     * stays registered as lateral, in case it connects to us instead. */
+    if (prte_rml_is_lateral_only(pop->peer.rank)) {
+        PMIX_RELEASE(pop);
+        return;
+    }
 
     /* In a bootstrapped DVM the daemons boot independently, so a parent may
      * simply not be up yet when we time out on it.  Rather than treat that as
@@ -176,6 +195,7 @@ static void peer_cons(prte_oob_tcp_peer_t *peer)
     peer->epoch = 0;
     peer->established = false;
     peer->ever_connected = false;
+    peer->no_direct = false;
     peer->num_retries = 0;
     peer->first_attempt = 0;
     PMIX_CONSTRUCT(&peer->send_queue, pmix_list_t);

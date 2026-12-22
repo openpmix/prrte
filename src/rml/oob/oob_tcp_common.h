@@ -28,8 +28,23 @@
 
 #include "prte_config.h"
 
+#ifdef HAVE_SYS_SOCKET_H
+#    include <sys/socket.h>
+#endif
+
 #include "src/rml/oob/oob_tcp.h"
 #include "src/rml/oob/oob_tcp_peer.h"
+
+/* Flags for every write to a connection.  A write to one the far end has
+ * closed is to fail with EPIPE, which its caller deals with, and not raise
+ * SIGPIPE as well: the signal says nothing about which connection it was, and
+ * the callers have no use for it.  Where there is no such flag,
+ * prte_oob_tcp_set_socket_options() asks the socket itself. */
+#if defined(MSG_NOSIGNAL)
+#    define PRTE_OOB_TCP_SEND_FLAGS MSG_NOSIGNAL
+#else
+#    define PRTE_OOB_TCP_SEND_FLAGS 0
+#endif
 
 PRTE_EXPORT void prte_oob_tcp_set_socket_options(int sd);
 PRTE_EXPORT char *prte_oob_tcp_state_print(prte_oob_tcp_state_t state);

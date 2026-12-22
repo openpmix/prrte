@@ -200,6 +200,7 @@ static void gccon(prte_grpcomm_group_t *p)
     p->self_reported = false;
     p->converged = false;
     p->aborting = false;
+    p->job_ended = false;
     p->conflict = false;
     PMIX_DATA_BUFFER_CREATE(p->pblobs);
     p->npblobs = 0;

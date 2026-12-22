@@ -68,6 +68,7 @@ It is **not** a Docker Swarm in the orchestration sense — just ten plain
 | `proctable.c` | A bare PMIx client for the **proc-table and server-URI queries** (`proctable` in the install): `procs`/`localprocs`/`departed`/`serveruri`. Those are the only callers of `prte_pmix_convert_state()`, and the local-vs-global proc-table split has no meaning on one host. `departed` lets half the job exit first, which is what tells a table that is *current* from one that is merely the launch message read back. Drives `src/pmix`. |
 | `peerinfo.c` | A bare PMIx client in which every rank asks **every other rank of its own job** where it is (`peerinfo` in the install): rank, app rank, local/node rank, node id, hostname, cpuset, locality string — and device distances, the one key an off-node peer must be *refused*. The only client here that reads a *peer's* reserved keys, and so the only one that reaches the daemon's derive-on-demand path — everything else either reads back what it put itself or asks about the job. Drives `derive_proc_data()` in `src/prted/pmix/pmix_server_fence.c`. See §20. |
 | `groupcon.c` | A bare PMIx client that drives a **group construct/destruct** (`groupcon` in the install): every rank contributes a local cid, asks for a context id, constructs, reads every peer's contribution back, destructs. Drives grpcomm's `grp_release` on daemons that merely *received* the broadcast. See §15. |
+| `jobend.c` | A bare PMIx client for an operation **between two jobs, one of which ends** without taking part (`jobend` in the install): connect, fence, group construct (plain or fault tolerant) and destruct, naming a proc of a job it is told of, or of one it spawns. Prints before and after the call, so one that never returns shows. |
 | `groupinv.c` | A bare PMIx client that forms a group by **invitation** and asks for a context id (`groupinv` in the install). The highest rank leads, so mapped by node the leader is never the HNP - which is the point: that method runs no collective, so its leader asks for the id through job control and only the HNP holds the pool, so the request has to be relayed. Drives `PRTE_PMIX_GROUP_CTXID` in `src/prted/pmix`. See §15. |
 | `envspawn.c` | A PMIx client that spawns a child job carrying one of every **envar directive** (`envspawn` in the install): SET/ADD/UNSET/PREPEND/APPEND, pinned to a named host, with the child reporting the environment it actually got into a file on its own node. Those directives have no command-line surface — they arrive only on a spawn request — and `odls` applies them on whichever daemon forks the process, so the child has to land somewhere the parent is not. Drives `prte_odls_base_process_envars`. |
 | `roletool.c` | A PMIx tool that asks the DVM for what only some users may have (`roletool` in the install): the scheduler role, which no tool gets, a spawn naming another job as its parent, a new session, a process set over another job's procs. It connects by URI rather than rendezvous file, so it can be run as a **second user** (`setpriv` to uid 65534) against a root DVM, which must refuse it: a v5.0 DVM is single-user. Drives the requester checks in `src/prted/pmix` (`test_requesters`), as root and as that second user. `claim <nspace> <rank>` connects under a name of its choosing, and a URI of `-` attaches to the node's own daemon: run from inside a job, it claims an unused rank of that job, which the master must refuse (`test_prted`) - or PMIx first, `PMIX_ERR_NOT_FOUND`, where it takes a tool only on a rank its host registered. |
@@ -1281,13 +1282,12 @@ cases, because neither can see the other's defect:
   to every case that launches `hostname`, which never fences — so that case
   runs a `fencer` job that spans the grown-in node.
 
-**A grow can also give an *existing* daemon a parent it has not heard of.**
-`test_grpcomm`'s "a grow that hands an existing daemon a new parent" builds
-that shape at `rml_base_radix 2` and runs a job on the re-parented daemon; at
-the default radix every parent is rank 0 and the shape cannot occur. Its
-sibling, "...a new parent it already knows", builds the shape where the new
-parent is an existing daemon displaced by a grown one - it needs all ten
-nodes, and it grows them one at a time so the vpids it names are certain.
+**A grow must also leave the daemons already there where they are.**
+`test_grpcomm`'s two "a grow into a DVM with holes" cases build, at
+`rml_base_radix 2`, the shapes where a new daemon belongs below a slot an
+existing one stands in, and run a job on every daemon afterwards; at the default
+radix every parent is rank 0 and the shape cannot occur. The second needs all
+ten nodes, and grows them one at a time so the vpids it names are certain.
 
 Still bound elastic commands with `timeout` in any new test: a grow that does
 not complete otherwise wedges the whole suite rather than failing one case.
@@ -1565,13 +1565,15 @@ The probe is `groupcon`, compiled by `build.sh` the same way as
 `elastic`/`dataserver`/`proctable`:
 
 ```sh
-groupcon [--ft] [--delay <s>] <groupID> [secs]
+groupcon [--ft] [--delay <s>] [--again <file>] [--churn <n>] <groupID> [secs]
 ```
 
 Every rank contributes `PMIX_GROUP_LOCAL_CID` = 1234 + rank as
 `PMIX_GROUP_INFO`, requests `PMIX_GROUP_ASSIGN_CONTEXT_ID`, constructs,
 reads **every** rank's local cid back, and destructs. Output is one
-grep-friendly `GRP <rank> <what> …` line per step.
+grep-friendly `GRP <rank> <what> …` line per step. `--again` then repeats
+the construct and destruct with the last rank held until a file appears, and
+`--churn` makes and ends many groups instead of the one.
 
 **One thing this phase deliberately does not claim.** The read-back runs
 with no fence after the construct returns, which looks like an assertion

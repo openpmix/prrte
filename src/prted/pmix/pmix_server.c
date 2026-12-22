@@ -1546,11 +1546,12 @@ static void send_error(int status, pmix_proc_t *idreq, pmix_proc_t *remote, int 
 }
 
 
-/* How many departed jobs to remember.  A request can only arrive for one of
- * these if it was already in flight when the job ended, so the window is
- * short; the bound is here because a persistent DVM runs jobs without end
- * and this list would otherwise grow with all of them. */
-#define PRTE_MAX_DEPARTED_JOBS 32
+/* How many departed jobs to remember.  Most requests for one were in flight
+ * when the job ended, so that window is short, but a process may start a
+ * group operation naming a job long after it is over: this is as many as the
+ * PMIx server remembers for that.  The bound is here because a persistent DVM
+ * runs jobs without end and this list would otherwise grow with all of them. */
+#define PRTE_MAX_DEPARTED_JOBS 256
 
 /* Whether a job other than "except" that has a member in this group is still
  * here. A departed job is not, even if something still holds its object. */
