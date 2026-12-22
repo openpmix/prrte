@@ -1302,8 +1302,9 @@ own copy of a destruct's release after forwarding it, so the daemons below
 can start the next construct of that ID first. Each daemon's
 `grp_release_complete()` replaces any group of the ID in its list rather
 than appending a second, so the destruct after a reuse finds the group
-that is. The PMIx servers screen their own clients' requests against what
-they hold; this is the DVM-wide half (N07).
+that is; and it drops a group once every member's job has ended
+(`prte_pmix_server_job_departed()`). The PMIx servers screen their own
+clients' requests against what they hold; this is the DVM-wide half (N07).
 
 **One group ID, two memberships: every participant fails.** The PMIx
 server checks that the calls *it* collects for one ID name the same
