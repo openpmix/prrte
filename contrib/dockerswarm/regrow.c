@@ -21,7 +21,8 @@
  *
  * Rank 0 and the process added check that the job works between them:
  *
- *   - both see the job's new size, and where every process of it is or was;
+ *   - both see the job's new size, where every process of it is or was, and
+ *     on how many nodes that is;
  *   - each reads a value the other posted, after a fence.  With "whole" that
  *     is a fence of the whole job, which completes only if the PMIx server on
  *     the new process's node counts the processes there that have ended out.
@@ -78,6 +79,7 @@ static int check(int round, uint32_t size, pmix_rank_t other, bool whole)
     int patience = PATIENCE;
     uint32_t n;
     char key[64], host[256];
+    char **hosts = NULL;
 
     gethostname(host, sizeof(host));
 
@@ -103,8 +105,20 @@ static int check(int round, uint32_t size, pmix_rank_t other, bool whole)
         if (me.rank == n && 0 != strcmp(host, val->data.string)) {
             FAIL("told it is on %s, but is on %s", val->data.string, host);
         }
+        PMIx_Argv_append_unique_nosize(&hosts, val->data.string);
         PMIX_VALUE_RELEASE(val);
     }
+    PMIX_LOAD_PROCID(&proc, me.nspace, PMIX_RANK_WILDCARD);
+    val = NULL;
+    rc = PMIx_Get(&proc, PMIX_NUM_NODES, info, 1, &val);
+    if (PMIX_SUCCESS != rc) {
+        FAIL("no number of nodes: %s", PMIx_Error_string(rc));
+    }
+    if ((uint32_t) PMIx_Argv_count(hosts) != val->data.uint32) {
+        FAIL("job is on %d nodes, not %u", PMIx_Argv_count(hosts), val->data.uint32);
+    }
+    PMIx_Argv_free(hosts);
+    PMIX_VALUE_RELEASE(val);
 
     /* exchange a value */
     snprintf(key, sizeof(key), "regrow.%d", round);
