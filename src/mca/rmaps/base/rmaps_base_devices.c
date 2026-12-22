@@ -427,14 +427,73 @@ static void group_by_complex(pmix_hwloc_device_t *devs, size_t ndevs, size_t per
     free(placed);
 }
 
+/* The devices of a class, or the one named, on this node.
+ *
+ * Name the node, do not let PMIx assume it.  A device uuid embeds the host
+ * the device lives on, and the mapper runs on the HNP: left to default,
+ * every device on every node in the job would come back stamped with the
+ * HNP's hostname, and the process that later computes the same uuid from its
+ * own topology would fail to match the one it was given - which is the whole
+ * reason the uuid travels rather than an ordinal.
+ *
+ * And read this node's hardware, not that of the node whose topology it
+ * shares.  Nodes of the same structure are recorded against one topology,
+ * the first one's, and what sets each apart is kept as its diff - a network
+ * device's hardware address and a fabric device's GUIDs among it, which are
+ * what those devices' uuids are made of.  So where there is a diff, apply it
+ * to a copy and read that; the shared topology itself is never changed, as
+ * every other node using it, and on the HNP its PMIx server, reads it too.
+ * The copy has the same objects in the same places, so each device is then
+ * pointed at its object in the shared topology, where the rest of the mapper
+ * works and which outlives this call. */
+static int get_node_devices(prte_node_t *node, pmix_device_type_t type, const char *byname,
+                            pmix_hwloc_device_t **devs, size_t *ndevs)
+{
+    hwloc_topology_t shared = node->topology->topo, own = NULL;
+    pmix_topology_t topo;
+    pmix_status_t prc;
+    hwloc_obj_t obj;
+    size_t n;
+
+    if (NULL != node->topodiff) {
+        if (0 != hwloc_topology_dup(&own, shared)) {
+            PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
+            return PRTE_ERR_OUT_OF_RESOURCE;
+        }
+        if (0 != hwloc_topology_diff_apply(own, node->topodiff, 0)) {
+            hwloc_topology_destroy(own);
+            PRTE_ERROR_LOG(PRTE_ERROR);
+            return PRTE_ERROR;
+        }
+    }
+
+    topo.source = "hwloc";
+    topo.topology = (NULL == own) ? shared : own;
+    prc = pmix_hwloc_get_devices(&topo, node->name, type, byname, devs, ndevs);
+    if (NULL == own) {
+        return prte_pmix_convert_status(prc);
+    }
+
+    for (n = 0; PMIX_SUCCESS == prc && n < *ndevs; n++) {
+        obj = (*devs)[n].locality;
+        if (NULL != obj) {
+            (*devs)[n].locality = hwloc_get_obj_by_depth(shared, obj->depth, obj->logical_index);
+        }
+        obj = (*devs)[n].obj;
+        if (NULL != obj) {
+            (*devs)[n].obj = hwloc_get_obj_by_depth(shared, obj->depth, obj->logical_index);
+        }
+    }
+    hwloc_topology_destroy(own);
+    return prte_pmix_convert_status(prc);
+}
+
 /* The devices the request names on this node, in PMIx's order. */
 static int enumerate_devices(prte_node_t *node, prte_rmaps_options_t *opts,
                              pmix_hwloc_device_t **devs, size_t *ndevs)
 {
     pmix_device_type_t type;
     const char *byname = NULL;
-    pmix_topology_t topo;
-    pmix_status_t prc;
 
     type = device_class(opts->map_device);
     if (PMIX_DEVTYPE_UNKNOWN == type) {
@@ -443,19 +502,7 @@ static int enumerate_devices(prte_node_t *node, prte_rmaps_options_t *opts,
         byname = opts->map_device;
     }
 
-    topo.source = "hwloc";
-    topo.topology = node->topology->topo;
-    /* Name the node, do not let PMIx assume it.  A device uuid embeds the
-     * host the device lives on, and the mapper runs on the HNP: left to
-     * default, every device on every node in the job would come back stamped
-     * with the HNP's hostname, and the process that later computes the same
-     * uuid from its own topology would fail to match the one it was given -
-     * which is the whole reason the uuid travels rather than an ordinal. */
-    prc = pmix_hwloc_get_devices(&topo, node->name, type, byname, devs, ndevs);
-    if (PMIX_SUCCESS != prc) {
-        return prte_pmix_convert_status(prc);
-    }
-    return PRTE_SUCCESS;
+    return get_node_devices(node, type, byname, devs, ndevs);
 }
 
 /* How far an object sits below the root of its topology. */
@@ -549,8 +596,7 @@ static hwloc_obj_t io_common_ancestor(hwloc_obj_t a, hwloc_obj_t b)
 static int assign_nics(prte_job_t *jdata, prte_node_t *node,
                        prte_rmaps_options_t *opts, prte_rmaps_device_map_t *dc)
 {
-    pmix_topology_t topo;
-    pmix_status_t prc;
+    int rc;
     hwloc_obj_t *nicbr = NULL, gpubr, anc;
     unsigned *depth = NULL;
     size_t *used = NULL;
@@ -574,17 +620,13 @@ static int assign_nics(prte_job_t *jdata, prte_node_t *node,
         }
     }
 
-    /* the node's NICs, named for the node the topology describes - see
-     * enumerate_devices() for why the name matters */
-    topo.source = "hwloc";
-    topo.topology = node->topology->topo;
-    prc = pmix_hwloc_get_devices(&topo, node->name,
-                                 PMIX_DEVTYPE_NETWORK | PMIX_DEVTYPE_OPENFABRICS,
-                                 NULL, &dc->nics, &dc->nnics);
-    if (PMIX_SUCCESS != prc) {
+    /* the node's NICs */
+    rc = get_node_devices(node, PMIX_DEVTYPE_NETWORK | PMIX_DEVTYPE_OPENFABRICS,
+                          NULL, &dc->nics, &dc->nnics);
+    if (PRTE_SUCCESS != rc) {
         dc->nics = NULL;
         dc->nnics = 0;
-        return prte_pmix_convert_status(prc);
+        return rc;
     }
 
     dc->gnic = (size_t *) calloc(dc->ngroups * dc->nicper, sizeof(size_t));
@@ -1022,6 +1064,70 @@ int prte_rmaps_base_devices_record(prte_proc_t *proc, prte_rmaps_options_t *opts
         PRTE_ERROR_LOG(rc);
     }
     return rc;
+}
+
+/* Re-read the uuid of each device a proc was assigned from the topology of
+ * the node the proc runs on.
+ *
+ * The mapper normally has these right already - see get_node_devices() - but
+ * under --uniform-nodes only one daemon sends its topology, so the HNP has
+ * no diff for the others and nothing to tell their devices apart.  A GPU's
+ * uuid is built from the node's name, which the mapper supplies, but a
+ * network device's is its hardware address and a fabric device's its GUIDs,
+ * and those would be the one reporting node's for every proc in the job.
+ *
+ * What does hold across nodes sharing a topology is the OS name, so that is
+ * the key.  A device this node does not have under that name is left as the
+ * mapper recorded it: there is nothing here to correct it from. */
+void prte_rmaps_base_devices_localize(pmix_data_array_t *devices,
+                                      hwloc_topology_t topology,
+                                      const char *nodename)
+{
+    pmix_device_t *dev;
+    pmix_hwloc_device_t *found;
+    pmix_topology_t topo;
+    pmix_status_t prc;
+    size_t n, m, nfound;
+    char *uuid;
+
+    if (NULL == devices || PMIX_DEVICE != devices->type || NULL == devices->array ||
+        NULL == topology || NULL == nodename) {
+        return;
+    }
+    topo.source = "hwloc";
+    topo.topology = topology;
+    dev = (pmix_device_t *) devices->array;
+
+    for (n = 0; n < devices->size; n++) {
+        if (NULL == dev[n].osname) {
+            continue;
+        }
+        found = NULL;
+        nfound = 0;
+        prc = pmix_hwloc_get_devices(&topo, nodename, dev[n].type, dev[n].osname,
+                                     &found, &nfound);
+        if (PMIX_SUCCESS != prc) {
+            PMIX_ERROR_LOG(prc);
+            continue;
+        }
+        for (m = 0; m < nfound; m++) {
+            if (NULL == found[m].dev.uuid || NULL == found[m].dev.osname ||
+                0 != strcmp(found[m].dev.osname, dev[n].osname)) {
+                continue;
+            }
+            uuid = strdup(found[m].dev.uuid);
+            if (NULL == uuid) {
+                PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
+                break;
+            }
+            free(dev[n].uuid);
+            dev[n].uuid = uuid;
+            break;
+        }
+        if (NULL != found) {
+            pmix_hwloc_release_devices(found, nfound);
+        }
+    }
 }
 
 void prte_rmaps_base_devices_end(void *ctx)

@@ -549,7 +549,7 @@ node→session deviation.
 `--map-by device=<class>` places each proc against a device rather than a
 cpu object. The enumeration is **PMIx's** (`pmix_hwloc_get_devices()`), not
 a walk written here, so that the devices a proc is assigned and the devices
-`PMIX_DEVICE_DISTANCES` reports it can see cannot disagree. Two facts about
+`PMIX_DEVICE_DISTANCES` reports it can see cannot disagree. A few facts about
 it govern everything in `rmaps_base_devices.c`:
 
 - **Naming a device means naming its node.** A device uuid embeds a
@@ -558,6 +558,19 @@ it govern everything in `rmaps_base_devices.c`:
   default it stamps the HNP on every device in the job — the uuid then
   fails to match what the process computes locally, which is the only thing
   the uuid is for.
+- **A NIC's uuid comes from the node's diff.** A network device's uuid is its
+  hardware address and a fabric device's its GUIDs, and the HNP keeps one
+  topology for all nodes of the same structure: the first one's. What sets
+  the others apart is in `node->topodiff`, so `get_node_devices()` applies
+  that to a copy of the topology and reads the devices from there. Read them
+  from `node->topology->topo` directly and every proc is told of the first
+  node's NIC. Never apply the diff to the shared topology itself.
+  Under `--uniform-nodes` there are no diffs, because only one daemon sends a
+  topology. For that case `prte_pmix_server_register_nspace()` passes the
+  assignment of each proc the daemon hosts through
+  `prte_rmaps_base_devices_localize()`, which looks each device up by OS name
+  in the daemon's own topology. The assignment a daemon publishes for a proc
+  it does *not* host is then still the reporting node's.
 - **A GPU nothing can name is refused.** hwloc records a GPU's vendor
   identity (`NVIDIAUUID`, `AMDUUID`, `LevelZeroUUID`) only from its vendor
   backends, and that identity is the sole handle a GPU runtime accepts. If

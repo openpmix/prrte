@@ -208,6 +208,7 @@ Per node, in this order:
 | `prte_rmaps_base_devices_count(node, opts, ctx)` | How many groups — i.e. procs, before `shared` — the node offers. Zero is not an error here; the caller reports it. |
 | `prte_rmaps_base_devices_locale(node, opts, ctx, j)` | The object group *j* is placed against. |
 | `prte_rmaps_base_devices_record(proc, opts, ctx, j)` | Publishes group *j* on the proc as `PRTE_PROC_DEVICE_ID`. **Returns a status, and a failure fails the map.** |
+| `prte_rmaps_base_devices_localize(devices, topo, nodename)` | Not the mapper's: the daemon hosting a proc calls it when it registers the job, to replace the uuids `record()` published with its own node's. It changes something only under `--uniform-nodes`, where the HNP has no diff to read them through. See the framework guide's "Mapping by device". |
 | `prte_rmaps_base_devices_end(ctx)` | Releases the context; NULL is fine. Every exit from a node's body has to reach it. |
 
 `prte_rmaps_base_devices_total(node_list, opts, &total)` is separate: the
