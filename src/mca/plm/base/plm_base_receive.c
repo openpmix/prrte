@@ -751,6 +751,26 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
             goto CLEANUP;
         }
         toolgid = (gid_t) ui32;
+        /* Find the node the tool is on: it connected through the daemon
+         * that is reporting it, so ask that DAEMON where it is.
+         *
+         * This used to index prte_node_pool by the reporting daemon's
+         * rank, which is only right while daemon vpids and node-pool
+         * indices happen to run in step. They need not: the pool holds
+         * every node the allocation named, including ones no daemon was
+         * ever launched on (filtered out by a -host/hostfile spec, marked
+         * DO_NOT_USE, or shrunk away), while vpids are handed out only to
+         * nodes that get a daemon. One such node ahead of the reporter is
+         * enough to name the wrong node - or, past the end of the pool,
+         * none at all.
+         *
+         * Not knowing where a tool sits is also not a reason to make the
+         * DVM exit, which is what the old NOT_FOUND did: it fell through
+         * to the master's CLEANUP, which activates FORCED_EXIT. Record
+         * what we know and carry on. */
+        daemons = prte_get_job_data_object(PRTE_PROC_MY_NAME->nspace);
+        dproc = (NULL == daemons) ? NULL
+              : (prte_proc_t *) pmix_pointer_array_get_item(daemons->procs, sender->rank);
         // see if we already have this job - a name we could not find
         // the tool is refused below, as one it may not join is
         jdata = NULL;
@@ -773,21 +793,10 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
 
         } else if (NULL != jdata) {
             free(tmp);
-            // we do - check if we already have this proc
-            proc = (prte_proc_t*)pmix_pointer_array_get_item(jdata->procs, name.rank);
-            if (NULL == proc) {
-                // new rank for this tool - add it
-                proc = PMIX_NEW(prte_proc_t);
-                memcpy(&proc->name, &name, sizeof(pmix_proc_t));
-                proc->state = PRTE_PROC_STATE_RUNNING;
-                if (PMIX_SUCCESS != pmix_pointer_array_set_item(jdata->procs, name.rank, proc)) {
-                    PMIX_RELEASE(proc);
-                    ret = PMIX_ERR_OUT_OF_RESOURCE;
-                    goto TCONN_ANSWER;
-                }
-                jdata->num_procs++;
-            }
-            ret = PMIX_SUCCESS;
+            // we do - see that it counts this tool
+            rc = prte_pmix_server_tool_joined(jdata, &name, pid,
+                                              (NULL == dproc) ? NULL : dproc->node);
+            ret = prte_pmix_convert_rc(rc);
 
         } else {
             // need to add the tool job
@@ -821,6 +830,8 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
                 app->app = strdup("unknown");
                 PMIx_Argv_append_nosize(&app->argv, "unknown");
             }
+            app->num_procs = 1;
+            app->first_rank = name.rank;
             pmix_pointer_array_set_item(jdata->apps, 0, app);
             jdata->num_apps++;
             proc = PMIX_NEW(prte_proc_t);
@@ -837,26 +848,6 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
                 ret = PMIX_ERR_OUT_OF_RESOURCE;
                 goto TCONN_ANSWER;
             }
-            /* Find the node the tool is on: it connected through the daemon
-             * that is reporting it, so ask that DAEMON where it is.
-             *
-             * This used to index prte_node_pool by the reporting daemon's
-             * rank, which is only right while daemon vpids and node-pool
-             * indices happen to run in step. They need not: the pool holds
-             * every node the allocation named, including ones no daemon was
-             * ever launched on (filtered out by a -host/hostfile spec, marked
-             * DO_NOT_USE, or shrunk away), while vpids are handed out only to
-             * nodes that get a daemon. One such node ahead of the reporter is
-             * enough to name the wrong node - or, past the end of the pool,
-             * none at all.
-             *
-             * Not knowing where a tool sits is also not a reason to make the
-             * DVM exit, which is what the old NOT_FOUND did: it fell through
-             * to the master's CLEANUP, which activates FORCED_EXIT. Record
-             * what we know and carry on. */
-            daemons = prte_get_job_data_object(PRTE_PROC_MY_NAME->nspace);
-            dproc = (NULL == daemons) ? NULL
-                  : (prte_proc_t *) pmix_pointer_array_get_item(daemons->procs, sender->rank);
             if (NULL != dproc && NULL != dproc->node) {
                 /* the node backpointer is borrowed, not retained */
                 proc->node = dproc->node;
