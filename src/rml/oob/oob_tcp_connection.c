@@ -104,7 +104,15 @@ static void tcp_peer_connected(prte_oob_tcp_peer_t *peer);
  * peer's next one with the queued messages intact, and reports the peer when
  * none is left, which in a bootstrapped DVM is what lets the tree heal round
  * a parent that is not there.  This runs on prte_event_base, as the whole
- * handshake does. */
+ * handshake does.
+ *
+ * It also bounds the wait that follows a nack.  A nack means the far end is
+ * dialing us and will finish that connection instead, so we close ours and
+ * hold the queued messages for it - but the far end can exit before its dial
+ * gets here, and then nothing would tell us: there is no socket left to fail.
+ * So when the time is up and it has not connected, dial it again.  If it is
+ * still there we connect, or are nacked again; if it has gone the dial fails,
+ * and is reported like any other peer we cannot reach. */
 static void tcp_peer_handshake_expired(int fd, short flags, void *cbdata)
 {
     prte_oob_tcp_peer_t *peer = (prte_oob_tcp_peer_t *) cbdata;
@@ -112,6 +120,16 @@ static void tcp_peer_handshake_expired(int fd, short flags, void *cbdata)
 
     PMIX_ACQUIRE_OBJECT(peer);
     peer->hs_deadline_active = false;
+    if (MCA_OOB_TCP_UNCONNECTED == peer->state) {
+        pmix_output_verbose(OOB_TCP_DEBUG_CONNECT, prte_oob_base.output,
+                            "%s-%s did not connect to us within %d seconds of our dial - "
+                            "dialing it again",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(&(peer->name)),
+                            prte_oob_base.handshake_timeout);
+        peer->state = MCA_OOB_TCP_CONNECTING;
+        PRTE_ACTIVATE_TCP_CONN_STATE(peer, prte_oob_tcp_peer_try_connect);
+        return;
+    }
     if (MCA_OOB_TCP_CONNECT_ACK != peer->state || peer->established) {
         return;
     }
@@ -1886,7 +1904,9 @@ int prte_oob_tcp_peer_recv_connect_ack(prte_oob_tcp_peer_t *pr, int sd,
         CLOSE_THE_SOCKET(peer->sd);
 
         /* change the state so we'll accept the remote
-         * connection when it appears
+         * connection when it appears.  The deadline armed with our HELLO is
+         * left running: it is what ends the wait if that connection never
+         * comes - see tcp_peer_handshake_expired
          */
         peer->state = MCA_OOB_TCP_UNCONNECTED;
         return PRTE_ERR_UNREACH;
