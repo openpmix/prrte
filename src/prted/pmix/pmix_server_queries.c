@@ -1445,6 +1445,75 @@ static void _query(int sd, short args, void *cbdata)
                     goto done;
                 }
 
+            } else if (PMIx_Check_key(q->keys[n], PMIX_ALLOCATED_NODELIST)) {
+                /* all nodes in the pool */
+                ans = NULL;
+                for (k = 0; k < prte_node_pool->size; k++) {
+                    node = (prte_node_t *) pmix_pointer_array_get_item(prte_node_pool, k);
+                    if (NULL != node) {
+                        PMIx_Argv_append_nosize(&ans, node->name);
+                    }
+                }
+                tmp = (NULL == ans) ? strdup("") : PMIx_Argv_join(ans, ',');
+                PMIx_Argv_free(ans);
+                ans = NULL;
+                PMIX_INFO_LIST_ADD(rc, results, PMIX_ALLOCATED_NODELIST, tmp, PMIX_STRING);
+                free(tmp);
+
+            } else if (PMIx_Check_key(q->keys[n], PMIX_NODE_MAP) ||
+                       PMIx_Check_key(q->keys[n], PMIX_PROC_MAP)) {
+                /* the node list (NODE_MAP) or the per-node rank lists
+                 * (PROC_MAP, ';'-separated) of the job given as qualifier */
+                char *nspace = NULL;
+                prte_proc_t *pptr;
+                char **micro;
+                for (p = 0; p < q->nqual; p++) {
+                    if (PMIX_CHECK_KEY(&q->qualifiers[p], PMIX_NSPACE)) {
+                        if (PMIX_PROC_NSPACE == q->qualifiers[p].value.type) {
+                            nspace = (char *) q->qualifiers[p].value.data.nspace;
+                        } else if (PMIX_STRING == q->qualifiers[p].value.type) {
+                            nspace = q->qualifiers[p].value.data.string;
+                        }
+                        break;
+                    }
+                }
+                if (NULL == nspace || NULL == (jdata = prte_get_job_data_object(nspace)) ||
+                    NULL == jdata->map) {
+                    continue;
+                }
+                ans = NULL;
+                for (k = 0; k < jdata->map->nodes->size; k++) {
+                    node = (prte_node_t *) pmix_pointer_array_get_item(jdata->map->nodes, k);
+                    if (NULL == node) {
+                        continue;
+                    }
+                    if (PMIx_Check_key(q->keys[n], PMIX_NODE_MAP)) {
+                        PMIx_Argv_append_nosize(&ans, node->name);
+                        continue;
+                    }
+                    micro = NULL;
+                    for (j = 0; j < node->procs->size; j++) {
+                        pptr = (prte_proc_t *) pmix_pointer_array_get_item(node->procs, j);
+                        if (NULL != pptr && PMIX_CHECK_NSPACE(jdata->nspace, pptr->name.nspace)) {
+                            PMIx_Argv_append_nosize(&micro, PRTE_VPID_PRINT(pptr->name.rank));
+                        }
+                    }
+                    if (NULL != micro) {
+                        tmp = PMIx_Argv_join(micro, ',');
+                        PMIx_Argv_free(micro);
+                        PMIx_Argv_append_nosize(&ans, tmp);
+                        free(tmp);
+                    }
+                }
+                if (NULL == ans) {
+                    continue;
+                }
+                tmp = PMIx_Argv_join(ans, PMIx_Check_key(q->keys[n], PMIX_NODE_MAP) ? ',' : ';');
+                PMIx_Argv_free(ans);
+                ans = NULL;
+                PMIX_INFO_LIST_ADD(rc, results, q->keys[n], tmp, PMIX_STRING);
+                free(tmp);
+
             } else if (PMIx_Check_key(q->keys[n], PMIX_JOB_SIZE)) {
                 jdata = prte_get_job_data_object(jobid);
                 if (NULL == jdata) {
