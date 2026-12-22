@@ -132,47 +132,111 @@ static void qrel(void *cbdata)
 /* Finish a query: convert what was gathered, decide the status, and hand
  * it to the client.  Reached either directly, when every key was answered
  * here, or from the master's reply once its results have been merged in. */
+/* the results of one PMIx_Query_info, kept per query.  The answer holds
+ * one PMIX_QUERY_RESULTS entry per query, in query order, each a data
+ * array of that query's results - the layout the PMIx Standard gives the
+ * results of PMIx_Query_info.  PMIx adds the echo of each query's
+ * qualifiers. */
+typedef struct {
+    size_t nq;            /* number of queries */
+    void **lists;         /* per-query PMIx info lists */
+    size_t *dq_origin;    /* for each deferred key, the query it came from */
+} prte_query_results_t;
+
+static prte_query_results_t *qresults_create(size_t nq, size_t ndefer)
+{
+    prte_query_results_t *qr;
+    size_t m;
+
+    qr = (prte_query_results_t *) calloc(1, sizeof(prte_query_results_t));
+    if (NULL == qr) {
+        return NULL;
+    }
+    qr->nq = nq;
+    if (0 < nq) {
+        qr->lists = (void **) calloc(nq, sizeof(void *));
+        if (NULL == qr->lists) {
+            free(qr);
+            return NULL;
+        }
+        for (m = 0; m < nq; m++) {
+            qr->lists[m] = PMIx_Info_list_start();
+        }
+    }
+    if (0 < ndefer) {
+        qr->dq_origin = (size_t *) calloc(ndefer, sizeof(size_t));
+    }
+    return qr;
+}
+
+static void qresults_free(prte_query_results_t *qr)
+{
+    size_t m;
+
+    if (NULL == qr) {
+        return;
+    }
+    for (m = 0; m < qr->nq; m++) {
+        if (NULL != qr->lists[m]) {
+            PMIx_Info_list_release(qr->lists[m]);
+        }
+    }
+    free(qr->lists);
+    free(qr->dq_origin);
+    free(qr);
+}
+
 static void query_complete(prte_pmix_server_op_caddy_t *cd, void *results,
                            size_t nkeys, pmix_status_t ret)
 {
+    prte_query_results_t *qr = (prte_query_results_t *) results;
     prte_pmix_server_op_caddy_t *rcd;
-    pmix_status_t rc;
-    /* PMIx initializes this before anything in PMIx_Info_list_convert() can
-     * fail, but every path here depends on that and the early ones arrive
-     * having never touched it - so initialize it here rather than rely on
-     * the callee to initialize its caller's stack */
-    pmix_data_array_t dry = PMIX_DATA_ARRAY_STATIC_INIT;
+    pmix_status_t rc = PMIX_SUCCESS;
+    pmix_data_array_t dry, entry;
+    pmix_info_t *ip, *out = NULL;
+    size_t m, nfound = 0, nout = 0;
 
     rcd = PMIX_NEW(prte_pmix_server_op_caddy_t);
-    PMIX_INFO_LIST_CONVERT(rc, results, &dry);
-    if (PMIX_SUCCESS != rc && PMIX_ERR_EMPTY != rc) {
-        PMIX_ERROR_LOG(rc);
-        ret = rc;
+    if (NULL != qr && 0 < qr->nq) {
+        PMIX_INFO_CREATE(out, qr->nq);
+        nout = qr->nq;
     }
-    PMIX_INFO_LIST_RELEASE(results);
+    for (m = 0; NULL != qr && m < qr->nq; m++) {
+        PMIX_DATA_ARRAY_CONSTRUCT(&dry, 0, PMIX_INFO);
+        rc = PMIx_Info_list_convert(qr->lists[m], &dry);
+        if (PMIX_SUCCESS != rc && PMIX_ERR_EMPTY != rc) {
+            PMIX_ERROR_LOG(rc);
+            ret = rc;
+        }
+        PMIX_DATA_ARRAY_CONSTRUCT(&entry, dry.size, PMIX_INFO);
+        ip = (pmix_info_t *) entry.array;
+        if (0 < dry.size) {
+            pmix_info_t *res = (pmix_info_t *) dry.array;
+            size_t r;
+            for (r = 0; r < dry.size; r++) {
+                PMIX_INFO_XFER(&ip[r], &res[r]);
+                ++nfound;
+            }
+        }
+        PMIX_DATA_ARRAY_DESTRUCT(&dry);
+        PMIX_INFO_LOAD(&out[m], PMIX_QUERY_RESULTS, &entry, PMIX_DATA_ARRAY);
+        PMIX_DATA_ARRAY_DESTRUCT(&entry);
+    }
+    qresults_free(qr);
     /* only decide the status here if no arm has already decided it.  An error
      * an arm set is what actually happened - a malformed qualifier, a job we
      * do not know - and reporting "not found" in its place tells the caller
-     * the DVM looked.  PMIX_ERR_NOT_SUPPORTED used to be the one error
-     * protected from this, which is how the shape of it is visible: every
-     * other error an arm could set was being thrown away with an empty
-     * result list, which is exactly what an arm that failed leaves behind */
+     * the DVM looked. */
     if (PMIX_SUCCESS == ret) {
-        if (PMIX_ERR_EMPTY == rc || 0 == dry.size) {
+        if (0 == nfound) {
             ret = PMIX_ERR_NOT_FOUND;
-        } else if (dry.size < nkeys) {
-            /* against cd->ninfo, which a query caddy never sets, this compared
-             * with zero and PMIX_QUERY_PARTIAL_SUCCESS could not be reached.
-             * The count that means something here is the number of keys that
-             * were asked for: fewer results than that is what partial success
-             * is for, and a caller has no other way to learn that one of its
-             * keys went unanswered */
-            ret = PMIX_QUERY_PARTIAL_SUCCESS;
+        } else if (nfound < nkeys) {
+            ret = PMIX_ERR_PARTIAL_SUCCESS;
         }
     }
-    rcd->ninfo = dry.size;
-    rcd->info = (pmix_info_t *) dry.array;
-    // memory allocated in the data array will be free'd when rcd is released
+    rcd->ninfo = nout;
+    rcd->info = out;
+    // memory allocated here will be free'd when rcd is released
     cd->infocbfunc(ret, rcd->info, rcd->ninfo, cd->cbdata, qrel, rcd);
     PMIX_RELEASE(cd);
 }
@@ -526,6 +590,7 @@ static void _query(int sd, short args, void *cbdata)
     pmix_query_t *q;
     pmix_status_t ret = PMIX_SUCCESS;
     void *results, *plist, *stack, *cache;
+    prte_query_results_t *qr = NULL;
     pmix_pointer_array_t *alloc_nodes, *dvm_nodes, *alloc_sessions;
     pmix_nspace_t jobid;
     prte_job_t *jdata;
@@ -607,11 +672,23 @@ static void _query(int sd, short args, void *cbdata)
         }
     }
 
-    PMIX_INFO_LIST_START(results);
+    /* one result list per query - see prte_query_results_t */
+    qr = qresults_create(cd->nqueries, nq_alloc);
+    if (NULL == qr || (0 < nq_alloc && NULL == qr->dq_origin)) {
+        qresults_free(qr);
+        if (NULL != dq) {
+            PMIX_QUERY_FREE(dq, nq_alloc);
+        }
+        cd->infocbfunc(PMIX_ERR_OUT_OF_RESOURCE, NULL, 0, cd->cbdata, NULL, NULL);
+        PMIX_RELEASE(cd);
+        return;
+    }
+    results = NULL;
 
     /* see what they wanted */
     for (m = 0; m < cd->nqueries; m++) {
         q = &cd->queries[m];
+        results = qr->lists[m];
         defer_query = false;
         hostname = NULL;
         free(hostbuf);
@@ -2035,6 +2112,7 @@ static void _query(int sd, short args, void *cbdata)
             pmix_output_verbose(2, prte_pmix_server_globals.output,
                                 "%s deferring key %s to the DVM master",
                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), q->keys[n]);
+            qr->dq_origin[ndq] = m;
             defer_key(dq, &ndq, q, q->keys[n]);
         } // for
     }     // for
@@ -2044,7 +2122,7 @@ done:
     free(hostbuf);
     if (0 < ndq) {
         if (PMIX_SUCCESS == ret) {
-            rc = relay_query(cd, results, nkeys, dq, ndq);
+            rc = relay_query(cd, qr, nkeys, dq, ndq);
             if (PMIX_SUCCESS == rc) {
                 /* the client is answered when the master replies */
                 PMIX_QUERY_FREE(dq, nq_alloc);
@@ -2058,7 +2136,7 @@ done:
     if (NULL != dq) {
         PMIX_QUERY_FREE(dq, nq_alloc);
     }
-    query_complete(cd, results, nkeys, ret);
+    query_complete(cd, qr, nkeys, ret);
 }
 
 
@@ -2290,6 +2368,7 @@ void pmix_server_query_resp(int status, pmix_proc_t *sender,
     pmix_status_t ret, rc;
     int32_t cnt;
     int req_index;
+    prte_query_results_t *qr;
     PRTE_HIDE_UNUSED_PARAMS(status, sender, tg, cbdata);
 
     /* the status is already a PMIx value - it is the one we report */
@@ -2347,12 +2426,32 @@ void pmix_server_query_resp(int status, pmix_proc_t *sender,
             ninfo = 0;
             goto complete;
         }
-        for (n = 0; n < ninfo; n++) {
-            PMIX_INFO_LIST_XFER(rc, req->qresults, &info[n]);
-            if (PMIX_SUCCESS != rc) {
-                PMIX_ERROR_LOG(rc);
-                ret = rc;
-                break;
+        /* the master answered each deferred key as a query of its
+         * own, one PMIX_QUERY_RESULTS entry per key in the order we sent
+         * them - put each back into the query it came from */
+        qr = (prte_query_results_t *) req->qresults;
+        for (n = 0; n < ninfo && NULL != qr; n++) {
+            size_t origin = (NULL != qr->dq_origin) ? qr->dq_origin[n] : 0;
+            pmix_info_t *res;
+            size_t r, nres;
+            if (origin >= qr->nq) {
+                continue;
+            }
+            if (!PMIX_CHECK_KEY(&info[n], PMIX_QUERY_RESULTS) ||
+                PMIX_DATA_ARRAY != info[n].value.type ||
+                NULL == info[n].value.data.darray) {
+                PMIX_INFO_LIST_XFER(rc, qr->lists[origin], &info[n]);
+                continue;
+            }
+            res = (pmix_info_t *) info[n].value.data.darray->array;
+            nres = info[n].value.data.darray->size;
+            for (r = 0; r < nres; r++) {
+                PMIX_INFO_LIST_XFER(rc, qr->lists[origin], &res[r]);
+                if (PMIX_SUCCESS != rc) {
+                    PMIX_ERROR_LOG(rc);
+                    ret = rc;
+                    break;
+                }
             }
         }
         PMIX_INFO_FREE(info, ninfo);
@@ -2366,7 +2465,7 @@ complete:
      * result against every key that was asked for and lands on partial
      * success or, if the list really is empty, not-found.  Any other error
      * says something specific went wrong and is reported as it stands. */
-    if (PMIX_QUERY_PARTIAL_SUCCESS == ret || PMIX_ERR_NOT_FOUND == ret) {
+    if (PMIX_ERR_PARTIAL_SUCCESS == ret || PMIX_ERR_NOT_FOUND == ret) {
         ret = PMIX_SUCCESS;
     }
     query_complete(cd, req->qresults, req->nkeys, ret);
