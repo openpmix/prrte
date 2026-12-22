@@ -2840,6 +2840,7 @@ static int test_departed_jobs(void)
     /* the registry lives in the server globals, which a full
      * pmix_server_init() would have constructed for us */
     PMIX_CONSTRUCT(&prte_pmix_server_globals.departed_jobs, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.groups, pmix_list_t);
 
     PMIX_LOAD_NSPACE(ns, "unit-test-never-existed");
     CHECK("an unknown job has not departed", !prte_pmix_server_job_has_departed(ns));
@@ -2872,6 +2873,7 @@ static int test_departed_jobs(void)
     /* LIST_DESTRUCT, not DESTRUCT: the latter only re-initializes the list
      * and would leak every entry still on it */
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.departed_jobs);
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.groups);
 
     if (0 == failures) {
         fprintf(stdout, "PASSED test_departed_jobs\n");
@@ -6003,6 +6005,7 @@ static int test_daemon_job_done(void)
     pmix_pointer_array_init(prte_job_data, 2, INT_MAX, 2);
     PMIX_CONSTRUCT(&prte_pmix_server_globals.psets, pmix_list_t);
     PMIX_CONSTRUCT(&prte_pmix_server_globals.departed_jobs, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.groups, pmix_list_t);
 
     PMIX_LOAD_NSPACE(ns_gone, "prted-test-pset-gone");
     PMIX_LOAD_NSPACE(ns_stays, "prted-test-pset-stays");
@@ -6056,11 +6059,94 @@ static int test_daemon_job_done(void)
 
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.psets);
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.departed_jobs);
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.groups);
     PMIX_RELEASE(prte_job_data);
     prte_job_data = save_jobs;
     prte_process_info.proc_type = save_type;
     if (0 == failures) {
         fprintf(stdout, "PASSED test_daemon_job_done\n");
+    }
+    return failures;
+}
+
+/* a group record, as a construct's release makes one, with a member in each
+ * of up to two jobs */
+static void add_group(const char *name, const char *job1, const char *job2)
+{
+    prte_pmix_server_pset_t *grp = PMIX_NEW(prte_pmix_server_pset_t);
+
+    grp->name = strdup(name);
+    grp->num_members = (NULL == job2) ? 1 : 2;
+    PMIX_PROC_CREATE(grp->members, grp->num_members);
+    PMIX_LOAD_PROCID(&grp->members[0], job1, 0);
+    if (NULL != job2) {
+        PMIX_LOAD_PROCID(&grp->members[1], job2, 0);
+    }
+    pmix_list_append(&prte_pmix_server_globals.groups, &grp->super);
+}
+
+static bool have_group(const char *name)
+{
+    prte_pmix_server_pset_t *grp;
+
+    PMIX_LIST_FOREACH (grp, &prte_pmix_server_globals.groups, prte_pmix_server_pset_t) {
+        if (0 == strcmp(grp->name, name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * A job may end without destructing its groups.  A daemon's record of a
+ * group goes when the last job with a member in it ends, and not before.
+ */
+static int test_groups_of_departed_jobs(void)
+{
+    int failures = 0, n;
+    pmix_pointer_array_t *save_jobs = prte_job_data;
+    pmix_nspace_t ns[3];
+    prte_job_t *jobs[3];
+
+    prte_job_data = PMIX_NEW(pmix_pointer_array_t);
+    pmix_pointer_array_init(prte_job_data, 3, INT_MAX, 2);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.groups, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.departed_jobs, pmix_list_t);
+    for (n = 0; n < 3; n++) {
+        PMIX_LOAD_NSPACE(ns[n], (0 == n) ? "prted-test-grp-a"
+                                         : (1 == n) ? "prted-test-grp-b" : "prted-test-grp-c");
+        jobs[n] = PMIX_NEW(prte_job_t);
+        PMIX_LOAD_NSPACE(jobs[n]->nspace, ns[n]);
+        prte_set_job_data_object(jobs[n]);
+    }
+    add_group("only-a", ns[0], NULL);
+    add_group("a-and-b", ns[0], ns[1]);
+    add_group("only-c", ns[2], NULL);
+
+    /* the job is still in the table as its departure is recorded - and is
+     * left there, as it is when something else holds a reference to it */
+    prte_pmix_server_job_departed(ns[0]);
+    CHECK("groups: an ended job's own group goes", !have_group("only-a"));
+    CHECK("groups: one shared with a running job stays", have_group("a-and-b"));
+    CHECK("groups: another job's stays", have_group("only-c"));
+
+    prte_pmix_server_job_departed(ns[1]);
+    CHECK("groups: a shared one goes with its last job", !have_group("a-and-b"));
+    CHECK("groups: ...and another job's still stays", have_group("only-c"));
+
+    prte_pmix_server_job_departed(ns[2]);
+    CHECK("groups: none are left with no job running",
+          0 == pmix_list_get_size(&prte_pmix_server_globals.groups));
+
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.groups);
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.departed_jobs);
+    for (n = 0; n < 3; n++) {
+        PMIX_RELEASE(jobs[n]);
+    }
+    PMIX_RELEASE(prte_job_data);
+    prte_job_data = save_jobs;
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_groups_of_departed_jobs\n");
     }
     return failures;
 }
@@ -6171,6 +6257,7 @@ int main(void)
     failures += test_nidmap_decode();
     failures += test_daemon_commands_from_master();
     failures += test_daemon_job_done();
+    failures += test_groups_of_departed_jobs();
 
     (void) pmix_mca_base_framework_close(&prte_schizo_base_framework);
     (void) pmix_mca_base_framework_close(&prte_state_base_framework);
