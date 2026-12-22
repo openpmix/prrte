@@ -222,7 +222,7 @@ static size_t count_duplicates(prte_data_req_t *rq, prte_data_object_t *data,
         if (!prte_data_server_same_range(rq, dptr, data->range)) {
             continue;
         }
-        /* DPP: PSet-scoped data only collides within its PSet */
+        /* PSet-scoped data only collides within its PSet */
         if (!prte_ds_same_pset(data->pset_name, dptr->pset_name)) {
             continue;
         }
@@ -313,7 +313,7 @@ static bool answers_request(prte_data_req_t *req, prte_data_object_t *data)
         return false;
     }
     for (i = 0; NULL != req->keys[i]; i++) {
-        /* DPP: PMIX_PSET_INFO asks for everything published for the PSet */
+        /* PMIX_PSET_INFO asks for everything published for the PSet */
         if (PMIx_Check_key(req->keys[i], PMIX_PSET_INFO) && NULL != data->pset_name) {
             return true;
         }
@@ -431,7 +431,7 @@ pmix_status_t prte_ds_publish(pmix_proc_t *sender,
              * not the publisher's data */
             continue;
         } else if (PMIx_Check_key(info[n].key, PMIX_PSET_NAME)) {
-            /* DPP: data published for a PSet (MPI_Session_set_pset_data).
+            /* data published for a PSet (MPI_Session_set_pset_data).
              * It is scoped to that PSet, and a later publish of the same
              * key for the same PSet updates the value rather than being
              * refused as a duplicate */

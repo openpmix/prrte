@@ -183,7 +183,7 @@ pmix_status_t prte_ds_unpublish(pmix_proc_t *sender,
             } else if (PMIx_Check_key(info[n].key, PMIX_PSET_NAME) &&
                        PMIX_STRING == info[n].value.type &&
                        NULL != info[n].value.data.string) {
-                /* DPP: remove data published for this PSet */
+                /* remove data published for this PSet */
                 free(rq.pset_name);
                 rq.pset_name = strdup(info[n].value.data.string);
             }
@@ -232,7 +232,7 @@ pmix_status_t prte_ds_unpublish(pmix_proc_t *sender,
             if (!reaches(&rq, data)) {
                 continue;
             }
-            /* DPP: PSet-scoped data is only removed by requests for its PSet */
+            /* PSet-scoped data is only removed by requests for its PSet */
             if (!prte_ds_same_pset(rq.pset_name, data->pset_name)) {
                 continue;
             }

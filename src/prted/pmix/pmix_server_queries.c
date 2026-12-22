@@ -591,6 +591,7 @@ static void _query(int sd, short args, void *cbdata)
     pmix_status_t ret = PMIX_SUCCESS;
     void *results, *plist, *stack, *cache;
     prte_query_results_t *qr = NULL;
+    prte_pmix_server_pset_t *dpset;
     pmix_pointer_array_t *alloc_nodes, *dvm_nodes, *alloc_sessions;
     pmix_nspace_t jobid;
     prte_job_t *jdata;
@@ -1390,59 +1391,102 @@ static void _query(int sd, short args, void *cbdata)
                 }
 
             } else if (PMIx_Check_key(q->keys[n], PMIX_QUERY_PSET_NAMES)) {
-                prte_pmix_server_pset_t *ps;
-                ans = NULL;
-                PMIX_LIST_FOREACH(ps, &prte_pmix_server_globals.psets, prte_pmix_server_pset_t)
-                {
-                    PMIx_Argv_append_nosize(&ans, ps->name);
+                /* all psets, or with a PMIX_NSPACE qualifier only those
+                 * with a member in that namespace. Only the master has all:
+                 * a daemon that joined the DVM later has not seen the psets
+                 * defined before it */
+                char *nspace = NULL;
+                if (!PRTE_PROC_IS_MASTER) {
+                    goto defer;
                 }
-                if (NULL == ans) {
-                    tmp = NULL;
-                } else {
+                ans = NULL;
+                for (p = 0; p < q->nqual; p++) {
+                    if (PMIX_CHECK_KEY(&q->qualifiers[p], PMIX_NSPACE)) {
+                        if (PMIX_PROC_NSPACE == q->qualifiers[p].value.type) {
+                            nspace = (char *) q->qualifiers[p].value.data.nspace;
+                        } else if (PMIX_STRING == q->qualifiers[p].value.type) {
+                            nspace = q->qualifiers[p].value.data.string;
+                        }
+                        break;
+                    }
+                }
+                PMIX_LIST_FOREACH(dpset, &prte_pmix_server_globals.psets, prte_pmix_server_pset_t) {
+                    if (NULL == nspace || 0 == strlen(nspace) ||
+                        prte_pmix_server_dpp_pset_has_nspace(dpset, nspace)) {
+                        PMIx_Argv_append_nosize(&ans, dpset->name);
+                    }
+                }
+                if (NULL != ans) {
                     tmp = PMIx_Argv_join(ans, ',');
                     PMIx_Argv_free(ans);
                     ans = NULL;
-                }
-                PMIX_INFO_LIST_ADD(rc, results, PMIX_QUERY_PSET_NAMES, tmp, PMIX_STRING);
-                if (NULL != tmp) {
+                    PMIX_INFO_LIST_ADD(rc, results, PMIX_QUERY_PSET_NAMES, tmp, PMIX_STRING);
                     free(tmp);
+                    if (PMIX_SUCCESS != rc) {
+                        PMIX_ERROR_LOG(rc);
+                        goto done;
+                    }
                 }
+
+            } else if (PMIx_Check_key(q->keys[n], PMIX_QUERY_PSET_MEMBERSHIP)) {
+                /* membership of the pset named as qualifier; an unknown pset
+                 * gives no result - from the master, which may know a pset
+                 * defined after this daemon joined */
+                if (NULL == psetname) {
+                    continue;
+                }
+                if (NULL == (dpset = prte_pmix_server_dpp_get_pset(psetname))) {
+                    if (!PRTE_PROC_IS_MASTER) {
+                        goto defer;
+                    }
+                    continue;
+                }
+                PMIX_DATA_ARRAY_CONSTRUCT(&dry, dpset->num_members, PMIX_PROC);
+                if (0 < dpset->num_members) {
+                    memcpy(dry.array, dpset->members, dpset->num_members * sizeof(pmix_proc_t));
+                }
+                PMIX_INFO_LIST_ADD(rc, results, PMIX_QUERY_PSET_MEMBERSHIP, &dry, PMIX_DATA_ARRAY);
+                PMIX_DATA_ARRAY_DESTRUCT(&dry);
                 if (PMIX_SUCCESS != rc) {
                     PMIX_ERROR_LOG(rc);
                     goto done;
                 }
 
-            } else if (PMIx_Check_key(q->keys[n], PMIX_QUERY_PSET_MEMBERSHIP)) {
-                prte_pmix_server_pset_t *ps, *psptr;
-                /* must have provided us with a pset name qualifier */
-                if (NULL == psetname) {
-                    ret = PMIX_ERR_BAD_PARAM;
-                    goto done;
-                }
-                ans = NULL;
-                /* find the referenced pset */
-                psptr = NULL;
-                PMIX_LIST_FOREACH(ps, &prte_pmix_server_globals.psets, prte_pmix_server_pset_t) {
-                    if (0 == strcmp(psetname, ps->name)) {
-                        psptr = ps;
+            } else if (PMIx_Check_key(q->keys[n], PMIX_QUERY_LAUNCH_PSET)) {
+                /* the pset the given proc was launched in */
+                pmix_proc_t *qual_proc = NULL;
+                for (p = 0; p < q->nqual; p++) {
+                    if (PMIX_CHECK_KEY(&q->qualifiers[p], PMIX_PROCID) &&
+                        PMIX_PROC == q->qualifiers[p].value.type) {
+                        qual_proc = q->qualifiers[p].value.data.proc;
                         break;
                     }
                 }
-                if (NULL == psptr) {
-                    /* we don't know that pset */
-                    ret = PMIX_ERR_NOT_FOUND;
-                    goto done;
+                if (NULL == qual_proc) {
+                    continue;
                 }
-                /* define the array that holds the membership - no need to allocate anything if we are careful */
-                dry.array = psptr->members;
-                dry.type = PMIX_PROC;
-                dry.size = psptr->num_members;
-                PMIX_INFO_LIST_ADD(rc, results, PMIX_QUERY_PSET_MEMBERSHIP, &dry, PMIX_DATA_ARRAY);
-                dry.array = NULL;  /* say no to array destructor freeing the pset members array */
-                PMIX_DATA_ARRAY_DESTRUCT(&dry);
-                if (PMIX_SUCCESS != rc) {
-                    PMIX_ERROR_LOG(rc);
-                    goto done;
+                tmp = NULL;
+                rc = prte_pmix_server_dpp_launch_pset(qual_proc, &tmp);
+                if (PRTE_ERR_NOT_AUTHORITATIVE == rc) {
+                    goto defer;
+                }
+                if (PRTE_SUCCESS == rc && NULL != tmp) {
+                    PMIX_INFO_LIST_ADD(rc, results, PMIX_QUERY_LAUNCH_PSET, tmp, PMIX_STRING);
+                    free(tmp);
+                }
+
+            } else if (PMIx_Check_key(q->keys[n], PMIX_QUERY_PSET_SOURCE_OP)) {
+                /* the set operation that created the pset */
+                pmix_alloc_directive_t op;
+                if (NULL == psetname) {
+                    continue;
+                }
+                rc = prte_pmix_server_dpp_pset_op(psetname, &op);
+                if (PRTE_ERR_NOT_AUTHORITATIVE == rc) {
+                    goto defer;
+                }
+                if (PRTE_SUCCESS == rc) {
+                    PMIX_INFO_LIST_ADD(rc, results, PMIX_QUERY_PSET_SOURCE_OP, &op, PMIX_UINT8);
                 }
 
             } else if (PMIx_Check_key(q->keys[n], PMIX_ALLOCATED_NODELIST)) {

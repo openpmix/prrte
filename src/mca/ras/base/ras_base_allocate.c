@@ -1490,6 +1490,13 @@ void prte_ras_base_modify(int fd, short args, void *cbdata)
     /* When the request reached us, before anything here can delay it */
     gettimeofday(&req->submitted, NULL);
 
+    /* an offered set operation on process sets has its own path - see
+     * pmix_server_dpp.c */
+    if (PMIX_ALLOC_SETOP == req->allocdir) {
+        prte_pmix_server_dpp_request(req);
+        return;
+    }
+
     /* a request that cannot be served is refused before anything acts on
      * it, a scheduler included */
     {

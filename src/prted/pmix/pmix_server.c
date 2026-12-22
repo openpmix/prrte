@@ -1765,6 +1765,7 @@ void pmix_server_finalize(void)
     PMIX_DESTRUCT(&prte_pmix_server_globals.dmdx_waiting);
     PMIX_DESTRUCT(&prte_pmix_server_globals.dmdx_wait_list);
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.notifications);
+    prte_pmix_server_dpp_finalize();
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.psets);
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.departed_jobs);
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.groups);

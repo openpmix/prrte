@@ -847,6 +847,11 @@ void prte_state_base_track_procs(int fd, short argc, void *cbdata)
          * makes it exactly once per proc. */
         prte_pmix_server_connection_terminated(pdata);
 
+        /* a proc a set operation removes may complete the operation */
+        if (PRTE_PROC_IS_MASTER) {
+            prte_pmix_server_dpp_proc_terminated(jdata, pdata);
+        }
+
         /* update the proc state */
         PRTE_FLAG_UNSET(pdata, PRTE_PROC_FLAG_ALIVE);
         if (pdata->state < PRTE_PROC_STATE_TERMINATED) {

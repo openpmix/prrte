@@ -1472,9 +1472,17 @@ static void dvm_notify(int sd, short args, void *cbdata)
             return;
         }
 
+        /* the jobs a set operation launched for this one end with it - see
+         * pmix_server_dpp.c */
+        if (prte_pmix_server_dpp_hold_job_end(jdata, reply)) {
+            PMIX_DATA_BUFFER_RELEASE(reply);
+            reply = NULL;
+        }
+
         /* we have to send the notification to all daemons so that
          * anyone watching for it can receive it */
-        if (PRTE_SUCCESS != (rc = prte_grpcomm_xcast(PRTE_RML_TAG_NOTIFICATION, reply))) {
+        if (NULL != reply &&
+            PRTE_SUCCESS != (rc = prte_grpcomm_xcast(PRTE_RML_TAG_NOTIFICATION, reply))) {
             PRTE_ERROR_LOG(rc);
             PMIX_DATA_BUFFER_RELEASE(reply);
             PMIX_RELEASE(caddy);
@@ -1483,7 +1491,11 @@ static void dvm_notify(int sd, short args, void *cbdata)
         PMIX_OUTPUT_VERBOSE((2, prte_state_base_framework.framework_output,
                              "%s state:dvm:dvm_notify notification sent",
                              PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
-        PMIX_DATA_BUFFER_RELEASE(reply);
+        if (NULL != reply) {
+            PMIX_DATA_BUFFER_RELEASE(reply);
+        }
+    } else {
+        (void) prte_pmix_server_dpp_hold_job_end(jdata, NULL);
     }
 
     if (prte_persistent) {

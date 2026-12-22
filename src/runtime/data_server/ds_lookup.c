@@ -162,7 +162,7 @@ static void lookup_timeout(int sd, short args, void *cbdata)
     PMIX_RELEASE(req);
 }
 
-/* DPP: gather every key/value published for req->pset_name that the
+/* gather every key/value published for req->pset_name that the
  * requestor may see into one PMIX_PSET_INFO answer holding a data array.
  * Returns whether anything was found; with answers == NULL it only checks.
  * Nothing is consumed: FIRST_READ applies to explicitly requested keys. */
@@ -241,7 +241,7 @@ size_t prte_ds_collect(prte_data_req_t *req, char **keys, pmix_list_t *answers,
         pmix_output_verbose(10, prte_data_store.output,
                             "%s data server: looking for %s",
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), keys[i]);
-        /* DPP: PMIX_PSET_INFO returns everything published for the PSet */
+        /* PMIX_PSET_INFO returns everything published for the PSet */
         if (NULL != req->pset_name && PMIx_Check_key(keys[i], PMIX_PSET_INFO)) {
             if (collect_pset_info(req, answers)) {
                 nfound++;
@@ -280,7 +280,7 @@ size_t prte_ds_collect(prte_data_req_t *req, char **keys, pmix_list_t *answers,
             if (PMIX_SUCCESS != prte_data_server_check_search_range(req, data)) {
                 continue;
             }
-            /* DPP: PSet-scoped data is only found by requests for its PSet */
+            /* PSet-scoped data is only found by requests for its PSet */
             if (!prte_ds_same_pset(req->pset_name, data->pset_name)) {
                 continue;
             }
@@ -499,7 +499,7 @@ pmix_status_t prte_ds_lookup(pmix_proc_t *sender, int room_number,
                     nwait = 0;
                 }
             } else if (PMIx_Check_key(info[n].key, PMIX_PSET_NAME)) {
-                /* DPP: look up data published for this PSet */
+                /* look up data published for this PSet */
                 if (PMIX_STRING == info[n].value.type && NULL != info[n].value.data.string) {
                     free(pset_name);
                     pset_name = strdup(info[n].value.data.string);

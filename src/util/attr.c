@@ -559,6 +559,12 @@ const char *prte_attr_key_to_str(prte_attribute_key_t key)
             return "JOB_GROW_RANK";
         case PRTE_JOB_NSPACE_UPDATE:
             return "JOB_NSPACE_UPDATE";
+        case PRTE_JOB_PSET_NAME:
+            return "JOB_PSET_NAME";
+        case PRTE_JOB_PSETOP_ID:
+            return "JOB_PSETOP_ID";
+        case PRTE_JOB_DPP_ROOT:
+            return "JOB_DPP_ROOT";
         case PRTE_JOB_HWT_CPUS:
             return "JOB_HWT_CPUS";
         case PRTE_JOB_CORE_CPUS:

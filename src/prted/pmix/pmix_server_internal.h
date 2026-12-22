@@ -688,6 +688,22 @@ typedef struct {
 } prte_pmix_server_pset_t;
 PRTE_EXPORT PMIX_CLASS_DECLARATION(prte_pmix_server_pset_t);
 
+/* Set operations on process sets (pmix_server_dpp.c). Everything but the
+ * queries runs on the master, on the PRRTE progress thread. */
+PRTE_EXPORT void prte_pmix_server_dpp_init(void);
+PRTE_EXPORT void prte_pmix_server_dpp_finalize(void);
+PRTE_EXPORT void prte_pmix_server_dpp_request(prte_pmix_server_req_t *req);
+PRTE_EXPORT void prte_pmix_server_dpp_proc_terminated(prte_job_t *jdata, prte_proc_t *proc);
+PRTE_EXPORT void prte_pmix_server_dpp_job_setup(prte_job_t *jdata);
+PRTE_EXPORT void prte_pmix_server_dpp_job_registered(prte_job_t *jdata);
+PRTE_EXPORT bool prte_pmix_server_dpp_hold_job_end(prte_job_t *jdata, pmix_data_buffer_t *jobend);
+PRTE_EXPORT prte_pmix_server_pset_t *prte_pmix_server_dpp_get_pset(const char *name);
+PRTE_EXPORT bool prte_pmix_server_dpp_pset_has_nspace(prte_pmix_server_pset_t *ps,
+                                                      const char *nspace);
+PRTE_EXPORT int prte_pmix_server_dpp_launch_pset(const pmix_proc_t *proc, char **name);
+PRTE_EXPORT int prte_pmix_server_dpp_pset_op(const char *name, pmix_alloc_directive_t *op);
+
+
 /* A set of processes recorded as "connected" by PMIx_Connect.
  *
  * "Connected" means only that the host is to treat the members as one
