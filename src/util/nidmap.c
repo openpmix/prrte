@@ -48,6 +48,7 @@ int prte_util_nidmap_create(pmix_pointer_array_t *pool, pmix_data_buffer_t *buff
     pmix_byte_object_t bo;
     size_t sz;
     pmix_status_t rc;
+    prte_job_t *daemons;
 
     /* pack a flag indicating if the HNP was included in the allocation */
     if (prte_hnp_is_allocated) {
@@ -69,16 +70,15 @@ int prte_util_nidmap_create(pmix_pointer_array_t *pool, pmix_data_buffer_t *buff
      * the same rank space the HNP uses, and so they can identify the holes as
      * permanently-dead ranks to route around (#2491).
      *
-     * The span must cover every vpid we actually pack below. num_daemons is
-     * normally that span, but it can transiently lag the pool: a bootstrap
-     * daemon that departed and rebooted still has its node->daemon entry (so it
-     * is packed), yet num_daemons is not restored until the daemon formally
-     * reports its (re)launch. Encoding num_daemons as the span in that window
-     * would exclude the top vpid, corrupting the receiver's routing tree. So
-     * pre-scan the pool for the highest daemon vpid and use span =
-     * max(num_daemons, highest_vpid + 1) - large enough to cover every packed
-     * daemon while still preserving a top-of-range shrink hole. */
-    span = prte_process_info.num_daemons;
+     * The daemon job's num_procs is that span: it covers every vpid handed
+     * out, and stays put when a daemon leaves. num_daemons is the live count,
+     * so it falls short of the span by however many have left.
+     *
+     * The span must also cover every vpid we actually pack below - one it
+     * excluded would corrupt the receiver's routing tree - so scan the pool
+     * for the highest daemon vpid as well. */
+    daemons = prte_get_job_data_object(PRTE_PROC_MY_NAME->nspace);
+    span = (NULL == daemons) ? prte_process_info.num_daemons : daemons->num_procs;
     for (n = 0; n < pool->size; n++) {
         nptr = (prte_node_t *) pmix_pointer_array_get_item(pool, n);
         if (NULL == nptr || NULL == nptr->daemon) {

@@ -252,7 +252,8 @@ static void usage(const char *name)
             " signal <signum> <nspace:rank|nspace:*>... |"
             " alloc-reqid <req-id> <count> <seconds> |"
             " alloc-extend-reqid <req-id> <time> | spawn-leave <usec> <cmd> [args...] |"
-            " alloc-watch <seconds> | warn <alloc-id> | sched-warn <alloc-id>\n",
+            " alloc-watch <seconds> | warn <alloc-id> | sched-warn <alloc-id> |"
+            " get <nspace> <rank> <key>\n",
             name);
 }
 
@@ -411,6 +412,7 @@ int main(int argc, char **argv)
         (0 == strcmp(op, "alloc-reqid") && 6 != argc) ||
         (0 == strcmp(op, "alloc-extend-reqid") && 5 != argc) ||
         (0 == strcmp(op, "alloc-watch") && 4 != argc) ||
+        (0 == strcmp(op, "get") && 6 != argc) ||
         ((0 == strcmp(op, "warn") || 0 == strcmp(op, "sched-warn")) && 4 != argc) ||
         (0 == strcmp(op, "spawn-leave") && 5 > argc)) {
         usage(argv[0]);
@@ -508,6 +510,19 @@ int main(int argc, char **argv)
         fflush(stdout);
         usleep((useconds_t) strtoul(argv[3], NULL, 10));
         _exit(0);
+
+    } else if (0 == strcmp(op, "get")) {
+        pmix_value_t *val = NULL;
+        int limit = 10;
+
+        PMIX_LOAD_PROCID(&parent, argv[3], (pmix_rank_t) strtoul(argv[4], NULL, 10));
+        PMIX_INFO_LOAD(&jinfo[0], PMIX_TIMEOUT, &limit, PMIX_INT);
+        rc = PMIx_Get(&parent, argv[5], jinfo, 1, &val);
+        PMIX_INFO_DESTRUCT(&jinfo[0]);
+        printf("ROLE GET %s\n", PMIx_Error_string(rc));
+        if (NULL != val) {
+            PMIX_VALUE_RELEASE(val);
+        }
 
     } else if (0 == strcmp(op, "spawn") || 0 == strcmp(op, "parent")) {
         PMIX_APP_CONSTRUCT(&app);

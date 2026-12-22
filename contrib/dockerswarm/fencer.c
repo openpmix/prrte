@@ -36,6 +36,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 int main(int argc, char **argv)
 {
@@ -46,10 +47,11 @@ int main(int argc, char **argv)
     pmix_status_t rc;
     bool collect = false, twice = false;
     int timeout = 0, a;
+    const char *hold = NULL;
     char key[PMIX_MAX_KEYLEN + 1];
 
     if (2 > argc || (0 != strcmp(argv[1], "collect") && 0 != strcmp(argv[1], "barrier"))) {
-        fprintf(stderr, "usage: fencer collect|barrier [--timeout N] [--twice]\n");
+        fprintf(stderr, "usage: fencer collect|barrier [--timeout N] [--twice] [--hold FILE]\n");
         return 2;
     }
     collect = (0 == strcmp(argv[1], "collect"));
@@ -70,8 +72,13 @@ int main(int argc, char **argv)
              * inheriting a contribution count and a bucket it never gathered,
              * and converging early on the previous round's data. */
             twice = true;
+        } else if (0 == strcmp(argv[a], "--hold") && a + 1 < argc) {
+            /* Rank 1 waits for this file to appear before the second fence,
+             * leaving the others part-way into it for as long as the test
+             * likes. */
+            hold = argv[++a];
         } else {
-            fprintf(stderr, "usage: fencer collect|barrier [--timeout N] [--twice]\n");
+            fprintf(stderr, "usage: fencer collect|barrier [--timeout N] [--twice] [--hold FILE]\n");
             return 2;
         }
     }
@@ -137,6 +144,11 @@ int main(int argc, char **argv)
                     PMIx_Error_string(rc2));
             PMIx_Finalize(NULL, 0);
             return 1;
+        }
+
+        fflush(stdout);
+        while (NULL != hold && 1 == me.rank && 0 != access(hold, F_OK)) {
+            usleep(100000);
         }
 
         ninfo = 0;

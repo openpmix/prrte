@@ -323,6 +323,8 @@ const char *prte_attr_key_to_str(prte_attribute_key_t key)
             return "APP-PRELOAD-BIN";
         case PRTE_APP_PRELOAD_FILES:
             return "APP-PRELOAD-FILES";
+        case PRTE_APP_PRELOAD_DIR:
+            return "APP-PRELOAD-DIR";
         case PRTE_APP_SSTORE_LOAD:
             return "APP-SSTORE-LOAD";
         case PRTE_APP_RECOV_DEF:

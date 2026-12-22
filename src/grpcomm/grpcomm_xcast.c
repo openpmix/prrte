@@ -207,6 +207,8 @@ static int unpack_span(pmix_data_buffer_t *buffer, pmix_rank_t *span);
 /* Is an edge of this tree sent direct rather than routed?  Registers the peer
  * as a lateral link when it is one - see the definition. */
 static bool edge_is_direct(prte_grpcomm_topology_t topo, pmix_rank_t dest);
+// Register the daemon a message came from in the same way
+static void note_direct_sender(prte_grpcomm_topology_t topo, const pmix_proc_t *sender);
 
 
 // Pack the xcast message forwarded to our children.  Takes no destination:
@@ -517,6 +519,27 @@ int prte_grpcomm_xcast_topo(prte_rml_tag_t tag, pmix_data_buffer_t *msg,
      * duration, servicing no RML message and no PMIx connection while it works.
      * The wire time it buys back is larger, so the trade is right, but the cost
      * lands as one stall rather than as evenly spread bandwidth. */
+    /* A broadcast larger than the message limit is refused here, once,
+     * before anything is sent. The transport would refuse it on every hop -
+     * but not at the originator, whose own copy is delivered without
+     * crossing the transport and would be refused only by PMIx's unpack,
+     * after the fact. Refused here, the caller hears of it: a fence's
+     * controller fails the fence to its participants. The size that counts
+     * is the uncompressed one, since every daemon holds the payload it
+     * restores to the limit too. The few bytes of framing around it are not
+     * counted. */
+    {
+        size_t limit = prte_oob_tcp_msg_limit();
+
+        if (0 < limit && msg->bytes_used > limit) {
+            prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-oob-tcp.txt", "msg-too-big", true,
+                           PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), "every daemon (a broadcast)",
+                           (unsigned long) msg->bytes_used, (unsigned long) limit);
+            PMIX_RELEASE(op);
+            return PRTE_ERR_VALUE_OUT_OF_BOUNDS;
+        }
+    }
+
     {
         struct timeval t0, t1;
         char timing[32];
@@ -576,26 +599,6 @@ int prte_grpcomm_xcast_topo(prte_rml_tag_t tag, pmix_data_buffer_t *msg,
 
         PMIx_Data_unload(&msg_copy, &op->msg);
         PMIx_Data_buffer_destruct(&msg_copy);
-    }
-
-    /* A broadcast larger than the message limit is refused here, once,
-     * before anything is sent. The transport would refuse it on every hop -
-     * but not at the originator, whose own copy is delivered without
-     * crossing the transport and would be refused only by PMIx's unpack,
-     * after the fact. Refused here, the caller hears of it: a fence's
-     * controller fails the fence to its participants. The limit is checked
-     * against the payload as it will travel; the few bytes of framing
-     * around it are not counted. */
-    {
-        size_t limit = prte_oob_tcp_msg_limit();
-
-        if (0 < limit && op->msg.size > limit) {
-            prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-oob-tcp.txt", "msg-too-big", true,
-                           PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), "every daemon (a broadcast)",
-                           (unsigned long) op->msg.size, (unsigned long) limit);
-            PMIX_RELEASE(op);
-            return PRTE_ERR_VALUE_OUT_OF_BOUNDS;
-        }
     }
 
     /* must push this into the event library to ensure we can
@@ -729,6 +732,10 @@ void prte_grpcomm_xcast_recv(
          * recognized either way - and the ack goes back to the sender rather
          * than to our own idea of a parent. */
         return;
+    }
+    /* the controller is sent relays here, not forwards, and those are routed */
+    if (!PRTE_PROC_IS_MASTER) {
+        note_direct_sender(sig.topology, sender);
     }
 
     /* An op-id of zero is an originator relaying to the controller rather than
@@ -1005,6 +1012,7 @@ void prte_grpcomm_xcast_ack(
         PMIX_ERROR_LOG(ret);
         return;
     }
+    note_direct_sender(sig.topology, sender);
 
     op_t* op = find_op(&sig);
 
@@ -1154,6 +1162,13 @@ void prte_grpcomm_xcast_lateral_lost(pmix_rank_t rank)
 
     PMIX_LIST_FOREACH_SAFE(op, next_op, &XCAST.ops, op_t){
         if (PRTE_GRPCOMM_TOPO_ROUTING == op->sig.topology) {
+            continue;
+        }
+        /* Held until we hear of a departure its sender knows of and we do not
+         * (see the recv path).  This is not that news: our children are still
+         * the ones derived without it, and a daemon that has none yet would
+         * complete the op having sent it nowhere. */
+        if (op->awaiting_news) {
             continue;
         }
         release_tree_fault(op);
@@ -1433,6 +1448,18 @@ static void send_ack_msg(
 static void send_ack_to(signature_t* sig, pmix_rank_t ack_id, pmix_rank_t up){
     if(PRTE_PROC_IS_MASTER) return;
     if(PMIX_RANK_INVALID == up) return;
+    /* The daemon that sent us this op can have died since, and then there is
+     * nobody to answer: whoever has its place in the tree replays the op, and
+     * is acked for that.  Asked of the failed set alone, which is what the
+     * direct form of the test does, so that a rank we do not know yet is
+     * still reported as the error it is. */
+    if(prte_rml_send_refused(up, true)){
+        PMIX_OUTPUT_VERBOSE((1, prte_grpcomm_globals.output,
+                             "%s grpcomm:xcast op %lu - %s is gone, not acking it",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                             (unsigned long) sig->op_id, PRTE_VPID_PRINT(up)));
+        return;
+    }
     send_ack_msg(sig, ack_id, false, up);
 }
 
@@ -1735,27 +1762,14 @@ static size_t topo_n_children(prte_grpcomm_topology_t topo)
  * in prte_grpcomm_xcast_recv explains.
  *
  * And on the routing tree, a sender whose tree spans more daemons than ours is
- * never an old parent: it has processed a grow that we have not, and the grow
- * is what can have made it our parent.  A dead slot goes to the first living
- * daemon of its subtree, right-first, so a grow that adds a living daemon to a
- * dead slot's subtree, to the right of the one holding it, moves the slot -
- * and everything that slot was holding is re-parented with it.  The broadcast
- * that would tell us so is the grow's wireup, which travels the tree the
- * controller computed with the new daemons in it, and so arrives through the
- * new parent.  The ordering argument the screen rests on does not hold here,
- * because the news of a new parent and the first thing that parent relays are
- * one and the same broadcast; screened, it was dropped, and so was every
- * broadcast through that parent after it.
- *
- * The new parent is not necessarily one of the grown daemons: the daemon a
- * grown one displaces moves down into a slot of its own subtree, and displaces
- * that slot's holder in turn.  Radix 2, twelve daemons with 1, 5 and 9
- * departed: 3 holds 1's slot and 11 holds 3's, so 7 is 11's child.  Grow to
- * fourteen and 13 takes 1's slot, 3 falls back to its own, and 7 is now 3's
- * child.  3 has processed the wireup and forwards it to 7, and to 7 the
- * forward comes from a daemon it knows and does not call its parent.  Asking whether the SENDER is beyond our count cannot
- * tell that apart from a superseded forward; asking whether the sender's TREE
- * is can, which is why every forward and every ack carries the span it was
+ * never an old parent: it has processed a grow that we have not.  A grow does
+ * not itself give a daemon another parent - its daemons take the highest ranks
+ * and a dead slot is held by the lowest living rank of its subtree, so they
+ * stand only in slots nobody held (radix_slot_holder) - but the wireup that
+ * announces it is itself a broadcast, and one screened here is lost, along
+ * with every broadcast through that sender after it.  So a sender that is
+ * ahead of us is listened to rather than judged by the tree it has moved on
+ * from, which is why every forward and every ack carries the span it was
  * computed over.  The span only grows - vpids are never reused, and a
  * departure leaves its slot in the tree - so a larger one is always the newer
  * tree, and between daemons that agree on it the screen is exactly what it
@@ -1973,14 +1987,19 @@ static void forward_op(op_t* op){
  * 1..N-1 as complete when it arrives.  This only makes the sender agree with
  * that.
  *
- * Which is exactly why a grow must not put an unreported daemon in our tree:
- * a grow can place EXISTING daemons under a new one, and they are not late
- * joiners - they hold op N-1 and need op N, and writing off the subtree
- * loses it for them for good.  So a grow leaves our tree alone until its
- * WIREUP goes out (see prte_plm_base_setup_virtual_machine), and the subtree
- * written off here only ever holds daemons that really are joining.  A child that genuinely died is a separate story and still takes the
- * fault handler's path, which recomputes nexpected and starts a fresh ack
- * round. */
+ * Which is exactly why the subtree written off here must hold nobody but
+ * daemons that really are joining: one that holds op N-1 needs op N, and
+ * writing it off loses that op for it for good.  Two things see to it.  A grow
+ * leaves our tree alone until its WIREUP goes out (see
+ * prte_plm_base_setup_virtual_machine), so no unreported daemon is in it, and
+ * a new daemon never stands above an existing one (see radix_slot_holder).
+ *
+ * A child whose connection dropped, or could not be made, is a separate story
+ * and takes the fault handler's path, which recomputes nexpected and replays
+ * to the daemons that were below it - see the COMM_FAILURE test below.  A
+ * child on a derived tree that we cannot connect to need not be dead, and
+ * brings no such report: the OOB sends the forward through the routing tree
+ * instead, so nothing fails and the op goes on waiting for the ack. */
 static void forward_lost(int status, pmix_proc_t *peer,
                          pmix_data_buffer_t *buffer,
                          prte_rml_tag_t tag, void *cbdata)
@@ -1996,6 +2015,17 @@ static void forward_lost(int status, pmix_proc_t *peer,
     prte_rml_send_callback(status, peer, buffer, tag, NULL);
 
     if (PRTE_SUCCESS == status) {
+        return;
+    }
+
+    /* The link to a child has dropped, or we have given up making one, and the
+     * report of that is right behind this.  What becomes of the subtree is the
+     * repair's to say: it counts our children again, and replays the op to
+     * whichever of the lost one's descendants are now ours.  Writing the child
+     * off here could complete the op first and leave nothing to replay.  A
+     * teardown repairs nothing, so there the child is written off as below. */
+    if (PRTE_ERR_COMM_FAILURE == status &&
+        !(prte_finalizing || prte_prteds_term_ordered || prte_abnormal_term_ordered)) {
         return;
     }
 
@@ -2078,6 +2108,18 @@ static bool edge_is_direct(prte_grpcomm_topology_t topo, pmix_rank_t dest)
         prte_rml_lateral_register(dest);
     }
     return true;
+}
+
+/* A message on a derived tree arrived over a connection its sender opened, and
+ * dropping that says no more about the tree here than it does at the other
+ * end.  Registering the link only when we first send along it left a daemon
+ * that had yet to ack taking the drop for the loss of a neighbour - or, when
+ * the sender was the controller, of its lifeline. */
+static void note_direct_sender(prte_grpcomm_topology_t topo, const pmix_proc_t *sender)
+{
+    if (PMIX_CHECK_NSPACE_STRICT(sender->nspace, PRTE_PROC_MY_NAME->nspace)) {
+        (void) edge_is_direct(topo, sender->rank);
+    }
 }
 
 static void forward_payload_to(op_t* op, prte_rml_payload_t* payload,

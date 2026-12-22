@@ -417,6 +417,10 @@ PRTE_EXPORT extern pmix_status_t pmix_server_log2_fn(const pmix_proc_t *client, 
                                                      size_t ndirs, pmix_op_cbfunc_t cbfunc, void *cbdata);
 #endif
 
+PRTE_EXPORT extern void pmix_server_dmdx_resp(int status, pmix_proc_t *sender,
+                                              pmix_data_buffer_t *buffer,
+                                              prte_rml_tag_t tg, void *cbdata);
+
 PRTE_EXPORT extern void pmix_server_logging_resp(int status, pmix_proc_t *sender,
                                                  pmix_data_buffer_t *buffer, prte_rml_tag_t tg,
                                                  void *cbdata);
@@ -1047,6 +1051,22 @@ PRTE_EXPORT bool prte_pmix_server_job_permitted(uid_t uid, prte_job_t *jdata);
 PRTE_EXPORT bool prte_pmix_server_request_permitted(const pmix_proc_t *requestor,
                                                     const pmix_info_t *info, size_t ninfo,
                                                     prte_job_t *jdata);
+
+/* May the requester a direct modex's info names have the data of jdata's
+ * processes from us? PMIX_SUCCESS or PMIX_ERR_NO_PERMISSIONS - or
+ * PMIX_ERR_NOT_AVAILABLE when all we know of the job yet is its owner,
+ * who is not the one asking: its access list comes with its registration,
+ * and the daemon hosting the process has it. A NULL jdata is a job we know
+ * nothing of, so that too is PMIX_ERR_NOT_AVAILABLE. These are PMIx's rules
+ * for the same request (pmix_server_access_check_remote): one naming no
+ * requester is the host's own, and a job's processes may read their job. */
+PRTE_EXPORT pmix_status_t prte_pmix_server_data_permitted(const pmix_info_t *info, size_t ninfo,
+                                                          prte_job_t *jdata);
+
+/* Do two direct modex requests come from the same requester - the same
+ * user, group and namespace? Only then does one answer serve both. */
+PRTE_EXPORT bool prte_pmix_server_same_requester(const pmix_info_t *a, size_t na,
+                                                 const pmix_info_t *b, size_t nb);
 
 /* May the requester an up-call's info names declare parent as the parent
  * of the job it asks to start? A job's parent decides the session it runs

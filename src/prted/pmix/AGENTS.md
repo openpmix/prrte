@@ -1889,7 +1889,8 @@ Every up-call, and what it is judged by:
 | `notify_event` | the jobs an event is carried on to; a debugger release must reach only jobs the raiser may access | `pmix_server_notify.c` (`narrow_event`, `release_permitted`) |
 | `publish`, `lookup`, `unpublish` | the item's recorded publisher, its access list, and any relay's claim; an unpublish of everything takes only the requester's own items | `src/runtime/data_server/` (`prte_data_server_owns`, `prte_ds_check_requestor`) |
 | `tool_connected2` | that a user is named at all; foreign tools; the scheduler role; joining a namespace held here | `_toolconn()`, `prte_pmix_server_tool_may_join()` |
-| `direct_modex`, `monitor` | judged by PMIx where the data or the process is, with the requester's info relayed | "Who may have a job's data", below |
+| `direct_modex` | judged by PMIx where the process is, with the requester's info relayed; what PRRTE answers itself, by the job's rule | `dmodex_req()`, `answer_from_job()` (`prte_pmix_server_data_permitted`); "Who may have a job's data", below |
+| `monitor` | judged by PMIx where the process is, with the requester's info relayed | "Who may have a job's data", below |
 | `fence_nb`, `connect`, `disconnect`, `group` | collectives each participant joins itself | - |
 | `log`, `register_events`, `deregister_events`, `client_connected2`, `client_finalized` | concern only the caller | - |
 
@@ -2080,6 +2081,26 @@ held on another node the PMIx server holding it decides (PMIx's
   requester the owner has not allowed. The refusal travels back through
   `modex_resp` like any other status. Keep the info alive on the request
   until `modex_resp` fires - PMIx holds the pointer.
+- **An answer PRRTE gives itself is checked by PRRTE.** PMIx checks the
+  requester of a job registered with it before it asks us, but a daemon
+  deregisters a job when the job's last process there ends
+  (`track_procs()` in `state/prted`), with the job still running on other
+  nodes. From then on PMIx sends every request for it up, and takes any
+  success as leave for that requester to have the job's data. So
+  `dmodex_req()` asks `prte_pmix_server_data_permitted()` before its
+  `PMIx_Get` and before deriving a placement key, and `answer_from_job()`
+  asks it on the hosting daemon. That has three answers:
+  `PMIX_ERR_NOT_AVAILABLE` means the job is not registered here yet, so its
+  access list is not known. The asking daemon then answers nothing itself
+  and lets the hosting daemon decide; the hosting daemon holds the request
+  on its retry timer until it is registered.
+- **One answer serves one requester.** A request waits behind an outstanding
+  one for the same process, and is completed by its answer, only when both
+  name the same user, group and namespace
+  (`prte_pmix_server_same_requester()`) - PMIx's own rule for sharing one.
+  `pmix_server_dmdx_resp()` completes those waiting *before* the request
+  that was answered, whose info names the requester and is PMIx's to free
+  once it has its answer.
 
 ## A tool's departure
 

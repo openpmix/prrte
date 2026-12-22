@@ -84,16 +84,20 @@ static radix_node_t radix_at_depth(
 static void radix_to_base(radix_node_t* node);
 
 /**
- * Set to the next node in the tree, via a depth-first, right-first traversal
+ * The daemon holding a slot of the tree: the lowest living rank in the slot's
+ * subtree that is above `above`, the rank holding the slot's parent.  Pass
+ * PMIX_RANK_INVALID as `above` for the root.
  *
- * Updates base_rank in addition to the rest
+ * One rule answers for every slot, live or dead.  A parent holds the lowest
+ * living rank of a subtree this one is part of, so every daemon standing
+ * higher up has a lower rank than any left to stand here, and comparing with
+ * the parent's holder alone is enough to pass over all of them.
+ *
+ * PMIX_RANK_INVALID if there is no such daemon, in which case every slot below
+ * this one is empty too.
  */
-static void radix_to_next(radix_node_t* node);
-
-static bool radix_is_living(radix_node_t* node);
-
-/* As radix_to_next, but continues until a living rank is found */
-static void radix_to_next_living(radix_node_t* node);
+static pmix_rank_t radix_slot_holder(const radix_node_t* slot,
+                                     pmix_rank_t above);
 
 /* Returns true if root is a direct ancestor of rank */
 static bool radix_subtree_contains(
@@ -105,14 +109,6 @@ static bool radix_subtree_contains(
  */
 static pmix_rank_t radix_subtree_index(
     const radix_node_t* node, const pmix_rank_t n
-);
-
-/* As radix_to_next_living, but only allows nodes in the subtree of root */
-static void radix_rooted_to_next_living(
-    const radix_node_t* root, radix_node_t* node
-);
-static radix_node_t radix_rooted_get_next_living(
-    const radix_node_t* root, const radix_node_t* node
 );
 
 /* Debug helper */
@@ -292,52 +288,23 @@ static void radix_to_base(radix_node_t* node){
     node->rank = node->base;
 }
 
-static void radix_to_next(radix_node_t* node){
-    if(node->rank >= prte_rml_base.n_dmns){
-        node->rank = PMIX_RANK_INVALID;
-    } else if(node->rank+node->width < prte_rml_base.n_dmns){
-        // Node has at least one child. Walk in from the rightmost child slot
-        // until we land on a rank that actually exists: valid ranks are
-        // [0, n_dmns), so a child equal to n_dmns is one past the end and must
-        // keep stepping left. Testing "> n_dmns" instead left the traversal
-        // sitting on the non-existent rank n_dmns whenever a node's rightmost
-        // child slot fell exactly on the boundary (e.g. rank 0 with the default
-        // radix 64 in a 64-daemon DVM), which made radix_to_next_living give up
-        // and silently drop every rank in that subtree from the repaired tree.
-        pmix_rank_t child = node->rank + node->width*node->radix;
-        while(child >= prte_rml_base.n_dmns) child -= node->width;
-        radix_incr_depth(node);
-        node->rank = child;
-    } else {
-        // Node has no children, work back up the tree until we find a
-        // valid left-sibling node
-        do {
-            radix_decr_depth(node);
-            node->rank -= node->width;
-        } while(node->rank < node->count);
-        radix_incr_depth(node);
-        if(node->rank == 0 || node->rank >= prte_rml_base.n_dmns){
-            node->rank = PMIX_RANK_INVALID;
+__prte_attribute_unused__
+static pmix_rank_t radix_slot_holder(const radix_node_t* slot,
+                                     pmix_rank_t above){
+    // wide enough that stepping past the last daemon cannot wrap
+    uint64_t rank = slot->rank;
+
+    if(PMIX_RANK_INVALID != above && above >= slot->rank){
+        // the first rank of this subtree past `above`
+        rank += ((uint64_t)(above - slot->rank)/slot->width + 1)*slot->width;
+    }
+    for(; rank < prte_rml_base.n_dmns; rank += slot->width){
+        if(!pmix_bitmap_is_set_bit(&prte_rml_base.failed_dmns, (int) rank)){
+            return (pmix_rank_t) rank;
         }
     }
-    node->base = node->rank;
+    return PMIX_RANK_INVALID;
 }
-
-static bool radix_is_living(radix_node_t* node){
-    return node->rank < prte_rml_base.n_dmns &&
-        !pmix_bitmap_is_set_bit(&prte_rml_base.failed_dmns, node->rank);
-}
-
-static void radix_to_next_living(radix_node_t* node){
-    do {
-        if(node->rank >= prte_rml_base.n_dmns){
-            node->rank = node->base = PMIX_RANK_INVALID;
-            return;
-        }
-        radix_to_next(node);
-    } while(!radix_is_living(node));
-}
-
 
 static bool radix_subtree_contains(
     const radix_node_t* root, const pmix_rank_t rank
@@ -360,29 +327,6 @@ static pmix_rank_t radix_subtree_index(
     // child_rank = (n - node->count)%child_width + node->count
     // child_index = ( child_rank - node->count ) / node->width
     return ((n - node->count)%child_width) / node->width;
-}
-
-static void radix_rooted_to_next_living(
-    const radix_node_t* root, radix_node_t* node
-) {
-    if(root == node){
-        radix_node_t tmp = *root;
-        radix_rooted_to_next_living(&tmp, node);
-        return;
-    }
-    radix_to_next_living(node);
-    if(!radix_subtree_contains(root, node->rank)){
-        node->rank = node->base = PMIX_RANK_INVALID;
-    }
-}
-
-__prte_attribute_unused__
-static radix_node_t radix_rooted_get_next_living(
-    const radix_node_t* root, const radix_node_t* node
-) {
-    radix_node_t ret = *node;
-    radix_rooted_to_next_living(root, &ret);
-    return ret;
 }
 
 #endif

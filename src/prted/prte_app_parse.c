@@ -632,6 +632,14 @@ static int create_app(prte_schizo_base_module_t *schizo, char **argv,
         PMIX_INFO_LIST_ADD(rc, app->info, PMIX_PRELOAD_BIN, NULL, PMIX_BOOL);
     }
 
+    /* the DVM master reads the files, and its cwd is not ours.  The names go
+     * as given, since a relative one is also the name the file is delivered
+     * under, so say where they start from */
+    if (pmix_cmd_line_is_taken(&results, PRTE_CLI_PRELOAD_FILES) ||
+        pmix_cmd_line_is_taken(&results, PRTE_CLI_PRELOAD_BIN)) {
+        PMIX_INFO_LIST_ADD(rc, app->info, PRTE_PRELOAD_DIR, cwd, PMIX_STRING);
+    }
+
     /* Do not try to find argv[0] here -- the starter is responsible
      for that because it may not be relevant to try to find it on
      the node where prun is executing.  So just strdup() argv[0]

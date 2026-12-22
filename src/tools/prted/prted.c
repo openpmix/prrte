@@ -984,6 +984,7 @@ static void rollup(int status, pmix_proc_t *sender,
         }
         PMIX_LOAD_PROCID(&proc, prte_process_info.myproc.nspace, sender->rank);
         PMIX_VALUE_CONSTRUCT(&val);
+        val.type = PMIX_STRING;
         cnt = 1;
         prc = PMIx_Data_unpack(&proc, buffer, (void *) &val.data.string, &cnt, PMIX_STRING);
         if (PMIX_SUCCESS != prc) {

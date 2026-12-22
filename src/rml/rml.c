@@ -36,6 +36,9 @@
 #include "src/rml/rml.h"
 #include "src/rml/rml_contact.h"
 #include "src/rml/oob/oob.h"
+#include "src/rml/oob/oob_tcp_common.h"
+#include "src/rml/oob/oob_tcp_peer.h"
+#include "src/rml/oob/oob_tcp_connection.h"
 #include "src/rml/relm/relm.h"
 
 prte_rml_base_t prte_rml_base = {
@@ -164,10 +167,15 @@ void prte_rml_record_epoch(pmix_rank_t rank, uint64_t epoch)
 
 uint64_t prte_rml_get_epoch(pmix_rank_t rank)
 {
+    uint64_t epoch = 0;
+
+    /* a socket handler learning a new rank's epoch may be moving the table */
+    pmix_mutex_lock(&epoch_lock);
     if ((size_t) rank < prte_rml_base.peer_epochs_size) {
-        return prte_rml_base.peer_epochs[rank];
+        epoch = prte_rml_base.peer_epochs[rank];
     }
-    return 0;
+    pmix_mutex_unlock(&epoch_lock);
+    return epoch;
 }
 
 char *prte_rml_render_dead_dmns(void)
@@ -583,6 +591,18 @@ bool prte_rml_send_refused(pmix_rank_t node, bool direct)
         return pmix_bitmap_is_set_bit(&prte_rml_base.failed_dmns, (int) node);
     }
     return !prte_rml_is_node_up(node);
+}
+
+void prte_rml_hang_up(pmix_rank_t rank)
+{
+    pmix_proc_t proc;
+    prte_oob_tcp_peer_t *peer;
+
+    PMIX_LOAD_PROCID(&proc, PRTE_PROC_MY_NAME->nspace, rank);
+    peer = prte_oob_tcp_peer_lookup(&proc);
+    if (NULL != peer) {
+        prte_oob_tcp_peer_close(peer);
+    }
 }
 
 void prte_rml_send_callback(int status, pmix_proc_t *peer,

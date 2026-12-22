@@ -161,6 +161,12 @@ PRTE_EXPORT extern int prte_exit_status;
  * --host syntax. */
 #define PRTE_ACTIVATE_HOSTS "prte.activate.hosts"
 
+/* Spawn directive giving the directory the tool was run in, against which the
+ * relative names in the app's preload directives are to be read.  The app's
+ * working directory will not do: "--wdir" and "--set-cwd-to-session-dir"
+ * replace it.  The value is an absolute path. */
+#define PRTE_PRELOAD_DIR "prte.preload.dir"
+
 /* Spawn directive carrying the "--xterm" value: the ranks whose output is to
  * be displayed in their own xterm window.  PMIx has no attribute for this.
  * The value is a string in prte_parse_xterm_option() syntax. */

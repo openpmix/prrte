@@ -188,17 +188,24 @@ wired".  Routing for the triggering rank is repaired here with
 that the ``true`` return skips).  Each *other* target is handled according to
 whether a daemon actually came up:
 
-* **A target that started** (``PRTE_PROC_FLAG_ALIVE`` — it reported in) is
-  terminated using the same ``PRTE_DAEMON_SHRINK_CMD`` xcast the DVM shrink path
-  uses.  It self-exits, and its departure is then reconciled on the normal
+* **A target that started** (it reported in, so its ``rml_uri`` is set) is
+  terminated using the same ``PRTE_DAEMON_SHRINK_CMD`` the DVM shrink path
+  uses, sent to it directly.  It self-exits, and its departure is then reconciled on the normal
   daemon-loss path (``route_lost`` succeeds, ``num_daemons`` is decremented) as
   for any shrink — and because the campaign is already gone, that later event
   returns ``false`` and is handled without a second rollback.
 
-* **A target that never started** (the ``FAILED_TO_START`` case — e.g. the
-  remote ``exec`` failed) has no daemon to signal, so no comm-failure event will
-  arrive for it; its launch-time ``num_daemons`` bump is reverted directly in
-  ``grow_rollback()``.
+* **A target that has not reported** (its remote ``exec`` failed, or it is
+  merely slow) has no address to be told at.  Its launch-time ``num_daemons``
+  bump is reverted directly in ``grow_rollback()``, and its rank is recorded as
+  gone.
+
+A target that has not reported, the triggering one included, is also added to
+``num_reported``.  ``num_procs`` is the span of ranks handed out and never comes
+down, so the ``num_reported == num_procs`` gate would otherwise hold up every
+later grow, waiting for a daemon that has been given up on.  The WIREUP leaves
+such a daemon out, and if it connects after all the HNP closes the connection,
+on which it exits.
 
 In every case the node's daemon backpointer is cleared (``node->daemon = NULL``,
 releasing the retain taken at assignment, and detaching any reservation
@@ -216,13 +223,9 @@ the rollback set.
 
 .. note::
 
-   Two edges remain, both within the rarely-exercised daemon-launch-failure
-   path and neither yet validated against a real multi-node allocation: a target
-   that is **slow to start** (neither ``ALIVE`` nor yet failed when the rollback
-   runs) is treated as never-started, so a later report-in or failure for it is
-   not specially handled; and node objects are detached via ``node->daemon``
-   rather than physically removed from ``prte_node_pool`` (matching how the
-   shrink path leaves the pool), so ``num_nodes`` is not decremented.
+   Node objects are detached via ``node->daemon`` rather than physically
+   removed from ``prte_node_pool`` (matching how the shrink path leaves the
+   pool), so ``num_nodes`` is not decremented.
 
 Why this is correct
 -------------------

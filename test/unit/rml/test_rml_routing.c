@@ -18,15 +18,16 @@
  * prte_rml_open() would set -- rather than calling prte_rml_open(), which
  * would also open listeners and the OOB.
  *
- * What is deliberately NOT covered here: prte_rml_repair_routing_tree() and
- * prte_rml_revive_routing_tree().  Both end by calling into the grpcomm,
- * filem, and relm fault handlers and by emitting adoption/failure notices
- * over the RML, none of which exist in a unit-test process.  Their effect on
- * the *tree* is reachable another way, and is tested here: a departed rank is
- * recorded in dead_dmns/absent_dmns, and prte_rml_compute_routing_tree()
- * restores those marks and rebuilds around them -- which is precisely the
- * property #2491 was about.  End-to-end fault recovery belongs to the
- * container harness (contrib/dockerswarm).
+ * What is deliberately NOT covered here: prte_rml_revive_routing_tree(), and
+ * what the grpcomm, filem and relm fault handlers do with a repair.
+ * prte_rml_repair_routing_tree() calls all of them and emits adoption and
+ * failure notices over the RML; test_repair_matches_rebuild() stands up just
+ * enough for that to be harmless - the notices are queued on an event base
+ * nothing runs - and looks only at the tree that results.  A departed rank is
+ * also recorded in dead_dmns/absent_dmns, and
+ * prte_rml_compute_routing_tree() restores those marks and rebuilds around
+ * them, which is the property #2491 was about.  End-to-end fault recovery
+ * belongs to the container harness (contrib/dockerswarm).
  *
  * The radix layout under test: rank 0 is the root at depth 0.  A node of rank
  * r at depth d has width W = radix^d and count = 1 + radix + ... + radix^d;
@@ -42,12 +43,18 @@
 #include <string.h>
 
 #include "src/class/pmix_bitmap.h"
+#include "src/event/event-internal.h"
+#include "src/mca/filem/filem.h"
 #include "src/runtime/prte_globals.h"
 #include "src/runtime/runtime.h"
 #include "src/util/pmix_argv.h"
 #include "src/util/proc_info.h"
 
+#include "src/grpcomm/grpcomm.h"
+#include "src/grpcomm/grpcomm_internal.h"
+
 #include "src/rml/radix.h"
+#include "src/rml/relm/state_machine.h"
 #include "src/rml/rml.h"
 #include "src/rml/rml_contact.h"
 
@@ -267,72 +274,160 @@ static int test_radix_shape(void)
     return failures;
 }
 
-/*
- * radix_to_next() walks the whole tree depth-first, so from the root it must
- * reach every rank in [0, n_dmns) exactly once before reporting INVALID.
- *
- * This is the regression for the boundary bug: the walk stepped in from a
- * node's rightmost child slot while the candidate was "> n_dmns" rather than
- * ">= n_dmns", so whenever a node's rightmost slot landed exactly on n_dmns
- * the walk stopped on the non-existent rank n_dmns.  radix_to_next_living()
- * then gave up, and every rank below that node vanished from the repaired
- * tree -- update_ancestors and the child replacement in update_descendants
- * both rely on this walk to find a dead node's inheritor.  With the default
- * radix of 64 that is the *entire* DVM at exactly 64 daemons: rank 0's
- * rightmost child slot is 0 + 1*64 = 64.
- */
-static int check_traversal(int radix, pmix_rank_t ndmns)
+/* a small deterministic generator, so a failing shape can be rerun */
+static uint64_t shape_rng(uint64_t *state)
 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    return *state;
+}
+
+/* Mark a random set of departures among [1, ndmns) in dead_dmns: single ranks
+ * or runs of them, an elastic DVM's holes being runs. */
+static void random_departures(pmix_rank_t ndmns, uint64_t *state)
+{
+    unsigned density = (unsigned) (shape_rng(state) % 95);
+    bool runs = (0 == shape_rng(state) % 2), dead = false;
+    pmix_rank_t r;
+
+    bitmaps_reset();
+    for (r = 1; r < ndmns; r++) {
+        if (!runs || 0 == shape_rng(state) % 8) {
+            dead = (shape_rng(state) % 100) < density;
+        }
+        if (dead) {
+            pmix_bitmap_set_bit(&prte_rml_base.dead_dmns, r);
+        }
+    }
+}
+
+/* What the tree should be, laid out from the root by nothing but the rule and
+ * without the radix helpers: slot s, whose subtree is s, s+width, s+2*width...,
+ * is held by the lowest living rank there above its parent slot's holder. */
+static void lay_out(int radix, pmix_rank_t ndmns, pmix_rank_t slot, uint64_t width,
+                    pmix_rank_t holder_above, pmix_rank_t *parent_of)
+{
+    uint64_t r, k;
+    int i;
+
+    for (r = slot; r < ndmns; r += width) {
+        if (!pmix_bitmap_is_set_bit(&prte_rml_base.dead_dmns, (int) r) &&
+            (PMIX_RANK_INVALID == holder_above || r > holder_above)) {
+            break;
+        }
+    }
+    if (r >= ndmns) {
+        return;
+    }
+    parent_of[r] = holder_above;
+    for (i = 0, k = slot + width; i < radix && k < ndmns; i++, k += width) {
+        lay_out(radix, ndmns, (pmix_rank_t) k, width * radix, (pmix_rank_t) r, parent_of);
+    }
+}
+
+/* Hold both trees every living daemon derives to that layout: its parent, its
+ * children, and that following next hops gets a message from it to any other
+ * living daemon. */
+static int check_rule(int radix, pmix_rank_t ndmns, const char *label)
+{
+    pmix_rank_t *parent_of = malloc(ndmns * sizeof(pmix_rank_t));
+    pmix_rank_t *hop = malloc((size_t) ndmns * ndmns * sizeof(pmix_rank_t));
+    pmix_rank_t r, t, at;
     int failures = 0;
-    unsigned char *seen = calloc(ndmns, 1);
-    pmix_rank_t visited = 0;
-    radix_node_t node;
-    char label[128];
 
-    build_dvm(radix, ndmns, 0);
+    for (r = 0; r < ndmns; r++) {
+        parent_of[r] = PMIX_RANK_INVALID;
+    }
+    lay_out(radix, ndmns, 0, 1, PMIX_RANK_INVALID, parent_of);
 
-    node = radix_node(0);
-    while (PMIX_RANK_INVALID != node.rank) {
-        snprintf(label, sizeof(label), "radix %d/%u: walk stays in range (at %u)",
-                 radix, ndmns, node.rank);
-        CHECK(label, node.rank < ndmns);
-        if (node.rank >= ndmns) {
-            break;
+    for (r = 0; r < ndmns && 0 == failures; r++) {
+        pmix_rank_t *kids = NULL, rparent = PMIX_RANK_INVALID, *c;
+        size_t nk = 0, i, nc = 0, want = 0;
+
+        if (pmix_bitmap_is_set_bit(&prte_rml_base.dead_dmns, r)) {
+            continue;
         }
-        CHECK(label, 0 == seen[node.rank]);
-        seen[node.rank] = 1;
-        visited++;
-        /* a tree of n_dmns ranks cannot take more than n_dmns steps */
-        if (visited > ndmns) {
-            break;
+        build_dvm(radix, ndmns, r);
+        prte_rml_base.radix2 = radix;
+        CHECK(label, 0 == r || PMIX_RANK_INVALID != parent_of[r]);
+        CHECK(label, parent_of[r] == prte_rml_base.lifeline);
+        CHECK(label, parent_of[r] == PRTE_PROC_MY_PARENT->rank);
+        /* a parent always has the lower rank */
+        CHECK(label, 0 == r || prte_rml_base.lifeline < r);
+        for (t = 0; t < ndmns; t++) {
+            want += (0 != t && r == parent_of[t]);
+            hop[(size_t) r * ndmns + t] = prte_rml_get_route(t);
         }
-        radix_to_next(&node);
+        c = (pmix_rank_t *) prte_rml_base.children.array;
+        for (i = 0; i < prte_rml_base.children.size; i++) {
+            if (PMIX_RANK_INVALID != c[i]) {
+                nc++;
+                CHECK(label, c[i] < ndmns && r == parent_of[c[i]]);
+                CHECK(label, (int) i == prte_rml_get_subtree_index(c[i]));
+            }
+        }
+        CHECK(label, want == nc);
+        CHECK(label, nc == (size_t) prte_rml_base.n_children);
+
+        CHECK(label, PRTE_SUCCESS == prte_rml_release_tree(r, &rparent, &kids, &nk));
+        CHECK(label, rparent == parent_of[r]);
+        CHECK(label, nk == want);
+        for (i = 0; i < nk; i++) {
+            CHECK(label, kids[i] < ndmns && r == parent_of[kids[i]]);
+        }
+        free(kids);
+    }
+    for (r = 0; r < ndmns && 0 == failures; r++) {
+        for (t = 0; t < ndmns && 0 == failures; t++) {
+            pmix_rank_t steps = 0;
+            if (pmix_bitmap_is_set_bit(&prte_rml_base.dead_dmns, r) ||
+                pmix_bitmap_is_set_bit(&prte_rml_base.dead_dmns, t)) {
+                continue;
+            }
+            for (at = r; at != t && at < ndmns && steps <= ndmns; steps++) {
+                at = hop[(size_t) at * ndmns + t];
+            }
+            CHECK(label, at == t);
+        }
     }
 
-    snprintf(label, sizeof(label), "radix %d/%u: walk visited every rank", radix, ndmns);
-    CHECK(label, visited == ndmns);
-
-    free(seen);
+    free(parent_of);
+    free(hop);
     return failures;
 }
 
-static int test_radix_traversal(void)
+/*
+ * A slot is held by the lowest living rank of its subtree that stands nowhere
+ * higher up.  Both trees are that one rule, at two radices, so they are held
+ * here to a layout made from the rule alone.
+ */
+static int test_slot_rule(void)
 {
-    int failures = 0;
     static const int radices[] = {2, 3, 4, 8, 64};
-    static const pmix_rank_t sizes[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 15,
-                                        16, 17, 63, 64, 65, 72, 100, 128, 129};
+    static const pmix_rank_t sizes[] = {1, 2, 3, 12, 17, 38, 64, 65, 66, 100, 139};
+    uint64_t state = 0x1e5f;
+    int failures = 0, trial;
     size_t i, j;
+    char label[128];
 
     for (i = 0; i < sizeof(radices) / sizeof(radices[0]); i++) {
         for (j = 0; j < sizeof(sizes) / sizeof(sizes[0]); j++) {
-            failures += check_traversal(radices[i], sizes[j]);
+            for (trial = 0; trial < 25 && 0 == failures; trial++) {
+                bitmaps_reset();
+                if (0 < trial) {
+                    random_departures(sizes[j], &state);
+                }
+                snprintf(label, sizeof(label), "slot rule: radix %d, %u daemons, sample %d",
+                         radices[i], (unsigned) sizes[j], trial);
+                failures += check_rule(radices[i], sizes[j], label);
+            }
         }
     }
     bitmaps_reset();
 
     if (0 == failures) {
-        fprintf(stdout, "PASSED test_radix_traversal\n");
+        fprintf(stdout, "PASSED test_slot_rule\n");
     }
     return failures;
 }
@@ -469,81 +564,64 @@ static int test_departed_ranks_survive_recompute(void)
 }
 
 /*
- * A grow can make an existing daemon the child of a daemon it does not know
- * exists.  A dead slot is held by the first living daemon of its subtree,
- * right-first, so when a grow adds a daemon to that subtree to the right of
- * the current holder, the new daemon takes the slot over and the old holder
- * becomes its child.  Until the grow's wireup reaches the old holder - and it
- * arrives through that new parent - the two disagree about who its parent
- * is.
- *
- * Checked at the default radix and at radix 2, the shape test_grpcomm drives
- * the receive path with.
+ * A grow leaves every daemon already in the DVM where it was.  Its daemons take
+ * the highest ranks there are, and a dead slot is held by the lowest living
+ * rank of its subtree, so they can only stand in slots nobody held.  That
+ * matters because the grow's wireup is what tells a daemon about the grow: if
+ * the grow gave it another parent, the news would come from a daemon it does
+ * not know to be one.
  */
-static int test_grow_reparents_existing_daemon(void)
+static int test_grow_keeps_existing_daemons(void)
 {
-    int failures = 0;
-    const pmix_rank_t old_dmns = 126, new_dmns = 154;
-    pmix_rank_t r;
+    static const int radices[] = {2, 3, 4, 64};
+    uint64_t state = 0x6057;
+    int failures = 0, trial;
+    size_t i;
 
-    bitmaps_reset();
-    for (r = 1; r < old_dmns; r++) {
-        if (42 != r && 80 != r && 81 != r) {
-            pmix_bitmap_set_bit(&prte_rml_base.dead_dmns, r);
+    for (i = 0; i < sizeof(radices) / sizeof(radices[0]); i++) {
+        for (trial = 0; trial < 300 && 0 == failures; trial++) {
+            pmix_rank_t before = 2 + (pmix_rank_t) (shape_rng(&state) % 150);
+            pmix_rank_t after = before + 1 + (pmix_rank_t) (shape_rng(&state) % 80);
+            pmix_rank_t r;
+
+            random_departures(before, &state);
+            for (r = 0; r < before && 0 == failures; r++) {
+                pmix_rank_t parent, kids[64], *c;
+                size_t n, k;
+
+                if (pmix_bitmap_is_set_bit(&prte_rml_base.dead_dmns, r)) {
+                    continue;
+                }
+                build_dvm(radices[i], before, r);
+                parent = prte_rml_base.lifeline;
+                n = prte_rml_base.children.size;
+                memcpy(kids, prte_rml_base.children.array, n * sizeof(pmix_rank_t));
+
+                build_dvm(radices[i], after, r);
+                CHECK("a grow leaves an existing daemon its parent",
+                      parent == prte_rml_base.lifeline);
+                c = (pmix_rank_t *) prte_rml_base.children.array;
+                CHECK("a grow takes no child slot away", n <= prte_rml_base.children.size);
+                for (k = 0; k < prte_rml_base.children.size; k++) {
+                    if (k < n && PMIX_RANK_INVALID != kids[k]) {
+                        CHECK("a grow leaves an existing daemon its children",
+                              kids[k] == c[k]);
+                    } else {
+                        CHECK("a grow fills an empty child slot only with a new daemon",
+                              PMIX_RANK_INVALID == c[k] || before <= c[k]);
+                    }
+                }
+                if (0 != failures) {
+                    fprintf(stderr, "     radix %d, %u daemons grown to %u, rank %u\n",
+                            radices[i], (unsigned) before, (unsigned) after, (unsigned) r);
+                }
+            }
         }
     }
 
-    /* before the grow, as 80 and 81 see the DVM */
-    build_dvm(64, old_dmns, 80);
-    CHECK("before the grow 80's parent is the root", 0 == prte_rml_base.lifeline);
-    build_dvm(64, old_dmns, 81);
-    CHECK("before the grow 81's parent is the root", 0 == prte_rml_base.lifeline);
-
-    /* after it, as every daemon that has processed the wireup sees it */
-    build_dvm(64, new_dmns, 80);
-    CHECK("after the grow 80's parent is the new daemon 144",
-          144 == prte_rml_base.lifeline);
-    build_dvm(64, new_dmns, 81);
-    CHECK("after the grow 81's parent is the new daemon 145",
-          145 == prte_rml_base.lifeline);
-    build_dvm(64, new_dmns, 0);
-    CHECK("the root reaches 80 through 144", 144 == prte_rml_get_route(80));
-    CHECK("the root reaches 81 through 145", 145 == prte_rml_get_route(81));
-
-    /* the same at radix 2: 3 holds dead slot 1 until 13, grown into the
-     * departed 5's subtree to its right, takes it over */
-    bitmaps_reset();
-    pmix_bitmap_set_bit(&prte_rml_base.dead_dmns, 1);
-    pmix_bitmap_set_bit(&prte_rml_base.dead_dmns, 5);
-    build_dvm(2, 8, 3);
-    CHECK("radix 2: before the grow 3's parent is the root", 0 == prte_rml_base.lifeline);
-    build_dvm(2, 14, 3);
-    CHECK("radix 2: after the grow 3's parent is the new daemon 13",
-          13 == prte_rml_base.lifeline);
-
-    /* and the new parent need not be a grown daemon.  With 1, 5 and 9
-     * departed, 3 holds 1's slot and 11 holds 3's; 13 takes 1's slot, 3 falls
-     * back to its own, and 7 changes from one daemon it knows to another -
-     * which is why the xcast screen asks how many daemons the sender's tree
-     * spans rather than whether the sender is one we know */
-    bitmaps_reset();
-    pmix_bitmap_set_bit(&prte_rml_base.dead_dmns, 1);
-    pmix_bitmap_set_bit(&prte_rml_base.dead_dmns, 5);
-    pmix_bitmap_set_bit(&prte_rml_base.dead_dmns, 9);
-    build_dvm(2, 12, 7);
-    CHECK("radix 2: before the grow 7's parent is 11", 11 == prte_rml_base.lifeline);
-    build_dvm(2, 12, 11);
-    CHECK("radix 2: before the grow 11's parent is 3", 3 == prte_rml_base.lifeline);
-    build_dvm(2, 14, 7);
-    CHECK("radix 2: after the grow 7's parent is the existing daemon 3",
-          3 == prte_rml_base.lifeline);
-    build_dvm(2, 14, 3);
-    CHECK("radix 2: after the grow 3's parent is the new daemon 13",
-          13 == prte_rml_base.lifeline);
-
     bitmaps_reset();
     if (0 == failures) {
-        fprintf(stdout, "PASSED test_grow_reparents_existing_daemon\n");
+        fprintf(stdout, "PASSED test_grow_keeps_existing_daemons\n");
     }
     return failures;
 }
@@ -750,7 +828,7 @@ static int test_reconcile_ancestry(void)
     int failures = 0;
     pmix_data_array_t report, inferred, mine;
     prte_rml_ancestry_t verdict;
-    const pmix_rank_t r1[] = {1}, r2[] = {2}, r5[] = {5}, none[] = {0};
+    const pmix_rank_t r1[] = {1}, r2[] = {2}, r3[] = {3}, r15[] = {1, 5}, none[] = {0};
 
     /*
      * (a) The two views agree.  Radix 2 over 7 daemons with nothing wrong:
@@ -769,18 +847,18 @@ static int test_reconcile_ancestry(void)
     PMIx_Data_array_destruct(&inferred);
 
     /*
-     * (b) The case the upward report exists for.  Rank 2 dies; rank 6 inherits
-     * its slot and rank 4 re-homes onto rank 6.  Rank 4's failure notice can
-     * say nothing about rank 2 -- the array it carries is filtered to rank 4's
+     * (b) The case the upward report exists for.  Rank 2 dies; rank 4 inherits
+     * its slot and rank 6 re-homes onto rank 4.  Rank 6's failure notice can
+     * say nothing about rank 2 -- the array it carries is filtered to rank 6's
      * own subtree and an ancestor is never in it -- so the ONLY thing that can
-     * tell rank 6 why it suddenly has a child is the lineage.
+     * tell rank 4 why it suddenly has a child is the lineage.
      */
-    report = ancestry_of(2, 7, 4, r2, 1);
+    report = ancestry_of(2, 7, 6, r2, 1);
     CHECK("the re-homed child reports its new parent last",
-          6 == ((pmix_rank_t *) report.array)[report.size - 1]);
+          4 == ((pmix_rank_t *) report.array)[report.size - 1]);
     ranks_drop_last(&report);
     bitmaps_reset();
-    build_dvm(2, 7, 6); /* rank 6 has not detected anything yet */
+    build_dvm(2, 7, 4); /* rank 4 has not detected anything yet */
     inferred = (pmix_data_array_t) PMIX_DATA_ARRAY_STATIC_INIT;
     verdict = prte_rml_reconcile_ancestry(&report, &inferred);
     CHECK("a re-homed child's lineage yields an inference",
@@ -793,49 +871,50 @@ static int test_reconcile_ancestry(void)
 
     /*
      * (c) The same shape two levels deep, which is where the timeout it saves
-     * is not merely a socket away: radix 2 over 15, ranks 1 and 5 both gone.
-     * Rank 3 re-homes all the way onto rank 13 -- and rank 13, whose only lost
-     * socket was to rank 5, has no way of its own to learn that rank 1 died.
+     * is not merely a socket away: radix 2 over 15, ranks 1, 3 and 5 all
+     * gone.  Rank 9 re-homes all the way onto rank 7 -- and rank 7, whose only
+     * lost socket was to rank 3, has no way of its own to learn that ranks 1
+     * and 5 died.  That rank 7 stands in slot 1 at all says both did: either
+     * would have come before it.
      */
     {
-        const pmix_rank_t dead_15[] = {1, 5};
-        report = ancestry_of(2, 15, 3, dead_15, 2);
-        CHECK("the deep child re-homes onto rank 13",
-              13 == ((pmix_rank_t *) report.array)[report.size - 1]);
+        const pmix_rank_t dead_15[] = {1, 3, 5};
+        report = ancestry_of(2, 15, 9, dead_15, 3);
+        CHECK("the deep child re-homes onto rank 7",
+              7 == ((pmix_rank_t *) report.array)[report.size - 1]);
         ranks_drop_last(&report);
         bitmaps_reset();
-        build_dvm(2, 15, 13); /* rank 13 knows only about the parent it lost */
-        pmix_bitmap_set_bit(&prte_rml_base.dead_dmns, 5);
-        build_dvm(2, 15, 13);
+        pmix_bitmap_set_bit(&prte_rml_base.dead_dmns, 3);
+        build_dvm(2, 15, 7); /* rank 7 knows only about the parent it lost */
         inferred = (pmix_data_array_t) PMIX_DATA_ARRAY_STATIC_INIT;
         verdict = prte_rml_reconcile_ancestry(&report, &inferred);
         CHECK("a two-level re-home is reconcilable",
               PRTE_RML_ANCESTRY_INFERRED == verdict);
-        CHECK("...inferring the death nothing else would have told us about",
-              holds_exactly(&inferred, r1, 1));
+        CHECK("...inferring the deaths nothing else would have told us about",
+              holds_exactly(&inferred, r15, 2));
         CHECK("...and leaves only the death we already knew about marked",
-              failed_set_is(15, r5, 1));
+              failed_set_is(15, r3, 1));
         PMIx_Data_array_destruct(&report);
         PMIx_Data_array_destruct(&inferred);
     }
 
     /*
      * (d) The regression that used to force an exit.  The HNP loses rank 1
-     * and adopts rank 5 directly, so the adoption notice it sends carries the
-     * shortest list there is: [0].  Rank 5 has not noticed anything yet, so its
+     * and adopts rank 3 directly, so the adoption notice it sends carries the
+     * shortest list there is: [0].  Rank 3 has not noticed anything yet, so its
      * own list is [0,1] -- one entry longer.
      *
      * That difference used to be "fixed" by padding the report out to our own
      * length and letting update_ancestors fill the invented slot, which walks
      * from the root to its next living node and yields rank 2 -- the root's
-     * OTHER child, no ancestor of rank 5 at any point in the DVM's life.  The
+     * OTHER child, no ancestor of rank 3 at any point in the DVM's life.  The
      * padded report reconciled against nothing, and an unreconcilable adoption
      * notice is a FORCED_EXIT.  A dead interior daemon plus a parent that
      * noticed first is not an exotic race; it is the ordinary one.
      */
     report = mk_ranks((const pmix_rank_t[]){0}, 1);
     bitmaps_reset();
-    build_dvm(2, 7, 5);
+    build_dvm(2, 7, 3);
     inferred = (pmix_data_array_t) PMIX_DATA_ARRAY_STATIC_INIT;
     verdict = prte_rml_reconcile_ancestry(&report, &inferred);
     CHECK("an adoption straight from the root is reconcilable",
@@ -852,10 +931,10 @@ static int test_reconcile_ancestry(void)
      * complain about -- this is the common ordering, since a report is a
      * snapshot of the sender's view when it sent.
      */
-    report = ancestry_of(2, 7, 5, NULL, 0); /* [0,1], from before the death */
+    report = ancestry_of(2, 7, 3, NULL, 0); /* [0,1], from before the death */
     bitmaps_reset();
     pmix_bitmap_set_bit(&prte_rml_base.dead_dmns, 1);
-    build_dvm(2, 7, 5); /* we know rank 1 is gone: [0] */
+    build_dvm(2, 7, 3); /* we know rank 1 is gone: [0] */
     inferred = (pmix_data_array_t) PMIX_DATA_ARRAY_STATIC_INIT;
     verdict = prte_rml_reconcile_ancestry(&report, &inferred);
     CHECK("a report our own knowledge explains is agreement",
@@ -892,10 +971,10 @@ static int test_reconcile_ancestry(void)
      * time.  It must not: only a lost socket or the HNP's arbitrated broadcast
      * may bury a daemon that is up and talking to us.
      */
-    report = ancestry_of(2, 7, 4, r2, 1);
+    report = ancestry_of(2, 7, 6, r2, 1);
     ranks_drop_last(&report);
     bitmaps_reset();
-    build_dvm(2, 7, 6);
+    build_dvm(2, 7, 4);
     pmix_bitmap_set_bit(&prte_rml_base.revived_dmns, 2);
     inferred = (pmix_data_array_t) PMIX_DATA_ARRAY_STATIC_INIT;
     verdict = prte_rml_reconcile_ancestry(&report, &inferred);
@@ -911,7 +990,7 @@ static int test_reconcile_ancestry(void)
      * clears it, so a rank that returns and later really dies is not pinned
      * alive forever. */
     bitmaps_reset();
-    build_dvm(2, 7, 6);
+    build_dvm(2, 7, 4);
     pmix_bitmap_set_bit(&prte_rml_base.revived_dmns, 2);
     pmix_bitmap_set_bit(&prte_rml_base.dead_dmns, 2);
     pmix_bitmap_clear_bit(&prte_rml_base.revived_dmns, 2);
@@ -972,6 +1051,90 @@ static int test_reconcile_ancestry(void)
     bitmaps_reset();
     if (0 == failures) {
         fprintf(stdout, "PASSED test_reconcile_ancestry\n");
+    }
+    return failures;
+}
+
+/*
+ * Whatever two daemons each know of the same departures, the lineage one gives
+ * the other can be reconciled, and only a daemon the sender knew to be gone is
+ * inferred to be.  Getting that wrong either ends the DVM - an adoption notice
+ * that cannot be placed does - or buries a living daemon, so it is asked of
+ * every pair of views there is at this size, at two radices.
+ *
+ * The report is this daemon's own ancestors as the peer sees them, which is
+ * what a parent's adoption notice carries, and what a child's failure notice
+ * does once this daemon has been taken off its end.
+ */
+static int test_reconcile_all_views(void)
+{
+    const pmix_rank_t ndmns = 8;
+    int failures = 0, radix;
+    unsigned ours, theirs, got;
+    pmix_rank_t me, r;
+    size_t i;
+
+    for (radix = 2; radix <= 3; radix++) {
+        for (me = 1; me < ndmns; me++) {
+            for (theirs = 0; theirs < (1u << ndmns) && 0 == failures; theirs += 2) {
+                pmix_data_array_t sent;
+
+                if (theirs & (1u << me)) {
+                    continue;
+                }
+                bitmaps_reset();
+                for (r = 1; r < ndmns; r++) {
+                    if (theirs & (1u << r)) {
+                        pmix_bitmap_set_bit(&prte_rml_base.dead_dmns, r);
+                    }
+                }
+                build_dvm(radix, ndmns, me);
+                sent = mk_ranks((pmix_rank_t *) prte_rml_base.ancestors.array,
+                                prte_rml_base.ancestors.size);
+
+                for (ours = 0; ours < (1u << ndmns) && 0 == failures; ours += 2) {
+                    pmix_data_array_t report, inferred = PMIX_DATA_ARRAY_STATIC_INIT;
+                    prte_rml_ancestry_t verdict;
+
+                    if (ours & (1u << me)) {
+                        continue;
+                    }
+                    pmix_bitmap_clear_all_bits(&prte_rml_base.dead_dmns);
+                    for (r = 1; r < ndmns; r++) {
+                        if (ours & (1u << r)) {
+                            pmix_bitmap_set_bit(&prte_rml_base.dead_dmns, r);
+                        }
+                    }
+                    build_dvm(radix, ndmns, me);
+                    report = mk_ranks((pmix_rank_t *) sent.array, sent.size);
+                    verdict = prte_rml_reconcile_ancestry(&report, &inferred);
+                    got = 0;
+                    for (i = 0; i < inferred.size; i++) {
+                        got |= 1u << ((pmix_rank_t *) inferred.array)[i];
+                    }
+                    CHECK("two honest views always reconcile",
+                          PRTE_RML_ANCESTRY_AGREED == verdict ||
+                          PRTE_RML_ANCESTRY_INFERRED == verdict);
+                    CHECK("only a daemon the sender knew to be gone is inferred to be",
+                          0 == (got & ~theirs));
+                    CHECK("nothing already known is inferred", 0 == (got & ours));
+                    CHECK("an inference names somebody",
+                          (PRTE_RML_ANCESTRY_INFERRED == verdict) == (0 != got));
+                    if (0 != failures) {
+                        fprintf(stderr, "     radix %d, rank %u, we know 0x%x, they know 0x%x\n",
+                                radix, (unsigned) me, ours, theirs);
+                    }
+                    PMIx_Data_array_destruct(&report);
+                    PMIx_Data_array_destruct(&inferred);
+                }
+                PMIx_Data_array_destruct(&sent);
+            }
+        }
+    }
+
+    bitmaps_reset();
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_reconcile_all_views\n");
     }
     return failures;
 }
@@ -1352,8 +1515,8 @@ static int test_parse_uris(void)
  * That is not hypothetical.  Naming a parent by walking up past dead ancestors
  * while computing children in place is the obvious way to write this and it
  * does not agree with itself: at eight daemons, radix 2, with daemon 1 dead,
- * the promotion puts daemon 4 in slot 1 - so daemon 3's parent is 4, while a
- * walk-up says 0, and 0's children say 4.  Daemon 3 is then in no tree at all.
+ * the promotion puts daemon 3 in slot 1 - so daemon 5's parent is 3, while a
+ * walk-up says 0, and 0's children say 3.  Daemon 5 is then in no tree at all.
  */
 static int check_release_tree(pmix_rank_t ndmns, int radix2, const char *label)
 {
@@ -1637,15 +1800,6 @@ static void release_tree_keep(pmix_rank_t ndmns, const pmix_rank_t *alive,
     }
 }
 
-/* a small deterministic generator, so a failing shape can be rerun */
-static uint64_t release_tree_rng(uint64_t *state)
-{
-    *state ^= *state << 13;
-    *state ^= *state >> 7;
-    *state ^= *state << 17;
-    return *state;
-}
-
 static int test_release_tree(void)
 {
     int failures = 0;
@@ -1720,13 +1874,13 @@ static int test_release_tree(void)
             for (radix2 = 2; radix2 <= 6; radix2++) {
                 for (trial = 0; trial < 200; trial++) {
                     pmix_rank_t r;
-                    unsigned density = 10 + (unsigned) (release_tree_rng(&state) % 88);
+                    unsigned density = 10 + (unsigned) (shape_rng(&state) % 88);
                     bool runs = (0 == (trial & 1)), dead = false;
 
                     pmix_bitmap_clear_all_bits(&prte_rml_base.failed_dmns);
                     for (r = 1; r < ndmns; r++) {
-                        if (!runs || 0 == release_tree_rng(&state) % 8) {
-                            dead = (release_tree_rng(&state) % 100) < density;
+                        if (!runs || 0 == shape_rng(&state) % 8) {
+                            dead = (shape_rng(&state) % 100) < density;
                         }
                         if (dead) {
                             pmix_bitmap_set_bit(&prte_rml_base.failed_dmns, r);
@@ -1814,13 +1968,11 @@ static int release_matches_routing_under(int radix, pmix_rank_t ndmns,
 /*
  * ...and the same holds under failures.
  *
- * The routing tree repairs incrementally (update_ancestors, handle_promotion,
- * update_descendants) and the release tree derives from scratch, so this is
- * two independent implementations of one promotion rule checked against each
- * other.  It is what caught the vacated slot (#2850): the routing tree hands a
- * slot whose daemon was promoted out of it to that daemon's successor, and
- * the release tree did not, so the two disagreed on exactly the shapes where
- * the release tree disagreed with itself.
+ * Both ask radix_slot_holder() who holds a slot, but they reach the slots
+ * differently: the routing tree brings its base ancestors up to date and lays
+ * its children out below the last of them, while the release tree walks down
+ * from the root to the slot this daemon holds.  The two disagreed once on the
+ * slot whose daemon had been promoted out of it (#2850).
  */
 static int test_release_tree_matches_routing_failed(void)
 {
@@ -2016,6 +2168,153 @@ static int test_send_refused_sentinels(void)
     return failures;
 }
 
+static void filem_ignore_fault(const prte_rml_recovery_status_t *status)
+{
+    PRTE_HIDE_UNUSED_PARAMS(status);
+}
+
+/* Lose the ranks one at a time from every survivor's point of view, and
+ * compare the tree each is left with against one computed afresh with the same
+ * ranks departed.  Reports the first difference. */
+static int repair_matches_rebuild(int radix, pmix_rank_t ndmns, const pmix_rank_t *lost,
+                                  size_t nlost)
+{
+    pmix_rank_t r, lifeline, *was, *now;
+    pmix_data_array_t one = PMIX_DATA_ARRAY_STATIC_INIT;
+    size_t i, nkids, nancestors;
+    bool dead, same;
+
+    was = (pmix_rank_t *) malloc((size_t) radix * sizeof(pmix_rank_t));
+    if (NULL == was) {
+        return 1;
+    }
+    for (r = 0; r < ndmns; r++) {
+        dead = false;
+        for (i = 0; i < nlost; i++) {
+            if (r == lost[i]) {
+                dead = true;
+            }
+        }
+        if (dead) {
+            continue;
+        }
+        bitmaps_reset();
+        build_dvm(radix, ndmns, r);
+        prte_relm_sm = PMIX_NEW(prte_relm_state_machine_t);
+        for (i = 0; i < nlost; i++) {
+            prte_rml_resize_ranks(&one, 1);
+            ((pmix_rank_t *) one.array)[0] = lost[i];
+            prte_rml_repair_routing_tree(&one, false, 0);
+        }
+        PMIX_RELEASE(prte_relm_sm);
+        prte_relm_sm = NULL;
+
+        lifeline = prte_rml_base.lifeline;
+        nancestors = prte_rml_base.ancestors.size;
+        nkids = prte_rml_base.children.size;
+        if (0 < nkids) {
+            memcpy(was, prte_rml_base.children.array, nkids * sizeof(pmix_rank_t));
+        }
+
+        /* the repair recorded each departure in dead_dmns, so this is the
+         * tree a grow would give the same daemon */
+        build_dvm(radix, ndmns, r);
+        now = (pmix_rank_t *) prte_rml_base.children.array;
+        same = (lifeline == prte_rml_base.lifeline &&
+                nancestors == prte_rml_base.ancestors.size &&
+                nkids == prte_rml_base.children.size);
+        for (i = 0; same && i < nkids; i++) {
+            same = (was[i] == now[i]);
+        }
+        if (!same) {
+            fprintf(stderr, "FAIL [repair]: radix %d, %u daemons, %u then %u lost:"
+                    " rank %u is left with a tree of its own (%u child slots, %u afresh)\n",
+                    radix, (unsigned) ndmns, (unsigned) lost[0],
+                    (unsigned) lost[nlost - 1], (unsigned) r, (unsigned) nkids,
+                    (unsigned) prte_rml_base.children.size);
+            free(was);
+            PMIx_Data_array_destruct(&one);
+            return 1;
+        }
+    }
+    free(was);
+    PMIx_Data_array_destruct(&one);
+    return 0;
+}
+
+/*
+ * Daemons lost one after another must leave the tree that losing them together
+ * does.  A dead daemon in a child slot is replaced by the next living one of
+ * the slot's subtree; when that replacement died as well, the next was looked
+ * for below the replacement rather than below the slot.  One promoted from the
+ * bottom of the subtree has nothing below it, so the slot was dropped - with
+ * the living daemons still in it, each naming as its parent a daemon that no
+ * longer listed it, and no broadcast reaching any of them.
+ */
+static int test_repair_matches_rebuild(void)
+{
+    int failures = 0, radix;
+    pmix_rank_t lost[3], ndmns = 14;
+    prte_filem_base_fault_handler_fn_t save_filem = prte_filem.fault_handler;
+
+    if (PMIX_SUCCESS != PMIx_server_init(NULL, NULL, 0)) {
+        fprintf(stderr, "FAIL [repair]: PMIx_server_init failed\n");
+        return 1;
+    }
+    if (PRTE_SUCCESS != prte_event_base_open()) {
+        fprintf(stderr, "FAIL [repair]: cannot open an event base\n");
+        PMIx_server_finalize();
+        return 1;
+    }
+    PMIX_CONSTRUCT(&prte_grpcomm_globals.xcast_ops, prte_grpcomm_xcast_t);
+    PMIX_CONSTRUCT(&prte_grpcomm_globals.fence_ops, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_grpcomm_globals.group_ops, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_rml_base.posted_recvs, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_rml_base.unmatched_msgs, pmix_list_t);
+    prte_filem.fault_handler = filem_ignore_fault;
+
+    /* the default radix, where the second loss is of the daemon that took the
+     * first one's place */
+    lost[0] = 1;
+    lost[1] = 193;
+    failures += repair_matches_rebuild(64, 200, lost, 2);
+    lost[1] = 129;
+    failures += repair_matches_rebuild(64, 130, lost, 2);
+
+    /* every ordered pair, and every ordered triple, of a deeper tree */
+    for (radix = 2; radix <= 3 && 0 == failures; radix++) {
+        for (lost[0] = 1; lost[0] < ndmns && 0 == failures; lost[0]++) {
+            for (lost[1] = 1; lost[1] < ndmns && 0 == failures; lost[1]++) {
+                if (lost[1] == lost[0]) {
+                    continue;
+                }
+                for (lost[2] = 1; lost[2] < ndmns && 0 == failures; lost[2]++) {
+                    if (lost[2] == lost[0]) {
+                        continue;
+                    }
+                    /* a repeat is a pair, and a loss reported twice */
+                    failures += repair_matches_rebuild(radix, ndmns, lost, 3);
+                }
+            }
+        }
+    }
+
+    prte_filem.fault_handler = save_filem;
+    PMIX_DESTRUCT(&prte_grpcomm_globals.xcast_ops);
+    PMIX_DESTRUCT(&prte_grpcomm_globals.fence_ops);
+    PMIX_DESTRUCT(&prte_grpcomm_globals.group_ops);
+    PMIX_DESTRUCT(&prte_rml_base.posted_recvs);
+    PMIX_DESTRUCT(&prte_rml_base.unmatched_msgs);
+    bitmaps_reset();
+    prte_event_base_close();
+    PMIx_server_finalize();
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_repair_matches_rebuild\n");
+    }
+    return failures;
+}
+
 int main(void)
 {
     int rc, failures = 0;
@@ -2029,15 +2328,16 @@ int main(void)
     bitmaps_construct();
 
     failures += test_radix_shape();
-    failures += test_radix_traversal();
+    failures += test_slot_rule();
     failures += test_routing_tree();
     failures += test_release_tree();
     failures += test_release_tree_matches_routing();
     failures += test_release_tree_matches_routing_failed();
     failures += test_departed_ranks_survive_recompute();
-    failures += test_grow_reparents_existing_daemon();
+    failures += test_grow_keeps_existing_daemons();
     failures += test_global_failures_survive_recompute();
     failures += test_reconcile_ancestry();
+    failures += test_reconcile_all_views();
     failures += test_shrink_ranks();
     failures += test_ranks_ok();
     failures += test_send_refused_sentinels();
@@ -2047,6 +2347,7 @@ int main(void)
     failures += test_epoch_guard();
     failures += test_purge();
     failures += test_parse_uris();
+    failures += test_repair_matches_rebuild();
 
     bitmaps_destruct();
     PMIx_Data_array_destruct(&prte_rml_base.ancestors);

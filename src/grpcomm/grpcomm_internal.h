@@ -115,9 +115,12 @@ typedef struct {
     // releases, like the fence's, and the number rides the wire in the
     // signature.
     pmix_list_t completed_group_ops;
+    // The highest count dropped from completed_group_ops to keep it within
+    // its cap, 0 if none has been. See prte_grpcomm_group_gen_record().
+    uint32_t group_gen_floor;
     // How many fences over each signature this daemon has released - list of
-    // prte_grpcomm_fence_memo_t, capped at PRTE_GRPCOMM_FENCE_MEMO_MAX. This
-    // is what tells a straggler from the next round: a fence signature is
+    // prte_grpcomm_fence_memo_t, each kept until a job in its signature ends
+    // (prte_grpcomm_fence_gen_purge). This is what tells a straggler from the next round: a fence signature is
     // only its participant list, so without a per-round number on the wire a
     // contribution that outlived the release which ended its fence is
     // indistinguishable from the first contribution to the next fence over
@@ -261,8 +264,7 @@ typedef struct {
     bool low_radix_release;
 } prte_grpcomm_globals_t;
 
-#define PRTE_GRPCOMM_GROUP_MEMO_MAX 64
-#define PRTE_GRPCOMM_FENCE_MEMO_MAX 64
+#define PRTE_GRPCOMM_GROUP_MEMO_MAX 1024
 
 /* "No round number is known here", for groups. Distinct from generation 0,
  * which is a real round: a daemon grown into a running DVM has released none
@@ -277,6 +279,13 @@ typedef struct {
  * must be able to say so, because 0 would be read as a round already long
  * released and its contribution dropped. */
 #define PRTE_GRPCOMM_FENCE_GEN_UNKNOWN UINT32_MAX
+
+/* Whose contribution a tracker is being looked up for, where it is not a child
+ * subtree's slot: our own participants', or nobody's in particular.  A round
+ * that has the contribution already is not the one it belongs to, which is how
+ * a daemon that does not know a round's number tells it from the next. */
+#define PRTE_GRPCOMM_FROM_SELF (-1)
+#define PRTE_GRPCOMM_FROM_ANY  (-2)
 
 /* The step a tree rollup runs at.  A rollup has exactly one - every
  * participant contributes once and one release ends it - so this is the only
@@ -549,6 +558,27 @@ PRTE_EXPORT bool prte_grpcomm_live_daemon(const pmix_proc_t *proc);
  * every daemon by broadcast. */
 #define PRTE_GRPCOMM_EXPIRE_REQUEST 0
 #define PRTE_GRPCOMM_EXPIRE_ORDER   1
+/* a daemon asking the master to end an operation in flight because a job
+ * taking part in it has ended - see "A job that ends" in AGENTS.md */
+#define PRTE_GRPCOMM_ENDED_REQUEST  2
+
+/* Has this job ended, as far as this daemon has been told? False for one it
+ * has never heard of - except on the master, which has heard of every one. */
+PRTE_EXPORT bool prte_grpcomm_job_ended(const pmix_nspace_t nspace);
+
+/* Has the job of any of these procs ended, or of every one? Adds to what the
+ * two flags say already, so that several lists can be asked about as one:
+ * start with *any false and *all true. */
+PRTE_EXPORT void prte_grpcomm_procs_ended(const pmix_proc_t *procs, size_t nprocs,
+                                          bool *any, bool *all);
+
+/* is one of these procs in this job? */
+PRTE_EXPORT bool prte_grpcomm_procs_name_job(const pmix_proc_t *procs, size_t nprocs,
+                                             const pmix_nspace_t nspace);
+
+/* The two halves of prte_grpcomm_job_done() for operations in flight */
+PRTE_EXPORT void prte_grpcomm_fence_job_done(const pmix_nspace_t nspace);
+PRTE_EXPORT void prte_grpcomm_group_job_done(const pmix_nspace_t nspace);
 
 /* Whether this daemon acts on an expiry of this kind from `sender`: a
  * request only on the master, from the master itself or a live daemon; an
@@ -754,6 +784,10 @@ typedef struct {
     // set once the rollup has been answered (released by the controller, or
     // rolled up to our parent) so a straggler cannot drive it a second time
     bool converged;
+    // set when the job of a member has ended. The daemons of its procs may
+    // have nothing to contribute, so the rollup is complete when the members
+    // that are left are accounted for, however many contributions that takes
+    bool job_ended;
     // set when an abort has been broadcast for this op but the tracker has
     // not yet been deleted by the returning release
     bool aborting;
@@ -904,11 +938,13 @@ void prte_grpcomm_fence_fault_handler(const prte_rml_recovery_status_t* status);
 /* Find the tracker for this fence signature, optionally creating it. A new
  * tracker resolves the signature to its participating daemons and sizes the
  * rollup accordingly, and comes back NULL - with nothing left on the tracker
- * list - if that cannot be done. Exported so the unit test can drive it. */
+ * list - if that cannot be done.  `from` says whose contribution the tracker is
+ * wanted for, which matters only where a round's number is not known. Exported so the unit test can drive it. */
 PRTE_EXPORT
 prte_grpcomm_fence_t *prte_grpcomm_fence_get_tracker(prte_grpcomm_fence_signature_t *sig,
                                                             uint32_t generation,
                                                             uint32_t step,
+                                                            int from,
                                                             bool create);
 
 /* Pack the directives a fence contribution carries upward: the caller's own,
@@ -971,6 +1007,12 @@ void prte_grpcomm_fence_note_join(bool late);
 PRTE_EXPORT
 void prte_grpcomm_fence_gen_record(prte_grpcomm_fence_signature_t *sig, uint32_t gen);
 
+/* This job has ended: forget the rounds of every signature that names it. No
+ * fence over such a signature can follow, as a participant is gone. Exported
+ * for the test. */
+PRTE_EXPORT
+void prte_grpcomm_fence_gen_purge(const pmix_nspace_t nspace);
+
 /* Is a contribution stamped `gen` one this daemon has already released?  Only
  * a stamp strictly below what we are expecting is stale; UNKNOWN never is,
  * because it carries no claim about a round at all.  Exported for the test. */
@@ -979,14 +1021,14 @@ bool prte_grpcomm_fence_gen_is_stale(prte_grpcomm_fence_signature_t *sig, uint32
 
 /* The number of the next group operation over this (groupID, op) - one past
  * the last generation released here - or PRTE_GRPCOMM_GROUP_GEN_UNKNOWN if
- * this daemon joined a DVM that was already running them. Exported so the
+ * this daemon cannot say (prte_grpcomm_group_gen_baseline()). Exported so the
  * unit test can drive it. */
 PRTE_EXPORT
 uint32_t prte_grpcomm_group_gen_next(prte_grpcomm_group_signature_t *sig);
 
 /* What this daemon stamps on a contribution for a (groupID, op) it has no
- * entry for: round 0 if it has been here since the start, UNKNOWN if it
- * joined a running DVM. Exported so the unit test can drive both readings. */
+ * entry for: round 0 if it has been here since the start and has dropped no
+ * entry, UNKNOWN if it joined a running DVM or has dropped one. Exported so the unit test can drive both readings. */
 PRTE_EXPORT
 uint32_t prte_grpcomm_group_gen_baseline(void);
 

@@ -5576,6 +5576,48 @@ test_requesters() {
     fi
     for n in 1 2; do ON $n 'rm -f /tmp/rqleave.uids'; done
 
+    banner "requesters: a job's data stays its own on a node it has finished on"
+    # A daemon drops a job from its PMIx server when the job's last process
+    # on that node ends, and is then asked about it itself - so it has to
+    # check who is asking, as PMIx does while the job is registered.
+    if [ -z "$d2uri" ]; then
+        skp "a job finished on one node: no contact for node2's daemon"
+    else
+        for n in 1 2; do
+            ON $n 'printf "%s\n" "#!/bin/sh" "echo NS=\$PMIX_NAMESPACE" "[ \$PMIX_RANK = 1 ] && exit 0" "exec sleep 120" > /tmp/rqpart.sh; chmod +x /tmp/rqpart.sh'
+        done
+        PRUN_BG /tmp/rqpart.out '-n 2 --map-by node /tmp/rqpart.sh'
+        name=""
+        for _ in $(seq 1 20); do
+            name=$(RUN 'sed -n "s/.*NS=//p" /tmp/rqpart.out 2>/dev/null' | tr -d '\r' | head -1)
+            [ -n "$name" ] && break
+            sleep 1
+        done
+        sleep 3
+        if [ -z "$name" ] || ! ON 1 'pgrep -f "[s]leep 120" >/dev/null' || ON 2 'pgrep -f "[s]leep 120" >/dev/null'; then
+            bad "the job did not end on node2 and go on at node1: $(RUN 'cat /tmp/rqpart.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
+        else
+            # a key a client asks its server for, and the daemon answers
+            # from the job. Asked again once root has it, so that node2
+            # holds a copy
+            other="setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp PMIX_MCA_ptl_base_server_access=users=root"
+            out=$(ONT 2 "timeout 60 $other $ROLETOOL '$d2uri' get '$name' 0 pmix.nrank" 2>&1)
+            echo "$out" | grep -q "ROLE GET PMIX_ERR_NO_PERMISSIONS" \
+                && ok "another user is refused the data of root's job there" \
+                || bad "another user was not refused the data of root's job: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            out=$(ONT 2 "timeout 60 $ROLETOOL '$d2uri' get '$name' 0 pmix.nrank" 2>&1)
+            echo "$out" | grep -q "ROLE GET PMIX_SUCCESS" \
+                && ok "...and root is given it" \
+                || bad "root was not given its own job's data: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            out=$(ONT 2 "timeout 60 $other $ROLETOOL '$d2uri' get '$name' 0 pmix.nrank" 2>&1)
+            echo "$out" | grep -q "ROLE GET PMIX_ERR_NO_PERMISSIONS" \
+                && ok "...and another user is still refused it" \
+                || bad "another user was given what root had fetched: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        fi
+        ON 1 'pkill -f "[s]leep 120"; true'
+        for n in 1 2; do ON $n 'rm -f /tmp/rqpart.sh /tmp/rqpart.out'; done
+    fi
+
     banner "requesters: another user may not define a process set over root's job"
     if [ -z "$pns" ]; then
         skp "no job of root's to name in a process set"
@@ -8037,6 +8079,8 @@ test_spawn_grow() {
 GC=/opt/prte/prte/bin/groupcon
 GINV=/opt/prte/prte/bin/groupinv
 FENCER=/opt/prte/prte/bin/fencer
+# ...and two jobs, one of which ends without taking part in an operation
+JE=/opt/prte/prte/bin/jobend
 
 test_grpcomm() {
     local out n g ranks hosts fails
@@ -8182,12 +8226,16 @@ test_grpcomm() {
     test_grpcomm_reuse
     test_grpcomm_collision
     test_grpcomm_nonparticipants
+    test_fence_other_jobs
+    test_group_other_jobs
+    test_job_end_ops
     test_fence_straggler
     test_fence_early_arrival
     test_low_radix_release
     test_low_radix_release_fault
-    test_xcast_grow_new_parent
-    test_xcast_grow_known_parent
+    test_low_radix_release_blocked
+    test_xcast_grow_after_shrink
+    test_xcast_grow_into_holes
     test_grow_window_broadcast
 }
 
@@ -8362,22 +8410,22 @@ test_grpcomm_nonparticipants() {
     cleanup_swarm
 }
 
-test_xcast_grow_new_parent() {
+test_xcast_grow_after_shrink() {
     local out n
 
     if ! have_nodes 6; then
-        skp "xcast after a re-parenting grow: needs 6 nodes, this run has $NNODES"
+        skp "xcast after a grow that follows a shrink: needs 6 nodes, this run has $NNODES"
         return
     fi
 
-    banner "grpcomm: a grow that hands an existing daemon a new parent"
-    # An existing daemon is given a parent it has not heard of, and the grow's
-    # WIREUP reaches it through that parent (see from_old_routing_parent() in
-    # src/grpcomm/grpcomm_xcast.c). The vpids at radix 2: grow node2,node3
-    # -> 1,2; grow node4 -> 3 (child of 1); shrink node2 -> 3 climbs into
-    # slot 1; grow node5,node6 -> 4,5, and 5 (right of 3 in slot 1's subtree)
-    # takes slot 1, so 3's parent goes 0 -> 5. node3 and node6 are controls:
-    # neither was re-parented by a daemon it had not heard of.
+    banner "grpcomm: a grow into a DVM with holes - an existing daemon standing in one"
+    # A grow must reach every daemon, whichever slots the survivors of a
+    # shrink stand in. The vpids at radix 2: grow node2,node3 -> 1,2; grow
+    # node4 -> 3 (child of 1); shrink node2 -> 3 climbs into slot 1; grow
+    # node5,node6 -> 4,5, where 5 belongs below slot 1. It must take the slot
+    # under 3 and leave 3 where it is (radix_slot_holder in src/rml/radix.h):
+    # when it took slot 1 from it, 3 first heard of the grow from a parent it
+    # did not know, and dropped that broadcast and every one after it.
     cleanup_swarm
     RUN 'nohup prte --daemonize --prtemca prte_elastic_mode 1 \
                     --prtemca rml_base_radix 2 >/tmp/prte.out 2>&1 & sleep 8' >/dev/null
@@ -8387,7 +8435,7 @@ test_xcast_grow_new_parent() {
         RUN 'timeout 90 elastic shrink node2' >/dev/null 2>&1; sleep 3
         out=$(RUN 'timeout 90 elastic grow node5:1,node6:1' 2>&1); sleep 3
         echo "$out" | grep -q PMIX_DVM_IS_READY \
-            && ok "the grow that re-parents node4's daemon completed at radix 2" \
+            && ok "the grow around node4's daemon completed at radix 2" \
             || bad "grow of node5,node6 did not complete: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
         for n in node3 node6 node4; do
             # a prun that timed out leaves its rendezvous directory behind,
@@ -8395,33 +8443,30 @@ test_xcast_grow_new_parent() {
             RUN 'rm -rf /tmp/prun.*' >/dev/null 2>&1
             out=$(RUN "timeout 40 prun --host $n:1 -n 1 hostname" 2>&1 | tr -d '\r')
             [ "$out" = "$n" ] \
-                && ok "$n runs a job after the re-parenting grow" \
-                || bad "$n launched nothing after the grow (wireup from its new parent dropped): $out"
+                && ok "$n runs a job after the grow" \
+                || bad "$n launched nothing after the grow (did the wireup reach it?): $out"
         done
         RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
     else
-        bad "could not start an elastic DVM for the re-parenting grow test"
+        bad "could not start an elastic DVM for the grow-after-shrink test"
     fi
     cleanup_swarm
 }
 
-test_xcast_grow_known_parent() {
+test_xcast_grow_into_holes() {
     local out n v
 
     if ! have_nodes 10; then
-        skp "xcast after a grow that re-parents onto a known daemon: needs 10 nodes, this run has $NNODES"
+        skp "xcast after a grow into several holes: needs 10 nodes, this run has $NNODES"
         return
     fi
 
-    banner "grpcomm: a grow that hands an existing daemon a new parent it already knows"
-    # The new parent need not be a grown daemon (see from_old_routing_parent()
-    # in src/grpcomm/grpcomm_xcast.c). The vpids at radix 2: grow node2..node10
-    # one at a time -> 1..9; shrink the daemons 1, 2, 4, 5, 6 and 9, leaving
-    # 0, 3, 7 and 8; grow node2,node3 -> 10,11, where 3 holds 1's slot and 11
-    # holds 3's, so 7's parent is 11; grow node5,node6 -> 12,13, and 13 takes
-    # 1's slot, 3 falls back to its own, and 7's parent is now 3 - a daemon it
-    # knows, relaying a WIREUP it has not seen. node8 is daemon 7; node4 and
-    # node9 are re-parented onto grown daemons; node2 and node6 are controls.
+    banner "grpcomm: a grow into a DVM with holes - at every level of the tree"
+    # The vpids at radix 2: grow node2..node10 one at a time -> 1..9; shrink
+    # the daemons 1, 2, 4, 5, 6 and 9, leaving 0, 3, 7 and 8, where 3 stands in
+    # slot 1, 7 in slot 3 and 8 in slot 2; grow node2,node3 -> 10,11, then
+    # node5,node6 -> 12,13. Every one of the new daemons belongs below a slot
+    # an existing daemon stands in, and must leave it there.
     cleanup_swarm
     RUN 'nohup prte --daemonize --prtemca prte_elastic_mode 1 \
                     --prtemca rml_base_radix 2 >/tmp/prte.out 2>&1 & sleep 8' >/dev/null
@@ -8435,7 +8480,7 @@ test_xcast_grow_known_parent() {
         RUN 'timeout 90 elastic grow node2:1,node3:1' >/dev/null 2>&1; sleep 3
         out=$(RUN 'timeout 90 elastic grow node5:1,node6:1' 2>&1); sleep 3
         echo "$out" | grep -q PMIX_DVM_IS_READY \
-            && ok "the grow that re-parents node8's daemon onto a known one completed at radix 2" \
+            && ok "the grow into several holes completed at radix 2" \
             || bad "grow of node5,node6 did not complete: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
         for n in node2 node6 node4 node9 node8; do
             # a prun that timed out leaves its rendezvous directory behind,
@@ -8443,12 +8488,12 @@ test_xcast_grow_known_parent() {
             RUN 'rm -rf /tmp/prun.*' >/dev/null 2>&1
             out=$(RUN "timeout 40 prun --host $n:1 -n 1 hostname" 2>&1 | tr -d '\r')
             [ "$out" = "$n" ] \
-                && ok "$n runs a job after the re-parenting grow" \
-                || bad "$n launched nothing after the grow (wireup from its new parent dropped): $out"
+                && ok "$n runs a job after the grow" \
+                || bad "$n launched nothing after the grow (did the wireup reach it?): $out"
         done
         RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
     else
-        bad "could not start an elastic DVM for the known-parent grow test"
+        bad "could not start an elastic DVM for the grow-into-holes test"
     fi
     cleanup_swarm
 }
@@ -8465,14 +8510,15 @@ test_grow_window_broadcast() {
         return
     fi
 
-    banner "plm: a broadcast sent while a grow is in flight reaches a daemon it re-parents"
+    banner "plm: a broadcast sent while a grow is in flight reaches an existing daemon"
     # The HNP used to switch to the grown routing tree when the grow began,
     # while every other daemon switches only on the grow's WIREUP (see
     # prte_plm_base_setup_virtual_machine).  At rml_base_radix 2 - grow
     # node2,node3; grow node4; shrink node2; grow node5,node6 - the grown tree
-    # puts node4's daemon (3) under node6's (5), so a broadcast sent before
-    # node6's daemon has reported was forwarded to it, written off, and never
-    # reached node4.  The launch agent is a wrapper that waits before it runs
+    # used to put node4's daemon (3) under node6's (5), so a broadcast sent
+    # before node6's daemon has reported was forwarded to it, written off, and
+    # never reached node4. A grow now leaves 3 where it is as well, so either
+    # is enough for this to pass; what it holds is the delivery.  The launch agent is a wrapper that waits before it runs
     # ssh while armed, which holds that window open long enough to signal a
     # session job on node4 inside it.
     cleanup_swarm
@@ -8816,8 +8862,8 @@ test_low_radix_release_fault() {
     # and the old handler read that as "my subtree is empty, this operation is
     # complete" and retired a release that had not been forwarded anywhere.
     #
-    # The shape: release radix 2 over eight daemons is 0->{1,2}, 1->{3,4},
-    # 2->{5,6}, 3->{7}.  Daemon 1 is told to hold its forward, so daemons 3, 4
+    # The shape: release radix 2 over eight daemons is 0->{1,2}, 1->{3,5},
+    # 2->{4,6}, 3->{7}.  Daemon 1 is told to hold its forward, so daemons 3, 5
     # and 7 do not have the release; then daemon 1 is killed, taking the held
     # copy with it.  The only way those three are ever released is the repair.
     # Daemon 1 hosts no process, so what dies is a relay and nothing else --
@@ -8897,6 +8943,314 @@ test_low_radix_release_fault() {
         || bad "the DVM could not run a fence after the repair: $(echo "$out" | tr '\n' ' ' | tail -c 300)"
 
     RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+    cleanup_swarm
+}
+
+test_low_radix_release_blocked() {
+    local out n i ip2 ip4 real2 real4
+
+    banner "grpcomm: a release reaches a daemon its release parent cannot connect to"
+    # A release edge is a connection between two daemons that need not be
+    # neighbours in the routing tree, so it can be one the network does not
+    # allow.  The daemon at the end of it is alive and reachable through the
+    # tree, and has to be released that way - and its ack has to come back
+    # that way too, since it cannot connect either.
+    #
+    # The shape: release radix 2 is 0->{1,2}, 1->{3,5}; the routing tree is
+    # flat.  So node2 (daemon 1) and node4 (daemon 3) talk directly only for a
+    # release.  Two fences: the second is after both have given up.
+    cleanup_swarm
+    if ! RUN "test -x $FENCER"; then
+        skp "fencer client not installed -- re-run ./build.sh"
+        return
+    fi
+    real2=$(ON 2 hostname); real4=$(ON 4 hostname)
+    ip2=$(ON 4 "getent ahostsv4 $real2" 2>/dev/null | awk 'NR==1{print $1}')
+    ip4=$(ON 2 "getent ahostsv4 $real4" 2>/dev/null | awk 'NR==1{print $1}')
+    if [ -z "$ip2" ] || [ -z "$ip4" ] ||
+       ! ON 2 "ip route add unreachable $ip4" >/dev/null 2>&1; then
+        skp "cannot make one node unreachable from another here"
+        return
+    fi
+    if ! ON 4 "ip route add unreachable $ip2" >/dev/null 2>&1; then
+        ON 2 "ip route del unreachable $ip4" >/dev/null 2>&1
+        skp "cannot make one node unreachable from another here"
+        return
+    fi
+    ON 2 "ping -c 1 -W 1 $ip4" >/dev/null 2>&1 \
+        && bad "node2 still reaches node4 -- everything below would be vacuous" \
+        || ok "node2 and node4 cannot reach each other directly"
+
+    if prted_dvm_start_mca \
+            'node1:1,node2:1,node3:1,node4:1,node5:1,node6:1' \
+            '--prtemca grpcomm_low_radix_release 1 --prtemca rml_base_radix2 2 --prtemca rml_base_radix 64'; then
+        for i in first second; do
+            out=$(RUN "timeout -k 5 60 prun --dvm-uri file:$PRTED_URI \
+                           -n 6 --map-by node $FENCER collect" 2>&1)
+            n=$(echo "$out" | grep -c 'FENCER collect rank .* rc PMIX_SUCCESS')
+            [ "$n" = 6 ] \
+                && ok "every rank was released from the $i fence" \
+                || bad "$n of 6 ranks were released from the $i fence: $(echo "$out" | tr '\n' ' ' | tail -c 300)"
+        done
+        ON 4 'pgrep -x prted' >/dev/null 2>&1 \
+            && ok "...and the daemon that could not be connected to was left alone" \
+            || bad "node4's daemon is gone"
+        out=$(RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" 2>&1)
+        sleep 2
+        n=$(prted_count 1 2 3 4 5 6)
+        [ "$n" = 0 ] && ok "the DVM shut down cleanly" || bad "$n daemons left after pterm"
+    else
+        bad "could not start the DVM for the blocked-link test"
+    fi
+    ON 2 "ip route del unreachable $ip4" >/dev/null 2>&1
+    ON 4 "ip route del unreachable $ip2" >/dev/null 2>&1
+    cleanup_swarm
+}
+
+test_fence_other_jobs() {
+    local n
+
+    banner "grpcomm: a fence outlasts the other jobs' fences"
+    # Each daemon numbers the fences over a participant list, and has to keep
+    # the number for as long as the job runs: lost with a fence under way, the
+    # ranks yet to join name another round than those that have, and both wait
+    # for good. So hold one job part-way into its second fence while more
+    # other jobs fence across the nodes than any table is likely to hold.
+    cleanup_swarm
+    if ! RUN "test -x $FENCER"; then
+        skp "fencer client not installed -- re-run ./build.sh"
+        return
+    fi
+    for n in 1 2; do ON $n 'rm -f /tmp/fencehold.*'; done
+    if ! prted_dvm_start 'node1:8,node2:8'; then
+        bad "could not start a DVM for the fence round test"
+        cleanup_swarm
+        return
+    fi
+    PRUN_BG /tmp/fencehold.out "-n 2 --map-by node $FENCER barrier --twice --hold /tmp/fencehold.go"
+    for _ in $(seq 1 20); do
+        [ "$(RUN 'grep -c "FENCER barrier rank .* rc PMIX_SUCCESS" /tmp/fencehold.out' 2>/dev/null | tr -d '\r')" = 2 ] && break
+        sleep 1
+    done
+    n=$(RUN "seq 70 | xargs -P 4 -I{} timeout -k 5 60 prun --dvm-uri file:$PRTED_URI -n 2 --map-by node $FENCER barrier" 2>&1 | grep -c 'FENCER barrier rank .* rc PMIX_SUCCESS')
+    [ "$n" = 140 ] \
+        && ok "70 other jobs each fenced across two nodes" \
+        || bad "$n of the 140 ranks of the other jobs completed their fence"
+    n=$(RUN 'grep -c "FENCER second" /tmp/fencehold.out' 2>/dev/null | tr -d '\r')
+    [ "$n" = 0 ] \
+        && ok "...with the first job still part-way into its second" \
+        || bad "the first job was not held in its second fence: $(RUN 'cat /tmp/fencehold.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
+    ON 2 'touch /tmp/fencehold.go'
+    for _ in $(seq 1 15); do
+        n=$(RUN 'grep -c "FENCER second rank .* rc PMIX_SUCCESS" /tmp/fencehold.out' 2>/dev/null | tr -d '\r')
+        [ "$n" = 2 ] && break
+        sleep 1
+    done
+    [ "$n" = 2 ] \
+        && ok "...which then completed" \
+        || bad "$n of 2 ranks completed the held fence: $(RUN 'cat /tmp/fencehold.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
+    RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
+    for n in 1 2; do ON $n 'rm -f /tmp/fencehold.*'; done
+    cleanup_swarm
+}
+
+test_group_other_jobs() {
+    local n start
+
+    banner "grpcomm: a group outlasts the other jobs' groups"
+    # The group's half of the case above. A name can be used again by any
+    # later job, so nothing says when its count is finished with, and the
+    # table of them is bounded: a count can be dropped with an operation of
+    # its name under way. The ranks yet to join then have no number for it,
+    # and have to join the round the others named; and where no daemon knows
+    # one, the controller numbers the round. So hold one job part-way into
+    # constructing a group again while another makes more groups than the
+    # table holds (PRTE_GRPCOMM_GROUP_MEMO_MAX, two entries a group), then
+    # use a name that was dropped. At radix 2 node4 reports through node2,
+    # which relays and hosts no member.
+    cleanup_swarm
+    if ! RUN "test -x $GC"; then
+        skp "groupcon client not installed -- re-run ./build.sh"
+        return
+    fi
+    for n in 1 4; do ON $n 'rm -f /tmp/grouphold.*'; done
+    if ! prted_dvm_start_mca 'node1:4,node2:4,node3:4,node4:4' '--prtemca rml_base_radix 2'; then
+        bad "could not start a DVM for the group round test"
+        cleanup_swarm
+        return
+    fi
+    PRUN_BG /tmp/grouphold.out "--host node3:1,node4:1 -n 2 --map-by node $GC --again /tmp/grouphold.go heldgrp"
+    for _ in $(seq 1 20); do
+        [ "$(RUN 'grep -c "DESTRUCT PMIX_SUCCESS" /tmp/grouphold.out' 2>/dev/null | tr -d '\r')" = 2 ] && break
+        sleep 1
+    done
+    start=$SECONDS
+    n=$(PRUN "--host node3:1,node4:1 -n 2 --map-by node $GC --churn 600 othergrp" 2>&1 | grep -c 'CHURN 600')
+    [ "$n" = 2 ] \
+        && ok "another job made and ended 600 groups across two nodes ($((SECONDS - start))s)" \
+        || bad "$n of 2 ranks of the other job made and ended 600 groups"
+    n=$(RUN 'grep -c "AGAIN" /tmp/grouphold.out' 2>/dev/null | tr -d '\r')
+    [ "$n" = 0 ] \
+        && ok "...with the first job still part-way into its second construct" \
+        || bad "the first job was not held in its second construct: $(RUN 'cat /tmp/grouphold.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
+    ON 4 'touch /tmp/grouphold.go'
+    for _ in $(seq 1 15); do
+        n=$(RUN 'grep -c "AGAIN PMIX_SUCCESS" /tmp/grouphold.out' 2>/dev/null | tr -d '\r')
+        [ "$n" = 2 ] && break
+        sleep 1
+    done
+    [ "$n" = 2 ] \
+        && ok "...which then completed, as did its destruct" \
+        || bad "$n of 2 ranks completed the held construct: $(RUN 'cat /tmp/grouphold.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
+    for n in first second; do
+        [ "$(PRUN "--host node3:1,node4:1 -n 2 --map-by node $GC othergrp-0" 2>&1 | grep -c 'DESTRUCT PMIX_SUCCESS')" = 2 ] \
+            && ok "...and a name whose count was dropped is usable again, the $n time" \
+            || bad "a name whose count was dropped did not complete, the $n time"
+    done
+    RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
+    for n in 1 4; do ON $n 'rm -f /tmp/grouphold.*'; done
+    cleanup_swarm
+}
+
+# wait up to $1 seconds for $2 lines matching $3 in the files $4 on node1, and
+# say how many there are
+je_lines() {
+    local i n=0
+    for i in $(seq 1 "$1"); do
+        n=$(RUN "cat $4 2>/dev/null | grep -c '$3'" 2>/dev/null | tr -d '\r')
+        [ "${n:-0}" -ge "$2" ] && break
+        sleep 1
+    done
+    echo "${n:-0}"
+}
+
+test_job_end_ops() {
+    local n op how t ns want got ops="connect fence group groupft"
+
+    banner "grpcomm: a job that ends lets go of the operations it was in"
+    # A job can end with an operation in flight that names it. If it was the
+    # only one in it, every daemon has to drop its record, or the next job
+    # to use the name of a group meets what is left. If another job is in it
+    # too, that one is waiting for a contribution which is not coming: a
+    # connect, a fence and a construct fail, and a destruct and a
+    # fault-tolerant construct complete without the job.
+    #
+    # At radix 2 node4 reports through node2. The job that waits is on node2,
+    # which therefore holds back what it has until node4 is heard from: the
+    # controller has never heard of any of these, and has to be told.
+    cleanup_swarm
+    if ! RUN "test -x $JE"; then
+        skp "jobend client not installed -- re-run ./build.sh"
+        return
+    fi
+    for n in 1 2 3 4; do ON $n 'rm -f /tmp/jobend.*'; done
+    if ! prted_dvm_start_mca 'node1:16,node2:16,node3:16,node4:16' '--prtemca rml_base_radix 2'; then
+        bad "could not start a DVM for the job end test"
+        cleanup_swarm
+        return
+    fi
+
+    # one job on node4 for each operation and each way of ending
+    for how in killed ended; do
+        for op in $ops; do
+            t=$op.$how
+            PRUN_BG /tmp/jobend.w.$t "--host node4:1 -n 1 --bind-to none $JE wait /tmp/jobend.ns.$t /tmp/jobend.quit.$how"
+        done
+        t=destruct.$how
+        PRUN_BG /tmp/jobend.w.$t "--host node4:1 -n 1 --bind-to none $JE member /tmp/jobend.ns.$t /tmp/jobend.peer.$t je-$t /tmp/jobend.quit.$how"
+        PRUN_BG /tmp/jobend.o.$t "--host node2:1 -n 1 --bind-to none $JE destruct /tmp/jobend.ns.$t /tmp/jobend.peer.$t je-$t none"
+    done
+    for _ in $(seq 1 20); do
+        n=$(ON 4 'ls /tmp/jobend.ns.*.killed /tmp/jobend.ns.*.ended 2>/dev/null | wc -l' | tr -d ' \r')
+        [ "$n" = 10 ] && [ "$(ON 2 'ls /tmp/jobend.ns.*.killed /tmp/jobend.ns.*.ended 2>/dev/null | wc -l' | tr -d ' \r')" = 2 ] && break
+        sleep 1
+    done
+    [ "$n" = 10 ] || bad "only $n of the 10 jobs on node4 started"
+
+    # and one on node2 that calls it, naming both
+    for how in killed ended; do
+        for op in $ops; do
+            t=$op.$how
+            ns=$(ON 4 "cat /tmp/jobend.ns.$t" | tr -d '\r')
+            PRUN_BG /tmp/jobend.o.$t "--host node2:1 -n 1 --bind-to none $JE $op $ns je-$t"
+        done
+        t=destruct.$how
+        ns=$(ON 4 "cat /tmp/jobend.ns.$t" | tr -d '\r'); ON 2 "echo $ns > /tmp/jobend.peer.$t"
+        ns=$(ON 2 "cat /tmp/jobend.ns.$t" | tr -d '\r'); ON 4 "echo $ns > /tmp/jobend.peer.$t"
+    done
+    n=$(je_lines 20 10 'JOBEND CALL' '/tmp/jobend.o.*')
+    sleep 2
+    got=$(je_lines 1 1 'JOBEND RESULT' '/tmp/jobend.o.*')
+    [ "$n" = 10 ] && [ "$got" = 0 ] \
+        && ok "ten operations wait for a job that has yet to call" \
+        || bad "$n of 10 operations were called, and $got had returned: $(RUN 'cat /tmp/jobend.o.*' 2>&1 | tr '\n' ' ' | tail -c 300)"
+
+    ON 4 "pkill -9 $PSOPT -f 'jobend.*quit.kille[d]'; touch /tmp/jobend.quit.ended"
+    je_lines 20 10 'JOBEND RESULT' '/tmp/jobend.o.*' >/dev/null
+    for how in killed ended; do
+        for op in $ops destruct; do
+            case $op in
+                connect|fence) want='PMIX_ERR_LOST_CONNECTION MEMBERS 0' ;;
+                group)         want='PMIX_GROUP_CONSTRUCT_ABORT MEMBERS 0' ;;
+                groupft)       want='PMIX_SUCCESS MEMBERS 1' ;;
+                destruct)      want='PMIX_SUCCESS MEMBERS 0' ;;
+            esac
+            got=$(RUN "cat /tmp/jobend.o.$op.$how" 2>/dev/null | tr -d '\r' | sed -n 's/^JOBEND RESULT //p')
+            [ "$got" = "$want" ] \
+                && ok "$op, the other job $how: $got" \
+                || bad "$op, the other job $how: expected $want, got '${got:-no answer}'"
+        done
+    done
+
+    # a job that has gone already is not waited for at all: an operation that
+    # cannot do without it is refused, and a fault-tolerant construct is of
+    # the members that are left
+    ns=$(ON 4 'cat /tmp/jobend.ns.fence.ended' | tr -d '\r')
+    for op in $ops; do
+        want='PMIX_ERR_NOT_FOUND MEMBERS 0'
+        [ "$op" = groupft ] && want='PMIX_SUCCESS MEMBERS 1'
+        got=$(PRUN "--host node2:1 -n 1 $JE $op $ns je-late-$op" 2>&1 | tr -d '\r' | sed -n 's/^JOBEND RESULT //p')
+        [ "$got" = "$want" ] \
+            && ok "$op, the other job gone before the call: $got" \
+            || bad "$op, the other job gone before the call: expected $want, got '${got:-no answer}'"
+    done
+
+    # nobody else in it: the name of the group is as good as new
+    PRUN_BG /tmp/jobend.g "--host node3:1,node4:1 -n 2 --map-by node $GC --hold-last 300 je-name"
+    sleep 2
+    ON 4 "pkill -9 $PSOPT -x groupcon"
+    for _ in $(seq 1 10); do
+        RUN "pgrep $PSOPT -x prun" >/dev/null 2>&1 || break
+        sleep 1
+    done
+    n=$(PRUN "--host node3:1,node4:1 -n 2 --map-by node $GC je-name" 2>&1 | grep -c 'CONSTRUCT PMIX_SUCCESS')
+    [ "$n" = 2 ] \
+        && ok "a job killed in a construct leaves nothing for the next to use its name" \
+        || bad "$n of 2 ranks constructed a group of the name a killed job was using"
+    RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
+    for n in 1 2 3 4; do ON $n 'rm -f /tmp/jobend.*'; done
+    cleanup_swarm
+
+    # a one-shot DVM goes on while the parent does
+    got=$(RUN "timeout -k 5 25 prterun --host node2:2,node4:2 -n 1 $JE spawn node4" 2>&1 | tr -d '\r')
+    echo "$got" | grep -q 'JOBEND RESULT PMIX_ERR_LOST_CONNECTION' \
+        && ok "under prterun, a fence with a child job that ended returns" \
+        || bad "under prterun, a fence with a child job that ended: $(echo "$got" | tr '\n' ' ' | tail -c 300)"
+    cleanup_swarm
+
+    # ...and drops what a job published when that job ends, not when it exits
+    # itself. Local-range data is in the store of the publisher's own daemon,
+    # which knows a job is over only from the master's word. The script is a
+    # job on node1, and each step it runs on node2 is one of its own.
+    t="env PRTE_ALLOW_RUN_AS_ROOT=1 PRTE_ALLOW_RUN_AS_ROOT_CONFIRM=1 $BINDIR/prun --host node2:1 -n 1 $DS"
+    got=$(RUN "timeout -k 5 60 prterun --host node1:2,node2:2 -n 1 sh -c '$t persist je.nspace kept nspace 0 local; $t persist je.session kept session 0 local; sleep 1; $t lookup je.nspace 3 local; $t lookup je.session 3 local'" 2>&1 | tr -d '\r')
+    if [ "$(echo "$got" | grep -c '^PUBLISHED')" = 2 ] && echo "$got" | grep -q 'FOUND je.session kept'; then
+        echo "$got" | grep -q 'FOUND je.nspace' \
+            && bad "under prterun, local data outlived the job that published it" \
+            || ok "under prterun, local data goes with the job that published it"
+    else
+        bad "under prterun, the steps that publish and look up did not run: $(echo "$got" | tr '\n' ' ' | tail -c 300)"
+    fi
     cleanup_swarm
 }
 
@@ -11505,6 +11859,61 @@ test_include() {
     cleanup_swarm
 }
 
+# --preload-binary/--preload-files against a DVM that was already running:
+# where the files are looked for, and who is waited for.
+test_preload_dvm() {
+    cleanup_swarm
+    banner "filem: preloaded files are found from where prun is run"
+    # The master reads the files, and it was started somewhere else.
+    RUN 'cd /; nohup prte --daemonize --host node1:1,node2:1 >/tmp/prte.out 2>&1 & sleep 6' >/dev/null
+    if RUN 'pgrep -x prte >/dev/null'; then
+        RUN 'mkdir -p /root/pl/sub; cd /root/pl; echo payload > sub/d.txt; printf "#!/bin/sh\necho got-\$(cat sub/d.txt)\n" > rd.sh; chmod +x rd.sh' >/dev/null 2>&1
+        out=$(RUN 'cd /root/pl && timeout -k 5 30 prun --host node2:1 -n 1 --preload-binary --preload-files sub/d.txt ./rd.sh' 2>&1); rc=$?
+        [ "$rc" = 0 ] && echo "$out" | grep -q '^got-payload' \
+            && ok "a binary and a file named relative to prun's directory were staged" \
+            || bad "relative preload: rc=$rc: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        ON 2 'rm -rf /tmp/plw; mkdir -p /tmp/plw' >/dev/null 2>&1
+        out=$(RUN 'cd /root/pl && timeout -k 5 30 prun --host node2:1 -n 1 --wdir /tmp/plw --preload-files sub/d.txt cat sub/d.txt' 2>&1); rc=$?
+        [ "$rc" = 0 ] && echo "$out" | grep -q '^payload' \
+            && ok "...and --wdir does not change where they are read from" \
+            || bad "relative preload with --wdir: rc=$rc: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        ON 2 'rm -rf /tmp/plw' >/dev/null 2>&1
+        out=$(RUN 'cd /root/pl && timeout -k 5 30 prun --host node2:1 -n 1 --preload-binary ./nosuch' 2>&1); rc=$?
+        [ "$rc" != 0 ] && [ "$rc" != 124 ] && echo "$out" | grep -q '/root/pl/.*nosuch' \
+            && ok "a file that is not there is named to the user" \
+            || bad "a missing preload file: rc=$rc: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        RUN 'rm -rf /root/pl; timeout -k 5 30 pterm' >/dev/null 2>&1
+    else
+        bad "could not start a DVM for the preload directory test"
+    fi
+    cleanup_swarm
+
+    banner "filem: a file can be staged once daemons have left and others joined"
+    # Staging waits for every daemon to answer.  The one a shrink takes out
+    # leaves a hole in the ranks, and a grow after it must not have staging
+    # wait for the hole.
+    RUN 'cd /root; nohup prte --daemonize --prtemca prte_elastic_mode 1 --host node1:1,node2:1,node3:1 >/tmp/prte.out 2>&1 & sleep 8' >/dev/null
+    if RUN 'pgrep -x prte >/dev/null'; then
+        RUN 'printf "#!/bin/sh\necho staged\n" > /root/staged.sh; chmod +x /root/staged.sh' >/dev/null 2>&1
+        out=$(RUN 'timeout 60 elastic shrink node2' 2>&1)
+        echo "$out" | grep -q PMIX_DVM_IS_READY && ok "node2 was shrunk out" \
+                                               || bad "the shrink of node2 did not complete"
+        for w in "after the shrink" "after a grow that followed it"; do
+            out=$(RUN 'cd /root && timeout -k 5 30 prun --host node3:1 -n 1 --preload-binary ./staged.sh' 2>&1); rc=$?
+            [ "$rc" = 0 ] && echo "$out" | grep -q '^staged' \
+                && ok "a file was staged $w" \
+                || bad "staging $w: rc=$rc: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            [ "$w" = "after the shrink" ] || break
+            out=$(RUN 'timeout -k 5 60 prun --add-host node4:1 --host node4:1 -n 1 hostname' 2>&1); rc=$?
+            [ "$rc" = 0 ] || bad "the grow onto node4: rc=$rc: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        done
+        RUN 'rm -f /root/staged.sh; timeout -k 5 30 pterm' >/dev/null 2>&1
+    else
+        bad "could not start an elastic DVM for the staging test"
+    fi
+    cleanup_swarm
+}
+
 test_resize_elastic() {
     local out rc n w
 
@@ -11603,6 +12012,53 @@ test_resize_elastic() {
         RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
     else
         bad "could not start an elastic DVM for the part-failed grow test"
+    fi
+    cleanup_swarm
+
+    banner "plm: a DVM can still grow after a grow has failed"
+    # node3's daemon never starts.  node2's takes 20 seconds to, so its grow has
+    # been rolled back by the time it reports: it must be dropped, and must
+    # neither be counted nor left running.  The grows that follow have those
+    # ranks behind them, and must complete - before node2's late report, and
+    # after it.  At radix 2 node4's daemon, rank 3, has node2's rank 1 for
+    # its parent, so it is reached only if rank 1 is known to be gone.
+    w=$(mktemp)
+    printf '#!/bin/sh\ncase "$*" in *node3*) exit 1 ;; *node2*) sleep 20 ;; esac\nexec ssh "$@"\n' > "$w"
+    for i in 1 2 3 4 5; do
+        COPY_IN "$w" $i /tmp/prte-failssh >/dev/null 2>&1
+        ON $i 'chmod +x /tmp/prte-failssh' >/dev/null 2>&1
+    done
+    rm -f "$w"
+    RUN 'nohup prte --daemonize --prtemca prte_elastic_mode 1 --prtemca rml_base_radix 2 --prtemca plm_ssh_agent /tmp/prte-failssh >/tmp/prte.out 2>&1 & sleep 8' >/dev/null
+    if RUN 'pgrep -x prte >/dev/null'; then
+        out=$(RUN 'timeout -k 5 60 elastic grow node2:1,node3:1' 2>&1)
+        echo "$out" | grep -q 'PMIX_DVM_IS_READY' \
+            && bad "a grow with a node that cannot start reported success" \
+            || ok "a grow with one daemon that cannot start and one slow to has failed"
+        n=$(prted_count 2)
+        [ "$n" = 0 ] || bad "node2's daemon was up already, so its late report is not tested"
+        out=$(RUN 'timeout -k 5 60 prun --add-host node4:1 --host node4:1 -n 1 hostname' 2>&1); rc=$?
+        [ "$rc" = 0 ] && echo "$out" | grep -q '^node4$' \
+            && ok "the next grow completes and its job runs" \
+            || bad "the grow after a failed one: rc=$rc: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        sleep 20
+        n=$(prted_settle 20 2)
+        [ "$n" = 0 ] && ok "the daemon that reported late did not stay" \
+                     || bad "node2 still has a daemon from the grow that failed"
+        out=$(RUN 'timeout -k 5 60 prun --add-host node3:1 --host node3:1 -n 1 hostname' 2>&1); rc=$?
+        [ "$rc" != 0 ] && [ "$rc" != 124 ] \
+            && ok "another grow onto a node that cannot start a daemon fails (rc=$rc)" \
+            || bad "a grow that cannot start: rc=$rc: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        out=$(RUN 'timeout -k 5 60 prun --add-host node5:1 --host node5:1 -n 1 hostname' 2>&1); rc=$?
+        [ "$rc" = 0 ] && echo "$out" | grep -q '^node5$' \
+            && ok "...and the one after that completes too" \
+            || bad "the grow after a late report: rc=$rc: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1; rc=$?
+        n=$(prted_settle 20 2 3 4 5)
+        [ "$rc" = 0 ] && [ "$n" = 0 ] && ok "...and pterm takes it all down" \
+                                      || bad "pterm: rc=$rc, $n daemons left"
+    else
+        bad "could not start an elastic DVM for the grow-after-failure test"
     fi
     cleanup_swarm
 
@@ -14229,6 +14685,7 @@ QEOF
     cleanup_swarm
 
     phase test_resize_elastic
+    phase test_preload_dvm
 
     if ! have_nodes 5; then skp "ras/hosts --activate: needs 5 nodes, this run has $NNODES"; else
     banner "ras/hosts: --activate brings an allocated-but-idle node into the DVM"
