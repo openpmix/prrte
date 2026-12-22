@@ -893,6 +893,9 @@ int prte_util_decode_job_catchup(pmix_data_buffer_t *buffer)
         if (NULL == jptr->map) {
             jptr->map = PMIX_NEW(prte_job_map_t);
         }
+        /* it came with the master's count of its nodes, but with none of
+         * them: they are counted as the procs are wired to them */
+        jptr->map->num_nodes = 0;
 
         for (v = 0; v < jptr->procs->size; v++) {
             pptr = (prte_proc_t *) pmix_pointer_array_get_item(jptr->procs, v);

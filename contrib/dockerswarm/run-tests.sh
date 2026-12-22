@@ -3794,6 +3794,12 @@ test_prted() {
             [ "$n" = 2 ] \
                 && ok "wildcard direct-modex from a daemon hosting no procs returned JOB_SIZE=2" \
                 || bad "wildcard direct-modex did not answer (got '$n'): $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            # the count arrives with the job, and the daemon counts the nodes
+            # again as it places the procs: once is right
+            n=$(echo "$out" | grep -m1 '^NUMNODES ' | awk '{print $2}' | tr -d '\r')
+            [ "$n" = 1 ] \
+                && ok "...and that the job is on 1 node" \
+                || bad "a daemon has a job of one node on '$n' nodes"
 
             banner "prted: ...and still answers with another request already parked"
             # THE regression case.  Before answering, dmodex_req scans the
@@ -8624,6 +8630,10 @@ test_odls() {
                         [ "$n" = 2 ] \
                             && ok "a proc on the newly-grown node resolved the pre-existing job" \
                             || bad "the grown node could not resolve a job that predates it (got '$n'): $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+                        n=$(echo "$out" | grep -m1 '^NUMNODES ' | awk '{print $2}' | tr -d '\r')
+                        [ "$n" = 1 ] \
+                            && ok "...and that it is on 1 node" \
+                            || bad "the grown node has a job of one node on '$n' nodes"
                     fi
                 fi
             fi
