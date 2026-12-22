@@ -3661,6 +3661,53 @@ test_prted() {
     fi
     cleanup_swarm
 
+    banner "prted: a Get of a proc that has FINALIZED is answered, not parked"
+    # A daemon asked for a key that its PMIx server does not hold waits for
+    # the proc to post it, looking again every two seconds.  A proc that has
+    # finalized posts nothing more, and its server has dropped what it did
+    # post, so the daemon went on looking until the job ended.  An
+    # application that finalizes its ranks at different times gets here
+    # without doing anything odd: the slow rank asks for the fast one's data.
+    #
+    # The proc on node3 posts its key and exits, while the one on node2 keeps
+    # the job alive.  Ask from node4, which hosts neither, both for the key it
+    # posted and for one it never did.  The first proc is asked the same way,
+    # so that a daemon refusing everything does not pass.
+    cleanup_swarm
+    if ! RUN 'command -v jobinfo >/dev/null'; then
+        skp "jobinfo client not installed -- re-run ./build.sh"
+    elif ! prted_dvm_start 'node1:2,node2:2,node3:2,node4:2'; then
+        bad "could not start a DVM for the finalized-proc Get test"
+    else
+        PRUN_BG /tmp/ji-fin.out '--host node2:1,node3:1 -n 2 --map-by node jobinfo putkey 90 node3'
+        for _ in $(seq 1 20); do
+            [ "$(RUN 'grep -c "^PUT " /tmp/ji-fin.out' 2>/dev/null | tr -d '\r')" = 2 ] && break
+            sleep 1
+        done
+        sleep 2   # let the one on node3 finish exiting
+        ns=$(RUN 'grep -m1 "^NSPACE " /tmp/ji-fin.out' 2>/dev/null | awk '{print $2}' | tr -d '\r')
+        n=$(RUN 'grep "^PUT .* node3" /tmp/ji-fin.out' 2>/dev/null | awk '{print $2}' | tr -d '\r')
+        rc=$(RUN 'grep "^PUT .* node2" /tmp/ji-fin.out' 2>/dev/null | awk '{print $2}' | tr -d '\r')
+        if [ -z "$ns" ] || [ -z "$n" ] || [ -z "$rc" ]; then
+            bad "the target job never reported its procs: $(RUN 'cat /tmp/ji-fin.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
+        else
+            out=$(PRUN "--host node4:1 -n 1 jobinfo fetchkey $ns $rc rr.key 25" 2>&1)
+            echo "$out" | grep -qE 'FETCHKEY-DONE .*SUCCESS' \
+                && ok "a proc still running answers for its key" \
+                || bad "no answer from the proc still running: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+            for key in rr.key prte.test.never; do
+                t0=$(date +%s)
+                out=$(PRUN "--host node4:1 -n 1 jobinfo fetchkey $ns $n $key 25" 2>&1)
+                t1=$(date +%s)
+                echo "$out" | grep -qE 'FETCHKEY-DONE .*NOT[-_ ]FOUND' && [ $((t1 - t0)) -lt 20 ] \
+                    && ok "$key of a proc that finalized is not found ($((t1 - t0))s)" \
+                    || bad "$key of a proc that finalized ($((t1 - t0))s): $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+            done
+        fi
+        RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
+    fi
+    cleanup_swarm
+
     banner "prted: a job-level Get of ANOTHER job is answered by the daemon"
     # A client asks for the JOB-LEVEL data of a DIFFERENT job, from a node
     # that hosts none of that job's procs.  This is the cross-job job-level
