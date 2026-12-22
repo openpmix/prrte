@@ -387,6 +387,10 @@ static void vm_ready(int fd, short args, void *cbdata)
                 if (NULL == (dmn = (prte_proc_t *) pmix_pointer_array_get_item(jptr->procs, v))) {
                     continue;
                 }
+                if (prte_plm_base_daemon_given_up(dmn)) {
+                    /* it never reported, so it has no address to give */
+                    continue;
+                }
                 val = NULL;
                 if (PMIX_SUCCESS != (ret = PMIx_Get(&dmn->name, PMIX_PROC_URI, NULL, 0, &val)) ||
                     NULL == val) {
@@ -1457,13 +1461,16 @@ static void dvm_notify(int sd, short args, void *cbdata)
         PMIX_DATA_BUFFER_RELEASE(reply);
     }
 
-    if (prte_persistent) {
+    /* a one-shot DVM goes on, too, while a job this one spawned, or was
+     * spawned by, still runs - and when none does it is shut down instead */
+    if (prte_persistent || !terminate_dvm) {
         /* now ensure that _all_ daemons know that this job has terminated so even
          * those that did not participate in it will know to cleanup the resources
          * they assigned to the job. This is necessary now that the mapping function
          * has been moved to the backend daemons - otherwise, non-participating daemons
          * retain the slot assignments on the participating daemons, and then incorrectly
-         * map subsequent jobs thinking those nodes are still "busy" */
+         * map subsequent jobs thinking those nodes are still "busy". It is also
+         * what ends a fence or group operation that was waiting for this job */
         PMIX_DATA_BUFFER_CREATE(reply);
         command = PRTE_DAEMON_DVM_CLEANUP_JOB_CMD;
         rc = PMIx_Data_pack(NULL, reply, &command, 1, PMIX_UINT8);

@@ -560,6 +560,10 @@ PRTE_EXPORT bool prte_rml_is_node_up(pmix_rank_t node);
  * the daemon is marked failed, because it does not travel the tree and so
  * the tree's size is no bound on it.  See rml_send.c. */
 PRTE_EXPORT bool prte_rml_send_refused(pmix_rank_t node, bool direct);
+/* Close the connection to a daemon this DVM has no place for.  It is the one
+ * thing that still reaches a daemon recorded as gone, which nothing can be
+ * sent to: a daemon that loses the HNP exits. */
+PRTE_EXPORT void prte_rml_hang_up(pmix_rank_t rank);
 
 /* This daemon's parent and children in the RELEASE tree - the low-radix tree
  * (prte_rml_base.radix2) a collective fans its release out over, as distinct

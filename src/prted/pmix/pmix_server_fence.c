@@ -153,7 +153,7 @@ static void dmodex_req(int sd, short args, void *cbdata)
     int rc, rnum;
     pmix_data_buffer_t *buf;
     pmix_status_t prc = PMIX_ERROR;
-    bool refresh_cache = false, ours = false;
+    bool refresh_cache = false, ours = false, permitted;
     pmix_value_t *pval;
     PRTE_HIDE_UNUSED_PARAMS(sd, args);
 
@@ -189,7 +189,25 @@ static void dmodex_req(int sd, short args, void *cbdata)
                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), refresh_cache ? "TRUE" : "FALSE",
                         (NULL == req->key) ? "NULL" : req->key);
 
-    if (!refresh_cache && NULL != req->key) {
+    /* PMIx checks the requester of a job registered with it, and asks us
+     * about one that is not - which a job still running elsewhere becomes
+     * when the last of its processes here ends. It takes any success of ours
+     * as leave for the requester to have the job's data, so check before
+     * answering. Where we do not know enough of the job to say, we answer
+     * nothing ourselves: the daemon hosting the process decides. */
+    jdata = prte_get_job_data_object(req->tproc.nspace);
+    prc = prte_pmix_server_data_permitted(req->info, req->ninfo, jdata);
+    if (PMIX_ERR_NO_PERMISSIONS == prc) {
+        pmix_output_verbose(2, prte_pmix_server_globals.output,
+                            "%s DMODX REQ FOR %s:%u - REQUESTER NOT PERMITTED",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                            req->tproc.nspace, req->tproc.rank);
+        goto callback;
+    }
+    permitted = (PMIX_SUCCESS == prc);
+    prc = PMIX_ERROR;
+
+    if (permitted && !refresh_cache && NULL != req->key) {
         /* a race condition exists here because of the thread-shift - it is
          * possible that data for the specified proc arrived while we were
          * waiting to be serviced. In that case, the tracker that would have
@@ -210,8 +228,9 @@ static void dmodex_req(int sd, short args, void *cbdata)
         }
     }
 
-    /* has anyone already requested data for this target? If so,
-     * then the data is already on its way.
+    /* has the same requester already requested data for this target? If so,
+     * then the data is already on its way. Another requester's answer is
+     * not this one's: the hosting daemon decides for each.
      *
      * Compare against the other request's tproc - the proc whose data was
      * asked for.  It must NOT be compared against r->target, which only the
@@ -223,7 +242,6 @@ static void dmodex_req(int sd, short args, void *cbdata)
      *
      * None of this holds for a proc of our own: we asked nobody for its data,
      * so a request already here for it is no sign of an answer to come. */
-    jdata = prte_get_job_data_object(req->tproc.nspace);
     if (NULL != jdata && PMIX_RANK_VALID > req->tproc.rank) {
         proct = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, req->tproc.rank);
         ours = (NULL != proct && PRTE_PROC_MY_NAME->rank == proct->parent);
@@ -242,7 +260,8 @@ static void dmodex_req(int sd, short args, void *cbdata)
         if (PMIX_NSPACE_INVALID(r->tproc.nspace)) {
             continue;
         }
-        if (PMIX_CHECK_PROCID(&r->tproc, &req->tproc)) {
+        if (PMIX_CHECK_PROCID(&r->tproc, &req->tproc) &&
+            prte_pmix_server_same_requester(r->info, r->ninfo, req->info, req->ninfo)) {
             /* save the request in the array until the
              * data is returned */
             prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_DMODEX);
@@ -460,7 +479,7 @@ static void dmodex_req(int sd, short args, void *cbdata)
      * shrink - can still be said to have been placed where it was placed, and
      * that is an answer eager publication would have had in hand.  Requiring
      * a live daemon here would turn it into a failure. */
-    if (!refresh_cache && prte_pmix_server_derivable_key(req->key) &&
+    if (permitted && !refresh_cache && prte_pmix_server_derivable_key(req->key) &&
         /* ...but not a binding we do not hold.  The launch message scatters
          * the cpusets, so a NULL one on a proc we do not host means "never
          * sent", not "not bound", and answering either way would be a

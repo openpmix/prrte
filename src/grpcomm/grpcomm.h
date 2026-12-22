@@ -140,6 +140,11 @@ typedef enum {
     PRTE_GRPCOMM_FENCE_FOR_DISCONNECT
 } prte_grpcomm_fence_purpose_t;
 
+/* A job is over everywhere, which the master says to every daemon while the
+ * DVM goes on: drop what is kept here for as long as it runs, and end the
+ * operations in flight that were waiting for it. */
+PRTE_EXPORT void prte_grpcomm_job_done(const pmix_nspace_t nspace);
+
 /* Non-blocking allgather/barrier across the daemons hosting procs.  A barrier
  * supplies no data.  cbfunc is invoked with the gathered buffer on completion.
  * Returns PRTE_SUCCESS once the request has been queued. */

@@ -93,8 +93,6 @@
  */
 static void pmix_server_dmdx_recv(int status, pmix_proc_t *sender, pmix_data_buffer_t *buffer,
                                   prte_rml_tag_t tg, void *cbdata);
-static void pmix_server_dmdx_resp(int status, pmix_proc_t *sender, pmix_data_buffer_t *buffer,
-                                  prte_rml_tag_t tg, void *cbdata);
 static void pmix_server_log(int status, pmix_proc_t *sender, pmix_data_buffer_t *buffer,
                             prte_rml_tag_t tg, void *cbdata);
 static void pmix_server_sched(int status, pmix_proc_t *sender, pmix_data_buffer_t *buffer,
@@ -1808,11 +1806,12 @@ static void send_error(int status, pmix_proc_t *idreq, pmix_proc_t *remote, int 
 }
 
 
-/* How many departed jobs to remember.  A request can only arrive for one of
- * these if it was already in flight when the job ended, so the window is
- * short; the bound is here because a persistent DVM runs jobs without end
- * and this list would otherwise grow with all of them. */
-#define PRTE_MAX_DEPARTED_JOBS 32
+/* How many departed jobs to remember.  Most requests for one were in flight
+ * when the job ended, so that window is short, but a process may start a
+ * group operation naming a job long after it is over: this is as many as the
+ * PMIx server remembers for that.  The bound is here because a persistent DVM
+ * runs jobs without end and this list would otherwise grow with all of them. */
+#define PRTE_MAX_DEPARTED_JOBS 256
 
 /* Whether a job other than "except" that has a member in this group is still
  * here. A departed job is not, even if something still holds its object. */
@@ -2081,18 +2080,31 @@ static void modex_resp(pmix_status_t status, char *data, size_t sz, void *cbdata
  * nothing, ever.  Both entry points into this file's dmodex service - the
  * receive and the retry it can defer to - therefore try this first.
  *
+ * Our PMIx server checks the requester of what it is asked for, so what is
+ * answered here has to be checked here.
+ *
  * Returns true if the request has been answered and disposed of. */
 static bool answer_from_job(prte_job_t *jdata, prte_proc_t *proc,
                             pmix_proc_t *pproc, const char *key,
+                            const pmix_info_t *info, size_t ninfo,
                             pmix_proc_t *sender, int remote_index)
 {
     prte_pmix_server_req_t *rq;
     pmix_data_buffer_t dbuf;
-    pmix_byte_object_t bo;
-    pmix_status_t prc;
+    pmix_byte_object_t bo = PMIX_BYTE_OBJECT_STATIC_INIT;
+    pmix_status_t prc, permitted;
 
     if (NULL == key || !prte_pmix_server_derivable_key(key)) {
         return false;
+    }
+    permitted = prte_pmix_server_data_permitted(info, ninfo, jdata);
+    if (PMIX_ERR_NOT_AVAILABLE == permitted) {
+        /* the job is not registered here yet, so we cannot say. Returning
+         * false parks the request on the retry cycle, as below */
+        return false;
+    }
+    if (PMIX_SUCCESS != permitted) {
+        goto reply;
     }
     /* The bindings arrive separately from the rest of the launch message,
      * and until ours land we cannot say where our own procs are bound -
@@ -2117,12 +2129,13 @@ static bool answer_from_job(prte_job_t *jdata, prte_proc_t *proc,
                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), key,
                         pproc->nspace, pproc->rank, (unsigned long) bo.size);
 
+reply:
     rq = PMIX_NEW(prte_pmix_server_req_t);
     pmix_asprintf(&rq->operation, "DMDX: %s:%d", __FILE__, __LINE__);
     rq->proxy = *sender;
     memcpy(&rq->tproc, pproc, sizeof(pmix_proc_t));
     rq->remote_index = remote_index;
-    rq->pstatus = PMIX_SUCCESS;
+    rq->pstatus = permitted;
     rq->data = (char *) bo.bytes;
     rq->sz = bo.size;
     /* _mdxresp clears our slot as it sends, so we must occupy one */
@@ -2214,7 +2227,7 @@ static void dmdx_check(int sd, short args, void *cbdata)
 
     /* a placement key is ours to answer, and nothing about the process will
      * ever make the check below succeed for one - see answer_from_job() */
-    if (answer_from_job(jdata, proc, &req->tproc, req->key,
+    if (answer_from_job(jdata, proc, &req->tproc, req->key, req->info, req->ninfo,
                         &req->proxy, req->remote_index)) {
         if (req->event_active) {
             prte_event_del(&req->ev);
@@ -2497,7 +2510,7 @@ static void pmix_server_dmdx_recv(int status, pmix_proc_t *sender,
      * PMIx server.  We host this proc - the check above says so - so we hold
      * the placement and the binding, and neither of them is data the process
      * publishes. */
-    if (answer_from_job(jdata, proc, &pproc, key, sender, index)) {
+    if (answer_from_job(jdata, proc, &pproc, key, info, ninfo, sender, index)) {
         if (NULL != info) {
             PMIX_INFO_FREE(info, ninfo);
         }
@@ -2654,13 +2667,13 @@ static void relcbfunc(void *relcbdata)
     PMIX_RELEASE(d);
 }
 
-static void pmix_server_dmdx_resp(int status, pmix_proc_t *sender,
-                                  pmix_data_buffer_t *buffer,
-                                  prte_rml_tag_t tg, void *cbdata)
+void pmix_server_dmdx_resp(int status, pmix_proc_t *sender,
+                           pmix_data_buffer_t *buffer,
+                           prte_rml_tag_t tg, void *cbdata)
 {
     int index, n;
     int32_t cnt;
-    prte_pmix_server_req_t *req;
+    prte_pmix_server_req_t *req, *r;
     datacaddy_t *d;
     pmix_proc_t pproc;
     size_t psz;
@@ -2750,22 +2763,21 @@ static void pmix_server_dmdx_resp(int status, pmix_proc_t *sender,
                             (NULL == req->operation) ? "non-modex" : req->operation);
         req = NULL;
     }
-    /* return the returned data to the requestor */
-    if (NULL != req) {
-        PMIX_RETAIN(d);
-        req->mdxcbfunc(pret, d->data, d->ndata, req->cbdata, relcbfunc, d);
-        pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, index, NULL);
-        PMIX_RELEASE(req);
-    } else {
+    if (NULL == req) {
         pmix_output_verbose(2, prte_pmix_server_globals.output,
                             "REQ WAS NULL IN ARRAY INDEX %d",
                             index);
+        PMIX_RELEASE(d);
+        return;
     }
 
-    /* now see if anyone else was waiting for data from this target */
+    /* see if the same requester was also waiting for data from this target -
+     * dmodex_req() parks only those behind another. Do so before answering
+     * the request itself: its info names the requester, and is PMIx's to
+     * free once it has the answer */
     for (n = 0; n < prte_pmix_server_globals.local_reqs.size; n++) {
-        req = (prte_pmix_server_req_t*)pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs, n);
-        if (NULL == req) {
+        r = (prte_pmix_server_req_t*)pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs, n);
+        if (NULL == r || r == req) {
             continue;
         }
         /* Only a direct-modex request can be waiting on this answer, and
@@ -2786,16 +2798,23 @@ static void pmix_server_dmdx_resp(int status, pmix_proc_t *sender,
          * released while the daemon that sent it, and its client, wait for
          * the life of the DVM.  For allocate and session control that
          * release is also one of three on an object built to take two. */
-        if (NULL == req->mdxcbfunc || PMIX_NSPACE_INVALID(req->tproc.nspace)) {
+        if (NULL == r->mdxcbfunc || PMIX_NSPACE_INVALID(r->tproc.nspace)) {
             continue;
         }
-        if (PMIX_CHECK_PROCID(&req->tproc, &pproc)) {
+        if (PMIX_CHECK_PROCID(&r->tproc, &pproc) &&
+            prte_pmix_server_same_requester(r->info, r->ninfo, req->info, req->ninfo)) {
             PMIX_RETAIN(d);
-            req->mdxcbfunc(pret, d->data, d->ndata, req->cbdata, relcbfunc, d);
+            r->mdxcbfunc(pret, d->data, d->ndata, r->cbdata, relcbfunc, d);
             pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, n, NULL);
-            PMIX_RELEASE(req);
+            PMIX_RELEASE(r);
         }
     }
+
+    /* return the returned data to the requestor */
+    PMIX_RETAIN(d);
+    req->mdxcbfunc(pret, d->data, d->ndata, req->cbdata, relcbfunc, d);
+    pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, index, NULL);
+    PMIX_RELEASE(req);
     PMIX_RELEASE(d); // maintain accounting
 }
 

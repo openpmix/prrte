@@ -312,6 +312,7 @@ static const directive_type_t app_directive_types[] = {
     {PMIX_PREFIX, PMIX_STRING, PMIX_UNDEF},
     {PMIX_WDIR, PMIX_STRING, PMIX_UNDEF},
     {PMIX_PRELOAD_FILES, PMIX_STRING, PMIX_UNDEF},
+    {PRTE_PRELOAD_DIR, PMIX_STRING, PMIX_UNDEF},
     {PMIX_PPR, PMIX_STRING, PMIX_UNDEF},
     {PMIX_MAPPER, PMIX_STRING, PMIX_UNDEF},
     {PMIX_MAPBY, PMIX_STRING, PMIX_UNDEF},
@@ -1217,6 +1218,10 @@ int prte_pmix_xfer_app(prte_job_t *jdata, pmix_app_t *papp)
 
             } else if (PMIX_CHECK_KEY(info, PMIX_PRELOAD_FILES)) {
                 prte_set_attribute(&app->attributes, PRTE_APP_PRELOAD_FILES, PRTE_ATTR_GLOBAL,
+                                   info->value.data.string, PMIX_STRING);
+
+            } else if (PMIX_CHECK_KEY(info, PRTE_PRELOAD_DIR)) {
+                prte_set_attribute(&app->attributes, PRTE_APP_PRELOAD_DIR, PRTE_ATTR_GLOBAL,
                                    info->value.data.string, PMIX_STRING);
 
             } else if (PMIX_CHECK_KEY(info, PMIX_PRELOAD_BIN)) {

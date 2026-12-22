@@ -51,6 +51,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -679,11 +680,10 @@ static int test_queued_sends_complete_on_close(void)
     peer = PMIX_NEW(prte_oob_tcp_peer_t);
     PMIX_LOAD_PROCID(&peer->name, PRTE_PROC_MY_NAME->nspace, 1);
     peer->sd = -1;
-    /* a connection that was up: "established" is what keeps peer_close out of
-     * the rotate-to-the-next-address branch, which deliberately keeps the
-     * queue so it can go out over the next address */
-    peer->established = true;
-    peer->state = MCA_OOB_TCP_FAILED;
+    /* a peer no attempt to connect to is under way: closing one would move
+     * on to the next address, and keep the queue to go out over that.  Nor
+     * was it up, so no loss is reported: there is no event base for it yet */
+    peer->state = MCA_OOB_TCP_UNCONNECTED;
 
     completed_sends = 0;
     last_send_status = PRTE_SUCCESS;
@@ -703,6 +703,72 @@ static int test_queued_sends_complete_on_close(void)
     CHECK("the queue was drained", 0 == pmix_list_get_size(&peer->send_queue));
 
     PMIX_RELEASE(peer);
+
+    /* The status tells a sender whether the loss is about to be reported to
+     * the routing layer, which repairs the tree for it: that is what a
+     * broadcast waits for before it decides what became of a child.  A
+     * connection that was up is reported, whether or not a caller had already
+     * marked it failed; a peer that was never up is not. */
+    CHECK("an event base for the report", PRTE_SUCCESS == prte_event_base_open());
+    PMIX_CONSTRUCT(&prte_rml_base.failed_dmns, pmix_bitmap_t);
+    pmix_bitmap_init(&prte_rml_base.failed_dmns, 8);
+    {
+        pmix_rank_t save_dmns = prte_rml_base.n_dmns;
+        /* not reported; reported, twice; and of a daemon already known to be
+         * down */
+        const int want[] = {PRTE_ERR_UNREACH, PRTE_ERR_COMM_FAILURE, PRTE_ERR_COMM_FAILURE,
+                            PRTE_ERR_NODE_DOWN};
+        const prte_oob_tcp_state_t state[] = {MCA_OOB_TCP_UNCONNECTED, MCA_OOB_TCP_CONNECTED,
+                                              MCA_OOB_TCP_FAILED, MCA_OOB_TCP_CONNECTED};
+
+        prte_rml_base.n_dmns = 8;
+        for (i = 0; i < 4; i++) {
+            peer = PMIX_NEW(prte_oob_tcp_peer_t);
+            PMIX_LOAD_PROCID(&peer->name, PRTE_PROC_MY_NAME->nspace, 1);
+            peer->sd = -1;
+            peer->established = (0 != i);
+            peer->state = state[i];
+            peer->evbase = prte_event_base;
+            peer->send_msg = queued_send(peer);
+            if (3 == i) {
+                pmix_bitmap_set_bit(&prte_rml_base.failed_dmns, 1);
+            }
+            prte_oob_tcp_peer_close(peer);
+            CHECK("the status says which loss it was", want[i] == last_send_status);
+            PMIX_RELEASE(peer);
+        }
+
+        /* One that was up and is being replaced, closed by the thread that
+         * services it before the replacement has stopped it: nothing fails,
+         * and what is queued stays for the new connection. */
+        pmix_bitmap_clear_all_bits(&prte_rml_base.failed_dmns);
+        peer = PMIX_NEW(prte_oob_tcp_peer_t);
+        PMIX_LOAD_PROCID(&peer->name, PRTE_PROC_MY_NAME->nspace, 1);
+        peer->sd = -1;
+        peer->established = true;
+        peer->state = MCA_OOB_TCP_UNCONNECTED;
+        peer->evbase = prte_event_base;
+        peer->send_msg = queued_send(peer);
+        {
+            prte_oob_tcp_send_t *snd = queued_send(peer);
+            pmix_list_append(&peer->send_queue, &snd->super);
+        }
+        completed_sends = 0;
+        prte_oob_tcp_peer_close(peer);
+        CHECK("a connection being replaced is closed",
+              MCA_OOB_TCP_CLOSED == peer->state && !peer->established);
+        CHECK("and what is queued is kept for the new one",
+              0 == completed_sends && NULL != peer->send_msg
+                  && 1 == pmix_list_get_size(&peer->send_queue));
+        /* it is no longer being replaced: closed now, its sends fail */
+        peer->state = MCA_OOB_TCP_UNCONNECTED;
+        prte_oob_tcp_peer_close(peer);
+        CHECK("which only a replacement does", 2 == completed_sends);
+        PMIX_RELEASE(peer);
+        prte_rml_base.n_dmns = save_dmns;
+    }
+    PMIX_DESTRUCT(&prte_rml_base.failed_dmns);
+    prte_event_base_close();
 
     if (0 == failures) {
         fprintf(stdout, "PASSED test_queued_sends_complete_on_close\n");
@@ -1711,8 +1777,32 @@ static bool closed_it(prte_oob_tcp_peer_t *peer, int sd)
            && NULL == peer->recv_msg;
 }
 
+/* Is the close of a peer's connection reported as a loss?  The status that a
+ * send queued on it completes with says so (see
+ * test_queued_sends_complete_on_close), so give it one before the close... */
+static pmix_rank_t loss_save_dmns;
+static void watch_for_loss(prte_oob_tcp_peer_t *peer)
+{
+    loss_save_dmns = prte_rml_base.n_dmns;
+    prte_rml_base.n_dmns = 8;
+    PMIX_CONSTRUCT(&prte_rml_base.failed_dmns, pmix_bitmap_t);
+    pmix_bitmap_init(&prte_rml_base.failed_dmns, 8);
+    peer->evbase = prte_event_base;
+    peer->send_msg = queued_send(peer);
+    last_send_status = PRTE_SUCCESS;
+}
+
+/* ...and ask after it.  Call once for each watch_for_loss(). */
+static bool loss_reported(void)
+{
+    PMIX_DESTRUCT(&prte_rml_base.failed_dmns);
+    prte_rml_base.n_dmns = loss_save_dmns;
+    return PRTE_ERR_COMM_FAILURE == last_send_status;
+}
+
 /* Feed one message to a fresh tagging peer after `ahead` good ones, and say
- * whether it closed the connection over it with its count left alone. */
+ * whether it closed the connection over it, with its count left alone, and
+ * reported the loss. */
 static bool refused(const uint8_t *bad, size_t badlen, int ahead)
 {
     uint8_t payload[64], good[PRTE_OOB_TCP_HDR_FIXED + 64 + PRTE_POLY1305_TAG_LEN];
@@ -1739,8 +1829,9 @@ static bool refused(const uint8_t *bad, size_t badlen, int ahead)
     if ((ssize_t) badlen != write(sv[1], bad, badlen)) {
         return false;
     }
+    watch_for_loss(peer);
     prte_oob_tcp_recv_handler(sv[0], 0, peer);
-    ok = ok && closed_it(peer, sv[0]) && ahead == (int) peer->msgauth.recv_seq;
+    ok = loss_reported() && ok && closed_it(peer, sv[0]) && ahead == (int) peer->msgauth.recv_seq;
     PMIX_RELEASE(peer);
     close(sv[1]);
     return ok;
@@ -2073,6 +2164,15 @@ static int test_live_connection_kept(void)
     CHECK("a connection whose far end has closed is replaced",
           PRTE_SUCCESS == rc && sv[0] == peer->sd && !fd_is_open(old[0]));
 
+    /* and the far end of that one goes away before we have answered it: the
+     * connection it was to replace was working, so its loss is reported */
+    close(sv[1]);
+    watch_for_loss(peer);
+    CHECK("a replacement that cannot be completed is not accepted",
+          !prte_oob_tcp_peer_accept(peer));
+    CHECK("and the loss of the connection is reported",
+          loss_reported() && closed_it(peer, sv[0]));
+
     /* a rank we have no peer for, of another version */
     npeers = pmix_list_get_size(&prte_oob_base.peers);
     rc = dial_as(old, 5, 1, "0.0.0-not-this-build");
@@ -2083,10 +2183,7 @@ static int test_live_connection_kept(void)
     close(old[1]);
 
     pmix_list_remove_item(&prte_oob_base.peers, &peer->super);
-    peer->sd = -1;
     PMIX_RELEASE(peer);
-    close(sv[0]);
-    close(sv[1]);
     prte_event_base_free(prte_event_base);
     prte_event_base = save_base;
 
@@ -2190,7 +2287,9 @@ static int test_recv_refuses_sentinel_ranks(void)
         peer->established = true;
         len = ranked_message(wire, ranks[i][0], ranks[i][1]);
         CHECK("wrote it", (ssize_t) len == write(sv[1], wire, len));
+        watch_for_loss(peer);
         prte_oob_tcp_recv_handler(sv[0], 0, peer);
+        CHECK("and its loss is reported", loss_reported());
         CHECK(0 == i ? "a wildcard origin closes the connection"
                      : (1 == i ? "a wildcard destination closes the connection"
                                : "an invalid origin closes the connection"),
@@ -2441,6 +2540,128 @@ static int test_send_blocking_gives_up(void)
 
     if (0 == failures) {
         fprintf(stdout, "PASSED test_send_blocking_gives_up\n");
+    }
+    return failures;
+}
+
+/* Fail `n` handshake sends, and count the lines that puts on stderr.  Says in
+ * `last` whether one of them was the notice that there will be no more. */
+static int failed_send_lines(int n, bool *last)
+{
+    char line[1024], small[64];
+    int sv[2], save, i, lines = 0;
+    FILE *fp;
+
+    *last = false;
+    memset(small, 'y', sizeof(small));
+    fp = tmpfile();
+    if (NULL == fp || !tcp_pair(sv)) {
+        return -1;
+    }
+    prte_oob_tcp_set_socket_options(sv[0]);
+    /* so that the first send fails, and not only one after a reset is in */
+    shutdown(sv[0], SHUT_WR);
+    fflush(stderr);
+    save = dup(STDERR_FILENO);
+    dup2(fileno(fp), STDERR_FILENO);
+    for (i = 0; i < n; i++) {
+        (void) prte_oob_tcp_peer_send_blocking(sv[0], small, sizeof(small));
+    }
+    fflush(stderr);
+    dup2(save, STDERR_FILENO);
+    close(save);
+    close(sv[0]);
+    close(sv[1]);
+    rewind(fp);
+    while (NULL != fgets(line, sizeof(line), fp)) {
+        if (NULL != strstr(line, "cannot send a connection handshake")) {
+            ++lines;
+        }
+        if (NULL != strstr(line, "any more are reported only at verbose level")) {
+            *last = true;
+        }
+    }
+    fclose(fp);
+    return lines;
+}
+
+/* Whatever connects to the port and leaves makes a handshake send fail, so
+ * only the first few are reported, the last of them saying so. */
+static int test_failed_sends_go_quiet(void)
+{
+    int failures = 0, lines;
+    bool last;
+
+    lines = failed_send_lines(20, &last);
+    CHECK("the first few failures are reported", 0 < lines && 8 >= lines);
+    CHECK("and that there will be no more", last);
+    CHECK("the rest are not", 0 == failed_send_lines(20, &last));
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_failed_sends_go_quiet\n");
+    }
+    return failures;
+}
+
+/* A write to a connection the far end has closed fails, and raises no signal.
+ *
+ * SIGPIPE names no connection, so nothing useful can be done with one.  The
+ * failed write already says everything its caller needs. */
+static volatile sig_atomic_t sigpipes = 0;
+static void count_sigpipe(int sig)
+{
+    PRTE_HIDE_UNUSED_PARAMS(sig);
+    sigpipes++;
+}
+
+static int test_closed_connection_raises_no_signal(void)
+{
+    int failures = 0, sv[2], i;
+    struct sigaction act, save;
+    uint8_t payload[100];
+    prte_oob_tcp_peer_t *peer;
+
+    memset(&act, 0, sizeof(act));
+    act.sa_handler = count_sigpipe;
+    sigemptyset(&act.sa_mask);
+    sigaction(SIGPIPE, &act, &save);
+    memset(payload, 'z', sizeof(payload));
+
+    /* the signal is there to be had on this platform */
+    CHECK("socketpair", make_pair(sv));
+    close(sv[1]);
+    CHECK("a plain write fails", 0 > write(sv[0], payload, sizeof(payload)));
+    CHECK("and raises SIGPIPE", 1 == sigpipes);
+    close(sv[0]);
+    sigpipes = 0;
+
+    /* a handshake message */
+    CHECK("socketpair", make_pair(sv));
+    prte_oob_tcp_set_socket_options(sv[0]);
+    close(sv[1]);
+    for (i = 0; i < 2; i++) {
+        CHECK("a handshake send to a closed connection fails",
+              PRTE_ERR_UNREACH == prte_oob_tcp_peer_send_blocking(sv[0], payload, sizeof(payload)));
+    }
+    CHECK("and raises nothing", 0 == sigpipes);
+    close(sv[0]);
+
+    /* a message on an established connection; the failed write closes it */
+    CHECK("socketpair", make_pair(sv));
+    prte_oob_tcp_set_socket_options(sv[0]);
+    close(sv[1]);
+    peer = connected_peer(sv[0], true);
+    peer->established = true;
+    peer->evbase = prte_event_base;
+    peer->send_msg = relay_send(payload, sizeof(payload));
+    prte_oob_tcp_send_handler(sv[0], 0, peer);
+    CHECK("a failed message send closes the connection", MCA_OOB_TCP_CLOSED == peer->state);
+    CHECK("and raises nothing", 0 == sigpipes);
+    PMIX_RELEASE(peer);
+
+    sigaction(SIGPIPE, &save, NULL);
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_closed_connection_raises_no_signal\n");
     }
     return failures;
 }
@@ -3103,8 +3324,8 @@ static int test_fragments_round_trip(void)
 }
 
 /* Feed `len` bytes to a fresh, untagged peer, a wire message per call of
- * the handler, and say whether it ended with the connection closed and
- * nothing held. */
+ * the handler, and say whether it ended with the connection closed, nothing
+ * held, and the loss reported. */
 static bool frag_refused(const uint8_t *bytes, size_t len)
 {
     prte_oob_tcp_peer_t *peer;
@@ -3119,10 +3340,11 @@ static bool frag_refused(const uint8_t *bytes, size_t len)
     if ((ssize_t) len != write(sv[1], bytes, len)) {
         return false;
     }
+    watch_for_loss(peer);
     for (i = 0; i < 8 && MCA_OOB_TCP_CONNECTED == peer->state; i++) {
         prte_oob_tcp_recv_handler(sv[0], 0, peer);
     }
-    ok = closed_it(peer, sv[0]) && NULL == peer->reasm;
+    ok = loss_reported() && closed_it(peer, sv[0]) && NULL == peer->reasm;
     PMIX_RELEASE(peer);
     close(sv[1]);
     return ok;
@@ -3660,6 +3882,7 @@ int main(void)
      * before PMIx is finalized below */
     failures += test_pending_handshakes_bounded();
     failures += test_send_blocking_gives_up();
+    failures += test_failed_sends_go_quiet();
     /* delivers messages (PMIx_Data_load) and shows help, so it too has to
      * run while PMIx is up */
     fprintf(stdout, "-- the next test closes connections over messages whose tags do not "
@@ -3689,6 +3912,12 @@ int main(void)
     failures += test_msg_keys_installed();
     failures += test_send_tags_messages();
     failures += test_adopted_connection_retags();
+    if (PRTE_SUCCESS != prte_event_base_open()) {
+        fprintf(stderr, "prte_event_base_open failed\n");
+        return 1;
+    }
+    failures += test_closed_connection_raises_no_signal();
+    prte_event_base_close();
     failures += test_stale_attempt_does_not_dial();
     failures += test_outbound_handshake_deadline();
     failures += test_nacked_dial_deadline();

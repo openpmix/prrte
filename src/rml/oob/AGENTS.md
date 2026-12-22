@@ -181,7 +181,7 @@ Rules that are easy to break:
   advances only on a match. So a message repeated, out of order, left out, or
   tagged in our own direction fails, as well as one that was changed. A
   failure is not skipped: the stream can no longer be relied on, so the
-  connection is closed (`msg-auth-failed`, `FAILED`, `peer_close`). The
+  connection is closed (`msg-auth-failed`, `peer_close`). The
   header's own bounds - `nslen` zero, a type and length the connection may
   carry now (`frame_ok()`, see "Messages longer than a fragment"), the
   message under `prte_max_msg_size` - are still checked before the payload
@@ -203,7 +203,9 @@ Rules that are easy to break:
 - **Refusals are rate-limited** (`report_refusal()`, which `auth_refuse()`
   and the handshake reader's own refusals both use): a misconfigured process
   can produce them endlessly, so only the first few reach
-  `pmix_output(0, ...)`. Anything quoted from the connection - a namespace,
+  `pmix_output(0, ...)`. A handshake message that cannot be sent is held to
+  the same number, counted apart (`report_send_failure()`): whatever connects
+  and leaves causes one. Anything quoted from the connection - a namespace,
   a version string - goes through `printable_copy()` first, which shows each
   byte outside printable ASCII as `?`.
 - **There is no setting for either.** Every connection is authenticated and
@@ -646,7 +648,37 @@ main thread reconnecting it:
   `tcp_peer_fail_lost_sends` lifts them on the closing thread and asks that
   question on `prte_event_base`. The loss report that would mark the node down
   is posted after it, to the same queue, so the answer is the same one the
-  close would have got.
+  close would have got. When the node is not down, the status also says
+  whether that report is coming: `COMM_FAILURE` if it is, `UNREACH` if the
+  loss is not reported (a peer that was never up, or the one named by
+  `prte_oob_silent_loss_vpid`). A connection `adopt()` is replacing fails
+  nothing: `peer_close` leaves the queue for the new one.
+  grpcomm's `forward_lost()` leaves the first to the repair and acts on the
+  second itself, so a path that reports a loss must not call it `UNREACH`, nor
+  the reverse.
+- **A connection that was up is reported lost however it closes.** The far
+  end sees its socket close and reports us, so an end that says nothing goes
+  on counting the other as a neighbour that no longer counts it. A handler
+  that refuses a message just calls `prte_oob_tcp_peer_close()`: do not set
+  `FAILED` first. That write is made without the lock, and could replace the
+  `UNCONNECTED` by which `adopt()` keeps a close of the connection it is
+  replacing quiet.
+- **Giving up on a connection means two different things**
+  (`tcp_peer_give_up()`). For a routing-tree neighbour the tree is repaired
+  around it, so its sends fail with `COMM_FAILURE` as for a dropped link. A
+  peer that is only a lateral link is not thereby dead, and nothing is
+  reported: its `direct` sends are queued again as routed ones, and
+  `peer->no_direct` sends later ones straight to the tree, until a connection
+  to it comes up. The same is done with what a lateral link that *drops* had
+  queued (`tcp_peer_complete_lost_sends()`): failing it would reach the errmgr
+  as `UNABLE_TO_SEND_MSG`, which the HNP takes for the daemon's death and a
+  daemon, when the peer is the HNP, for its own lost lifeline.
+- **No write may raise SIGPIPE.** A write to a connection the far end has
+  closed fails with `EPIPE`, which is what the caller acts on; the signal
+  names no connection and is handled as a process-wide error. Pass
+  `PRTE_OOB_TCP_SEND_FLAGS` to `send`/`sendmsg` - `write`/`writev` take no
+  flags - and set up every socket with `prte_oob_tcp_set_socket_options()`,
+  which does the same where only the socket can be asked.
 
 **A working connection is replaced only when it is of no further use.** When
 a daemon we hold `CONNECTED` dials us again, that is not the

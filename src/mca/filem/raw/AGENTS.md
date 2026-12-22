@@ -140,6 +140,13 @@ The framework entry point on the master. Steps:
      somewhere the app never asked for and scatters directories through the
      user's own directory. A relative specification is kept as-is because
      that is exactly the name the app will open.
+   A relative name is read against `PRTE_APP_PRELOAD_DIR`, the directory the
+   tool was run in, and not against the master's own cwd. It cannot be made
+   absolute by the tool, since it is also the name the file is delivered
+   under, and it cannot be read against `app->cwd`, which `--wdir` replaces.
+   A spawn that carries no such directory falls back to the master's cwd.
+   A file that cannot be opened is reported to the job's requester
+   (`preload-cannot-open`).
 2. **Validate every delivered name**, then check for clashes:
    - A name that is empty, `.`, or contains a `..` component anywhere is
      refused (`preload-bad-path`, callback status `PRTE_ERR_BAD_PARAM`).

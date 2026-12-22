@@ -35,6 +35,18 @@ never asked for, on every node of the DVM - so the job has been aborted.
 Name the file by a path relative to the directory it should appear in, or
 by an absolute path (in which case it is delivered under its basename).
 #
+[preload-cannot-open]
+A file requested for preloading could not be opened:
+
+   File:  %s
+   Node:  %s
+   Error: %s
+
+Files to preload are read on the node where the DVM master runs, so the job
+has been aborted. A relative name is taken from the directory the job was
+submitted from. Check that the file is there on that node, under that name,
+and can be read.
+#
 [preload-name-clash]
 Two different files requested for preloading would be delivered under the
 same name in the working directory of the processes that are to use them:

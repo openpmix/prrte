@@ -225,7 +225,14 @@ pmix_status_t prte_grpcomm_group_parse_directives(prte_grpcomm_group_signature_t
     return PMIX_SUCCESS;
 }
 
-static prte_grpcomm_group_t *get_tracker(prte_grpcomm_group_signature_t *sig, bool create);
+static prte_grpcomm_group_t *get_tracker(prte_grpcomm_group_signature_t *sig, int from,
+                                         bool create);
+static prte_grpcomm_group_t *released_tracker(prte_grpcomm_group_signature_t *sig);
+static prte_grpcomm_group_t *find_tracker(prte_grpcomm_group_signature_t *sig, int from);
+static prte_grpcomm_group_t *new_tracker(prte_grpcomm_group_signature_t *sig);
+static bool from_reported(prte_grpcomm_group_t *coll, int from);
+static bool group_job_ended(const prte_grpcomm_group_signature_t *sig, bool *all);
+static void group_ended_request(prte_grpcomm_group_signature_t *sig);
 
 static int create_dmns(prte_grpcomm_group_signature_t *sig,
                        pmix_rank_t **dmns, size_t *ndmns);
@@ -462,11 +469,29 @@ static void report_nonparticipants(prte_grpcomm_group_t *coll, pmix_proc_t **non
     free(list);
 }
 
+/* The controller, about to release a round nobody has named: every daemon
+ * that contributed has dropped the count for this name, or never had one, and
+ * so have we. Give it a number above any we have dropped, which puts it above
+ * any this name has had. It is done as the release leaves and no sooner,
+ * because until then a contribution can still arrive that names the round. */
+static void number_round(prte_grpcomm_group_t *coll)
+{
+    if (!PRTE_PROC_IS_MASTER ||
+        PRTE_GRPCOMM_GROUP_GEN_UNKNOWN != coll->sig->generation) {
+        return;
+    }
+    coll->sig->generation = prte_grpcomm_group_gen_next(coll->sig);
+    if (PRTE_GRPCOMM_GROUP_GEN_UNKNOWN == coll->sig->generation) {
+        coll->sig->generation = prte_grpcomm_globals.group_gen_floor;
+    }
+}
+
 static void abort_group_op(prte_grpcomm_group_t *coll, pmix_status_t st)
 {
     pmix_data_buffer_t *reply;
     pmix_status_t rc;
 
+    number_round(coll);
     PMIX_DATA_BUFFER_CREATE(reply);
     /* pack the signature */
     rc = pack_signature(reply, coll->sig);
@@ -548,7 +573,12 @@ static pmix_status_t send_expire(uint8_t kind, prte_grpcomm_group_t *coll)
         PMIX_DATA_BUFFER_RELEASE(buf);
         return PMIX_SUCCESS;
     }
-    PRTE_RML_SEND(rrc, PRTE_PROC_MY_HNP->rank, buf, PRTE_RML_TAG_GROUP_EXPIRE);
+    if (PRTE_GRPCOMM_ENDED_REQUEST == kind) {
+        /* nothing asks again if this one is lost with a daemon on the way */
+        PRTE_RML_RELIABLE_SEND(rrc, PRTE_PROC_MY_HNP->rank, buf, PRTE_RML_TAG_GROUP_EXPIRE);
+    } else {
+        PRTE_RML_SEND(rrc, PRTE_PROC_MY_HNP->rank, buf, PRTE_RML_TAG_GROUP_EXPIRE);
+    }
     if (PRTE_SUCCESS != rrc) {
         PMIX_DATA_BUFFER_RELEASE(buf);
         return prte_pmix_convert_rc(rrc);
@@ -625,7 +655,7 @@ static void contribute_nothing(prte_grpcomm_group_signature_t *sig)
     size_t zero = 0;
     int timeout = 0, rrc;
 
-    coll = get_tracker(sig, true);
+    coll = get_tracker(sig, PRTE_GRPCOMM_FROM_ANY, true);
     if (NULL == coll || NULL != coll->my_contribution) {
         return;
     }
@@ -700,7 +730,7 @@ static void expire_done(int sd, short args, void *cbdata)
 
     PMIX_ACQUIRE_OBJECT(cd);
     if (PMIX_SUCCESS != cd->status) {
-        coll = get_tracker(cd->sig, false);
+        coll = get_tracker(cd->sig, PRTE_GRPCOMM_FROM_ANY, false);
         if (NULL == coll || NULL == coll->my_contribution) {
             contribute_nothing(cd->sig);
         }
@@ -789,6 +819,11 @@ void prte_grpcomm_grp_expire(int status, pmix_proc_t *sender, pmix_data_buffer_t
         PRTE_ERROR_LOG(rrc);
         return;
     }
+    if (PRTE_GRPCOMM_ENDED_REQUEST == kind) {
+        group_ended_request(sig);
+        PMIX_RELEASE(sig);
+        return;
+    }
     if (0 < sig->bootstrap || sig->follower) {
         PMIX_RELEASE(sig);
         return;
@@ -799,8 +834,13 @@ void prte_grpcomm_grp_expire(int status, pmix_proc_t *sender, pmix_data_buffer_t
          * yet - its subtrees are still waiting - so it may need the tracker
          * the rollup will land on, and the backstop the timer would have
          * armed */
+        if (PRTE_GRPCOMM_GROUP_GEN_UNKNOWN == sig->generation) {
+            /* asked by a daemon that does not know the round's number: it
+             * means the one we have open, as it does on a contribution */
+            sig->generation = prte_grpcomm_group_gen_next(sig);
+        }
         if (prte_grpcomm_group_gen_is_stale(sig, sig->generation) ||
-            NULL == (coll = get_tracker(sig, true))) {
+            NULL == (coll = get_tracker(sig, PRTE_GRPCOMM_FROM_ANY, true))) {
             PMIX_RELEASE(sig);
             return;
         }
@@ -814,7 +854,7 @@ void prte_grpcomm_grp_expire(int status, pmix_proc_t *sender, pmix_data_buffer_t
     }
 
     /* the order: hand up what our server holds, or say it holds nothing */
-    coll = get_tracker(sig, false);
+    coll = get_tracker(sig, PRTE_GRPCOMM_FROM_ANY, false);
     if ((NULL != coll && NULL != coll->my_contribution) || !hosts_member(sig)) {
         PMIX_RELEASE(sig);
         return;
@@ -939,20 +979,197 @@ ack:
  * derived state that a torn-down node can make unresolvable. */
 static bool group_lost_member(prte_grpcomm_group_t *coll)
 {
+    bool all;
+
+    /* a job that has ended took its members with it just the same */
     return prte_grpcomm_procs_lost(coll->sig->members, coll->sig->nmembers)
-           || prte_grpcomm_procs_lost(coll->sig->addmembers, coll->sig->naddmembers);
+           || prte_grpcomm_procs_lost(coll->sig->addmembers, coll->sig->naddmembers)
+           || group_job_ended(coll->sig, &all);
+}
+
+/* has a job taking part in this operation ended - and has every one? */
+static bool group_job_ended(const prte_grpcomm_group_signature_t *sig, bool *all)
+{
+    bool any = false;
+
+    *all = (0 < sig->nmembers + sig->naddmembers);
+    prte_grpcomm_procs_ended(sig->members, sig->nmembers, &any, all);
+    prte_grpcomm_procs_ended(sig->addmembers, sig->naddmembers, &any, all);
+    return any;
+}
+
+/* Does this operation go on without the members whose job has ended? A
+ * destruct does, as it does without those of a failed daemon: the members
+ * that are left may not all have called yet, and one that calls after it was
+ * ended for the others would wait for them. So does a fault-tolerant
+ * construct. A bootstrap does not, whatever it is - it counts its leaders
+ * and followers, and cannot tell which are missing. */
+static bool survives_job_end(const prte_grpcomm_group_signature_t *sig)
+{
+    if (0 < sig->bootstrap || sig->follower) {
+        return false;
+    }
+#if PRTE_PMIX_HAVE_GROUP_FT
+    return PMIX_GROUP_DESTRUCT == sig->op || sig->ft_collective;
+#else
+    return PMIX_GROUP_DESTRUCT == sig->op;
+#endif
+}
+
+/* Have the members that are left been heard from? What a tracker counts
+ * cannot say, once a job in it has ended: contributions that came before may
+ * be from daemons it no longer waits for. */
+static bool survivors_reported(prte_grpcomm_group_t *coll)
+{
+    size_t n;
+    int slot;
+
+    for (n = 0; n < coll->ndmns; n++) {
+        if (coll->dmns[n] == PRTE_PROC_MY_NAME->rank) {
+            if (!coll->self_reported) {
+                return false;
+            }
+            continue;
+        }
+        if (pmix_bitmap_is_set_bit(&prte_rml_base.failed_dmns, coll->dmns[n])) {
+            continue;
+        }
+        slot = prte_rml_get_subtree_index(coll->dmns[n]);
+        if (0 <= slot && !pmix_bitmap_is_set_bit(&coll->reported_slots, slot)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* stop waiting for the daemons that host only members whose job has ended */
+static void drop_ended_daemons(prte_grpcomm_group_t *coll)
+{
+    pmix_rank_t *dmns = NULL;
+    size_t ndmns = 0, n;
+    int rc;
+
+    rc = create_dmns(coll->sig, &dmns, &ndmns);
+    if (PRTE_SUCCESS != rc) {
+        PRTE_ERROR_LOG(rc);
+        free(dmns);
+        return;
+    }
+    free(coll->dmns);
+    coll->dmns = dmns;
+    coll->ndmns = ndmns;
+    coll->job_ended = true;
+    coll->nexpected = prte_rml_get_num_contributors(coll->dmns, coll->ndmns);
+    for (n = 0; n < coll->ndmns; n++) {
+        if (coll->dmns[n] == PRTE_PROC_MY_NAME->rank) {
+            coll->nexpected++;
+            break;
+        }
+    }
+}
+
+void prte_grpcomm_group_job_done(const pmix_nspace_t nspace)
+{
+    prte_grpcomm_group_t *coll, *nxt;
+    prte_grpcomm_grp_pending_t *pnd;
+    pmix_status_t rc, st;
+    bool all;
+
+    PMIX_LIST_FOREACH_SAFE(coll, nxt, &prte_grpcomm_globals.group_ops, prte_grpcomm_group_t) {
+        if (!prte_grpcomm_procs_name_job(coll->sig->members, coll->sig->nmembers, nspace) &&
+            !prte_grpcomm_procs_name_job(coll->sig->addmembers, coll->sig->naddmembers, nspace)) {
+            continue;
+        }
+        if (coll->aborting || (PRTE_PROC_IS_MASTER && coll->converged)) {
+            /* its release is on the way */
+            continue;
+        }
+        st = (PMIX_GROUP_CONSTRUCT == coll->sig->op) ? PMIX_GROUP_CONSTRUCT_ABORT : PMIX_SUCCESS;
+        (void) group_job_ended(coll->sig, &all);
+        if (all) {
+            /* Nobody is left to wait for it, and every daemon holding it is
+             * being told the same, so each just lets it go - without counting
+             * it as released, so that they still agree on the number of the
+             * next operation of this name. The PMIx server holds a tracker of
+             * its own for each callback it gave us until it is called. */
+            pmix_list_remove_item(&prte_grpcomm_globals.group_ops, &coll->super);
+            while (NULL != (pnd = (prte_grpcomm_grp_pending_t *)
+                                pmix_list_remove_first(&coll->pending))) {
+                pnd->cbfunc(st, NULL, 0, pnd->cbdata, NULL, NULL);
+                PMIX_RELEASE(pnd);
+            }
+            PMIX_RELEASE(coll);
+            continue;
+        }
+        pmix_output_verbose(1, prte_grpcomm_globals.output,
+                            "%s grpcomm:group \"%s\" has lost job %s",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), coll->sig->groupID,
+                            PRTE_JOBID_PRINT(nspace));
+        if (!coll->bootstrap && survives_job_end(coll->sig)) {
+            /* as every daemon does, on this same notice */
+            drop_ended_daemons(coll);
+            check_complete(coll);
+            continue;
+        }
+        /* The master ends it, for every daemon - it may never have heard of
+         * it, though, if what we hold has yet to be passed up, so tell it. */
+        if (PRTE_PROC_IS_MASTER) {
+            abort_group_op(coll, st);
+            continue;
+        }
+        rc = send_expire(PRTE_GRPCOMM_ENDED_REQUEST, coll);
+        if (PMIX_SUCCESS != rc) {
+            PMIX_ERROR_LOG(rc);
+        }
+    }
+}
+
+/* the master, told that a daemon holds an operation that cannot go on
+ * without a job which has ended */
+static void group_ended_request(prte_grpcomm_group_signature_t *sig)
+{
+    prte_grpcomm_group_t *coll;
+    bool all;
+
+    /* not if it is news to us, and if they have all ended every daemon drops
+     * it by itself */
+    if (!group_job_ended(sig, &all) || all) {
+        return;
+    }
+    if (PRTE_GRPCOMM_GROUP_GEN_UNKNOWN == sig->generation) {
+        sig->generation = prte_grpcomm_group_gen_next(sig);
+    }
+    if (prte_grpcomm_group_gen_is_stale(sig, sig->generation)) {
+        return;
+    }
+    coll = find_tracker(sig, PRTE_GRPCOMM_FROM_ANY);
+    if (NULL == coll) {
+        /* a tracker for the release to find, so that the next daemon to ask
+         * does not have it sent again */
+        coll = new_tracker(sig);
+    } else if (coll->aborting || coll->converged) {
+        return;
+    }
+    abort_group_op(coll, (PMIX_GROUP_CONSTRUCT == sig->op) ? PMIX_GROUP_CONSTRUCT_ABORT
+                                                           : PMIX_SUCCESS);
 }
 
 /* Is this entry one of the members we have determined to be lost? Used to keep
  * them out of the final membership. A wildcard entry never matches: it names a
- * whole namespace, so it stays in the membership even when some of that
- * namespace has gone, and expanding it here would change what the caller
+ * whole namespace, so it stays in the membership until that job has ended,
+ * even when some of the namespace has gone, and expanding it here would change what the caller
  * asked for. */
 static bool member_is_departed(prte_grpcomm_group_t *coll, const pmix_proc_t *member)
 {
     size_t n;
 
-    if (0 == coll->ndeparted || PMIX_RANK_WILDCARD == member->rank) {
+    if (0 == coll->ndeparted) {
+        return false;
+    }
+    if (prte_grpcomm_job_ended(member->nspace)) {
+        return true;
+    }
+    if (PMIX_RANK_WILDCARD == member->rank) {
         return false;
     }
     for (n = 0; n < coll->ndeparted; n++) {
@@ -1423,12 +1640,14 @@ static void group(int sd, short args, void *cbdata)
      * point already returned PRTE_SUCCESS to the PMIx server, so a silent
      * return leaves the client blocked in PMIx_Group_construct with no
      * collective in flight to ever release it. */
-    if (NULL == (coll = get_tracker(&sig, true))) {
+    if (NULL == (coll = get_tracker(&sig, PRTE_GRPCOMM_FROM_SELF, true))) {
         PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
         PMIX_DESTRUCT(&sig);
         rc = PMIX_ERR_NOT_FOUND;
         goto error;
     }
+    /* a child may have named the round before we got here */
+    sig.generation = coll->sig->generation;
     /* Queue this call's completion rather than storing it. get_tracker()
      * keys on {groupID, op}, so several up-calls land on one tracker - a
      * bootstrap group makes one per participating proc - and assigning here
@@ -1803,14 +2022,42 @@ void prte_grpcomm_grp_recv(int status, pmix_proc_t *sender,
      * straggler: it has no earlier operation of this name here to have
      * straggled from. Without this the joiner's contribution would open an
      * UNKNOWN tracker up here beside the real one, and neither would ever
-     * converge. */
+     * converge.
+     *
+     * We may not know the number either, having joined late ourselves. Then
+     * it stays UNKNOWN, and find_tracker() matches it to the round somebody
+     * else has named here, or a name that comes later to the tracker it
+     * opens. */
     if (PRTE_GRPCOMM_GROUP_GEN_UNKNOWN == sig->generation) {
         sig->generation = prte_grpcomm_group_gen_next(sig);
     }
 
+    /* Which child subtree it comes from. One from a daemon in none of them is
+     * not ours to aggregate - we are not its parent - and is refused before
+     * the lookup, because the lookup creates: a tracker built for it is one
+     * nothing else will ever report to. Bootstrap contributions do not follow
+     * the tree - see below. */
+    slot = PRTE_GRPCOMM_FROM_SELF;
+    if (0 < sig->bootstrap || sig->follower) {
+        slot = PRTE_GRPCOMM_FROM_ANY;
+    } else if (sender->rank != PRTE_PROC_MY_NAME->rank) {
+        slot = prte_rml_get_subtree_index(sender->rank);
+        if (0 > slot) {
+            PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
+            PMIX_RELEASE(sig);
+            return;
+        }
+    }
+
     /* check for the tracker and create it if not found */
-    if (NULL == (coll = get_tracker(sig, true))) {
-        PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
+    if (NULL == (coll = get_tracker(sig, slot, true))) {
+        bool all;
+
+        /* a job of it having ended is no error: the daemon this came from
+         * holds the operation, and asks for its end when it is told */
+        if (!group_job_ended(sig, &all)) {
+            PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
+        }
         PMIX_RELEASE(sig);
         return;
     }
@@ -1849,27 +2096,9 @@ void prte_grpcomm_grp_recv(int status, pmix_proc_t *sender,
      * controller from arbitrary daemons rather than up the routing tree, so a
      * subtree index is meaningless for them and they keep the leader/follower
      * counters. */
-    slot = -1;
-    if (!coll->bootstrap) {
-        if (sender->rank == PRTE_PROC_MY_NAME->rank) {
-            if (coll->self_reported) {
-                PMIX_RELEASE(sig);
-                return;
-            }
-        } else {
-            slot = prte_rml_get_subtree_index(sender->rank);
-            if (0 > slot) {
-                /* not in any of our subtrees - we are not this daemon's
-                 * parent, so this contribution is not ours to aggregate */
-                PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
-                PMIX_RELEASE(sig);
-                return;
-            }
-            if (pmix_bitmap_is_set_bit(&coll->reported_slots, slot)) {
-                PMIX_RELEASE(sig);
-                return;
-            }
-        }
+    if (!coll->bootstrap && from_reported(coll, slot)) {
+        PMIX_RELEASE(sig);
+        return;
     }
 
     // unpack the local collective status
@@ -2083,7 +2312,8 @@ static void check_complete(prte_grpcomm_group_t *coll)
     if (!((coll->bootstrap && 0 < coll->nleaders &&
            (coll->nleaders_reported >= coll->nleaders &&
             coll->nfollowers_reported >= coll->nfollowers)) ||
-          (!coll->bootstrap && coll->nreported >= coll->nexpected))) {
+          (!coll->bootstrap && (coll->job_ended ? survivors_reported(coll)
+                                                : coll->nreported >= coll->nexpected)))) {
         return;
     }
     coll->converged = true;
@@ -2099,6 +2329,7 @@ static void check_complete(prte_grpcomm_group_t *coll)
     }
 
     if (PRTE_PROC_IS_MASTER) {
+        number_round(coll);
         pmix_output_verbose(1, prte_grpcomm_globals.output,
                              "%s grpcomm group HNP reports complete for %s gen %u",
                              PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), coll->sig->groupID,
@@ -2670,6 +2901,11 @@ uint32_t prte_grpcomm_group_gen_baseline(void)
     if (prte_grpcomm_globals.joined_late) {
         return PRTE_GRPCOMM_GROUP_GEN_UNKNOWN;
     }
+    /* Nor can one that has dropped a count to make room for another - see
+     * prte_grpcomm_group_gen_record(). The name may be one it dropped. */
+    if (0 < prte_grpcomm_globals.group_gen_floor) {
+        return PRTE_GRPCOMM_GROUP_GEN_UNKNOWN;
+    }
     /* ...and a daemon that has been here since the start says 0, which is
      * what bootstraps the counter. Without this nothing ever establishes a
      * first round, every contribution is stamped UNKNOWN for ever, and the
@@ -2722,14 +2958,23 @@ void prte_grpcomm_group_gen_record(prte_grpcomm_group_signature_t *sig, uint32_t
         if (memo->next_generation < gen + 1) {
             memo->next_generation = gen + 1;
         }
+        /* the list is in order of last use, so that a name still being used
+         * is not the next one dropped */
+        pmix_list_remove_item(&prte_grpcomm_globals.completed_group_ops, &memo->super);
+        pmix_list_append(&prte_grpcomm_globals.completed_group_ops, &memo->super);
         return;
     }
 
-    /* Bounded, and evicting the oldest is safe in the way that matters: an
-     * entry only has to outlive the messages still in flight for its own
-     * operation. Losing one early does not corrupt anything - it returns
-     * that name to the behaviour this whole mechanism replaced, where a
-     * straggler is indistinguishable from the next operation. */
+    /* Bounded, because nothing says when a name is finished with: any later
+     * job may use it again. So one dropped here may be in use, even with an
+     * operation under way, and must not then be taken for a new name and
+     * numbered from 0 - the daemons that contributed before it was dropped
+     * named another round. Keep the highest count dropped instead: once there
+     * is one, a name with no entry gets no number from us
+     * (prte_grpcomm_group_gen_baseline()), which joins the round others have
+     * named, and the controller numbers a round nobody has
+     * (number_round()). What is lost is only that the first operation of such
+     * a name cannot tell a straggler of an earlier one. */
     while (PRTE_GRPCOMM_GROUP_MEMO_MAX <=
            pmix_list_get_size(&prte_grpcomm_globals.completed_group_ops)) {
         memo = (prte_grpcomm_group_memo_t *)
@@ -2739,6 +2984,9 @@ void prte_grpcomm_group_gen_record(prte_grpcomm_group_signature_t *sig, uint32_t
          * a NULL to the reference count */
         if (NULL == memo) {
             break;
+        }
+        if (prte_grpcomm_globals.group_gen_floor < memo->next_generation) {
+            prte_grpcomm_globals.group_gen_floor = memo->next_generation;
         }
         PMIX_RELEASE(memo);
     }
@@ -2755,44 +3003,6 @@ void prte_grpcomm_group_gen_record(prte_grpcomm_group_signature_t *sig, uint32_t
     memo->op = sig->op;
     memo->next_generation = gen + 1;
     pmix_list_append(&prte_grpcomm_globals.completed_group_ops, &memo->super);
-}
-
-/* Find the tracker a release ends, adopting the round onto one that does not
- * yet know its number.
- *
- * The fallback is for a daemon a grow added. It did not know this name's
- * numbering when it opened its tracker, so that tracker is filed under
- * UNKNOWN rather than under the round the rest of the DVM calls this one;
- * the release is the first thing that tells it, so adopt the number here.
- * There can only be the one such tracker per name: the next round opens with
- * a real number, because recording this release gave us one.
- *
- * Not an error to find nothing - that just means we had no participants. */
-static prte_grpcomm_group_t *find_released_tracker(prte_grpcomm_group_signature_t *sig)
-{
-    prte_grpcomm_group_t *coll;
-    uint32_t gen;
-
-    coll = get_tracker(sig, false);
-    if (NULL != coll) {
-        return coll;
-    }
-    if (PRTE_GRPCOMM_GROUP_GEN_UNKNOWN == sig->generation) {
-        /* nothing to adopt onto - the release itself names no round */
-        return NULL;
-    }
-    gen = sig->generation;
-    sig->generation = PRTE_GRPCOMM_GROUP_GEN_UNKNOWN;
-    coll = get_tracker(sig, false);
-    sig->generation = gen;
-    if (NULL != coll) {
-        pmix_output_verbose(1, prte_grpcomm_globals.output,
-                            "%s grpcomm:group \"%s\" learning that its round is %u",
-                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), sig->groupID,
-                            (unsigned) gen);
-        coll->sig->generation = gen;
-    }
-    return coll;
 }
 
 static void find_delete_tracker(prte_grpcomm_group_signature_t *sig)
@@ -2953,7 +3163,7 @@ static void grp_release_process(pmix_data_buffer_t *buffer)
 
         /* check for the tracker - okay if not found, it just
          * means that we had no local participants */
-        coll = find_released_tracker(sig);
+        coll = released_tracker(sig);
         /* find this group ID on our list of groups - a refused destruct
          * leaves it there */
         if (!destruct_refused(st)) {
@@ -3393,7 +3603,7 @@ static void grp_release_complete(prte_grpcomm_release_caddy_t *cd)
      * serviced and there is nothing left here to do.  It is equally fine
      * for it to have never existed, which simply means we had no local
      * participants. */
-    coll = find_released_tracker(cd->sig);
+    coll = released_tracker(cd->sig);
 
     // regardless of prior error, we MUST notify any pending clients
     // so they don't hang
@@ -3480,105 +3690,85 @@ static void grp_release_complete(prte_grpcomm_release_caddy_t *cd)
 }
 
 
-static prte_grpcomm_group_t *get_tracker(prte_grpcomm_group_signature_t *sig,
-                                         bool create)
+/* Has this tracker already counted the contribution `from` owes it? */
+static bool from_reported(prte_grpcomm_group_t *coll, int from)
+{
+    if (PRTE_GRPCOMM_FROM_ANY == from) {
+        return false;
+    }
+    if (PRTE_GRPCOMM_FROM_SELF == from) {
+        return coll->self_reported;
+    }
+    return pmix_bitmap_is_set_bit(&coll->reported_slots, from);
+}
+
+/* Find the tracker for this round of this (groupID, op), if there is one.
+ *
+ * The generation has to agree as well as the name and the operation: without
+ * it, a straggler from round k would be absorbed into round k+1's tracker,
+ * inheriting its counts and its payload. The exception is a daemon that joined
+ * late and does not know the name's numbering until something tells it. Its
+ * own members open a round under UNKNOWN that others reach by name, and the
+ * two are matched here - by the same rule, and for the same reasons, as the
+ * fence's find_tracker(). */
+static prte_grpcomm_group_t *find_tracker(prte_grpcomm_group_signature_t *sig, int from)
+{
+    prte_grpcomm_group_t *coll, *match = NULL;
+
+    PMIX_LIST_FOREACH(coll, &prte_grpcomm_globals.group_ops, prte_grpcomm_group_t) {
+        if (sig->op != coll->sig->op || 0 != strcmp(sig->groupID, coll->sig->groupID)) {
+            continue;
+        }
+        if (sig->generation == coll->sig->generation) {
+            return coll;
+        }
+        if ((PRTE_GRPCOMM_GROUP_GEN_UNKNOWN != sig->generation &&
+             PRTE_GRPCOMM_GROUP_GEN_UNKNOWN != coll->sig->generation) ||
+            from_reported(coll, from)) {
+            continue;
+        }
+        /* the earliest, if an UNKNOWN contribution could join several */
+        if (NULL == match || coll->sig->generation < match->sig->generation) {
+            match = coll;
+        }
+    }
+    if (NULL != match && PRTE_GRPCOMM_GROUP_GEN_UNKNOWN != sig->generation) {
+        pmix_output_verbose(1, prte_grpcomm_globals.output,
+                            "%s grpcomm:group \"%s\" learning that its round is %u",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), sig->groupID,
+                            (unsigned) sig->generation);
+        match->sig->generation = sig->generation;
+    }
+    return match;
+}
+
+/* The tracker a release ends. The controller may have numbered the round
+ * itself (number_round()), not having heard from us, while we hold it under
+ * the lower number we knew it by. Releases arrive in the order they were
+ * sent, so a lower round still open here is the one this release is for. */
+static prte_grpcomm_group_t *released_tracker(prte_grpcomm_group_signature_t *sig)
 {
     prte_grpcomm_group_t *coll;
-    int rc;
-    size_t n;
 
-    if (NULL == sig->groupID) {
-        return NULL;
+    coll = find_tracker(sig, PRTE_GRPCOMM_FROM_ANY);
+    if (NULL != coll || PRTE_GRPCOMM_GROUP_GEN_UNKNOWN == sig->generation) {
+        return coll;
     }
-
-    /* search the existing tracker list to see if this already exists - we
-     * default to using the groupID if one is given, otherwise we fallback
-     * to the array of participating procs */
     PMIX_LIST_FOREACH(coll, &prte_grpcomm_globals.group_ops, prte_grpcomm_group_t) {
-        /* must match groupID, op AND generation. The generation is compared
-         * exactly, including when it is UNKNOWN: a daemon that has not
-         * learned this name's numbering keeps its work on an UNKNOWN tracker
-         * and adopts a real number when a release tells it one - see
-         * prte_grpcomm_grp_release(). Without it, a straggler from round k
-         * would be absorbed into round k+1's tracker, inheriting its counts
-         * and its payload. */
-        if (0 == strcmp(sig->groupID, coll->sig->groupID) &&
-            sig->op == coll->sig->op &&
-            sig->generation == coll->sig->generation) {
-            pmix_output_verbose(1, prte_grpcomm_globals.output,
-                                 "%s grpcomm:group:returning existing collective %s",
-                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
-                                 sig->groupID);
-            // if this is a bootstrap, then we have to track the number of leaders
-            if (0 < sig->bootstrap) {
-                if (0 < coll->nleaders) {
-                    if (coll->nleaders != sig->bootstrap) {
-                        // this is an error
-                        PMIX_ERROR_LOG(PMIX_ERR_BAD_PARAM);
-                        return NULL;
-                    }
-                } else {
-                    // collective tracker could have been created by a follower,
-                    // which means nleaders will not have been set
-                    coll->nleaders = sig->bootstrap;
-                }
-                coll->bootstrap = true;
-                // add this proc to the list of members, keeping any
-                // WILDCARD rank it gives
-                if (PMIX_SUCCESS != prte_grpcomm_merge_procs(&coll->sig->members,
-                                                             &coll->sig->nmembers,
-                                                             &coll->members_idx, sig->members,
-                                                             sig->nmembers)) {
-                    PMIX_ERROR_LOG(PMIX_ERR_NOMEM);
-                    return NULL;
-                }
-
-            } else if (sig->follower) {
-                // just ensure the bootstrap flag is set
-                coll->bootstrap = true;
-            }
-
-            // if we are adding members, aggregate them
-            if (0 < sig->naddmembers) {
-                size_t before = coll->sig->naddmembers;
-
-                if (PMIX_SUCCESS != prte_grpcomm_merge_procs(&coll->sig->addmembers,
-                                                             &coll->sig->naddmembers,
-                                                             &coll->addmembers_idx,
-                                                             sig->addmembers,
-                                                             sig->naddmembers)) {
-                    PMIX_ERROR_LOG(PMIX_ERR_NOMEM);
-                    return NULL;
-                }
-                if (before != coll->sig->naddmembers) {
-                    coll->nfollowers = coll->sig->naddmembers;
-                }
-            }
-            if (!coll->sig->assignID && sig->assignID) {
-                coll->sig->assignID = true;
-            }
-            /* Sticky-OR: one participant asking for a fault-tolerant
-             * collective makes the whole operation one. Note this is a
-             * deliberate superset of the PMIx server's own rule, which takes
-             * the first PMIX_GROUP_FT_COLLECTIVE it finds in the aggregated
-             * block info and ignores the rest - accumulating is the more
-             * predictable of the two when participants disagree. */
-            if (!coll->sig->ft_collective && sig->ft_collective) {
-                coll->sig->ft_collective = true;
-            }
+        if (sig->op == coll->sig->op && 0 == strcmp(sig->groupID, coll->sig->groupID) &&
+            coll->sig->generation < sig->generation) {
+            coll->sig->generation = sig->generation;
             return coll;
         }
     }
+    return NULL;
+}
 
-    /* if we get here, then this is a new collective - so create
-     * the tracker for it unless directed otherwise */
-    if (!create) {
-        pmix_output_verbose(1, prte_grpcomm_globals.output,
-                             "%s grpcomm:base: not creating new coll",
-                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME));
-
-        return NULL;
-    }
+/* a tracker for this round, on the list, that knows nothing yet of which
+ * daemons are to contribute to it */
+static prte_grpcomm_group_t *new_tracker(prte_grpcomm_group_signature_t *sig)
+{
+    prte_grpcomm_group_t *coll;
 
     coll = PMIX_NEW(prte_grpcomm_group_t);
     coll->sig = PMIX_NEW(prte_grpcomm_group_signature_t);
@@ -3612,6 +3802,110 @@ static prte_grpcomm_group_t *get_tracker(prte_grpcomm_group_signature_t *sig,
         coll->bootstrap = true;
     }
     pmix_list_append(&prte_grpcomm_globals.group_ops, &coll->super);
+    return coll;
+}
+
+static prte_grpcomm_group_t *get_tracker(prte_grpcomm_group_signature_t *sig, int from,
+                                         bool create)
+{
+    prte_grpcomm_group_t *coll;
+    bool any, all;
+    int rc;
+    size_t n;
+
+    if (NULL == sig->groupID) {
+        return NULL;
+    }
+
+    /* search the existing tracker list to see if this already exists */
+    coll = find_tracker(sig, from);
+    if (NULL != coll) {
+        pmix_output_verbose(1, prte_grpcomm_globals.output,
+                             "%s grpcomm:group:returning existing collective %s",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                             sig->groupID);
+        // if this is a bootstrap, then we have to track the number of leaders
+        if (0 < sig->bootstrap) {
+            if (0 < coll->nleaders) {
+                if (coll->nleaders != sig->bootstrap) {
+                    // this is an error
+                    PMIX_ERROR_LOG(PMIX_ERR_BAD_PARAM);
+                    return NULL;
+                }
+            } else {
+                // collective tracker could have been created by a follower,
+                // which means nleaders will not have been set
+                coll->nleaders = sig->bootstrap;
+            }
+            coll->bootstrap = true;
+            // add this proc to the list of members, keeping any
+            // WILDCARD rank it gives
+            if (PMIX_SUCCESS != prte_grpcomm_merge_procs(&coll->sig->members,
+                                                         &coll->sig->nmembers,
+                                                         &coll->members_idx, sig->members,
+                                                         sig->nmembers)) {
+                PMIX_ERROR_LOG(PMIX_ERR_NOMEM);
+                return NULL;
+            }
+
+        } else if (sig->follower) {
+            // just ensure the bootstrap flag is set
+            coll->bootstrap = true;
+        }
+
+        // if we are adding members, aggregate them
+        if (0 < sig->naddmembers) {
+            size_t before = coll->sig->naddmembers;
+
+            if (PMIX_SUCCESS != prte_grpcomm_merge_procs(&coll->sig->addmembers,
+                                                         &coll->sig->naddmembers,
+                                                         &coll->addmembers_idx,
+                                                         sig->addmembers,
+                                                         sig->naddmembers)) {
+                PMIX_ERROR_LOG(PMIX_ERR_NOMEM);
+                return NULL;
+            }
+            if (before != coll->sig->naddmembers) {
+                coll->nfollowers = coll->sig->naddmembers;
+            }
+        }
+        if (!coll->sig->assignID && sig->assignID) {
+            coll->sig->assignID = true;
+        }
+        /* Sticky-OR: one participant asking for a fault-tolerant
+         * collective makes the whole operation one. Note this is a
+         * deliberate superset of the PMIx server's own rule, which takes
+         * the first PMIX_GROUP_FT_COLLECTIVE it finds in the aggregated
+         * block info and ignores the rest - accumulating is the more
+         * predictable of the two when participants disagree. */
+        if (!coll->sig->ft_collective && sig->ft_collective) {
+            coll->sig->ft_collective = true;
+        }
+        return coll;
+    }
+
+    /* if we get here, then this is a new collective - so create
+     * the tracker for it unless directed otherwise */
+    if (!create) {
+        pmix_output_verbose(1, prte_grpcomm_globals.output,
+                             "%s grpcomm:base: not creating new coll",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME));
+
+        return NULL;
+    }
+
+    /* Not if a job in it has ended and it cannot go on without that job: it
+     * could not complete, and the word that the job ended, which ends the
+     * operations waiting for it, has been. */
+    any = group_job_ended(sig, &all);
+    if (all || (any && !survives_job_end(sig))) {
+        pmix_output_verbose(1, prte_grpcomm_globals.output,
+                            "%s grpcomm:group \"%s\" refused - a job taking part has ended",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), sig->groupID);
+        return NULL;
+    }
+    coll = new_tracker(sig);
+    coll->job_ended = any;
 
     /* if this is a bootstrap operation, then there is no "rollup"
      * collective - each daemon reports directly to the DVM controller */
@@ -3643,7 +3937,7 @@ static prte_grpcomm_group_t *get_tracker(prte_grpcomm_group_signature_t *sig,
     return coll;
 }
 
-/* Collect the members lost with a failed daemon. Wildcard members are expanded
+/* Collect the members lost with a failed daemon, or with their job. Wildcard members are expanded
  * through the job map here, because the final membership keeps the wildcard
  * entry as-is - we cannot prune a namespace proc-by-proc - but the clients
  * still deserve to be told which specific processes went away. */
@@ -3666,8 +3960,12 @@ static void collect_departed(prte_grpcomm_group_t *coll)
 
     for (k = 0; k < 2; k++) {
         for (n = 0; n < nset[k]; n++) {
-            if (PMIX_RANK_WILDCARD != set[k][n].rank) {
-                if (prte_grpcomm_proc_departed(&set[k][n])) {
+            /* A wildcard over a job that has ended is reported as it was
+             * given: all of it has gone, and its map may have too. */
+            if (PMIX_RANK_WILDCARD != set[k][n].rank ||
+                prte_grpcomm_job_ended(set[k][n].nspace)) {
+                if (prte_grpcomm_job_ended(set[k][n].nspace) ||
+                    prte_grpcomm_proc_departed(&set[k][n])) {
                     nm = PMIX_NEW(prte_namelist_t);
                     memcpy(&nm->name, &set[k][n], sizeof(pmix_proc_t));
                     pmix_list_append(&dl, &nm->super);
@@ -3739,6 +4037,10 @@ static int create_dmns(prte_grpcomm_group_signature_t *sig,
 
     PMIX_CONSTRUCT(&ds, pmix_list_t);
     for (n = 0; n < sig->nmembers; n++) {
+        if (prte_grpcomm_job_ended(sig->members[n].nspace)) {
+            /* nobody there to wait for */
+            continue;
+        }
         if (NULL == (jdata = prte_get_job_data_object(sig->members[n].nspace))) {
             PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
             rc = PRTE_ERR_NOT_FOUND;

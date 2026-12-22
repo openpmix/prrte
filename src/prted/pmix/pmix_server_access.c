@@ -551,6 +551,84 @@ bool prte_pmix_server_request_permitted(const pmix_proc_t *requestor, const pmix
     return prte_pmix_server_job_permitted(uid, jdata);
 }
 
+/* the process a direct modex's info says is asking, or NULL */
+static const pmix_proc_t *data_requester(const pmix_info_t *info, size_t ninfo)
+{
+    size_t n;
+
+    for (n = 0; NULL != info && n < ninfo; n++) {
+        if (PMIX_CHECK_KEY(&info[n], PMIX_REQUESTOR) && PMIX_PROC == info[n].value.type) {
+            return info[n].value.data.proc;
+        }
+    }
+    return NULL;
+}
+
+static bool names_user(const pmix_info_t *info, size_t ninfo)
+{
+    size_t n;
+
+    for (n = 0; NULL != info && n < ninfo; n++) {
+        if (PMIX_CHECK_KEY(&info[n], PMIX_USERID)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+pmix_status_t prte_pmix_server_data_permitted(const pmix_info_t *info, size_t ninfo,
+                                              prte_job_t *jdata)
+{
+    const pmix_proc_t *requester;
+    uid_t uid;
+
+    if (!names_user(info, ninfo)) {
+        /* PMIx names the requester of every one a client or tool makes */
+        return PMIX_SUCCESS;
+    }
+    if (!prte_pmix_server_requester_uid(info, ninfo, &uid)) {
+        return PMIX_ERR_NO_PERMISSIONS;
+    }
+    if (NULL == jdata) {
+        return prte_pmix_server_privileged(uid) ? PMIX_SUCCESS : PMIX_ERR_NOT_AVAILABLE;
+    }
+    /* the daemons' own namespace describes the DVM, not anyone's job */
+    if (PMIX_CHECK_NSPACE_STRICT(jdata->nspace, PRTE_PROC_MY_NAME->nspace)) {
+        return PMIX_SUCCESS;
+    }
+    requester = data_requester(info, ninfo);
+    if (NULL != requester && PMIX_CHECK_NSPACE_STRICT(requester->nspace, jdata->nspace)) {
+        return PMIX_SUCCESS;
+    }
+    if (prte_pmix_server_job_permitted(uid, jdata)) {
+        return PMIX_SUCCESS;
+    }
+    /* a tool's job is never registered, so its owner is all there is */
+    if (NULL == jdata->access && !PRTE_FLAG_TEST(jdata, PRTE_JOB_FLAG_TOOL)) {
+        return PMIX_ERR_NOT_AVAILABLE;
+    }
+    return PMIX_ERR_NO_PERMISSIONS;
+}
+
+bool prte_pmix_server_same_requester(const pmix_info_t *a, size_t na,
+                                     const pmix_info_t *b, size_t nb)
+{
+    const pmix_proc_t *pa, *pb;
+    uid_t ua = PRTE_INVALID_UID, ub = PRTE_INVALID_UID;
+
+    if (prte_pmix_server_requester_uid(a, na, &ua) != prte_pmix_server_requester_uid(b, nb, &ub) ||
+        ua != ub ||
+        prte_pmix_server_requester_gid(a, na) != prte_pmix_server_requester_gid(b, nb)) {
+        return false;
+    }
+    pa = data_requester(a, na);
+    pb = data_requester(b, nb);
+    if (NULL == pa || NULL == pb) {
+        return pa == pb;
+    }
+    return PMIX_CHECK_NSPACE_STRICT(pa->nspace, pb->nspace);
+}
+
 bool prte_pmix_server_parent_permitted(const pmix_proc_t *requestor, const pmix_info_t *info,
                                        size_t ninfo, const pmix_proc_t *parent)
 {

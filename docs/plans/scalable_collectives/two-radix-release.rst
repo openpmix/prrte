@@ -170,9 +170,11 @@ climbed, so 21 named 5 as its parent and the release never reached it
 shape at radix 4 needs 38 daemons, past where the brute force went, and the
 radix-2 one (12 daemons, 0, 3, 7, 11 alive) was in a subset the test sampled
 away.  Occupancy is now decided from the root down by one rule: a slot holds
-the first living daemon of its subtree, in depth-first order, that no slot
+the lowest living rank of its subtree that no slot
 above it holds.  Parent and children are both read off that, so they cannot
-disagree.
+disagree.  (The shapes above are from when the rule was the first living daemon
+in depth-first order, from the right; the lowest rank replaced it so that a
+grow moves no daemon already in the DVM.)
 
 **"Is the sender my parent?" is not answerable during a repair.**  Both the
 forward and the ack-request paths screened on the sender being this daemon's

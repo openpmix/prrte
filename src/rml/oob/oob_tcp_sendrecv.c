@@ -195,6 +195,7 @@ static int send_one(prte_oob_tcp_peer_t *peer, prte_oob_tcp_send_t *msg)
 {
     prte_oob_tcp_msgauth_t *ma = &peer->msgauth;
     struct iovec iov[3];
+    struct msghdr mh;
     char *base[3];
     size_t len[3], hdrlen, plen, total, off;
     int i, iov_count = 0, retries = 0;
@@ -250,9 +251,14 @@ static int send_one(prte_oob_tcp_peer_t *peer, prte_oob_tcp_send_t *msg)
         off = 0;
     }
     remain = (ssize_t) (total - msg->sent);
+    /* sendmsg rather than writev, which has no way to be told not to raise
+     * SIGPIPE */
+    memset(&mh, 0, sizeof(mh));
+    mh.msg_iov = iov;
+    mh.msg_iovlen = iov_count;
 
 retry:
-    rc = writev(peer->sd, iov, iov_count);
+    rc = sendmsg(peer->sd, &mh, PRTE_OOB_TCP_SEND_FLAGS);
     if (PMIX_LIKELY(rc == remain)) {
         /* the whole message is on the wire */
         msg->sent = total;
@@ -565,7 +571,6 @@ static void too_big(prte_oob_tcp_peer_t *peer, size_t size, size_t limit)
     prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-oob-tcp.txt", "msg-too-big", true,
                    PRTE_NAME_PRINT(&peer->name), PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
                    (unsigned long) size, (unsigned long) limit);
-    peer->state = MCA_OOB_TCP_FAILED;
     prte_oob_tcp_peer_close(peer);
 }
 
@@ -625,7 +630,6 @@ static bool start_reassembly(prte_oob_tcp_peer_t *peer)
         pmix_output(0, "%s a fragmented message from %s is only %llu bytes - closing the connection",
                     PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(&peer->name),
                     (unsigned long long) total);
-        peer->state = MCA_OOB_TCP_FAILED;
         prte_oob_tcp_peer_close(peer);
         return false;
     }
@@ -728,7 +732,6 @@ void prte_oob_tcp_recv_handler(int sd, short flags, void *cbdata)
                 if (0 != peer->recv_msg->hdr.nslen) {
                     pmix_output(0, "%s a message from %s carries a namespace - closing the connection",
                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(&peer->name));
-                    peer->state = MCA_OOB_TCP_FAILED;
                     prte_oob_tcp_peer_close(peer);
                     return;
                 }
@@ -743,7 +746,6 @@ void prte_oob_tcp_recv_handler(int sd, short flags, void *cbdata)
                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(&peer->name),
                                 (unsigned) peer->recv_msg->hdr.origin,
                                 (unsigned) peer->recv_msg->hdr.dst);
-                    peer->state = MCA_OOB_TCP_FAILED;
                     prte_oob_tcp_peer_close(peer);
                     return;
                 }
@@ -754,7 +756,6 @@ void prte_oob_tcp_recv_handler(int sd, short flags, void *cbdata)
                                 (unsigned) peer->recv_msg->hdr.type,
                                 (unsigned long) peer->recv_msg->hdr.nbytes,
                                 (NULL == peer->reasm) ? "" : ", mid-message");
-                    peer->state = MCA_OOB_TCP_FAILED;
                     prte_oob_tcp_peer_close(peer);
                     return;
                 }
@@ -799,7 +800,6 @@ void prte_oob_tcp_recv_handler(int sd, short flags, void *cbdata)
                      * this piece to what is still to come */
                     if (!reasm_room(peer->reasm, peer->recv_msg->hdr.nbytes)) {
                         PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
-                        peer->state = MCA_OOB_TCP_FAILED;
                         prte_oob_tcp_peer_close(peer);
                         return;
                     }
@@ -816,7 +816,6 @@ void prte_oob_tcp_recv_handler(int sd, short flags, void *cbdata)
                     peer->recv_msg->data = (char *) malloc(peer->recv_msg->hdr.nbytes);
                     if (NULL == peer->recv_msg->data) {
                         PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
-                        peer->state = MCA_OOB_TCP_FAILED;
                         prte_oob_tcp_peer_close(peer);
                         return;
                     }
@@ -859,7 +858,6 @@ void prte_oob_tcp_recv_handler(int sd, short flags, void *cbdata)
                                    PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
                                    PRTE_NAME_PRINT(&peer->name),
                                    (unsigned long long) peer->msgauth.recv_seq);
-                    peer->state = MCA_OOB_TCP_FAILED;
                     prte_oob_tcp_peer_close(peer);
                     return;
                 }

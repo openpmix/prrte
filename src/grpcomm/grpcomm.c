@@ -27,6 +27,7 @@
 #include "src/class/pmix_list.h"
 #include "src/pmix/pmix-internal.h"
 
+#include "src/prted/pmix/pmix_server.h"
 #include "src/prted/pmix/pmix_server_internal.h"
 #include "src/mca/errmgr/errmgr.h"
 #include "src/rml/rml.h"
@@ -350,6 +351,76 @@ int prte_grpcomm_assign_context_id(size_t *ctxid)
     *ctxid = (size_t) prte_grpcomm_globals.context_id;
     --prte_grpcomm_globals.context_id;
     return PRTE_SUCCESS;
+}
+
+void prte_grpcomm_job_done(const pmix_nspace_t nspace)
+{
+    prte_job_t *jdata;
+
+    /* The job object stays for a while yet - until the PMIx server has let go
+     * of the namespace - and an operation naming the job must not start
+     * waiting for it meanwhile. */
+    jdata = prte_get_job_data_object(nspace);
+    if (NULL != jdata) {
+        PRTE_FLAG_SET(jdata, PRTE_JOB_FLAG_TERMINATING);
+    }
+    prte_grpcomm_fence_gen_purge(nspace);
+    prte_grpcomm_fence_job_done(nspace);
+    prte_grpcomm_group_job_done(nspace);
+}
+
+bool prte_grpcomm_job_ended(const pmix_nspace_t nspace)
+{
+    prte_job_t *jdata;
+
+    /* the daemons' own job lasts as long as we do */
+    if (PMIX_NSPACE_INVALID(nspace) ||
+        PMIX_CHECK_NSPACE_STRICT(nspace, PRTE_PROC_MY_NAME->nspace)) {
+        return false;
+    }
+    jdata = prte_get_job_data_object(nspace);
+    if (NULL != jdata) {
+        return PRTE_FLAG_TEST(jdata, PRTE_JOB_FLAG_TERMINATING);
+    }
+    /* The master holds an object for every job and tool from before anyone
+     * else is told of it until it ends, so one it has no object for is over,
+     * however long ago. Another daemon may just not have been told - of a
+     * tool on another node, say - and has only the names it remembers. */
+    if (PRTE_PROC_IS_MASTER) {
+        return true;
+    }
+    return prte_pmix_server_job_has_departed(nspace);
+}
+
+void prte_grpcomm_procs_ended(const pmix_proc_t *procs, size_t nprocs, bool *any, bool *all)
+{
+    size_t n;
+
+    for (n = 0; n < nprocs; n++) {
+        /* a list usually names one job's procs together */
+        if (0 < n && PMIX_CHECK_NSPACE_STRICT(procs[n].nspace, procs[n - 1].nspace)) {
+            continue;
+        }
+        if (prte_grpcomm_job_ended(procs[n].nspace)) {
+            *any = true;
+        } else {
+            *all = false;
+        }
+    }
+}
+
+bool prte_grpcomm_procs_name_job(const pmix_proc_t *procs, size_t nprocs,
+                                 const pmix_nspace_t nspace)
+{
+    size_t n;
+
+    for (n = 0; n < nprocs; n++) {
+        /* strictly - an empty namespace would match them all */
+        if (PMIX_CHECK_NSPACE_STRICT(procs[n].nspace, nspace)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool prte_grpcomm_proc_departed(const pmix_proc_t *proc)
@@ -1375,7 +1446,7 @@ bool prte_grpcomm_live_daemon(const pmix_proc_t *proc)
 
 bool prte_grpcomm_expire_permitted(uint8_t kind, const pmix_proc_t *sender)
 {
-    if (PRTE_GRPCOMM_EXPIRE_REQUEST == kind) {
+    if (PRTE_GRPCOMM_EXPIRE_REQUEST == kind || PRTE_GRPCOMM_ENDED_REQUEST == kind) {
         return PRTE_PROC_IS_MASTER && (PMIX_CHECK_PROCID_STRICT(sender, PRTE_PROC_MY_NAME) ||
                                        prte_grpcomm_live_daemon(sender));
     }

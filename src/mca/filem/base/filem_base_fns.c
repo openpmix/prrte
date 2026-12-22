@@ -74,6 +74,7 @@ PMIX_CLASS_INSTANCE(prte_filem_base_process_set_t, pmix_list_item_t, process_set
 static void file_set_construct(prte_filem_base_file_set_t *req)
 {
     req->local_target = NULL;
+    req->local_dir = NULL;
     req->local_hint = PRTE_FILEM_HINT_NONE;
 
     req->remote_target = NULL;
@@ -84,6 +85,8 @@ static void file_set_construct(prte_filem_base_file_set_t *req)
 
 static void file_set_destruct(prte_filem_base_file_set_t *req)
 {
+    free(req->local_dir);
+    req->local_dir = NULL;
     if (NULL != req->local_target) {
         free(req->local_target);
         req->local_target = NULL;
