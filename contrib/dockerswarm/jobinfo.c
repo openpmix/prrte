@@ -18,7 +18,8 @@
  *
  *   jobinfo fetch <nspace> [seconds]
  *       PMIx_Get(<nspace>, PMIX_RANK_WILDCARD, PMIX_JOB_SIZE) -- a request for
- *       another job's JOB-LEVEL data.  Print "JOBSIZE <n>" on success.
+ *       another job's JOB-LEVEL data.  Print "JOBSIZE <n>" on success, and
+ *       "NUMNODES <n>", the nodes that job is on, as the same daemon has it.
  *
  *   jobinfo putkey <seconds> [exit-host]
  *       Put and commit "rr.key" (the rank's own number), print "NSPACE <ns>",
@@ -116,7 +117,7 @@ static int do_fetch(const char *nspace, int seconds)
     pmix_proc_t target;
     pmix_value_t *val = NULL;
     pmix_info_t info;
-    uint32_t jobsize = 0;
+    uint32_t jobsize = 0, nnodes = 0;
 
     rc = PMIx_Init(&myproc, NULL, 0);
     if (PMIX_SUCCESS != rc) {
@@ -129,8 +130,8 @@ static int do_fetch(const char *nspace, int seconds)
     PMIX_INFO_LOAD(&info, PMIX_TIMEOUT, &seconds, PMIX_INT);
 
     rc = PMIx_Get(&target, PMIX_JOB_SIZE, &info, 1, &val);
-    PMIX_INFO_DESTRUCT(&info);
     if (PMIX_SUCCESS != rc || NULL == val) {
+        PMIX_INFO_DESTRUCT(&info);
         fprintf(stderr, "ERROR PMIx_Get(JOB_SIZE of %s): %s\n",
                 nspace, PMIx_Error_string(rc));
         PMIx_Finalize(NULL, 0);
@@ -140,6 +141,15 @@ static int do_fetch(const char *nspace, int seconds)
     PMIX_VALUE_RELEASE(val);
 
     printf("JOBSIZE %u\n", jobsize);
+
+    val = NULL;
+    rc = PMIx_Get(&target, PMIX_NUM_NODES, &info, 1, &val);
+    PMIX_INFO_DESTRUCT(&info);
+    if (PMIX_SUCCESS == rc && NULL != val) {
+        PMIx_Value_get_number(val, (void *) &nnodes, PMIX_UINT32);
+        PMIX_VALUE_RELEASE(val);
+        printf("NUMNODES %u\n", nnodes);
+    }
     fflush(stdout);
 
     PMIx_Finalize(NULL, 0);

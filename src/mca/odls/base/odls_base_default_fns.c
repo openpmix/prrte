@@ -1190,6 +1190,9 @@ int prte_odls_base_default_construct_child_list(pmix_data_buffer_t *buffer, pmix
         if (NULL == jdata->map) {
             jdata->map = PMIX_NEW(prte_job_map_t);
         }
+        /* it came with the master's count of its nodes, but with none of
+         * them: they are counted as the procs are wired to them */
+        jdata->map->num_nodes = 0;
         /* get the associated schizo module */
         if (NULL != jdata->personality) {
             tmp = PMIx_Argv_join(jdata->personality, ',');
