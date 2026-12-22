@@ -2136,7 +2136,7 @@ static bool answer_from_job(prte_job_t *jdata, prte_proc_t *proc,
  * is gone never will, and whoever asked would wait for the rest of the job.
  * Our PMIx server is asked straight away for such a proc: it knows whether the
  * proc is gone, and says so, or has initialized again, and waits for the key. */
-static bool proc_has_left(prte_proc_t *proc)
+bool prte_pmix_server_proc_has_left(prte_proc_t *proc)
 {
     return PRTE_FLAG_TEST(proc, PRTE_PROC_FLAG_HAS_DEREG) ||
            PRTE_PROC_STATE_UNTERMINATED < proc->state;
@@ -2242,7 +2242,7 @@ static void dmdx_check(int sd, short args, void *cbdata)
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), req->key);
         /* see if we have it */
         if (PMIX_SUCCESS != PMIx_Get(&req->tproc, req->key, req->info, req->ninfo, &pval) &&
-            !proc_has_left(proc)) {
+            !prte_pmix_server_proc_has_left(proc)) {
             pmix_output_verbose(2, prte_pmix_server_globals.output,
                                 "%s dmdx:recv key %s not found - resetting wait",
                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), req->key);
@@ -2522,7 +2522,7 @@ static void pmix_server_dmdx_recv(int status, pmix_proc_t *sender,
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), key);
         /* see if we have it */
         if (PMIX_SUCCESS != PMIx_Get(&pproc, key, info, ninfo, &pval) &&
-            !proc_has_left(proc)) {
+            !prte_pmix_server_proc_has_left(proc)) {
             pmix_output_verbose(2, prte_pmix_server_globals.output,
                                 "%s dmdx:recv key %s not found - delaying",
                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), key);

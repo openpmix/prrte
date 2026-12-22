@@ -26,8 +26,9 @@
  *     is a fence of the whole job, which completes only if the PMIx server on
  *     the new process's node counts the processes there that have ended out.
  *     It needs the node of every process that left to have a new one;
- *   - a request from another node for something the first process to leave
- *     never posted is answered, and not held until the job ends.
+ *   - a request for something the first process to leave never posted is
+ *     answered, and not held until the job ends - from its own node as well
+ *     as from another.
  *
  * Each prints "REGROW <round> <rank> <host> OK", or what went wrong.
  */
@@ -77,7 +78,6 @@ static int check(int round, uint32_t size, pmix_rank_t other, bool whole)
     int patience = PATIENCE;
     uint32_t n;
     char key[64], host[256];
-    bool remote = false;
 
     gethostname(host, sizeof(host));
 
@@ -102,9 +102,6 @@ static int check(int round, uint32_t size, pmix_rank_t other, bool whole)
         }
         if (me.rank == n && 0 != strcmp(host, val->data.string)) {
             FAIL("told it is on %s, but is on %s", val->data.string, host);
-        }
-        if (1 == n) {
-            remote = (0 != strcmp(host, val->data.string));
         }
         PMIX_VALUE_RELEASE(val);
     }
@@ -139,13 +136,11 @@ static int check(int round, uint32_t size, pmix_rank_t other, bool whole)
     PMIX_VALUE_RELEASE(val);
 
     /* rank 1 left without posting anything */
-    if (remote) {
-        proc.rank = 1;
-        val = NULL;
-        rc = PMIx_Get(&proc, "regrow.never", &info[1], 1, &val);
-        if (PMIX_ERR_NOT_FOUND != rc) {
-            FAIL("asking for data of a process that has gone: %s", PMIx_Error_string(rc));
-        }
+    proc.rank = 1;
+    val = NULL;
+    rc = PMIx_Get(&proc, "regrow.never", &info[1], 1, &val);
+    if (PMIX_ERR_NOT_FOUND != rc) {
+        FAIL("asking for data of a process that has gone: %s", PMIx_Error_string(rc));
     }
 
     fprintf(stdout, "REGROW %d %u %s OK\n", round, me.rank, host);

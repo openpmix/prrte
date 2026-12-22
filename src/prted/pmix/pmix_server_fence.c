@@ -153,7 +153,7 @@ static void dmodex_req(int sd, short args, void *cbdata)
     int rc, rnum;
     pmix_data_buffer_t *buf;
     pmix_status_t prc = PMIX_ERROR;
-    bool refresh_cache = false;
+    bool refresh_cache = false, ours = false;
     pmix_value_t *pval;
     PRTE_HIDE_UNUSED_PARAMS(sd, args);
 
@@ -219,8 +219,16 @@ static void dmodex_req(int sd, short args, void *cbdata)
      * {"", PMIX_RANK_INVALID} for every dmodex request: PMIx_Check_nspace
      * treats an empty nspace as matching anything, so a request for
      * PMIX_RANK_WILDCARD (the job-level data fetch below) would "match" the
-     * first entry in the array, get parked here, and never be answered. */
-    for (rnum = 0; rnum < prte_pmix_server_globals.local_reqs.size; rnum++) {
+     * first entry in the array, get parked here, and never be answered.
+     *
+     * None of this holds for a proc of our own: we asked nobody for its data,
+     * so a request already here for it is no sign of an answer to come. */
+    jdata = prte_get_job_data_object(req->tproc.nspace);
+    if (NULL != jdata && PMIX_RANK_VALID > req->tproc.rank) {
+        proct = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, req->tproc.rank);
+        ours = (NULL != proct && PRTE_PROC_MY_NAME->rank == proct->parent);
+    }
+    for (rnum = 0; !ours && rnum < prte_pmix_server_globals.local_reqs.size; rnum++) {
         r = (prte_pmix_server_req_t*)pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs, rnum);
         if (NULL == r) {
             continue;
@@ -243,7 +251,7 @@ static void dmodex_req(int sd, short args, void *cbdata)
     }
 
     /* lookup who is hosting this proc */
-    if (NULL == (jdata = prte_get_job_data_object(req->tproc.nspace))) {
+    if (NULL == jdata) {
         /* Two very different situations bring us here, and only one of them
          * is worth waiting for.
          *
@@ -502,6 +510,19 @@ static void dmodex_req(int sd, short args, void *cbdata)
          * found the job, and therefore know about its locations, this
          * must be an error */
         PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
+        prc = PMIX_ERR_NOT_FOUND;
+        goto callback;
+    }
+
+    /* Our PMIx server asks us about a proc of our own only when it does not
+     * have that proc connected. If the proc has finalized or terminated, what
+     * was asked for is not coming, and nothing would ever answer a request
+     * left waiting for it. */
+    if (PRTE_PROC_MY_NAME->rank == dmn->name.rank && prte_pmix_server_proc_has_left(proct)) {
+        pmix_output_verbose(2, prte_pmix_server_globals.output,
+                            "%s DMODX REQ FOR %s:%u - PROC HAS LEFT",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                            req->tproc.nspace, req->tproc.rank);
         prc = PMIX_ERR_NOT_FOUND;
         goto callback;
     }

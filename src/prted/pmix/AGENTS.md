@@ -308,8 +308,8 @@ before this change.
 When a daemon asks for a key of a proc we host and our PMIx server does not
 have it, `dmdx_check()` looks again every two seconds until it does. PMIx
 drops what a proc posted when it finalizes, so for a proc that had left, that
-wait lasted until the job ended. `proc_has_left()` ends it, both when the
-request arrives and at each look, by going on to
+wait lasted until the job ended. `prte_pmix_server_proc_has_left()` ends it,
+both when the request arrives and at each look, by going on to
 `PMIx_server_dmodex_request2()`. Do not answer
 `PRTE_ERR_NOT_FOUND` for every such proc instead: a proc may initialize again
 after it finalizes, `PRTE_PROC_FLAG_HAS_DEREG` stays set when it does, and
@@ -319,6 +319,19 @@ its namespace is deregistered here while the job may still run elsewhere, and
 the PMIx server holds a request for a namespace it does not know. We answer
 `PRTE_ERR_NOT_FOUND` for that one. `test_prted` in the container suite covers
 it.
+
+**The same goes for a request from one of our own clients**, which comes
+through `dmodex_req()`. Our PMIx server answers for a local proc itself and
+asks us only when it does not have that proc connected, so there is no other
+daemon to ask and nothing to send. For a proc that has left, `dmodex_req()`
+answers `PMIX_ERR_NOT_FOUND`; it used to park the request in `local_reqs`,
+where nothing answered it and no timeout applied. Here `NOT_FOUND` is safe for
+a proc that has only finalized: one that has initialized again is connected,
+and is not asked about. For one that has not left - its connection dropped, and
+its exit not seen yet - the request is still parked, and the PMIx server
+answers the client when we deregister the proc, or its namespace where
+`PRTE_PMIX_DEREG_DEPARTS` is 0. We never answer that one ourselves, so a later
+request for a proc of our own is not parked behind it.
 
 **A job not yet known gets a bounded wait, and nothing else answers it.**
 `dmodex_req()` cannot tell a namespace whose launch message is still on its
