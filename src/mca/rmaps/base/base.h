@@ -242,6 +242,12 @@ PRTE_EXPORT int prte_rmaps_base_devices_record(prte_proc_t *proc,
                                                prte_rmaps_options_t *opts,
                                                void *ctx, unsigned j);
 PRTE_EXPORT void prte_rmaps_base_devices_end(void *ctx);
+/* Give the devices "record" noted on a proc the uuids they have on the node
+ * that proc runs on.  For the daemon hosting the proc: "topo" is that node's
+ * own topology and "nodename" its name. */
+PRTE_EXPORT void prte_rmaps_base_devices_localize(pmix_data_array_t *devices,
+                                                  hwloc_topology_t topo,
+                                                  const char *nodename);
 /* How many processes the whole node list can take, for the "are there
  * enough?" check a mapper makes before placing any of them.  Counts the
  * devices only - none of begin()'s checks - and fails if a node cannot be

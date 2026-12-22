@@ -907,50 +907,96 @@ test_rmaps() {
                 && ok "each proc was told which device it was mapped against" \
                 || bad "no device assignment was reported to the procs"
         fi
-        # The assignment has to reach the PROCESS, which is a different
-        # question from whether the HNP computed one: it is packed into the
-        # launch message, unpacked by the daemon that forks the proc, and
-        # published by that daemon's PMIx server.  "--display map" shows
-        # only the first of those steps - and the assignment was once
-        # recorded as an attribute that never travelled, reaching the map
-        # display and nothing else.
-        if RUN 'test -x /opt/prte/prte/bin/devinfo'; then
-            out=$(RUN 'timeout 60 prun --map-by device=network -n 2 devinfo' 2>&1)
-            rc=$?
-            if [ "$rc" != 0 ]; then
-                skp "devinfo under device=network (no network device here)"
-            else
-                n=$(echo "$out" | grep -c '^DEVN ')
-                [ "$n" = 2 ] && ok "both procs read back their own device assignment" \
-                             || bad "only $n of 2 procs could read PMIX_DEVICE_ID: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
-                # the value is always an array, even holding one device
-                n=$(echo "$out" | grep '^DEVN ' | awk '{print $3}' | sort -u | tr -d '\n')
-                [ "$n" = "1" ] && ok "the assignment is an array (of one, here)" \
-                               || bad "unexpected device counts per proc: '$n'"
-                echo "$out" | grep -q '^NODEV ' \
-                    && bad "a proc of a device-mapped job reported no device" \
-                    || ok "no proc reported a missing assignment"
-                # two procs on two devices must not be told the same one
-                n=$(echo "$out" | grep '^DEV ' | awk '{print $4}' | sort -u | wc -l | tr -d ' ')
-                [ "$n" = 2 ] && ok "the two procs were given different devices" \
-                             || bad "both procs were told the same device"
-                # and the id must name something the proc can actually see
-                echo "$out" | grep -q 'DEVDIST .* MISSING' \
-                    && bad "the assigned device is not among the proc's device distances" \
-                    || ok "the assigned device is findable in the proc's own device list"
-            fi
-
-            # a job NOT mapped by device must not carry a stale assignment
-            out=$(RUN 'timeout 60 prun --map-by core -n 2 devinfo' 2>&1)
-            n=$(echo "$out" | grep -c '^NODEV ')
-            [ "$n" = 2 ] && ok "a job not mapped by device reports no device" \
-                         || bad "a non-device job carried a device assignment: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
-        else
-            skp "devinfo client not installed -- re-run ./build.sh"
-        fi
         RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
     else
         bad "could not start a DVM for the device mapping test"
+    fi
+    cleanup_swarm
+
+    banner "rmaps: each proc is told about its own node's network device"
+    # The assignment has to reach the PROCESS, which is a different
+    # question from whether the HNP computed one: it is packed into the
+    # launch message, unpacked by the daemon that forks the proc, and
+    # published by that daemon's PMIx server.  "--display map" shows
+    # only the first of those steps - and the assignment was once
+    # recorded as an attribute that never travelled, reaching the map
+    # display and nothing else.
+    #
+    # And it has to be that node's.  A NIC is identified by its hardware
+    # address or its GUIDs, which the HNP reads from the one topology it
+    # keeps for all nodes with the same hardware.  Containers cannot show
+    # that with the NICs they have: most have none, and on a host that shows
+    # them one, all of them see the same card.  So give each node its own
+    # copy of a real topology, as the GPU case below does, with the
+    # addresses rewritten to end in the node's number.
+    topo="$PRTE_ROOT/test/topologies/test-topo2.xml"
+    if [ ! -r "$topo" ]; then
+        skp "device assignment (no NIC topology in test/topologies)"
+    elif ! RUN 'test -x /opt/prte/prte/bin/devinfo'; then
+        skp "devinfo client not installed -- re-run ./build.sh"
+    else
+        for n in 1 2 3; do
+            COPY_IN "$topo" "$n" /tmp/nictopo.xml >/dev/null 2>&1
+            # the Ethernet port's address, and both of the HCA's GUIDs
+            ON "$n" "sed -i -e 's/00:1b:21:63:5f:cd/00:1b:21:63:5f:0$n/' \
+                            -e 's/248a:0703:001e:3982/248a:0703:001e:000$n/' \
+                     /tmp/nictopo.xml" >/dev/null 2>&1
+        done
+        nicenv="export PRTE_MCA_hwloc_use_topo_file=/tmp/nictopo.xml; \
+                export PMIX_MCA_pmix_hwloc_topo_file=/tmp/nictopo.xml;"
+        RUN "$nicenv nohup prte --daemonize --host node1:2,node2:2,node3:2 >/tmp/prte.out 2>&1 & sleep 8" >/dev/null
+        if RUN 'pgrep -x prte >/dev/null'; then
+            # two NICs per node x 3 nodes, one proc each
+            out=$(RUN "$nicenv timeout 60 prun --map-by device=network --bind-to none -n 6 \
+                       sh -c 'echo NODE \$PMIX_RANK \$(hostname); exec devinfo'" 2>&1)
+            rc=$?
+            n=$(echo "$out" | grep -c '^DEVN ')
+            [ "$rc" = 0 ] && [ "$n" = 6 ] \
+                && ok "all 6 procs read back their own device assignment" \
+                || bad "only $n of 6 procs could read PMIX_DEVICE_ID (rc=$rc): $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            # the value is always an array, even holding one device
+            n=$(echo "$out" | grep '^DEVN ' | awk '{print $3}' | sort -u | tr -d '\n')
+            [ "$n" = "1" ] && ok "the assignment is an array (of one, here)" \
+                           || bad "unexpected device counts per proc: '$n'"
+            echo "$out" | grep -q '^NODEV ' \
+                && bad "a proc of a device-mapped job reported no device" \
+                || ok "no proc reported a missing assignment"
+            # six procs on six devices must not be told the same one
+            n=$(echo "$out" | grep '^DEV ' | awk '{print $4}' | sort -u | wc -l | tr -d ' ')
+            [ "$n" = 6 ] && ok "the 6 procs were given different devices" \
+                         || bad "only $n distinct devices across 6 procs -- nodes are sharing identities"
+            # and each one's device is on the node it runs on
+            wrong=$(echo "$out" | awk '$1 == "NODE" { sub(/^node/, "", $3); at[$2] = $3 }
+                                       $1 == "DEV"  { id[$2] = $4 }
+                                       END { for (r in id) if (id[r] !~ ("0" at[r] "$")) print r }' \
+                    | wc -l | tr -d ' ')
+            [ "$wrong" = 0 ] && ok "each proc was given a device of its own node" \
+                             || bad "$wrong procs were given another node's device: $(echo "$out" | grep -E '^(NODE|DEV) ' | tr '\n' ' ' | tail -c 400)"
+            # a process is told the same of one on another node as that one is
+            # told of itself: the first comes from the HNP, which has to read
+            # it through the topology diff of the node
+            n=$(echo "$out" | awk '$1 == "DEV" { id[$2] = $4 } $1 == "PEER" { told[$2] = $3 }
+                                   END { for (r in id) if (id[r] == told[r]) print r }' \
+                | wc -l | tr -d ' ')
+            [ "$n" = 6 ] && ok "rank 0 is told the right device of every process" \
+                         || bad "rank 0 is told the right device of only $n of 6 procs: $(echo "$out" | grep -E '^(DEV|PEER) ' | tr '\n' ' ' | tail -c 500)"
+            # and the id must name something the proc can actually see
+            echo "$out" | grep -q 'DEVDIST .* MISSING' \
+                && bad "the assigned device is not among the proc's device distances" \
+                || ok "the assigned device is findable in the proc's own device list"
+
+            # a job NOT mapped by device must not carry a stale assignment
+            out=$(RUN "$nicenv timeout 60 prun --map-by core --bind-to none -n 2 devinfo" 2>&1)
+            n=$(echo "$out" | grep -c '^NODEV ')
+            [ "$n" = 2 ] && ok "a job not mapped by device reports no device" \
+                         || bad "a non-device job carried a device assignment: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+            RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+        else
+            bad "could not start a DVM with a NIC topology"
+        fi
+        for n in 1 2 3; do
+            ON "$n" 'rm -f /tmp/nictopo.xml' >/dev/null 2>&1
+        done
     fi
     cleanup_swarm
 

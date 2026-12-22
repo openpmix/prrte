@@ -39,6 +39,13 @@
  * process that cannot find its own id among the distances has been handed an
  * assignment it cannot act on.  Those two answers come from different code
  * paths in PMIx and used to enumerate devices separately.
+ *
+ * Rank 0 also prints what it is told of every process of the job:
+ *
+ *   PEER <rank> <device-id>
+ *
+ * A process's own daemon can read the device's identity off its own node; for
+ * a process on another node it can only pass on what the HNP sent.
  */
 
 #include <pmix.h>
@@ -46,6 +53,46 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static void print_peers(const pmix_proc_t *me)
+{
+    pmix_proc_t peer;
+    pmix_value_t *val = NULL;
+    pmix_device_t *dv;
+    pmix_info_t info;
+    pmix_status_t rc;
+    uint32_t r, np;
+    bool now = true;
+
+    PMIX_LOAD_PROCID(&peer, me->nspace, PMIX_RANK_WILDCARD);
+    rc = PMIx_Get(&peer, PMIX_JOB_SIZE, NULL, 0, &val);
+    if (PMIX_SUCCESS != rc || NULL == val) {
+        fprintf(stderr, "DEVFAIL job size %d\n", (int) rc);
+        return;
+    }
+    np = val->data.uint32;
+    PMIX_VALUE_RELEASE(val);
+
+    /* it is in the job's data or it is not - do not wait for it */
+    PMIX_INFO_LOAD(&info, PMIX_IMMEDIATE, &now, PMIX_BOOL);
+    for (r = 0; r < np; r++) {
+        peer.rank = r;
+        val = NULL;
+        rc = PMIx_Get(&peer, PMIX_DEVICE_ID, &info, 1, &val);
+        if (PMIX_SUCCESS != rc || NULL == val || PMIX_DATA_ARRAY != val->type
+            || NULL == val->data.darray || PMIX_DEVICE != val->data.darray->type
+            || 0 == val->data.darray->size) {
+            fprintf(stdout, "PEER %u none\n", r);
+        } else {
+            dv = (pmix_device_t *) val->data.darray->array;
+            fprintf(stdout, "PEER %u %s\n", r, (NULL == dv[0].uuid) ? "none" : dv[0].uuid);
+        }
+        if (NULL != val) {
+            PMIX_VALUE_RELEASE(val);
+        }
+    }
+    PMIX_INFO_DESTRUCT(&info);
+}
 
 int main(int argc, char **argv)
 {
@@ -127,6 +174,10 @@ int main(int argc, char **argv)
         PMIX_VALUE_RELEASE(val);
     }
     (void) dinfo;
+
+    if (0 == myproc.rank) {
+        print_peers(&myproc);
+    }
 
     fflush(stdout);
     free(devid);
