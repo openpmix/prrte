@@ -304,6 +304,22 @@ ordinary — a parent asking about a short-lived child it just spawned
 harness, in both spellings of `report-child-jobs-separately` and on master
 before this change.
 
+**A request waits here for a key only while its proc is there to post it.**
+When a daemon asks for a key of a proc we host and our PMIx server does not
+have it, `dmdx_check()` looks again every two seconds until it does. PMIx
+drops what a proc posted when it finalizes, so for a proc that had left, that
+wait lasted until the job ended. `proc_has_left()` ends it, both when the
+request arrives and at each look, by going on to
+`PMIx_server_dmodex_request2()`. Do not answer
+`PRTE_ERR_NOT_FOUND` for every such proc instead: a proc may initialize again
+after it finalizes, `PRTE_PROC_FLAG_HAS_DEREG` stays set when it does, and
+only the PMIx server knows which of the two it is. The exception is
+`proc_nspace_gone()`: once every proc of the job on this node has terminated,
+its namespace is deregistered here while the job may still run elsewhere, and
+the PMIx server holds a request for a namespace it does not know. We answer
+`PRTE_ERR_NOT_FOUND` for that one. `test_prted` in the container suite covers
+it.
+
 **A job not yet known gets a bounded wait, and nothing else answers it.**
 `dmodex_req()` cannot tell a namespace whose launch message is still on its
 way from one that will never exist, so it waits, but nothing wakes it when

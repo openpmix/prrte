@@ -1869,6 +1869,28 @@ static bool answer_from_job(prte_job_t *jdata, prte_proc_t *proc,
     return true;
 }
 
+/* Has this proc of ours finalized or terminated? A request for a key that our
+ * PMIx server does not hold waits here for the proc to post it, but one that
+ * is gone never will, and whoever asked would wait for the rest of the job.
+ * Our PMIx server is asked straight away for such a proc: it knows whether the
+ * proc is gone, and says so, or has initialized again, and waits for the key. */
+static bool proc_has_left(prte_proc_t *proc)
+{
+    return PRTE_FLAG_TEST(proc, PRTE_PROC_FLAG_HAS_DEREG) ||
+           PRTE_PROC_STATE_UNTERMINATED < proc->state;
+}
+
+/* Has this proc of ours terminated, along with every other proc of its job on
+ * this node? The job's namespace was then deregistered from our PMIx server
+ * (see track_procs in state/prted), though the job may still be running on
+ * other nodes. The server cannot answer for such a proc: it takes a namespace
+ * it does not know for one it has yet to be told of, and holds the request. */
+static bool proc_nspace_gone(prte_job_t *jdata, prte_proc_t *proc)
+{
+    return PRTE_PROC_STATE_UNTERMINATED < proc->state &&
+           PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_TERM_NOTIFIED);
+}
+
 static void dmdx_check(int sd, short args, void *cbdata)
 {
     prte_pmix_server_req_t *req = (prte_pmix_server_req_t*)cbdata;
@@ -1941,12 +1963,24 @@ static void dmdx_check(int sd, short args, void *cbdata)
         return;
     }
 
+    if (proc_nspace_gone(jdata, proc)) {
+        send_error(PRTE_ERR_NOT_FOUND, &req->tproc, &req->proxy, req->remote_index);
+        if (req->event_active) {
+            /* delete the timeout event */
+            prte_event_del(&req->ev);
+        }
+        pmix_pointer_array_set_item(&prte_pmix_server_globals.remote_reqs, req->local_index, NULL);
+        PMIX_RELEASE(req);
+        return;
+    }
+
     if (NULL != req->key) {
         pmix_output_verbose(2, prte_pmix_server_globals.output,
                             "%s dmdx:check for key %s",
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), req->key);
         /* see if we have it */
-        if (PMIX_SUCCESS != PMIx_Get(&req->tproc, req->key, req->info, req->ninfo, &pval)) {
+        if (PMIX_SUCCESS != PMIx_Get(&req->tproc, req->key, req->info, req->ninfo, &pval) &&
+            !proc_has_left(proc)) {
             pmix_output_verbose(2, prte_pmix_server_globals.output,
                                 "%s dmdx:recv key %s not found - resetting wait",
                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), req->key);
@@ -1954,8 +1988,10 @@ static void dmdx_check(int sd, short args, void *cbdata)
             prte_event_evtimer_add(&req->cycle, &tv);
             return;
         }
-        PMIX_VALUE_RELEASE(pval);
-        /* we do have it, so fetch payload */
+        if (NULL != pval) {
+            PMIX_VALUE_RELEASE(pval);
+        }
+        /* fetch the payload */
     }
 
     /* ask our local PMIx server for the data - naming the requester the
@@ -2207,12 +2243,24 @@ static void pmix_server_dmdx_recv(int status, pmix_proc_t *sender,
         return;
     }
 
+    if (proc_nspace_gone(jdata, proc)) {
+        send_error(PRTE_ERR_NOT_FOUND, &pproc, sender, index);
+        if (NULL != info) {
+            PMIX_INFO_FREE(info, ninfo);
+        }
+        if (NULL != key) {
+            free(key);
+        }
+        return;
+    }
+
     if (NULL != key) {
         pmix_output_verbose(2, prte_pmix_server_globals.output,
                             "%s dmdx:recv checking for key %s",
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), key);
         /* see if we have it */
-        if (PMIX_SUCCESS != PMIx_Get(&pproc, key, info, ninfo, &pval)) {
+        if (PMIX_SUCCESS != PMIx_Get(&pproc, key, info, ninfo, &pval) &&
+            !proc_has_left(proc)) {
             pmix_output_verbose(2, prte_pmix_server_globals.output,
                                 "%s dmdx:recv key %s not found - delaying",
                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), key);
@@ -2248,10 +2296,12 @@ static void pmix_server_dmdx_recv(int status, pmix_proc_t *sender,
             }
             return;
         }
-        /* we do already have it, so go get the payload */
-        PMIX_VALUE_RELEASE(pval);
+        /* go get the payload */
+        if (NULL != pval) {
+            PMIX_VALUE_RELEASE(pval);
+        }
         pmix_output_verbose(2, prte_pmix_server_globals.output,
-                            "%s dmdx:recv key %s found - retrieving payload",
+                            "%s dmdx:recv asking our PMIx server for key %s",
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), key);
     }
 
