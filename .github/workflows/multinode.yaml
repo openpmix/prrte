@@ -142,11 +142,13 @@ jobs:
         exit $failed
 
     # reported even if the PRRTE tests failed. The names of the containers
-    # and the volume follow from PMIX_SWARM.
+    # and the volume follow from PMIX_SWARM. IMAGE is the image built above,
+    # which openpmix's scripts would otherwise look for under their own name.
     - name: Run the Open MPI tests
       if: ${{ success() || (failure() && hashFiles('logs/groups') != '') }}
       env:
         PMIX_SWARM: prte
+        IMAGE: prte-swarm:latest
       run: pmix/contrib/dockerswarm/run-mpi-tests.sh 2>&1 | tee logs/run-mpi-tests.log
       timeout-minutes: 15
 
