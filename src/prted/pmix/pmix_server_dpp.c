@@ -802,6 +802,37 @@ static void members_union(prte_pmix_server_pset_t **psets, size_t npsets,
     *nmembers = cnt;
 }
 
+/* every member of the input psets */
+static pmix_status_t input_members(dpp_setop_t *sop, pmix_proc_t **result, size_t *nmembers)
+{
+    prte_pmix_server_pset_t **psets;
+    size_t n;
+
+    *result = NULL;
+    *nmembers = 0;
+    if (0 == sop->n_input_names) {
+        return PMIX_SUCCESS;
+    }
+    psets = (prte_pmix_server_pset_t **) calloc(sop->n_input_names, sizeof(*psets));
+    if (NULL == psets) {
+        return PMIX_ERR_NOMEM;
+    }
+    for (n = 0; n < sop->n_input_names; n++) {
+        psets[n] = prte_pmix_server_dpp_get_pset(sop->input_names[n]);
+        if (NULL == psets[n]) {
+            free(psets);
+            return PMIX_ERR_NOT_FOUND;
+        }
+    }
+    members_union(psets, sop->n_input_names, result, nmembers);
+    free(psets);
+    if (0 == *nmembers) {
+        free(*result);
+        *result = NULL;
+    }
+    return PMIX_SUCCESS;
+}
+
 /* the members of the first pset that are (intersection) or are not
  * (difference) in all/any of the others */
 static void members_filter(prte_pmix_server_pset_t **psets, size_t npsets, bool intersect,
@@ -1209,6 +1240,15 @@ static pmix_status_t define_outputs(dpp_request_t *dreq)
             sop->nsub = nmembers[0];
             sop->sub = (pmix_proc_t *) malloc(sop->nsub * sizeof(pmix_proc_t));
             memcpy(sop->sub, result[0], sop->nsub * sizeof(pmix_proc_t));
+        } else if (PMIX_PSETOP_SUB == sop->op && 0 == col_count(sop, "mpi_num_procs_sub")) {
+            /* a SUB that names no procs to remove ends its input: the
+             * application leaves, and its resources are free only once
+             * all of its procs have exited */
+            rc = input_members(sop, &sop->sub, &sop->nsub);
+            if (PMIX_SUCCESS != rc) {
+                free_outputs(noutput, result, nmembers);
+                return rc;
+            }
         }
         free_outputs(noutput, result, nmembers);
     }
