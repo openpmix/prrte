@@ -39,6 +39,7 @@
  * over.
  *
  *   spawnloop [--iters N] [--kids N] [--apps N] [--self] [--child] [--hold S]
+ *             [--cmd PATH]
  *
  * --self makes EVERY rank spawn on its own, and connect only to the children
  * it asked for - the shape MPI_Comm_spawn_multiple on COMM_SELF produces, and
@@ -46,6 +47,10 @@
  * several spawn requests are in flight at the master at once, each of which
  * joins its session before it is named, while earlier children are completing.
  * --apps gives each spawn several app contexts, as spawn_multiple does.
+ *
+ * --cmd PATH spawns that program instead, and does not connect to it: a spawn
+ * counts as good if PMIx_Spawn returned success. It is for a child that ends
+ * at once, whose end the master can hear of before it hears of its launch.
  *
  * --hold turns it into a placeholder instead: report where the runtime put
  * this proc, stay alive S seconds, leave.  That is what makes the OTHER
@@ -156,6 +161,7 @@ int main(int argc, char **argv)
     pmix_status_t rc;
     char nsp2[PMIX_MAX_NSLEN + 1];
     char selfpath[4096];
+    const char *cmd = NULL;
     ssize_t len;
     int iters = 25, kids = 2, hold = 0, napps = 1, nfailed = 0, i, n;
     size_t a;
@@ -179,9 +185,11 @@ int main(int argc, char **argv)
             orphan = true;
         } else if (0 == strcmp(argv[n], "--hold") && n + 1 < argc) {
             hold = atoi(argv[++n]);
+        } else if (0 == strcmp(argv[n], "--cmd") && n + 1 < argc) {
+            cmd = argv[++n];
         } else {
             fprintf(stderr, "usage: %s [--iters N] [--kids N] [--apps N] "
-                            "[--child] [--hold S] [--orphan]\n", argv[0]);
+                            "[--child] [--hold S] [--orphan] [--cmd PATH]\n", argv[0]);
             return 1;
         }
     }
@@ -222,10 +230,12 @@ int main(int argc, char **argv)
 
         PMIX_APP_CREATE(app, (size_t) napps);
         for (a = 0; a < (size_t) napps; a++) {
-            app[a].cmd = strdup(selfpath);
+            app[a].cmd = strdup((NULL == cmd) ? selfpath : cmd);
             app[a].maxprocs = kids;
-            PMIX_ARGV_APPEND(rc, app[a].argv, selfpath);
-            PMIX_ARGV_APPEND(rc, app[a].argv, "--child");
+            PMIX_ARGV_APPEND(rc, app[a].argv, app[a].cmd);
+            if (NULL == cmd) {
+                PMIX_ARGV_APPEND(rc, app[a].argv, "--child");
+            }
         }
         rc = PMIx_Spawn(NULL, 0, app, (size_t) napps, nsp2);
         PMIX_APP_FREE(app, (size_t) napps);
@@ -239,6 +249,15 @@ int main(int argc, char **argv)
             printf("SPWN FAIL spawn %d %s\n", i, PMIx_Error_string(rc));
             fflush(stdout);
             ++nfailed;
+            continue;
+        }
+
+        if (NULL != cmd) {
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            printf("SPWN ITER %d OK %s %.3f\n", i, nsp2,
+                   (double) (t1.tv_sec - t0.tv_sec) +
+                       1.0e-9 * (double) (t1.tv_nsec - t0.tv_nsec));
+            fflush(stdout);
             continue;
         }
 

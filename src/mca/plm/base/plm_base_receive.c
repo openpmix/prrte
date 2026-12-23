@@ -167,6 +167,20 @@ int prte_plm_base_pack_state_update(pmix_data_buffer_t *alert, prte_job_t *jobda
     return PRTE_SUCCESS;
 }
 
+/* Note what a daemon's report says of a proc's launch. The launch report is
+ * not the only one to say it: a proc that ends at once can be reported as over
+ * before its daemon's launch report arrives, and one that has a pid and did
+ * not fail to start was started. A report without a pid says nothing. */
+static void note_launch(prte_proc_t *proc, prte_proc_state_t state, pid_t pid)
+{
+    if (PRTE_PROC_STATE_FAILED_TO_START == state ||
+        PRTE_PROC_STATE_FAILED_TO_LAUNCH == state) {
+        proc->launch = PRTE_PROC_LAUNCH_FAILED;
+    } else if (0 < pid) {
+        proc->launch = PRTE_PROC_LAUNCH_STARTED;
+    }
+}
+
 /* May a job owned by uid, asked for by requester, be placed on session's
  * nodes? The default session is for everyone and the scheduler may use any;
  * otherwise it is for whoever may use the session - root, our own user, its
@@ -1511,6 +1525,7 @@ addhosts:
                          * to compare this state against the prior proc state */
                         proc->pid = pid;
                         proc->exit_code = exit_code;
+                        note_launch(proc, state, pid);
                         PRTE_ACTIVATE_PROC_STATE(&name, state);
                     }
                 }
@@ -1757,6 +1772,7 @@ addhosts:
                 proc->exit_code = exit_code;
             }
             proc->state = state;
+            note_launch(proc, state, pid);
             jdata->num_launched++;
         }
         /* record that we heard back from a daemon during app launch */
