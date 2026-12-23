@@ -557,6 +557,11 @@ PRTE_EXPORT extern void pmix_server_alloc_request_resp(int status, pmix_proc_t *
                                                 pmix_data_buffer_t *buffer, prte_rml_tag_t tg,
                                                 void *cbdata);
 
+/* A scheduler request another daemon relayed to the master */
+PRTE_EXPORT extern void pmix_server_sched(int status, pmix_proc_t *sender,
+                                          pmix_data_buffer_t *buffer, prte_rml_tag_t tg,
+                                          void *cbdata);
+
 PRTE_EXPORT extern pmix_status_t prte_pmix_set_scheduler(void);
 
 /* Record the directives to hand PMIx_tool_attach_to_server when we go looking
@@ -680,6 +685,15 @@ PRTE_EXPORT void prte_pmix_server_session_change_limit(prte_session_t *session,
  * called on the PRRTE progress thread, on the DVM master. */
 PRTE_EXPORT extern void
 prte_pmix_server_session_ctrl_local(prte_pmix_server_req_t *req);
+
+/* Pass a session control request on to the scheduler for the process that made
+ * it, req->tproc. The request's info is replaced by the copy that is sent
+ * (prte_pmix_server_relay_copy), with that process as its PMIX_REQUESTOR. On
+ * success cbfunc is called with the request once the scheduler has answered;
+ * on an error it is not, and the request is still the caller's to answer. */
+PRTE_EXPORT extern pmix_status_t
+prte_pmix_server_session_to_scheduler(prte_pmix_server_req_t *req,
+                                      pmix_info_cbfunc_t cbfunc);
 
 
 /* exposed shared variables */

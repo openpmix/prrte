@@ -2395,12 +2395,35 @@ static void infocbfunc(pmix_status_t status,
     PRTE_PMIX_THREADSHIFT(cd, prte_event_base, _sessctrl_resp);
 }
 
+/* Pass a session control request on to the scheduler, saying whom it is for.
+ * See pmix_server_internal.h */
+pmix_status_t prte_pmix_server_session_to_scheduler(prte_pmix_server_req_t *req,
+                                                    pmix_info_cbfunc_t cbfunc)
+{
+    pmix_info_t *xfer;
+    size_t n;
+
+    PMIX_INFO_CREATE(xfer, req->ninfo + 1);
+    if (NULL == xfer) {
+        return PMIX_ERR_NOMEM;
+    }
+    /* the request is the requester's, not ours - say whom we act for */
+    n = prte_pmix_server_relay_copy(xfer, req->info, req->ninfo);
+    PMIX_INFO_LOAD(&xfer[n], PMIX_REQUESTOR, &req->tproc, PMIX_PROC);
+    /* the array may be the up-caller's, in which case leave it alone */
+    if (req->copy && NULL != req->info) {
+        PMIX_INFO_FREE(req->info, req->ninfo);
+    }
+    req->copy = true;
+    req->info = xfer;
+    req->ninfo = n + 1;
+    return PMIx_Session_control(req->sessionID, req->info, req->ninfo, cbfunc, req);
+}
+
 static void pass_request(int sd, short args, void *cbdata)
 {
     prte_pmix_server_req_t *req = (prte_pmix_server_req_t*)cbdata;
     pmix_status_t rc;
-    size_t n;
-    pmix_info_t *xfer;
     PRTE_HIDE_UNUSED_PARAMS(sd, args);
 
     /* add this request to our local request tracker array */
@@ -2435,17 +2458,7 @@ static void pass_request(int sd, short args, void *cbdata)
         return;
     } else {
         // we need to pass the request on to the scheduler
-        // need to add the requestor's ID to the info array
-        PMIX_INFO_CREATE(xfer, req->ninfo + 1);
-        /* the request is the requester's, not ours - say whom we act for */
-        n = prte_pmix_server_relay_copy(xfer, req->info, req->ninfo);
-        PMIX_INFO_LOAD(&xfer[n], PMIX_REQUESTOR, &req->tproc, PMIX_PROC);
-        // the current req object points to the caller's info array, so leave it alone
-        req->copy = true;
-        req->info = xfer;
-        req->ninfo = n + 1;
-        rc = PMIx_Session_control(req->sessionID, req->info, req->ninfo,
-                                  infocbfunc, req);
+        rc = prte_pmix_server_session_to_scheduler(req, infocbfunc);
         if (PMIX_SUCCESS != rc) {
             PMIX_ERROR_LOG(rc);
             goto callback;

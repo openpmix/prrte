@@ -2718,13 +2718,59 @@ done:
     return failures;
 }
 
+/* A scheduler request records the process that made it as its target, and is
+ * tracked beside the requests for data. One for the job of that process, or for
+ * the process itself, is not on its way because of it. */
+static int dmdx_beside_sched(const pmix_proc_t *client)
+{
+    int failures = 0, room;
+    prte_job_t *jdata;
+    prte_pmix_server_req_t *sched;
+    pmix_proc_t target;
+
+    memset(dmdx_calls, 0, sizeof(dmdx_calls));
+    jdata = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(jdata->nspace, client->nspace);
+    prte_set_bool_attribute(&jdata->attributes, PRTE_JOB_NSPACE_REGISTERED, PRTE_ATTR_LOCAL,
+                            true);
+    if (PRTE_SUCCESS != prte_set_job_data_object(jdata)) {
+        fprintf(stderr, "FAIL [dmdx_beside_sched]: could not register a job\n");
+        PMIX_RELEASE(jdata);
+        return 1;
+    }
+    sched = PMIX_NEW(prte_pmix_server_req_t);
+    PMIX_XFER_PROCID(&sched->tproc, client);
+    prte_pmix_server_req_track(sched, PRTE_PMIX_SERVER_REQ_SCHED);
+    room = sched->local_index;
+
+    PMIX_LOAD_PROCID(&target, client->nspace, PMIX_RANK_WILDCARD);
+    (void) pmix_server_dmodex_req_fn(&target, NULL, 0, dmdx_cbfunc, (void *) 0);
+    dmdx_spin();
+    CHECK("a job-level request does not wait behind a scheduler request",
+          1 == dmdx_calls[0] && PMIX_ERR_NOT_FOUND == dmdx_status[0]);
+    /* the job has no such process, which is answered at once too */
+    (void) pmix_server_dmodex_req_fn(client, NULL, 0, dmdx_cbfunc, (void *) 1);
+    dmdx_spin();
+    CHECK("...nor does one for the process that made it",
+          1 == dmdx_calls[1] && PMIX_ERR_NOT_FOUND == dmdx_status[1]);
+    CHECK("...and the scheduler request is still there",
+          1 == dmdx_tracked() &&
+          sched == prte_pmix_server_req_find(room, PRTE_PMIX_SERVER_REQ_SCHED));
+
+    pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, room, NULL);
+    PMIX_RELEASE(sched);
+    pmix_pointer_array_set_item(prte_job_data, jdata->index, NULL);
+    PMIX_RELEASE(jdata);
+    return failures;
+}
+
 static int test_dmodex_job_wait(void)
 {
     int failures = 0;
     unsigned int saved_wait = prte_pmix_server_globals.dmdx_job_wait;
     unsigned int saved_max = prte_pmix_server_globals.dmdx_wait_max;
     bool made_array = false;
-    pmix_proc_t ghost, ghost1, other, own;
+    pmix_proc_t ghost, ghost1, other, own, client;
     prte_job_t *jdata;
     time_t start;
 
@@ -2746,6 +2792,7 @@ static int test_dmodex_job_wait(void)
     PMIX_LOAD_PROCID(&other, "unit-test-dmdx-ghost@2", 0);
     PMIX_LOAD_PROCID(&ghost1, "unit-test-dmdx-ghost@1", 1);
     PMIX_LOAD_PROCID(&own, "unit-test-dmdx-own@1", 0);
+    PMIX_LOAD_PROCID(&client, "unit-test-dmdx-client@1", 0);
 
     /* one may wait for each namespace, for one second */
     prte_pmix_server_globals.dmdx_job_wait = 1;
@@ -2853,6 +2900,7 @@ static int test_dmodex_job_wait(void)
     PMIX_RELEASE(jdata);
 
     failures += dmdx_own_proc(&own);
+    failures += dmdx_beside_sched(&client);
 
     prte_pmix_server_globals.dmdx_job_wait = saved_wait;
     prte_pmix_server_globals.dmdx_wait_max = saved_max;
@@ -4911,6 +4959,103 @@ static int test_request_kinds(void)
 }
 
 /*
+ * A session control request another daemon relays to the master goes on to the
+ * scheduler with one PMIX_REQUESTOR, naming the process the daemon said made it,
+ * and with no requester type. Either one in the request itself is the
+ * requester's own word. The user PMIx gave, and the rest, go on as they are.
+ *
+ * A scheduler that is connected and already the primary server is taken without
+ * going near PMIx. The send then fails, as we are connected to nothing, but what
+ * was to be sent is on the request until the failure is answered.
+ */
+static int test_relayed_session_ctrl(void)
+{
+    int failures = 0, refid = 17, i;
+    bool save_connected = prte_pmix_server_globals.scheduler_connected;
+    bool save_primary_set = prte_pmix_server_globals.primary_server_set;
+    pmix_proc_t save_sched, save_primary, client, claimed;
+    prte_pmix_server_req_t *req = NULL;
+    pmix_data_buffer_t *buf;
+    pmix_info_t info[4];
+    uint8_t cmd = PRTE_PMIX_SESSION_CTRL;
+    uint32_t session = 5, uid = 4242;
+    size_t n, ninfo = 4, nreqr = 0, ntype = 0, nuid = 0, nother = 0;
+    bool right = false;
+
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.local_reqs, pmix_pointer_array_t);
+    pmix_pointer_array_init(&prte_pmix_server_globals.local_reqs, 8, INT32_MAX, 8);
+    PMIX_XFER_PROCID(&save_sched, &prte_pmix_server_globals.scheduler);
+    PMIX_XFER_PROCID(&save_primary, &prte_pmix_server_globals.primary_server);
+    PMIX_LOAD_PROCID(&prte_pmix_server_globals.scheduler, "unit-test-relay-sched", 0);
+    PMIX_XFER_PROCID(&prte_pmix_server_globals.primary_server,
+                     &prte_pmix_server_globals.scheduler);
+    prte_pmix_server_globals.scheduler_connected = true;
+    prte_pmix_server_globals.primary_server_set = true;
+
+    PMIX_LOAD_PROCID(&client, "unit-test-relay-client@1", 2);
+    PMIX_LOAD_PROCID(&claimed, "unit-test-relay-other@1", 3);
+    PMIX_INFO_LOAD(&info[0], PMIX_REQUESTOR, &claimed, PMIX_PROC);
+    PMIX_INFO_LOAD(&info[1], PMIX_REQUESTOR_IS_TOOL, NULL, PMIX_BOOL);
+    PMIX_INFO_LOAD(&info[2], PMIX_USERID, &uid, PMIX_UINT32);
+    PMIX_INFO_LOAD(&info[3], PMIX_SESSION_CTRL_ID, "unit-test", PMIX_STRING);
+    PMIX_DATA_BUFFER_CREATE(buf);
+    (void) PMIx_Data_pack(NULL, buf, &cmd, 1, PMIX_UINT8);
+    (void) PMIx_Data_pack(NULL, buf, &refid, 1, PMIX_INT);
+    (void) PMIx_Data_pack(NULL, buf, &client, 1, PMIX_PROC);
+    (void) PMIx_Data_pack(NULL, buf, &session, 1, PMIX_UINT32);
+    (void) PMIx_Data_pack(NULL, buf, &ninfo, 1, PMIX_SIZE);
+    (void) PMIx_Data_pack(NULL, buf, info, 4, PMIX_INFO);
+    pmix_server_sched(PRTE_SUCCESS, PRTE_PROC_MY_NAME, buf, PRTE_RML_TAG_SCHED, NULL);
+    PMIX_DATA_BUFFER_RELEASE(buf);
+
+    for (i = 0; NULL == req && i < prte_pmix_server_globals.local_reqs.size; i++) {
+        req = (prte_pmix_server_req_t *)
+            pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs, i);
+    }
+    CHECK("relayed session: the request is tracked", NULL != req && refid == req->remote_index);
+    for (n = 0; NULL != req && n < req->ninfo; n++) {
+        if (PMIX_CHECK_KEY(&req->info[n], PMIX_REQUESTOR)) {
+            ++nreqr;
+            right = PMIX_PROC == req->info[n].value.type &&
+                    PMIX_CHECK_PROCID_STRICT(req->info[n].value.data.proc, &client);
+        } else if (prte_pmix_server_is_requester_type_key(req->info[n].key)) {
+            ++ntype;
+        } else if (PMIX_CHECK_KEY(&req->info[n], PMIX_USERID)) {
+            nuid += (uid == req->info[n].value.data.uint32) ? 1 : 0;
+        } else if (PMIX_CHECK_KEY(&req->info[n], PMIX_SESSION_CTRL_ID)) {
+            ++nother;
+        }
+    }
+    CHECK("relayed session: one requestor goes on", 1 == nreqr);
+    CHECK("...the process the daemon named", right);
+    CHECK("...and no requester type", 0 == ntype);
+    CHECK("...with the user PMIx gave", 1 == nuid);
+    CHECK("...and what was asked", 1 == nother);
+
+    /* the failure comes back by way of PMIx's thread, and is answered to the
+     * daemon that relayed the request - which is this one */
+    for (i = 0; i < 500 && 0 < dmdx_tracked(); i++) {
+        dmdx_spin();
+        usleep(10000);
+    }
+    CHECK("relayed session: a failed send is answered", 0 == dmdx_tracked());
+    dmdx_spin();
+
+    for (n = 0; n < 4; n++) {
+        PMIX_INFO_DESTRUCT(&info[n]);
+    }
+    prte_pmix_server_globals.scheduler_connected = save_connected;
+    prte_pmix_server_globals.primary_server_set = save_primary_set;
+    PMIX_XFER_PROCID(&prte_pmix_server_globals.scheduler, &save_sched);
+    PMIX_XFER_PROCID(&prte_pmix_server_globals.primary_server, &save_primary);
+    PMIX_DESTRUCT(&prte_pmix_server_globals.local_reqs);
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_relayed_session_ctrl\n");
+    }
+    return failures;
+}
+
+/*
  * A daemon's map of the DVM arrives from its parent as a nidmap: node names,
  * aliases, a daemon vpid per node, and each node's slot in the node pool.
  * The vpids size the daemon job's proc table, the slots size the node pool,
@@ -6842,6 +6987,7 @@ int main(void)
     failures += test_connection_departures();
     /* the answers are unpacked from buffers, which needs PMIx up too */
     failures += test_request_kinds();
+    failures += test_relayed_session_ctrl();
     failures += test_dmodex_requester();
     failures += test_nidmap_decode();
     failures += test_daemon_commands_from_master();
