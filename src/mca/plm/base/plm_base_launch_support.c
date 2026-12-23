@@ -88,6 +88,20 @@
 #include "src/mca/plm/base/base.h"
 #include "src/mca/plm/base/plm_private.h"
 
+/* Set the slots to the number of cores. Some systems do not report
+ * cores - in this case, use hwthreads. */
+static void count_cores(prte_node_t *node)
+{
+    node->slots = prte_hwloc_base_get_nbobjs_by_type(node->topology->topo,
+                                                     HWLOC_OBJ_CORE);
+    if (0 == node->slots) {
+        node->slots = prte_hwloc_base_get_nbobjs_by_type(node->topology->topo,
+                                                         HWLOC_OBJ_PU);
+        return;
+    }
+    PRTE_FLAG_SET(node, PRTE_NODE_FLAG_SLOTS_FROM_CORES);
+}
+
 void prte_plm_base_set_slots(prte_node_t *node)
 {
     /* Say whether the count below comes from counting cores. It is the only
@@ -99,9 +113,7 @@ void prte_plm_base_set_slots(prte_node_t *node)
     PRTE_FLAG_UNSET(node, PRTE_NODE_FLAG_SLOTS_FROM_CORES);
     if (0 == strncmp(prte_set_slots, "cores", strlen(prte_set_slots))) {
         if (NULL != node->topology && NULL != node->topology->topo) {
-            node->slots = prte_hwloc_base_get_nbobjs_by_type(node->topology->topo,
-                                                   HWLOC_OBJ_CORE);
-            PRTE_FLAG_SET(node, PRTE_NODE_FLAG_SLOTS_FROM_CORES);
+            count_cores(node);
         }
         /* "packages" is hwloc's own name for the object, and the name
          * prte_set_default_slots is documented as taking; "sockets" is what
@@ -152,9 +164,7 @@ void prte_plm_base_set_slots(prte_node_t *node)
                                "bad-set-slots", true, prte_set_slots);
             }
             if (NULL != node->topology && NULL != node->topology->topo) {
-                node->slots = prte_hwloc_base_get_nbobjs_by_type(node->topology->topo,
-                                                                 HWLOC_OBJ_CORE);
-                PRTE_FLAG_SET(node, PRTE_NODE_FLAG_SLOTS_FROM_CORES);
+                count_cores(node);
             }
         } else {
             if (0 > sl) {
