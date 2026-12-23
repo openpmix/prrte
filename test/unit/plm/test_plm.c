@@ -965,7 +965,12 @@ static int test_state_update_wire(void)
     /* skip_reported is what the normal-termination path passes: a child
      * already flagged TERM_REPORTED must not be sent again, and the ones
      * that are sent must come back flagged so a second call sends nothing
-     * but the nspace and the terminator */
+     * but the nspace and the terminator.  The proc sent is one that ended
+     * normally: a failure was flagged when the first report above sent it */
+    CHECK("an error report flagged the failed proc it sent",
+          PRTE_FLAG_TEST(expect[1], PRTE_PROC_FLAG_TERM_REPORTED));
+    PRTE_FLAG_UNSET(expect[1], PRTE_PROC_FLAG_TERM_REPORTED);
+    expect[1]->state = PRTE_PROC_STATE_TERMINATED;
     PRTE_FLAG_SET(expect[0], PRTE_PROC_FLAG_TERM_REPORTED);
     PMIX_DATA_BUFFER_CONSTRUCT(&bkt);
     CHECK("pack skip-reported",
@@ -978,6 +983,41 @@ static int test_state_update_wire(void)
     CHECK("pack skip-reported again",
           PRTE_SUCCESS == prte_plm_base_pack_state_update(&bkt, jdata, true));
     failures += unpack_and_check(&bkt, "jobA", NULL, 0, true);
+    PMIX_DATA_BUFFER_DESTRUCT(&bkt);
+
+    /* a proc that failed is reported once even by an error report, which
+     * otherwise says everything again: a daemon can activate its job's
+     * launch failure twice, and the HNP counts the proc gone on the first.
+     * That holds when the failure is known by another name the second time,
+     * as a proc whose exec failed is once it has been reaped.  Nor is it sent
+     * again by the normal-termination report that follows. */
+    reset_children();
+    expect[0] = add_child("jobA", 0, true);
+    expect[0]->state = PRTE_PROC_STATE_RUNNING;
+    expect[1] = add_child("jobA", 1, false);
+    expect[1]->state = PRTE_PROC_STATE_FAILED_TO_LAUNCH;
+    expect[1]->exit_code = 42;
+    expect[2] = add_child("jobA", 2, false);
+    expect[2]->state = PRTE_PROC_STATE_FAILED_TO_START;
+    expect[2]->exit_code = 43;
+    PMIX_DATA_BUFFER_CONSTRUCT(&bkt);
+    CHECK("pack launch failure", PRTE_SUCCESS == prte_plm_base_pack_state_update(&bkt, jdata, false));
+    failures += unpack_and_check(&bkt, "jobA", expect, 3, true);
+    PMIX_DATA_BUFFER_DESTRUCT(&bkt);
+    expect[2]->state = PRTE_PROC_STATE_TERM_NON_ZERO;
+    expect[2]->exit_code = 1;
+    PMIX_DATA_BUFFER_CONSTRUCT(&bkt);
+    CHECK("pack launch failure again",
+          PRTE_SUCCESS == prte_plm_base_pack_state_update(&bkt, jdata, false));
+    failures += unpack_and_check(&bkt, "jobA", expect, 1, true);
+    PMIX_DATA_BUFFER_DESTRUCT(&bkt);
+    expect[0]->state = PRTE_PROC_STATE_TERMINATED;
+    expect[1]->state = PRTE_PROC_STATE_TERMINATED;
+    expect[2]->state = PRTE_PROC_STATE_TERMINATED;
+    PMIX_DATA_BUFFER_CONSTRUCT(&bkt);
+    CHECK("pack termination after a launch failure",
+          PRTE_SUCCESS == prte_plm_base_pack_state_update(&bkt, jdata, true));
+    failures += unpack_and_check(&bkt, "jobA", expect, 1, true);
     PMIX_DATA_BUFFER_DESTRUCT(&bkt);
 
     /* a job with no local children still produces a well-formed, complete

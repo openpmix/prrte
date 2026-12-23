@@ -108,7 +108,9 @@ PRTE_EXPORT void prte_plm_base_release_cached_jobs(void);
  * pack_state_update() packs one job's nspace, its local children, and the
  * terminator.  With skip_reported set it packs only children not already
  * flagged PRTE_PROC_FLAG_TERM_REPORTED, and flags the ones it packs - the
- * normal-termination path needs that; an error report does not.
+ * normal-termination path needs that.  An error report does not set it, and
+ * repeats what it said before, except of a child that has failed (a state
+ * above PRTE_PROC_STATE_ERROR): that one is reported once, whoever asks.
  *
  * Covered by the round-trip test in test/unit/plm.
  */

@@ -2468,6 +2468,8 @@ static void launch_reset(prte_job_t *jobdat, prte_proc_t *child)
     child->pid = 0;
     PRTE_FLAG_UNSET(child, PRTE_PROC_FLAG_WAITPID);
     PRTE_FLAG_UNSET(child, PRTE_PROC_FLAG_KILL_PENDING);
+    /* its next end is its own to report */
+    PRTE_FLAG_UNSET(child, PRTE_PROC_FLAG_TERM_REPORTED);
     /* if we are not forwarding output for this job, then
      * flag iof as complete */
     if (PRTE_FLAG_TEST(jobdat, PRTE_JOB_FLAG_FORWARD_OUTPUT)) {

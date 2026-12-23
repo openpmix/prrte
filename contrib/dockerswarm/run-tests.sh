@@ -8134,6 +8134,24 @@ test_errmgr() {
     n=$(echo "$out" | grep -ci 'while attempting to start process')
     [ "$n" = 1 ] && ok "...exactly once, not once per failed proc" \
                  || bad "the start failure was reported $n times (want 1)"
+    # ...and each daemon names each of its procs to the HNP once.  A second
+    # report can land just as the HNP releases the job the first completed,
+    # and is then announced as a proc whose job was lost.  That takes the
+    # right timing to see, so count what the HNP receives instead.
+    # A program that is missing fails to launch; one whose interpreter is
+    # missing gets as far as the exec, and fails to start and then exits.
+    for n in 2 3; do
+        EXEC_SH "$n" "printf '#!/no/such/interpreter\n' > /tmp/noexec.sh; chmod +x /tmp/noexec.sh"
+    done
+    for w in /no/such/executable /tmp/noexec.sh /bin/false; do
+        out=$(RUN "timeout -k 5 90 prterun --prtemca plm_base_verbose 5 \
+                      --host node2:2,node3:2 -np 4 --map-by node $w" 2>&1); rc=$?
+        n=$(echo "$out" | grep -c 'got update_proc_state for vpid')
+        c=$(echo "$out" | grep -o 'got update_proc_state for vpid [0-9]*' | sort -u | wc -l | tr -d ' ')
+        [ "$rc" != 0 ] && [ "$n" = 4 ] && [ "$c" = 4 ] \
+            && ok "each of the 4 procs of $w is reported to the HNP once" \
+            || bad "$n reports naming $c procs for the 4 of $w (rc=$rc)"
+    done
     c=$(prted_count 1 2 3 4 5 6 7 8 9 10)
     [ "$c" = 0 ] && ok "...and no daemon is left behind" \
                  || bad "$c stray prted after a failed start"
