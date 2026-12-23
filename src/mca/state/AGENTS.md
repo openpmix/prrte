@@ -348,8 +348,9 @@ run on a parked thread, so "fixing" the callback in isolation would have
 deadlocked. The two halves were consistently wrong in a way that
 cancelled out.
 
-The correct shape is the caddy/threadshift pattern, and it is what both
-live paths now use:
+The correct shape is the caddy/threadshift pattern, and it is what the
+live paths use - `state_dvm.c` on the master, and the job-cleanup command in
+`src/prted/prted_comm.c` on a daemon:
 
 ```c
 /* on the progress thread: issue and return, handing over the caddy */
@@ -360,15 +361,14 @@ return;
 static void dereg_complete(pmix_status_t status, void *cbdata)
 {
     PRTE_PMIX_THREADSHIFT((prte_state_caddy_t *) cbdata,
-                          prte_event_base, job_teardown);
+                          prte_event_base, resume_teardown);
 }
 ```
 
 `state_dvm.c` splits `check_complete` → `check_complete_resume` this way,
-and `state_prted.c` splits `track_procs` → `job_teardown`. The caddy
-carries the job across the hop; note that a **proc**-state activation
-leaves `caddy->jdata` NULL, so `state_prted.c` takes a reference of its
-own before handing it over.
+and the caddy carries the job across the hop. `state_prted.c` deregisters
+nothing: a daemon whose own procs have ended says so to the master, and keeps
+the namespace until the master says the job is over everywhere.
 
 Two deliberate exceptions, both of which pass `NULL` as the callback so
 that **PMIx blocks on its own lock** and no PRRTE object is touched from
@@ -387,13 +387,8 @@ Nothing is dispatched *concurrently* — there is still only one thread — so
 a second activation of the same state cannot interleave *inside* either
 half; it queues behind them. But a continuation must not assume the world
 is unchanged since the first half ran. Re-check anything you cached, and
-keep the re-entry guards ahead of the hand-off: `state_prted.c` sets
-`PRTE_JOB_TERM_NOTIFIED` before it issues the deregistration precisely so
-a second `TERMINATED` cannot re-enter the branch while the continuation is
-pending. State another event may need whole belongs in the first half: a
-grow of the job (`PMIX_SPAWN_ADD_TO_NSPACE`) can be dispatched while the
-deregistration is out, so `state_prted.c` releases the job's map before it
-issues it, and `job_teardown` touches nothing the grow puts back. The job
+keep the re-entry guards ahead of the hand-off. State another event may need
+whole belongs in the first half. The job
 object itself is safe — the caddy holds a reference, and
 the only other remover of a `prte_job_data` slot is the `prte_job_t`
 destructor.

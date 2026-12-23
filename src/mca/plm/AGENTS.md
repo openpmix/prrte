@@ -397,8 +397,9 @@ thread-safe on the progress thread) and switches on
 
   Two things about this path are worth internalizing. **Every rejection
   must happen before the job is added to `session->jobs`** — that array
-  borrows its entries and nothing ever removes one, so a job rejected
-  afterwards stays as a phantom for the life of the session. And **the job
+  borrows its entries, so a job rejected afterwards stays as a phantom for the
+  life of the session unless `prte_plm_base_leave_session()` takes it out. And
+  **the job
   arrives with no namespace, so this is where it is named**: the requester
   cannot name it (the jobid counter is the HNP's), and an empty namespace
   is a *wildcard* to `PMIx_Check_nspace`, so an unnamed job matches every

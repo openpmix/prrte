@@ -714,6 +714,13 @@ build_linux() {
                 /prrte-src/contrib/dockerswarm/proctable.c \
                 -I"$PMIX_PREFIX/include" -L"$PMIX_PREFIX/lib" -Wl,-rpath,"$PMIX_PREFIX/lib" -lpmix
 
+            # psetmember: a bare PMIx client whose ranks define and delete process
+            # sets, and say what each is told of them.
+            echo ">>>> psetmember (process set) test client"
+            gcc ${asan_cflags:-} -O0 -g -o /opt/prte/prte/bin/psetmember \
+                /prrte-src/contrib/dockerswarm/psetmember.c \
+                -I"$PMIX_PREFIX/include" -L"$PMIX_PREFIX/lib" -Wl,-rpath,"$PMIX_PREFIX/lib" -lpmix
+
             # groupcon: a bare PMIx client that drives a group construct and
             # destruct.  The interesting half of a group collective runs in
             # grp_release on EVERY daemon: it registers the result with its

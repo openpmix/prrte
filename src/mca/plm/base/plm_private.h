@@ -90,6 +90,17 @@ PRTE_EXPORT int prte_plm_base_create_jobid(prte_job_t *jdata);
  * job is not one the master holds: there is then no user to run it as. */
 PRTE_EXPORT int prte_plm_base_job_owner(prte_job_t *jdata, const pmix_proc_t *sender,
                                         const pmix_proc_t *proxy);
+/* A process set name is unique in the DVM, as a group's ID is. It is in use
+ * when it is another accepted job's (one given to jdata itself is not counted;
+ * jdata may be NULL) that has not ended, was defined by a job-control request
+ * and the job of a member has not ended, or is the namespace of a job. Master
+ * only. */
+PRTE_EXPORT bool prte_plm_base_pset_in_use(prte_job_t *jdata, const char *name);
+/* Check the process set names jdata's apps were given (PMIX_PSET_NAME):
+ * PRTE_EXISTS if one is in use, or is given to two of the apps. That name is
+ * then returned in name, for the caller to free. PRTE_SUCCESS otherwise. Master
+ * only. */
+PRTE_EXPORT int prte_plm_base_check_psets(prte_job_t *jdata, char **name);
 /* Load nspace with the next "base@N" no job or tool of ours holds */
 PRTE_EXPORT int prte_plm_base_next_jobid(pmix_nspace_t nspace);
 

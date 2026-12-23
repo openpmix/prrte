@@ -340,6 +340,17 @@ pmix_status_t prte_server_send_request(uint8_t cmd, prte_pmix_server_req_t *req)
             PMIX_DATA_BUFFER_RELEASE(buf);
             return rc;
         }
+    } else if (PRTE_PMIX_PSET == cmd) {
+        /* the targets of the request - a deletion has none */
+        rc = PMIx_Data_pack(NULL, buf, &req->nprocs, 1, PMIX_SIZE);
+        if (PMIX_SUCCESS == rc && 0 < req->nprocs) {
+            rc = PMIx_Data_pack(NULL, buf, req->procs, req->nprocs, PMIX_PROC);
+        }
+        if (PMIX_SUCCESS != rc) {
+            PMIX_ERROR_LOG(rc);
+            PMIX_DATA_BUFFER_RELEASE(buf);
+            return rc;
+        }
     }
     /* PRTE_PMIX_GROUP_CTXID has no field of its own - it asks for a number
      * and nothing about that number depends on the requestor. Keep this in

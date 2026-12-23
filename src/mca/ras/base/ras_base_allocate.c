@@ -1800,6 +1800,7 @@ respond:
              * prte_plm_base_spawn_alloc_failed() reaches for it directly for
              * the same reason.  (errmgr/dvm's job_errors() also handles a
              * nameless job now, and safely; this does not depend on that.) */
+            prte_plm_base_leave_session(req->jdata);
             prte_plm_base_spawn_response(prte_pmix_convert_job_state_to_error(PRTE_JOB_STATE_ALLOC_FAILED),
                                          req->jdata);
         }

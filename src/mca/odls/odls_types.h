@@ -61,6 +61,7 @@ typedef uint8_t prte_daemon_cmd_flag_t;
 #define PRTE_DAEMON_HALT_DVM_CMD         (prte_daemon_cmd_flag_t) 20
 #define PRTE_DAEMON_REPORT_JOB_COMPLETE  (prte_daemon_cmd_flag_t) 21
 #define PRTE_DAEMON_DEFINE_PSET          (prte_daemon_cmd_flag_t) 50
+#define PRTE_DAEMON_DELETE_PSET          (prte_daemon_cmd_flag_t) 51
 
 /* request proc resource usage */
 #define PRTE_DAEMON_TOP_CMD (prte_daemon_cmd_flag_t) 22

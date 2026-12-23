@@ -4983,6 +4983,7 @@ static int test_job_ended(void)
     PMIX_CONSTRUCT(&prte_grpcomm_globals.departed, pmix_list_t);
     PMIX_CONSTRUCT(&prte_grpcomm_globals.live_groups, pmix_list_t);
     PMIX_CONSTRUCT(&prte_pmix_server_globals.groups, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.psets, pmix_list_t);
     prte_grpcomm_release_bcast = stub_xcast;
     build_job("ended-dead", 8);
     map_job("ended-dead");
@@ -5201,6 +5202,7 @@ static int test_job_ended(void)
     PMIX_LIST_DESTRUCT(&prte_grpcomm_globals.live_groups);
     memset(&prte_grpcomm_globals.live_groups, 0, sizeof(prte_grpcomm_globals.live_groups));
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.groups);
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.psets);
     memset(&prte_pmix_server_globals.groups, 0, sizeof(prte_pmix_server_globals.groups));
     if (ops_made) {
         PMIX_LIST_DESTRUCT(&prte_grpcomm_globals.group_ops);

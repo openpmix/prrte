@@ -310,7 +310,7 @@ a string in `get_prted_comm_cmd_str()`.
 | `KILL_LOCAL_PROCS` | Kill the named procs, or all of them if the list is empty. |
 | `SIGNAL_LOCAL_PROCS` | Deliver a signal to the local procs a list of targets names - each a job and rank, `PMIX_RANK_WILDCARD` for the whole job; an empty list is every local proc. Built by `prte_plm_base_prted_signal_targets()`; a job is marked suspended or resumed only when the whole of it was signalled. |
 | `ADD_LOCAL_PROCS` / `DVM_ADD_PROCS` | Hand the launch message to `odls.launch_local_procs`. |
-| `DEFINE_PSET` | Register a process set with the local PMIx server. |
+| `DEFINE_PSET` / `DELETE_PSET` | Record or forget a process set, and tell the local PMIx server. The master did both before it broadcast, so it skips them here: by now it may have changed the set again. |
 | `EXIT_CMD` | Orderly shutdown once our children and routing children are gone. |
 | `HALT_VM_CMD` | Abnormal shutdown; notify attached tools, then terminate. |
 | `SHRINK_CMD` | We are being removed from the DVM (see below). |

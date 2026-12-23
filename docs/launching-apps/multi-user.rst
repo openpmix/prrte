@@ -28,7 +28,12 @@ instead name root for all its users, with ``users=root`` in
 What a tool of another user may then do - signal a job, read its output,
 query it - is decided by the job's owner and its access list (see the
 ``users=`` and ``groups=`` runtime options, ``prterun --help
-runtime-options``).
+runtime-options``). The same decides which process sets and PMIx groups a
+query tells it of: those with a member in a job the user may access. It is
+told all the members of such a set or group. Asking for the members of any
+other gets ``PMIX_ERR_NO_PERMISSIONS``. To define or delete a process set, the
+user must be allowed to access the jobs of all its members (see
+:doc:`/how-things-work/process-groups`).
 
 Who a job's processes run as
 ----------------------------
