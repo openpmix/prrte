@@ -121,6 +121,11 @@ Ending a job
 
 When a job completes, its namespace is deregistered on every daemon
 (``PMIx_server_deregister_nspace()``: from the job-cleanup command the
-DVM master sends, in ``prted_comm.c``, from ``state_prted.c``, and from
-``state_dvm.c`` on the DVM master itself). The server then discards
-everything it held for the job.
+DVM master sends, in ``prted_comm.c``, and from ``state_dvm.c`` on the DVM
+master itself). The server then discards everything it held for the job, and
+takes the job's processes out of the process sets it keeps.
+
+A daemon does not deregister the namespace when its own processes of the
+job have ended, since the job may still be running on other nodes. Until
+the DVM master says that the job is over, processes on any node can still
+ask for the data of those that ran there.

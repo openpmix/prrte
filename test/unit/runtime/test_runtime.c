@@ -252,6 +252,7 @@ static int test_job_catchup_skips_pending_launch(void)
     int rc;
 
     reset_globals();
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.psets, pmix_list_t);
 
     /* slot 0 is the DVM's own job, which the catch-up never packs */
     dvm = make_job("catchup.dvm");
@@ -287,7 +288,77 @@ static int test_job_catchup_skips_pending_launch(void)
     CHECK("catchup: the count unpacks again", PMIX_SUCCESS == rc);
     CHECK("catchup: a launched job is caught up", 1 == njobs);
     PMIX_DATA_BUFFER_DESTRUCT(&buf);
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.psets);
 
+    reset_globals();
+    return failures;
+}
+
+/* A daemon joining the DVM is told of the process sets defined while it ran.
+ * One named at launch comes with its job. */
+static int test_catchup_psets(void)
+{
+    int failures = 0, rc;
+    prte_job_t *dvm, *app;
+    prte_pmix_server_pset_t *set;
+    prte_proc_type_t save_type = prte_process_info.proc_type;
+    pmix_data_buffer_t buf, again;
+    pmix_proc_t members[2];
+    pmix_nspace_t save_ns;
+
+    reset_globals();
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.psets, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.departed_jobs, pmix_list_t);
+    PMIX_LOAD_NSPACE(save_ns, PRTE_PROC_MY_NAME->nspace);
+
+    dvm = make_job("catchup.dvm");
+    prte_set_job_data_object(dvm);
+    PMIX_LOAD_NSPACE(PRTE_PROC_MY_NAME->nspace, "catchup.dvm");
+    /* the job itself is not at issue, so leave it to its own launch message */
+    app = make_job("catchup.app");
+    PRTE_FLAG_SET(app, PRTE_JOB_FLAG_LAUNCH_PENDING);
+    prte_set_job_data_object(app);
+
+    PMIX_LOAD_PROCID(&members[0], "catchup.app", 0);
+    PMIX_LOAD_PROCID(&members[1], "catchup.app", 1);
+    prte_pmix_server_pset_define("defined", members, 2);
+    set = PMIX_NEW(prte_pmix_server_pset_t);
+    set->name = strdup("launched");
+    PMIX_RETAIN(app);
+    set->jdata = app;
+    pmix_list_append(&prte_pmix_server_globals.psets, &set->super);
+    PMIX_LOAD_PROCID(&members[0], "catchup.gone", 0);
+    prte_pmix_server_pset_define("ended", members, 1);
+
+    prte_process_info.proc_type = PRTE_PROC_MASTER;
+    PMIX_DATA_BUFFER_CONSTRUCT(&buf);
+    PMIX_DATA_BUFFER_CONSTRUCT(&again);
+    CHECK("catchup sets: packing succeeds",
+          PRTE_SUCCESS == prte_util_pack_job_catchup(&buf, NULL) &&
+          PRTE_SUCCESS == prte_util_pack_job_catchup(&again, NULL));
+
+    /* the daemon that joined knows none of them */
+    prte_process_info.proc_type = PRTE_PROC_DAEMON;
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.psets);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.psets, pmix_list_t);
+    rc = prte_util_decode_job_catchup(&buf);
+    set = prte_pmix_server_pset_find("defined");
+    CHECK("catchup sets: a joining daemon learns of a set defined at run time",
+          PRTE_SUCCESS == rc && NULL != set && NULL == set->jdata && 2 == set->num_members &&
+          1 == set->members[1].rank);
+    CHECK("catchup sets: ...and of no other",
+          1 == pmix_list_get_size(&prte_pmix_server_globals.psets));
+    CHECK("catchup sets: ...and one that was here keeps what it has",
+          PRTE_SUCCESS == prte_util_decode_job_catchup(&again) &&
+          set == prte_pmix_server_pset_find("defined") &&
+          1 == pmix_list_get_size(&prte_pmix_server_globals.psets));
+
+    PMIX_DATA_BUFFER_DESTRUCT(&buf);
+    PMIX_DATA_BUFFER_DESTRUCT(&again);
+    prte_process_info.proc_type = save_type;
+    PMIX_LOAD_NSPACE(PRTE_PROC_MY_NAME->nspace, save_ns);
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.psets);
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.departed_jobs);
     reset_globals();
     return failures;
 }
@@ -3962,6 +4033,7 @@ int main(void)
     failures += test_progress_thread_cpus();
     failures += test_progress_thread_lifecycle();
     failures += test_job_catchup_skips_pending_launch();
+    failures += test_catchup_psets();
     failures += test_worker_pool();
     failures += test_paramfile_ordering();
     failures += test_show_help_target();

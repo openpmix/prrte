@@ -279,10 +279,19 @@ static void begin(prte_plm_grow_req_t *g)
     prte_job_t *jdata = g->target;
     prte_app_context_t *app, *app0;
     pmix_status_t status;
+    char *pset = NULL;
     int n, i;
 
     if (!target_running(jdata)) {
         status = PMIX_ERR_JOB_TERMINATED;
+        goto fail;
+    }
+    /* a process set name free when the request was accepted may since have been
+     * taken: until now the name was not the job's */
+    if (PRTE_SUCCESS != prte_plm_base_check_psets(g->req, &pset)) {
+        prte_show_help_job(g->req, "help-plm-base.txt", "pset-exists", true, jdata->nspace, pset);
+        free(pset);
+        status = PMIX_ERR_EXISTS;
         goto fail;
     }
     /* new ranks follow the job's, and new apps its apps. A job whose arrays

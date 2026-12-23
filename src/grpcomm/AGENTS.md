@@ -1336,6 +1336,10 @@ than appending a second, so the destruct after a reuse finds the group
 that is; and it drops a group once every member's job has ended
 (`prte_pmix_server_job_departed()`). The PMIx servers screen their own
 clients' requests against what they hold; this is the DVM-wide half (N07).
+An ID is shared by every job on the DVM, not kept per user, on purpose: two
+jobs of one user collide in the same way, and the PMIx servers find a group by
+its ID alone. `docs/how-things-work/process-groups.rst` tells users so, and to
+put a namespace in the ID.
 
 **One group ID, two memberships: every participant fails.** The PMIx
 server checks that the calls *it* collects for one ID name the same

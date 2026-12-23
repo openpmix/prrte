@@ -216,6 +216,105 @@ static bool target_usable(prte_job_t *tjob, const pmix_proc_t *requestor, uid_t 
     return true;
 }
 
+/* Was one of the first napps apps of this job given this process set name? */
+static bool names_pset(prte_job_t *jdata, int napps, const char *name)
+{
+    prte_app_context_t *app;
+    char *other;
+    bool same;
+    int n;
+
+    for (n = 0; n < napps && n < jdata->apps->size; n++) {
+        app = (prte_app_context_t *) pmix_pointer_array_get_item(jdata->apps, n);
+        other = NULL;
+        if (NULL == app ||
+            !prte_get_attribute(&app->attributes, PRTE_APP_PSET_NAME, (void **) &other,
+                                PMIX_STRING) ||
+            NULL == other) {
+            continue;
+        }
+        same = (0 == strcmp(name, other));
+        free(other);
+        if (same) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* See plm_private.h. A job is in its session's list from the moment it is
+ * accepted, before it is in the job pool, until it completes. The pool is read
+ * as well for a job whose session has been taken down while it runs. */
+bool prte_plm_base_pset_in_use(prte_job_t *jdata, const char *name)
+{
+    prte_pmix_server_pset_t *set;
+    prte_session_t *session;
+    prte_job_t *jptr;
+    pmix_nspace_t nspace;
+    int n, k;
+
+    for (n = 0; NULL != prte_sessions && n < prte_sessions->size; n++) {
+        session = (prte_session_t *) pmix_pointer_array_get_item(prte_sessions, n);
+        if (NULL == session || NULL == session->jobs) {
+            continue;
+        }
+        for (k = 0; k < session->jobs->size; k++) {
+            jptr = (prte_job_t *) pmix_pointer_array_get_item(session->jobs, k);
+            if (NULL != jptr && jptr != jdata && names_pset(jptr, jptr->apps->size, name)) {
+                return true;
+            }
+        }
+    }
+    for (n = 0; NULL != prte_job_data && n < prte_job_data->size; n++) {
+        jptr = (prte_job_t *) pmix_pointer_array_get_item(prte_job_data, n);
+        if (NULL != jptr && jptr != jdata && PRTE_JOB_STATE_UNTERMINATED > jptr->state &&
+            names_pset(jptr, jptr->apps->size, name)) {
+            return true;
+        }
+    }
+    /* a set defined while the DVM runs is no job's */
+    set = prte_pmix_server_pset_find(name);
+    if (NULL != set && NULL == set->jdata && prte_pmix_server_pset_live(set)) {
+        return true;
+    }
+    /* a namespace is at most PMIX_MAX_NSLEN characters, and the lookup
+     * compares only that many: a longer name is no job's. An empty one
+     * would match any job */
+    if ('\0' != name[0] && PMIX_MAX_NSLEN >= strlen(name)) {
+        PMIX_LOAD_NSPACE(nspace, name);
+        if (NULL != prte_get_job_data_object(nspace)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* see plm_private.h */
+int prte_plm_base_check_psets(prte_job_t *jdata, char **name)
+{
+    prte_app_context_t *app;
+    char *pset;
+    int n;
+
+    *name = NULL;
+    for (n = 0; n < jdata->apps->size; n++) {
+        app = (prte_app_context_t *) pmix_pointer_array_get_item(jdata->apps, n);
+        pset = NULL;
+        if (NULL == app ||
+            !prte_get_attribute(&app->attributes, PRTE_APP_PSET_NAME, (void **) &pset,
+                                PMIX_STRING) ||
+            NULL == pset) {
+            continue;
+        }
+        if (names_pset(jdata, n, pset) || prte_plm_base_pset_in_use(jdata, pset)) {
+            *name = pset;
+            return PRTE_EXISTS;
+        }
+        free(pset);
+    }
+    return PRTE_SUCCESS;
+}
+
 /* see plm_private.h */
 int prte_plm_base_check_targets(prte_job_t *jdata, const pmix_proc_t *requestor,
                                 pmix_nspace_t ns)
@@ -458,6 +557,21 @@ void prte_plm_base_spawn_alloc_granted(prte_job_t *jdata, const char *alloc_id)
     prte_plm.spawn(jdata);
 }
 
+void prte_plm_base_leave_session(prte_job_t *jdata)
+{
+    int n;
+
+    if (NULL == jdata->session || NULL == jdata->session->jobs) {
+        return;
+    }
+    /* by identity, not by namespace - see check_complete_resume() in state/dvm */
+    for (n = 0; n < jdata->session->jobs->size; n++) {
+        if (jdata == (prte_job_t *) pmix_pointer_array_get_item(jdata->session->jobs, n)) {
+            pmix_pointer_array_set_item(jdata->session->jobs, n, NULL);
+        }
+    }
+}
+
 void prte_plm_base_spawn_alloc_failed(prte_job_t *jdata, pmix_status_t status)
 {
     PMIX_OUTPUT_VERBOSE((2, prte_plm_base_framework.framework_output,
@@ -476,6 +590,7 @@ void prte_plm_base_spawn_alloc_failed(prte_job_t *jdata, pmix_status_t status)
      * status is reported by the allocator itself, through show_help and its
      * own events. */
     PRTE_HIDE_UNUSED_PARAMS(status);
+    prte_plm_base_leave_session(jdata);
     prte_plm_base_spawn_response(PMIX_ERR_JOB_ALLOC_FAILED, jdata);
 }
 
@@ -1144,6 +1259,16 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
             }
         }
 
+        /* A process set name is unique in the DVM */
+        tmp = NULL;
+        rc = prte_plm_base_check_psets(jdata, &tmp);
+        if (PRTE_SUCCESS != rc) {
+            prte_show_help_job(jdata, "help-plm-base.txt", "pset-exists", true,
+                               PRTE_JOB_NSPACE(jdata), tmp);
+            free(tmp);
+            goto ANSWER_LAUNCH;
+        }
+
         /* Procs to be added to a running job belong to that job: its
          * session, its spawn tree, its owner.  The request is checked here,
          * where its requester can still be told why it was refused, and goes
@@ -1422,6 +1547,9 @@ addhosts:
             PMIX_RELEASE(jdata);
             jdata = NULL;
             own_jdata = false;
+        } else if (NULL != jdata) {
+            /* refused after its session took it */
+            prte_plm_base_leave_session(jdata);
         }
 
         /* setup the response */

@@ -1137,6 +1137,130 @@ static prte_node_t *pool_node(const char *name, prte_node_state_t state)
  * target, or colocated with a job's procs - goes on the nodes of the
  * session holding them, and only where its user may use that session.
  */
+/* a job as a launch request brings it, its apps given these process set names */
+static prte_job_t *pset_job(const char *nspace, const char *first, const char *second)
+{
+    prte_job_t *jdata = PMIX_NEW(prte_job_t);
+    prte_app_context_t *app;
+    const char *names[2] = {first, second};
+    int n;
+
+    PMIX_LOAD_NSPACE(jdata->nspace, nspace);
+    for (n = 0; n < 2; n++) {
+        app = PMIX_NEW(prte_app_context_t);
+        app->idx = n;
+        if (NULL != names[n]) {
+            prte_set_attribute(&app->attributes, PRTE_APP_PSET_NAME, PRTE_ATTR_GLOBAL,
+                               (void *) names[n], PMIX_STRING);
+        }
+        pmix_pointer_array_set_item(jdata->apps, n, app);
+        jdata->num_apps++;
+    }
+    return jdata;
+}
+
+/* what a job giving its apps these names would be told */
+static int pset_try(const char *first, const char *second, const char *taken)
+{
+    prte_job_t *jdata = pset_job("pset.new", first, second);
+    char *name = NULL;
+    int rc;
+
+    rc = prte_plm_base_check_psets(jdata, &name);
+    if ((NULL == taken) != (NULL == name) || (NULL != taken && 0 != strcmp(taken, name))) {
+        rc = PRTE_ERROR;
+    }
+    free(name);
+    PMIX_RELEASE(jdata);
+    return rc;
+}
+
+/*
+ * A process set name is unique in the DVM. It is a job's from the moment the
+ * job is accepted, which is before the job is in the job pool, until the job
+ * completes.
+ */
+static int test_pset_names(void)
+{
+    int failures = 0;
+    bool made = (NULL == prte_sessions);
+    prte_session_t *session;
+    prte_job_t *held;
+
+    if (made) {
+        prte_sessions = PMIX_NEW(pmix_pointer_array_t);
+        pmix_pointer_array_init(prte_sessions, 8, INT32_MAX, 8);
+    }
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.psets, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.departed_jobs, pmix_list_t);
+    session = PMIX_NEW(prte_session_t);
+    session->session_id = 4711;
+    prte_set_session_object(session);
+    held = pset_job("pset.held", NULL, "taken");
+    pmix_pointer_array_add(session->jobs, held);
+
+    CHECK("pset: a job naming no set is accepted", PRTE_SUCCESS == pset_try(NULL, NULL, NULL));
+    CHECK("pset: a new name is accepted", PRTE_SUCCESS == pset_try("one", "two", NULL));
+    CHECK("pset: an accepted job's name is refused",
+          PRTE_EXISTS == pset_try("one", "taken", "taken"));
+    CHECK("pset: one name for two apps of a job is refused",
+          PRTE_EXISTS == pset_try("one", "one", "one"));
+    {
+        char *name = NULL;
+
+        CHECK("pset: a job is not in its own way",
+              PRTE_SUCCESS == prte_plm_base_check_psets(held, &name) && NULL == name);
+    }
+
+    /* a job refused after it was accepted gives its names back */
+    held->session = session;
+    prte_plm_base_leave_session(held);
+    held->session = NULL;
+    CHECK("pset: a refused job leaves its session",
+          NULL == pmix_pointer_array_get_item(session->jobs, 0));
+    /* a job whose session has gone is found in the pool, until it ends */
+    CHECK("pset: a name no job holds is free", PRTE_SUCCESS == pset_try("taken", NULL, NULL));
+    CHECK("pset: register the job", PRTE_SUCCESS == prte_set_job_data_object(held));
+    held->state = PRTE_JOB_STATE_RUNNING;
+    CHECK("pset: a running job's name is refused", PRTE_EXISTS == pset_try("taken", NULL, "taken"));
+    held->state = PRTE_JOB_STATE_TERMINATED;
+    CHECK("pset: ...and is free when the job has ended",
+          PRTE_SUCCESS == pset_try("taken", NULL, NULL));
+    CHECK("pset: a job's namespace is refused",
+          PRTE_EXISTS == pset_try("pset.held", NULL, "pset.held"));
+
+    /* a set defined while the DVM runs has its name for as long as the job of
+     * a member is here */
+    {
+        prte_pmix_server_pset_t *set = PMIX_NEW(prte_pmix_server_pset_t);
+
+        set->name = strdup("defined");
+        set->num_members = 1;
+        set->members = (pmix_proc_t *) calloc(1, sizeof(pmix_proc_t));
+        PMIX_LOAD_PROCID(&set->members[0], "pset.held", 0);
+        pmix_list_append(&prte_pmix_server_globals.psets, &set->super);
+        CHECK("pset: the name of a set defined at run time is refused",
+              PRTE_EXISTS == pset_try("defined", NULL, "defined"));
+        PMIX_LOAD_PROCID(&set->members[0], "pset.gone", 0);
+        CHECK("pset: ...and is free when its members' jobs have gone",
+              PRTE_SUCCESS == pset_try("defined", NULL, NULL));
+    }
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.psets);
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.departed_jobs);
+
+    PMIX_RELEASE(held);
+    pmix_pointer_array_set_item(prte_sessions, session->index, NULL);
+    PMIX_RELEASE(session);
+    if (made) {
+        PMIX_RELEASE(prte_sessions);
+        prte_sessions = NULL;
+    }
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_pset_names\n");
+    }
+    return failures;
+}
+
 static int test_target_session(void)
 {
     int failures = 0;
@@ -2313,6 +2437,7 @@ int main(void)
     failures += test_naming();
     failures += test_job_owner();
     failures += test_target_session();
+    failures += test_pset_names();
     failures += test_state_update_wire();
     failures += test_remote_launch_wire();
     failures += test_launch_answered_without_job();

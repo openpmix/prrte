@@ -129,12 +129,6 @@ static void regcbfunc(pmix_status_t status, void *cbdata)
     prte_event_active(&cd->ev, PRTE_EV_WRITE, 1);
 }
 
-/* Nothing waits to hear that PMIx has let go of a proc that had ended */
-static void ended_client_done(pmix_status_t status, void *cbdata)
-{
-    PRTE_HIDE_UNUSED_PARAMS(status, cbdata);
-}
-
 /* how many of the job's procs here have yet to end */
 static int count_unended(prte_job_t *jdata)
 {
@@ -190,7 +184,7 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
     pmix_topology_t topo;
     prte_job_t *parent = NULL;
     pmix_data_array_t darray, lparray;
-    bool flag, newpset, rejoined;
+    bool flag, newpset;
     prte_attr_state_t astate;
     int nlocal;
 
@@ -210,12 +204,6 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
         PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
         return PRTE_ERR_NOT_FOUND;
     }
-
-    /* A job that has grown and is not an update of what PMIx holds is one it
-     * is given whole: we either had finished with the job and are taking it
-     * up again, or never held it */
-    rejoined = prte_get_attribute(&jdata->attributes, PRTE_JOB_GROW_RANK, NULL, PMIX_UINT32) &&
-               !PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_NSPACE_UPDATE);
 
     /* setup the info list */
     PMIX_INFO_LIST_START(info);
@@ -427,24 +415,6 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
                                 PMIX_INFO_LIST_RELEASE(info);
                                 rc = prte_pmix_convert_status(ret);
                                 goto errout;
-                            }
-                        } else if (rejoined &&
-                                   PMIX_CHECK_NSPACE(jdata->nspace, pptr->name.nspace)) {
-                            /* One that has ended, in a namespace PMIx forgot
-                             * when the last proc here ended and is now being
-                             * given again. It would take a request for this
-                             * proc's data for one that came ahead of the
-                             * proc, and hold it. So let it know the proc and
-                             * then that it has gone, which is what it is told
-                             * of any other. The two and the registration
-                             * below are taken in the order they are made. */
-                            ret = PMIx_server_register_client(&pptr->name, uid, gid,
-                                                              (void*)pptr, NULL, NULL);
-                            if (PMIX_SUCCESS != ret && PMIX_OPERATION_SUCCEEDED != ret) {
-                                PMIX_ERROR_LOG(ret);
-                            } else {
-                                PMIx_server_deregister_client(&pptr->name, ended_client_done,
-                                                              NULL);
                             }
                         }
                     }
@@ -770,6 +740,9 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
                 }
             }
             if (NULL == pset) {
+                /* the name is this job's now, so any other set of that name
+                 * is one whose jobs have ended */
+                prte_pmix_server_pset_forget(tmp);
                 pset = PMIX_NEW(prte_pmix_server_pset_t);
                 pset->name = strdup(tmp);
                 PMIX_RETAIN(jdata);
@@ -1110,9 +1083,8 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
      * and PMIx is told that this is an update of the namespace it holds.
      * Its count of the job's procs here is then the ones still running plus
      * the ones it is about to be given - a proc that has ended has already
-     * left that count, and would otherwise be waited for. The same goes for
-     * a job we had finished with, though PMIx is given that one anew. */
-    nlocal = rejoined ? count_unended(jdata) : (int) jdata->num_local_procs;
+     * left that count, and would otherwise be waited for. */
+    nlocal = (int) jdata->num_local_procs;
     if (PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_NSPACE_UPDATE)) {
 #if PRTE_PMIX_NSPACE_UPDATE
         flag = true;

@@ -790,48 +790,35 @@ void prte_daemon_recv(int status, pmix_proc_t *sender,
 
         /****    DEFINE PSET    ****/
     case PRTE_DAEMON_DEFINE_PSET:
-        // get pset name
-        n = 1;
-        ret = PMIx_Data_unpack(NULL, buffer, &cmd_str, &n, PMIX_STRING);
-        if (PMIX_SUCCESS != ret) {
-            PRTE_ERROR_LOG(ret);
-            goto CLEANUP;
-        }
-        // get number of target procs
-        n = 1;
-        ret = PMIx_Data_unpack(NULL, buffer, &num_procs, &n, PMIX_INT32);
+        ret = prte_pmix_server_pset_unpack(buffer, &cmd_str, &pptr, &num_procs);
         if (PMIX_SUCCESS != ret) {
             PMIX_ERROR_LOG(ret);
-            free(cmd_str);
             goto CLEANUP;
         }
-        // create space for them
-        pptr = PMIx_Proc_create(num_procs);
-        if (NULL == pptr) {
-            PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
-            free(cmd_str);
-            goto CLEANUP;
+        /* the master defined it here before it told anyone, and may have
+         * deleted it since */
+        if (!PRTE_PROC_IS_MASTER) {
+            prte_pmix_server_pset_define(cmd_str, pptr, num_procs);
         }
-        // unpack the targets - all of them, or the set is not the one sent
-        n = num_procs;
-        ret = PMIx_Data_unpack(NULL, buffer, pptr, &n, PMIX_PROC);
-        if (PMIX_SUCCESS == ret && n != num_procs) {
-            ret = PMIX_ERR_UNPACK_READ_PAST_END_OF_BUFFER;
-        }
-        if (PMIX_SUCCESS != ret) {
-            PMIX_ERROR_LOG(ret);
-            free(cmd_str);
-            PMIx_Proc_free(pptr, num_procs);
-            goto CLEANUP;
-        }
-        // define the pset
-        ret = PMIx_server_define_process_set(pptr, num_procs, cmd_str);
         free(cmd_str);
         cmd_str = NULL;
         PMIx_Proc_free(pptr, num_procs);
+        break;
+
+        /****    DELETE PSET    ****/
+    case PRTE_DAEMON_DELETE_PSET:
+        n = 1;
+        ret = PMIx_Data_unpack(NULL, buffer, &cmd_str, &n, PMIX_STRING);
         if (PMIX_SUCCESS != ret) {
             PMIX_ERROR_LOG(ret);
+            goto CLEANUP;
         }
+        /* as above - and the name may be another set's by now */
+        if (!PRTE_PROC_IS_MASTER && NULL != cmd_str) {
+            prte_pmix_server_pset_delete(cmd_str);
+        }
+        free(cmd_str);
+        cmd_str = NULL;
         break;
 
         /****    EXIT COMMAND    ****/
@@ -1118,6 +1105,8 @@ static const char *get_prted_comm_cmd_str(int command)
 
     case PRTE_DAEMON_DEFINE_PSET:
         return "PRTE_DAEMON_DEFINE_PSET";
+    case PRTE_DAEMON_DELETE_PSET:
+        return "PRTE_DAEMON_DELETE_PSET";
 
     case PRTE_DAEMON_TOP_CMD:
         return "PRTE_DAEMON_TOP_CMD";

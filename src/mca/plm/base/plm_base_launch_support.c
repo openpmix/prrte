@@ -4280,6 +4280,7 @@ static void grow_failed_release_cache(void)
     for (i = 0; i < failed.size; i++) {
         jptr = (prte_job_t *) pmix_pointer_array_get_item(&failed, i);
         if (NULL != jptr) {
+            prte_plm_base_leave_session(jptr);
             prte_plm_base_spawn_response(prte_pmix_convert_job_state_to_error(PRTE_JOB_STATE_ALLOC_FAILED),
                                          jptr);
         }

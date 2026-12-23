@@ -268,6 +268,45 @@ static bool query_permitted(prte_pmix_server_op_caddy_t *cd, pmix_query_t *q, pr
     return prte_pmix_server_request_permitted(&cd->proct, q->qualifiers, q->nqual, jdata);
 }
 
+/* May the requester of this query see a process set or a group - its name and
+ * its members? One who may access the job of any of its members may. A process
+ * set named at launch is one job's, recorded with it; a group's members may
+ * come from several */
+static bool set_visible(prte_pmix_server_op_caddy_t *cd, pmix_query_t *q,
+                        const prte_pmix_server_pset_t *set)
+{
+    size_t n;
+
+    if (NULL != set->jdata) {
+        return query_permitted(cd, q, set->jdata);
+    }
+    for (n = 0; n < set->num_members; n++) {
+        /* the members of one job are together, so ask once for each run */
+        if (0 < n && PMIX_CHECK_NSPACE(set->members[n].nspace, set->members[n - 1].nspace)) {
+            continue;
+        }
+        if (query_permitted(cd, q, prte_get_job_data_object(set->members[n].nspace))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* how many sets of a list the requester may see */
+static size_t count_visible(prte_pmix_server_op_caddy_t *cd, pmix_query_t *q, pmix_list_t *sets)
+{
+    prte_pmix_server_pset_t *ps;
+    size_t num = 0;
+
+    PMIX_LIST_FOREACH(ps, sets, prte_pmix_server_pset_t)
+    {
+        if (set_visible(cd, q, ps)) {
+            ++num;
+        }
+    }
+    return num;
+}
+
 /* ==================================================================== *
  * Which nodes a query may tell its caller about.
  *
@@ -1305,7 +1344,7 @@ static void _query(int sd, short args, void *cbdata)
                 }
 
             } else if (PMIx_Check_key(q->keys[n], PMIX_QUERY_NUM_PSETS)) {
-                sz = pmix_list_get_size(&prte_pmix_server_globals.psets);
+                sz = count_visible(cd, q, &prte_pmix_server_globals.psets);
                 PMIX_INFO_LIST_ADD(rc, results, PMIX_QUERY_NUM_PSETS, &sz, PMIX_SIZE);
                 if (PMIX_SUCCESS != rc) {
                     PMIX_ERROR_LOG(rc);
@@ -1317,7 +1356,9 @@ static void _query(int sd, short args, void *cbdata)
                 ans = NULL;
                 PMIX_LIST_FOREACH(ps, &prte_pmix_server_globals.psets, prte_pmix_server_pset_t)
                 {
-                    PMIx_Argv_append_nosize(&ans, ps->name);
+                    if (set_visible(cd, q, ps)) {
+                        PMIx_Argv_append_nosize(&ans, ps->name);
+                    }
                 }
                 if (NULL == ans) {
                     tmp = NULL;
@@ -1356,6 +1397,10 @@ static void _query(int sd, short args, void *cbdata)
                     ret = PMIX_ERR_NOT_FOUND;
                     goto done;
                 }
+                if (!set_visible(cd, q, psptr)) {
+                    ret = PMIX_ERR_NO_PERMISSIONS;
+                    goto done;
+                }
                 /* define the array that holds the membership - no need to allocate anything if we are careful */
                 dry.array = psptr->members;
                 dry.type = PMIX_PROC;
@@ -1383,7 +1428,7 @@ static void _query(int sd, short args, void *cbdata)
                 }
 
             } else if (PMIx_Check_key(q->keys[n], PMIX_QUERY_NUM_GROUPS)) {
-                sz = pmix_list_get_size(&prte_pmix_server_globals.groups);
+                sz = count_visible(cd, q, &prte_pmix_server_globals.groups);
                 PMIX_INFO_LIST_ADD(rc, results, PMIX_QUERY_NUM_GROUPS, &sz, PMIX_SIZE);
                 if (PMIX_SUCCESS != rc) {
                     PMIX_ERROR_LOG(rc);
@@ -1395,7 +1440,9 @@ static void _query(int sd, short args, void *cbdata)
                 ans = NULL;
                 PMIX_LIST_FOREACH(ps, &prte_pmix_server_globals.groups, prte_pmix_server_pset_t)
                 {
-                    PMIx_Argv_append_nosize(&ans, ps->name);
+                    if (set_visible(cd, q, ps)) {
+                        PMIx_Argv_append_nosize(&ans, ps->name);
+                    }
                 }
                 tmp = PMIx_Argv_join(ans, ',');
                 PMIx_Argv_free(ans);
@@ -1419,6 +1466,10 @@ static void _query(int sd, short args, void *cbdata)
                 }
                 if (NULL == grp) {
                     ret = PMIX_ERR_NOT_FOUND;
+                    goto done;
+                }
+                if (!set_visible(cd, q, grp)) {
+                    ret = PMIX_ERR_NO_PERMISSIONS;
                     goto done;
                 }
                 /* Check if there are any entries in the group */

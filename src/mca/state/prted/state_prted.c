@@ -333,31 +333,6 @@ cleanup:
     PMIX_RELEASE(caddy);
 }
 
-static void job_teardown(int fd, short argc, void *cbdata);
-
-/* Completion of the nspace deregistration.
- *
- * This runs on the PMIx progress thread, so it does nothing but hand the
- * caddy back to ours - the teardown it resumes touches prte_job_t,
- * prte_node_t and the RML, none of which may be reached from here.
- *
- * It used to block instead: PMIx was handed a callback that woke a
- * prte_pmix_lock_t directly and track_procs sat in PRTE_PMIX_WAIT_THREAD
- * until it fired.  prte_event_base has no progress thread of its own
- * (event.c: "PRTE tools block in their own loop over the event base"), so
- * that parked the ONE thread driving it and the daemon went deaf - no RML,
- * no IOF, no other state transition - for however long PMIx took to tear
- * the nspace down, which includes its per-peer filesystem epilog.  It also
- * only worked at all because the wakeup was direct: the thread-shifted
- * wakeup the golden rule asks for could never have run on a parked thread. */
-static void dereg_complete(pmix_status_t status, void *cbdata)
-{
-    prte_state_caddy_t *caddy = (prte_state_caddy_t *) cbdata;
-    PRTE_HIDE_UNUSED_PARAMS(status);
-
-    PRTE_PMIX_THREADSHIFT(caddy, prte_event_base, job_teardown);
-}
-
 #if PRTE_PMIX_DEREG_DEPARTS
 /* Nothing waits on a client's deregistration - see track_procs */
 static void dereg_client_done(pmix_status_t status, void *cbdata)
@@ -369,12 +344,12 @@ static void dereg_client_done(pmix_status_t status, void *cbdata)
 /* Release what the job holds of our nodes: its procs' places on them, and
  * the map that named them.
  *
- * Done before the job is handed to PMIx for deregistration, and not when that
- * completes, so that nothing can find it half done. A job may be grown
- * (PMIX_SPAWN_ADD_TO_NSPACE) after its last proc here has gone, and the
- * launch message that does it is dispatched like any other event: either it
- * finds the job as it was, or it finds PRTE_JOB_TERM_NOTIFIED set and the map
- * gone, and puts back what is released here (merge_grow, in the odls). */
+ * Done in the event that sets PRTE_JOB_TERM_NOTIFIED, so that nothing can find
+ * it half done. A job may be grown (PMIX_SPAWN_ADD_TO_NSPACE) after its last
+ * proc here has gone, and the launch message that does it is dispatched like
+ * any other event: either it finds the job as it was, or it finds that mark
+ * set and the map gone, and puts back what is released here (merge_grow, in
+ * the odls). */
 static void release_map(prte_job_t *jdata)
 {
     prte_proc_t *pptr;
@@ -710,65 +685,28 @@ static void track_procs(int fd, short argc, void *cbdata)
             /* release the resources */
             release_map(jdata);
 
-            /* Tell the PMIx subsystem the job is complete, and resume the
-             * teardown when it says so.  The caddy carries the job across
-             * the hop; a proc-state activation leaves caddy->jdata NULL, so
-             * take a reference of our own for it here. */
-            caddy->jdata = jdata;
-            PMIX_RETAIN(jdata);
-            prte_pmix_server_access_job_done(jdata->nspace);
-            PMIx_server_deregister_nspace(jdata->nspace, dereg_complete, caddy);
-            /* the continuation owns the caddy now */
-            return;
+            /* if requested, check fd status for leaks */
+            if (prte_state_base.run_fdcheck) {
+                prte_state_base_check_fds(jdata);
+            }
+
+            /* That is all that ends here. This daemon has finished its share,
+             * which says nothing about the rest of the job: it may be running
+             * on every other node. So the namespace stays registered with our
+             * PMIx server, and the job object stays with us, until the master
+             * says the job is over everywhere - prted_comm.c's
+             * DVM_CLEANUP_JOB. Until then a peer on another node can ask us
+             * for the data, placement or binding of a proc that ran here, of
+             * which we may hold the only copy, and a process here can ask
+             * about the job or be in an operation with it.
+             *
+             * Nor is there anything to tell the data server. Each of these
+             * procs was purged at the PROC horizon as it died, and the
+             * namespace horizon is the master's to declare too. */
         }
     }
 
 cleanup:
-    PMIX_RELEASE(caddy);
-}
-
-/* The tail of track_procs' TERMINATED handling, resumed once PMIx has
- * finished deregistering the nspace.  Runs on the PRRTE progress thread. */
-static void job_teardown(int fd, short argc, void *cbdata)
-{
-    prte_state_caddy_t *caddy = (prte_state_caddy_t *) cbdata;
-    prte_job_t *jdata;
-    PRTE_HIDE_UNUSED_PARAMS(fd, argc);
-
-    PMIX_ACQUIRE_OBJECT(caddy);
-    jdata = caddy->jdata;
-
-    /* if requested, check fd status for leaks */
-    if (prte_state_base.run_fdcheck) {
-        prte_state_base_check_fds(jdata);
-    }
-
-    /* Nothing to tell the data server here.  This runs when THIS daemon's
-     * local procs of the job have terminated (num_terminated ==
-     * num_local_procs), which is not a lifetime ending: the job may still
-     * be running on every other node.  Each of those procs was purged at
-     * the PROC horizon as it died, and the namespace horizon is the
-     * master's to declare - it arrives as PRTE_DAEMON_DVM_CLEANUP_JOB_CMD
-     * when the job is over everywhere.
-     *
-     * The DVM-wide purge used to be sent from here, so on a multi-node job
-     * the first node to finish its share purged the whole namespace's data
-     * out of the MASTER's store while other nodes were still publishing
-     * into it. */
-
-    /* The resources are back, but the JOB OBJECT STAYS until the DVM says
-     * the job is over everywhere - prted_comm.c's DVM_CLEANUP_JOB.
-     *
-     * What we hold about a proc we hosted is the only copy of it: its
-     * placement and, since the launch message started scattering them, its
-     * binding.  This daemon finishing its own share says nothing about the
-     * rest of the job, and a peer still running on another node can ask us
-     * about one of these procs at any time until it does.  Releasing here
-     * answered those questions with silence - measured on peerinfo, 50 of
-     * 56 peer bindings when two daemons happened to finish early.
-     *
-     * Only the caddy's reference is dropped here; the one the job array
-     * holds is what keeps the object alive. */
     PMIX_RELEASE(caddy);
 }
 

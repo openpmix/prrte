@@ -235,9 +235,23 @@ object belongs to nobody but us. It is true from the unpack until the job
 is handed to a session; the `ANSWER_LAUNCH` error path releases it only
 while it is still ours. Anything that can reject the request must
 therefore run **before** the job is added to `session->jobs` — that array
-*borrows* its entries, so nothing ever removes or releases one, and a job
-rejected after being added stays there as a phantom for the life of the
-session.
+*borrows* its entries, and a job leaves it only by completing or being freed.
+What can only be refused later - its hosts, its own allocation - must take it
+out with `prte_plm_base_leave_session()`, or it stays there as a phantom for
+the life of the session.
+
+**A process set name is unique in the DVM**, as a group's ID is, and
+`prte_plm_base_check_psets()` refuses a request that repeats one with
+`PRTE_EXISTS`. `prte_plm_base_pset_in_use()` is what says a name is taken,
+and the request to define a set at run time asks it too
+(`prte_pmix_server_pset_request()`). It reads the names off the accepted
+jobs' apps, through `session->jobs`: a job is there from the moment it is
+accepted, while `prte_pmix_server_globals.psets` has its sets only once it is
+registered, several events later, and two requests could both pass in
+between. The sets defined at run time have no app to name them, so those it
+does take from `psets`. A request
+that adds procs to a running job is in no session's list, so its names are
+checked again as its apps join the job (`begin()` in `plm_base_job_grow.c`).
 
 **A spawn request arrives with no namespace — so name it, first thing.**
 The requester cannot name what it sends: the jobid counter is the HNP's,

@@ -559,8 +559,8 @@ data that never leaves this DVM.
 Two things that had to be got right here, both of which were once wrong:
 
 - **A daemon's share of a job finishing is not a lifetime ending.**
-  `state_prted.c`'s `job_teardown()` runs when the procs of a job that
-  *this daemon hosted* have terminated (`num_terminated ==
+  `state_prted.c`'s `track_procs()` finds when the procs of a job that
+  *this daemon hosted* have all terminated (`num_terminated ==
   num_local_procs`), which says nothing about the rest of the job. It used
   to send the DVM-wide purge from there, so the first node to finish its
   share purged the entire namespace's `APP` and `PROC` data out of the
