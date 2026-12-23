@@ -670,6 +670,28 @@ static bool report_child_jobs_separately(void)
     return PRTE_ATTR_IS_TRUE(&djob->attributes, PRTE_JOB_REPORT_CHILD_SEP);
 }
 
+/* Was every proc of the job started? num_launched cannot be asked: it counts
+ * the reports, and those of a job that ends at once can still be on their
+ * way. */
+static bool all_procs_started(prte_job_t *jdata)
+{
+    prte_proc_t *proc;
+    pmix_rank_t nstarted = 0;
+    int i;
+
+    for (i = 0; i < jdata->procs->size; i++) {
+        proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, i);
+        if (NULL == proc) {
+            continue;
+        }
+        if (PRTE_PROC_LAUNCH_STARTED != proc->launch) {
+            return false;
+        }
+        ++nstarted;
+    }
+    return (0 < nstarted && nstarted == jdata->num_procs);
+}
+
 static void check_complete(int fd, short args, void *cbdata)
 {
     prte_state_caddy_t *caddy = (prte_state_caddy_t *) cbdata;
@@ -753,8 +775,15 @@ static void check_complete(int fd, short args, void *cbdata)
         rc = prte_pmix_convert_rc(jdata->exit_code);
     }
 
-    /* if would be rare, but a very fast terminating job could conceivably
-     * reach here prior to the spawn requestor being notified of spawn */
+    /* A very fast terminating job can reach here before the spawn requestor
+     * has been told of the spawn. What it is owed is whether the spawn
+     * worked, not how the job ended: if every proc was started then it did,
+     * and the job's status is reported as that of any other job is. One that
+     * was cancelled in that time is still answered with an error. */
+    if (!PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_CANCELLED) &&
+        all_procs_started(jdata)) {
+        rc = PMIX_SUCCESS;
+    }
     rc = prte_plm_base_spawn_response(rc, jdata);
     if (PRTE_SUCCESS != rc) {
         PRTE_ERROR_LOG(rc);
