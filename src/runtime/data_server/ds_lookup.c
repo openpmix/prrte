@@ -162,6 +162,7 @@ static void lookup_timeout(int sd, short args, void *cbdata)
     PMIX_RELEASE(req);
 }
 
+#if PRTE_HAVE_DPP
 /* gather every key/value published for req->pset_name that the
  * requestor may see into one PMIX_PSET_INFO answer holding a data array.
  * Returns whether anything was found; with answers == NULL it only checks.
@@ -226,6 +227,7 @@ static bool collect_pset_info(prte_data_req_t *req, pmix_list_t *answers)
     pmix_list_append(answers, &rinfo->super);
     return true;
 }
+#endif
 
 size_t prte_ds_collect(prte_data_req_t *req, char **keys, pmix_list_t *answers,
                        bool *denied)
@@ -241,6 +243,7 @@ size_t prte_ds_collect(prte_data_req_t *req, char **keys, pmix_list_t *answers,
         pmix_output_verbose(10, prte_data_store.output,
                             "%s data server: looking for %s",
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), keys[i]);
+#if PRTE_HAVE_DPP
         /* PMIX_PSET_INFO returns everything published for the PSet */
         if (NULL != req->pset_name && PMIx_Check_key(keys[i], PMIX_PSET_INFO)) {
             if (collect_pset_info(req, answers)) {
@@ -248,6 +251,7 @@ size_t prte_ds_collect(prte_data_req_t *req, char **keys, pmix_list_t *answers,
             }
             continue;
         }
+#endif
         found = false;
         /* cycle across the stored data, looking for a match */
         for (k = 0; k < prte_data_store.store.size && !found; k++) {

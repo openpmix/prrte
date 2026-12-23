@@ -1452,6 +1452,7 @@ static void _query(int sd, short args, void *cbdata)
                     goto done;
                 }
 
+#if PRTE_HAVE_DPP
             } else if (PMIx_Check_key(q->keys[n], PMIX_QUERY_LAUNCH_PSET)) {
                 /* the pset the given proc was launched in */
                 pmix_proc_t *qual_proc = NULL;
@@ -1488,6 +1489,7 @@ static void _query(int sd, short args, void *cbdata)
                 if (PRTE_SUCCESS == rc) {
                     PMIX_INFO_LIST_ADD(rc, results, PMIX_QUERY_PSET_SOURCE_OP, &op, PMIX_UINT8);
                 }
+#endif
 
             } else if (PMIx_Check_key(q->keys[n], PMIX_ALLOCATED_NODELIST)) {
                 /* all nodes in the pool */

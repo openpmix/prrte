@@ -534,6 +534,20 @@ void pmix_server_register_params(void)
                                       PMIX_MCA_BASE_VAR_TYPE_BOOL,
                                       &prte_pmix_server_globals.require_pid_match);
 
+#if PRTE_HAVE_DPP
+    /* whether DPP (operations on process sets) is enabled */
+    prte_pmix_server_globals.dpp = true;
+    (void) pmix_mca_base_var_register("prte", "pmix", NULL, "dpp",
+                                      "Whether to carry out set operations on process sets (DPP) "
+                                      "offered through PMIx_Allocation_request(PMIX_ALLOC_SETOP); "
+                                      "when false they are refused with PMIX_ERR_NOT_SUPPORTED and "
+                                      "jobs get no launch process set of their own",
+                                      PMIX_MCA_BASE_VAR_TYPE_BOOL,
+                                      &prte_pmix_server_globals.dpp);
+#else
+    prte_pmix_server_globals.dpp = false;
+#endif
+
     /* whether or not to drop a session-level tool rendezvous point */
     prte_pmix_server_globals.session_server = false;
     (void) pmix_mca_base_var_register("prte", "pmix", NULL, "session_server",

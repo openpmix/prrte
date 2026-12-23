@@ -270,7 +270,9 @@ typedef struct {
 static const directive_type_t job_directive_types[] = {
     {PMIX_PREFIX, PMIX_STRING, PMIX_UNDEF},
     {PMIX_PSET_NAME, PMIX_STRING, PMIX_UNDEF},
+#if PRTE_HAVE_DPP
     {PMIX_PSETOP_ID, PMIX_STRING, PMIX_UNDEF},
+#endif
     {PMIX_MAPPER, PMIX_STRING, PMIX_UNDEF},
     {PMIX_ALLOC_ID, PMIX_STRING, PMIX_UNDEF},
     {PMIX_ALLOC_REQ_ID, PMIX_STRING, PMIX_UNDEF},
@@ -717,6 +719,7 @@ int prte_pmix_xfer_job_info(prte_job_t *jdata,
             prte_set_attribute(&jdata->attributes, PRTE_JOB_PSET_NAME, PRTE_ATTR_GLOBAL,
                                info->value.data.string, PMIX_STRING);
 
+#if PRTE_HAVE_DPP
             /*** SET OPERATION LAUNCHING THE JOB  ***/
         } else if (PMIX_CHECK_KEY(info, PMIX_PSETOP_ID)) {
             if (NULL == info->value.data.string) {
@@ -724,6 +727,7 @@ int prte_pmix_xfer_job_info(prte_job_t *jdata,
             }
             prte_set_attribute(&jdata->attributes, PRTE_JOB_PSETOP_ID, PRTE_ATTR_GLOBAL,
                                info->value.data.string, PMIX_STRING);
+#endif
 
             /*** CHILD INDEPENDENCE  ***/
         } else if (PMIX_CHECK_KEY(info, PMIX_SPAWN_CHILD_SEP)) {

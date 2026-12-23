@@ -313,10 +313,12 @@ static bool answers_request(prte_data_req_t *req, prte_data_object_t *data)
         return false;
     }
     for (i = 0; NULL != req->keys[i]; i++) {
+#if PRTE_HAVE_DPP
         /* PMIX_PSET_INFO asks for everything published for the PSet */
         if (PMIx_Check_key(req->keys[i], PMIX_PSET_INFO) && NULL != data->pset_name) {
             return true;
         }
+#endif
         PMIX_LIST_FOREACH(item, &data->info, prte_info_item_t) {
             if (PMIx_Check_key(item->info.key, req->keys[i])) {
                 return true;

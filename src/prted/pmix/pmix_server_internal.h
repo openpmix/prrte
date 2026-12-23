@@ -880,6 +880,8 @@ typedef struct {
     size_t nscheddirs;
     bool tool_support;
     bool require_pid_match;
+    /* DPP (operations on process sets) is enabled - when built */
+    bool dpp;
     pmix_proc_t scheduler;
     /* the user the scheduler connected as - the owner of the jobs it
      * spawns, as it has no job object of its own */

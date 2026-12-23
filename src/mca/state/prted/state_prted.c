@@ -335,6 +335,29 @@ cleanup:
 
 static void job_teardown(int fd, short argc, void *cbdata);
 
+/* Completion of the nspace deregistration.
+ *
+ * This runs on the PMIx progress thread, so it does nothing but hand the
+ * caddy back to ours - the teardown it resumes touches prte_job_t,
+ * prte_node_t and the RML, none of which may be reached from here.
+ *
+ * It used to block instead: PMIx was handed a callback that woke a
+ * prte_pmix_lock_t directly and track_procs sat in PRTE_PMIX_WAIT_THREAD
+ * until it fired.  prte_event_base has no progress thread of its own
+ * (event.c: "PRTE tools block in their own loop over the event base"), so
+ * that parked the ONE thread driving it and the daemon went deaf - no RML,
+ * no IOF, no other state transition - for however long PMIx took to tear
+ * the nspace down, which includes its per-peer filesystem epilog.  It also
+ * only worked at all because the wakeup was direct: the thread-shifted
+ * wakeup the golden rule asks for could never have run on a parked thread. */
+static void dereg_complete(pmix_status_t status, void *cbdata)
+{
+    prte_state_caddy_t *caddy = (prte_state_caddy_t *) cbdata;
+    PRTE_HIDE_UNUSED_PARAMS(status);
+
+    PRTE_PMIX_THREADSHIFT(caddy, prte_event_base, job_teardown);
+}
+
 #if PRTE_PMIX_DEREG_DEPARTS
 /* Nothing waits on a client's deregistration - see track_procs */
 static void dereg_client_done(pmix_status_t status, void *cbdata)
@@ -687,22 +710,33 @@ static void track_procs(int fd, short argc, void *cbdata)
             /* release the resources */
             release_map(jdata);
 
-            /* The namespace stays registered with the PMIx server: our
-             * procs are done, but the job is not - it is deregistered when
-             * the DVM says the job is over everywhere (DVM_CLEANUP_JOB),
-             * and each of our procs was deregistered as it departed.  Until
-             * then a local proc of another job may form a group or fence
-             * with the job's remaining procs, and the server cannot count
-             * the participants of a namespace it no longer knows: it waits
-             * for the namespace to be registered, and the collective hangs.
-             * The caddy carries the job into the teardown; a proc-state
+            /* The caddy carries the job into the teardown; a proc-state
              * activation leaves caddy->jdata NULL, so take a reference of
              * our own for it here. */
             caddy->jdata = jdata;
             PMIX_RETAIN(jdata);
             prte_pmix_server_access_job_done(jdata->nspace);
-            job_teardown(0, 0, caddy);
-            /* the teardown released the caddy */
+#if PRTE_HAVE_DPP
+            if (prte_pmix_server_globals.dpp) {
+                /* With DPP the namespace stays registered with the PMIx
+                 * server: our procs are done, but the job is not - it is
+                 * deregistered when the DVM says the job is over everywhere
+                 * (DVM_CLEANUP_JOB), and each of our procs was deregistered
+                 * as it departed.  Until then a local proc of another job,
+                 * such as one a set operation added, may form a group or
+                 * fence with the job's remaining procs, and the server
+                 * cannot count the participants of a namespace it no longer
+                 * knows: it waits for the namespace to be registered, and
+                 * the collective hangs. */
+                job_teardown(0, 0, caddy);
+                /* the teardown released the caddy */
+                return;
+            }
+#endif
+            /* Tell the PMIx subsystem the job is complete, and resume the
+             * teardown when it says so. */
+            PMIx_server_deregister_nspace(jdata->nspace, dereg_complete, caddy);
+            /* the continuation owns the caddy now */
             return;
         }
     }

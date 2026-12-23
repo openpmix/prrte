@@ -222,6 +222,20 @@ AC_DEFUN([PRTE_CHECK_PMIX],[
                          AC_MSG_WARN([PMIx installation with the required capability.])
                          AC_MSG_ERROR([Cannot continue.])])
 
+    AC_MSG_CHECKING([whether to build DPP (process set operations)])
+    prte_have_dpp=0
+    AS_IF([test "$enable_dpp" = "yes"],
+          [PRTE_CHECK_PMIX_CAP([PSETOP],
+                               [AC_MSG_RESULT([yes])
+                                prte_have_dpp=1],
+                               [AC_MSG_RESULT([no])
+                                AC_MSG_WARN([DPP was requested (--enable-dpp), but this PMIx])
+                                AC_MSG_WARN([does not have the PMIX_CAP_PSETOP capability.])
+                                AC_MSG_ERROR([Cannot continue.])])],
+          [AC_MSG_RESULT([no])])
+    AC_DEFINE_UNQUOTED([PRTE_HAVE_DPP], [$prte_have_dpp],
+                       [Whether DPP (operations on process sets) is built])
+
     AC_MSG_CHECKING([for PMIx regex2 API support])
     PRTE_CHECK_PMIX_CAP([REGEX2],
                         [AC_MSG_RESULT([yes])

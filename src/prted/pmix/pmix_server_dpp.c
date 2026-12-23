@@ -68,6 +68,50 @@
 #include "src/util/attr.h"
 #include "src/prted/pmix/pmix_server_internal.h"
 
+/****    LOOKUPS OF PSETS (also without DPP)    ****/
+
+prte_pmix_server_pset_t *prte_pmix_server_dpp_get_pset(const char *name)
+{
+    prte_pmix_server_pset_t *ps;
+
+    if (NULL == name) {
+        return NULL;
+    }
+    PMIX_LIST_FOREACH (ps, &prte_pmix_server_globals.psets, prte_pmix_server_pset_t) {
+        if (NULL != ps->name && 0 == strcmp(ps->name, name)) {
+            return ps;
+        }
+    }
+    return NULL;
+}
+
+bool prte_pmix_server_dpp_pset_has_nspace(prte_pmix_server_pset_t *ps, const char *nspace)
+{
+    size_t n;
+
+    for (n = 0; n < ps->num_members; n++) {
+        if (PMIX_CHECK_NSPACE(ps->members[n].nspace, nspace)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* answer an offered set operation that is not carried out: DPP is not
+ * built or not enabled (prte_pmix_dpp) */
+static void dpp_refuse(prte_pmix_server_req_t *req)
+{
+    if (NULL != req->infocbfunc) {
+        req->infocbfunc(PMIX_ERR_NOT_SUPPORTED, NULL, 0, req->cbdata,
+                        prte_pmix_server_req_release, req);
+        return;
+    }
+    pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, req->local_index, NULL);
+    PMIX_RELEASE(req);
+}
+
+#if PRTE_HAVE_DPP
+
 /* the states of a set operation */
 #define DPP_STATE_INIT       0
 #define DPP_STATE_LAUNCHING  1   // waiting for the added procs to register
@@ -271,33 +315,6 @@ static bool name_in(char **names, const char *name)
 
     for (n = 0; NULL != names && NULL != names[n]; n++) {
         if (0 == strcmp(names[n], name)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-prte_pmix_server_pset_t *prte_pmix_server_dpp_get_pset(const char *name)
-{
-    prte_pmix_server_pset_t *ps;
-
-    if (NULL == name) {
-        return NULL;
-    }
-    PMIX_LIST_FOREACH (ps, &prte_pmix_server_globals.psets, prte_pmix_server_pset_t) {
-        if (NULL != ps->name && 0 == strcmp(ps->name, name)) {
-            return ps;
-        }
-    }
-    return NULL;
-}
-
-bool prte_pmix_server_dpp_pset_has_nspace(prte_pmix_server_pset_t *ps, const char *nspace)
-{
-    size_t n;
-
-    for (n = 0; n < ps->num_members; n++) {
-        if (PMIX_CHECK_NSPACE(ps->members[n].nspace, nspace)) {
             return true;
         }
     }
@@ -1873,6 +1890,10 @@ void prte_pmix_server_dpp_request(prte_pmix_server_req_t *req)
     dpp_setop_t *sop;
     char tmp[64];
     pmix_status_t rc;
+    if (!prte_pmix_server_globals.dpp) {
+        dpp_refuse(req);
+        return;
+    }
 
     prte_pmix_server_dpp_init();
     pmix_output_verbose(2, prte_pmix_server_globals.output,
@@ -1963,7 +1984,8 @@ void prte_pmix_server_dpp_job_setup(prte_job_t *jdata)
     char *name = NULL, *id = NULL;
     int n;
 
-    if (PMIX_CHECK_NSPACE(jdata->nspace, PRTE_PROC_MY_NAME->nspace) ||
+    if (!prte_pmix_server_globals.dpp ||
+        PMIX_CHECK_NSPACE(jdata->nspace, PRTE_PROC_MY_NAME->nspace) ||
         PRTE_FLAG_TEST(jdata, PRTE_JOB_FLAG_TOOL)) {
         return;
     }
@@ -2114,6 +2136,10 @@ bool prte_pmix_server_dpp_hold_job_end(prte_job_t *jdata, pmix_data_buffer_t *jo
 int prte_pmix_server_dpp_launch_pset(const pmix_proc_t *proc, char **name)
 {
     prte_job_t *jdata;
+    if (!prte_pmix_server_globals.dpp) {
+        *name = NULL;
+        return PRTE_ERR_NOT_SUPPORTED;
+    }
 
     *name = NULL;
     jdata = prte_get_job_data_object(proc->nspace);
@@ -2130,6 +2156,9 @@ int prte_pmix_server_dpp_launch_pset(const pmix_proc_t *proc, char **name)
 int prte_pmix_server_dpp_pset_op(const char *name, pmix_alloc_directive_t *op)
 {
     dpp_pset_t *dp;
+    if (!prte_pmix_server_globals.dpp) {
+        return PRTE_ERR_NOT_SUPPORTED;
+    }
 
     if (!PRTE_PROC_IS_MASTER) {
         return PRTE_ERR_NOT_AUTHORITATIVE;
@@ -2143,3 +2172,57 @@ int prte_pmix_server_dpp_pset_op(const char *name, pmix_alloc_directive_t *op)
     }
     return PRTE_SUCCESS;
 }
+
+#else /* PRTE_HAVE_DPP */
+
+/* DPP is not built: no set operation is carried out, and no job has a
+ * launch pset of its own */
+
+void prte_pmix_server_dpp_init(void)
+{
+}
+
+void prte_pmix_server_dpp_finalize(void)
+{
+}
+
+void prte_pmix_server_dpp_request(prte_pmix_server_req_t *req)
+{
+    dpp_refuse(req);
+}
+
+void prte_pmix_server_dpp_proc_terminated(prte_job_t *jdata, prte_proc_t *proc)
+{
+    PRTE_HIDE_UNUSED_PARAMS(jdata, proc);
+}
+
+void prte_pmix_server_dpp_job_setup(prte_job_t *jdata)
+{
+    PRTE_HIDE_UNUSED_PARAMS(jdata);
+}
+
+void prte_pmix_server_dpp_job_registered(prte_job_t *jdata)
+{
+    PRTE_HIDE_UNUSED_PARAMS(jdata);
+}
+
+bool prte_pmix_server_dpp_hold_job_end(prte_job_t *jdata, pmix_data_buffer_t *jobend)
+{
+    PRTE_HIDE_UNUSED_PARAMS(jdata, jobend);
+    return false;
+}
+
+int prte_pmix_server_dpp_launch_pset(const pmix_proc_t *proc, char **name)
+{
+    PRTE_HIDE_UNUSED_PARAMS(proc);
+    *name = NULL;
+    return PRTE_ERR_NOT_SUPPORTED;
+}
+
+int prte_pmix_server_dpp_pset_op(const char *name, pmix_alloc_directive_t *op)
+{
+    PRTE_HIDE_UNUSED_PARAMS(name, op);
+    return PRTE_ERR_NOT_SUPPORTED;
+}
+
+#endif /* PRTE_HAVE_DPP */

@@ -1492,10 +1492,13 @@ void prte_ras_base_modify(int fd, short args, void *cbdata)
 
     /* an offered set operation on process sets has its own path - see
      * pmix_server_dpp.c */
+    /* refused there when DPP is not built or not enabled */
+#ifdef PMIX_ALLOC_SETOP
     if (PMIX_ALLOC_SETOP == req->allocdir) {
         prte_pmix_server_dpp_request(req);
         return;
     }
+#endif
 
     /* a request that cannot be served is refused before anything acts on
      * it, a scheduler included */
