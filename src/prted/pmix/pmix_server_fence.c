@@ -242,6 +242,13 @@ static void dmodex_req(int sd, short args, void *cbdata)
         if (PMIX_NSPACE_INVALID(r->tproc.nspace)) {
             continue;
         }
+        /* ...and only against a request for data, which alone has an
+         * mdxcbfunc. An allocation request passed on to the master
+         * records the process that made it as its tproc, and its answer
+         * completes nothing but itself - see pmix_server_dmdx_resp() */
+        if (NULL == r->mdxcbfunc) {
+            continue;
+        }
         if (PMIX_CHECK_PROCID(&r->tproc, &req->tproc)) {
             /* save the request in the array until the
              * data is returned */
