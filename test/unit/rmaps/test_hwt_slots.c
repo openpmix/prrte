@@ -32,6 +32,7 @@
 
 #include "constants.h"
 #include "src/hwloc/hwloc-internal.h"
+#include "src/mca/plm/base/base.h"
 #include "src/mca/rmaps/base/base.h"
 #include "src/mca/rmaps/base/rmaps_private.h"
 #include "src/runtime/prte_globals.h"
@@ -94,6 +95,51 @@ static int32_t target_slots(prte_job_t *jdata, prte_app_context_t *app,
     return seen;
 }
 
+/* Size a node from a synthetic topology the way it is done when the node
+ * joins the DVM, and say whether the count was marked as a core count. */
+static int32_t default_slots(const char *desc, bool *from_cores)
+{
+    hwloc_topology_t topo;
+    prte_topology_t *t;
+    prte_node_t *node;
+    char *saved = prte_set_slots;
+    int32_t slots;
+
+    *from_cores = false;
+    if (0 != hwloc_topology_init(&topo)) {
+        return -1;
+    }
+    if (0 != hwloc_topology_set_synthetic(topo, desc) || 0 != hwloc_topology_load(topo)) {
+        hwloc_topology_destroy(topo);
+        return -1;
+    }
+    t = PMIX_NEW(prte_topology_t);
+    t->topo = topo;
+    node = PMIX_NEW(prte_node_t);
+    node->topology = t;
+
+    prte_set_slots = "cores";
+    prte_plm_base_set_slots(node);
+    prte_set_slots = saved;
+
+    slots = node->slots;
+    *from_cores = PRTE_FLAG_TEST(node, PRTE_NODE_FLAG_SLOTS_FROM_CORES);
+    PMIX_RELEASE(node);
+    return slots;
+}
+
+/* Some systems report hwthreads but no cores. Such a node offers its
+ * hwthreads, not zero slots. */
+static void test_no_cores(void)
+{
+    bool from_cores;
+
+    CHECK("no cores: hwthreads are counted", 8 == default_slots("pu:8", &from_cores));
+    CHECK("no cores: not marked as a core count", !from_cores);
+    CHECK("with cores: cores are counted", 4 == default_slots("core:4 pu:2", &from_cores));
+    CHECK("with cores: marked as a core count", from_cores);
+}
+
 int test_hwt_slots(void)
 {
     prte_topology_t *t;
@@ -105,17 +151,18 @@ int test_hwt_slots(void)
     int32_t total, ncores, npus;
 
     failures = 0;
+    test_no_cores();
     t = load_topo(TOPO_FILE);
     if (NULL == t) {
         fprintf(stdout, "  SKIP test_hwt_slots (could not load %s)\n", TOPO_FILE);
-        return 0;
+        return failures;
     }
     ncores = (int32_t) prte_hwloc_base_get_nbobjs_by_type(t->topo, HWLOC_OBJ_CORE);
     npus = (int32_t) prte_hwloc_base_get_nbobjs_by_type(t->topo, HWLOC_OBJ_PU);
     if (npus <= ncores) {
         fprintf(stdout, "  SKIP test_hwt_slots (%s has no SMT)\n", TOPO_FILE);
         PMIX_RELEASE(t);
-        return 0;
+        return failures;
     }
 
     if (made_pool) {
