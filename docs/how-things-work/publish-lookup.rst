@@ -235,3 +235,51 @@ eviction from a reader that never arrived, and is not meant to.
 .. note:: Both parameters are read once at startup by every daemon, so
    ``prte --prtemca prte_data_server_timeout 600 ...`` sets them
    DVM-wide.  Neither can be changed while the DVM is running.
+
+
+How many lookups may wait
+-------------------------
+
+A lookup given ``PMIX_WAIT`` for a key nobody has published yet is held by
+the datastore until a publish answers it.  It also ends when its own
+``PMIX_TIMEOUT`` runs out, or when the process that made it ends.  A process
+using ``PMIx_Lookup_nb`` can have several waiting at once, and PRRTE limits
+how many.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 34 12 54
+
+   * - Parameter
+     - Default
+     - Meaning
+   * - ``prte_data_server_max_waiting``
+     - ``64``
+     - Lookups one process may have waiting in a datastore at a time.
+       ``0`` disables the limit.
+
+A lookup past the limit is not held.  It is answered at once with
+``PMIX_ERR_OUT_OF_RESOURCE``, and a warning names the process, the limit and
+this parameter.  The warning is printed once for as long as the process has
+lookups waiting.  Those are not affected, and the process may wait on another
+as soon as one of them has ended.  A lookup that does not wait, or that can be
+answered from what is already published, is never refused.
+
+The limit is **per process**, where the cap on published data is per user.
+Every rank of a large job may be waiting for the same name at the same time,
+and a limit on the user would refuse most of them.
+
+A tool may pass on lookups for other processes, naming in ``PMIX_REQUESTOR``
+the one each is for.  Which process they count against depends on the user the
+tool runs as:
+
+* For root, or the user the DVM runs as, each lookup counts against the
+  process it names.  The controller of another DVM that uses this one as its
+  data server is such a tool.  It passes on the lookups of every process in
+  its DVM, and would soon reach a limit meant for one.  The limit therefore
+  does not bound the number such a tool has waiting in total, only the number
+  for each process it names.
+* For any other user, they all count against the tool itself.
+
+Like the parameters above, this one is read once at startup by every daemon:
+``prte --prtemca prte_data_server_max_waiting 256 ...`` sets it DVM-wide.

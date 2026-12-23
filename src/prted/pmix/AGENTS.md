@@ -269,7 +269,10 @@ The discriminator is `mdxcbfunc`, not `tproc`: `PRTE_DMX_REQ` is the only
 thing that builds a direct-modex request and it always sets one, and no other
 operation sets it at all. Both halves of `pmix_server_dmdx_resp()` test it —
 the sweep, and the indexed lookup above it, where the index arrived on the
-wire and names a slot that is reused the moment its occupant retires. **So
+wire and names a slot that is reused the moment its occupant retires. The
+de-duplication loop in `dmodex_req()` tests it too: a modex request parked
+behind a scheduler relay was never answered, since that relay's answer
+completes nothing but itself (`dmdx_beside_sched` in `test_prted.c`). **So
 if you add an operation to `local_reqs`, do not set `mdxcbfunc`**, and if you
 ever need to clear it, remember that `rqcon()` NULLing it is the only reason
 a recycled block does not carry the previous occupant's — which this code
@@ -1656,7 +1659,9 @@ The parts that matter when editing this file:
   decision is made in **two** places, `pass_request()` here and
   `pmix_server_sched()` in `pmix_server.c` (the relay from a peer daemon), and
   they must agree: otherwise the same request is served or refused depending
-  on which daemon the caller happened to attach to.
+  on which daemon the caller happened to attach to. Both forward it with
+  `prte_pmix_server_session_to_scheduler()`, so the scheduler is told the same
+  about the requester either way (`test_relayed_session_ctrl`).
 - **Parse first, act second.** `parse_directives()` walks the whole array and
   records; nothing acts during the walk. An info array has no defined order,
   and the previous single-pass version mis-handled an `INSTANTIATE` that

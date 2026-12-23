@@ -462,7 +462,9 @@ exception is a relay that may act for any user (root or the DVM's own,
 `prte_pmix_server_privileged()`), the rule for a relay that may act for
 any user: another DVM's master reissues every one of its processes' lookups as
 one tool, so each is counted as the process it is for, and the cap stays
-per process. A parked lookup is dropped when either its requestor or its
+per process. It follows that the cap does not bound what such a relay has
+parked in total, which is intended; `docs/how-things-work/publish-lookup.rst`
+says so to users. A parked lookup is dropped when either its requestor or its
 caller ends (`drop_parked()`), so a relay's lookups go with the relay. A lookup beyond the cap is not
 parked: `prte_ds_lookup()` returns `PMIX_ERR_OUT_OF_RESOURCE`, which the
 report path sends at once, and the daemon reads as a status with no

@@ -95,8 +95,6 @@ static void pmix_server_dmdx_recv(int status, pmix_proc_t *sender, pmix_data_buf
                                   prte_rml_tag_t tg, void *cbdata);
 static void pmix_server_log(int status, pmix_proc_t *sender, pmix_data_buffer_t *buffer,
                             prte_rml_tag_t tg, void *cbdata);
-static void pmix_server_sched(int status, pmix_proc_t *sender, pmix_data_buffer_t *buffer,
-                              prte_rml_tag_t tg, void *cbdata);
 
 #define PRTE_PMIX_SERVER_MIN_ROOMS 4096
 
@@ -3230,9 +3228,9 @@ static void ctxid_relfn(void *cbdata)
     PMIX_INFO_FREE(results, 1);
 }
 
-static void pmix_server_sched(int status, pmix_proc_t *sender,
-                              pmix_data_buffer_t *buffer,
-                              prte_rml_tag_t tg, void *cbdata)
+void pmix_server_sched(int status, pmix_proc_t *sender,
+                       pmix_data_buffer_t *buffer,
+                       prte_rml_tag_t tg, void *cbdata)
 {
     pmix_status_t rc = PMIX_SUCCESS;
     uint8_t cmd;
@@ -3521,8 +3519,7 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
         return;
     }
 
-    rc = PMIx_Session_control(sessionID, req->info, req->ninfo,
-                              send_alloc_resp, req);
+    rc = prte_pmix_server_session_to_scheduler(req, send_alloc_resp);
     if (PMIX_SUCCESS != rc) {
         goto reply;
     }
