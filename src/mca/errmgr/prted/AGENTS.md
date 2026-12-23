@@ -91,7 +91,14 @@ After the standard acquire / `finalizing` / daemon-job back-fill and
 
 The fall-through path packs `PRTE_PLM_UPDATE_PROC_STATE` +
 `prte_plm_base_pack_state_update(alert, jdata, false)` and reliable-sends it
-to the HNP.
+to the HNP. A launch failure comes through here more than once - the odls
+activates the job state itself, and `proc_errors` does so again when every
+local proc has failed - so the packer leaves out a proc whose failure has
+already been sent, and the later message names no one. The single-proc
+reports in `proc_errors` keep to the same rule: each is sent only if
+`PRTE_PROC_FLAG_TERM_REPORTED` is not set, and sets it. A proc whose exec
+failed goes through both, as `FAILED_TO_START` and then, once reaped, as
+`TERM_NON_ZERO`.
 
 The daemon-job back-fill gives up (with a `PRTE_ERROR_LOG`) if
 `prte_get_job_data_object()` cannot find the daemon job, rather than

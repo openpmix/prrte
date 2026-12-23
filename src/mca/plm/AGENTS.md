@@ -366,7 +366,11 @@ writer (`errmgr/prted`, `state/prted`, and a hand-rolled one in
 both shapes through an unpacker that repeats the receiver's sequence.
 `skip_reported` is for the normal-termination caller: it packs only
 children not yet flagged `PRTE_PROC_FLAG_TERM_REPORTED`, and flags what
-it packs.
+it packs. A child that has failed - any state above
+`PRTE_PROC_STATE_ERROR` - gets that treatment from every caller. The HNP
+counts it as gone on hearing of the failure, while a daemon can come to
+report it more than once; a repeat could reach the HNP just as it released
+the job, and was then announced as a proc whose job was lost.
 
 ### The command processor (`plm_base_receive.c`)
 
