@@ -612,6 +612,19 @@ static inline bool prte_app_is_tool(const prte_job_t *jdata, const prte_app_cont
             (NULL != app && PRTE_FLAG_TEST(app, PRTE_APP_FLAG_TOOL)));
 }
 
+/* What is known of a proc's launch. The state word cannot say: it moves on
+ * when the proc ends, and a proc can end before its launch is reported. */
+typedef enum {
+    /* nothing has been heard */
+    PRTE_PROC_LAUNCH_UNKNOWN = 0,
+    /* the odls has handed it to a fork that has not reported back */
+    PRTE_PROC_LAUNCH_IN_FLIGHT,
+    /* it was started - whatever has become of it since */
+    PRTE_PROC_LAUNCH_STARTED,
+    /* it could not be started */
+    PRTE_PROC_LAUNCH_FAILED
+} prte_proc_launch_t;
+
 struct prte_proc_t {
     /** Base object so this can be put on a list */
     pmix_list_item_t super;
@@ -648,6 +661,8 @@ struct prte_proc_t {
     prte_proc_state_t last_errmgr_state;
     /* process state */
     prte_proc_state_t state;
+    /* how its launch went - progress thread only */
+    prte_proc_launch_t launch;
     /* exit code */
     prte_exit_code_t exit_code;
     /* the app_context that generated this proc */

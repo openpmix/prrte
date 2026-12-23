@@ -744,6 +744,19 @@ The `waitpid` callback, registered per child and fired by
   handling. This detach must run on `prte_event_base` (see the fork
   thread-affinity note above).
 
+**The exit can arrive before the launch has reported.** The SIGCHLD reaper
+and the fork's worker thread reach the progress thread separately, so a child
+that ends at once - or whose exec failed, since the process forked for it
+exits too - can be reaped first. `prte_proc_t.launch` says where the launch
+stands. While it is `PRTE_PROC_LAUNCH_IN_FLIGHT` the callback only parks its
+tracker on `prte_odls_globals.early_exits`, and `spawn_done` calls it again
+once it has recorded the outcome, so the launch is always reported ahead of
+the exit. Where the launch **failed**, the exit is not decoded: the exit code
+stays the reason for the failure (the reaper does not overwrite it either),
+and `errmgr/prted` leaves the state at `FAILED_TO_START`. The exit is still
+activated as `TERM_NON_ZERO`, because that is what sends the HNP a report
+while other local procs of the job are running.
+
 It ends at `MOVEON:` by cancelling the wait tracker and activating the
 computed proc state.
 
