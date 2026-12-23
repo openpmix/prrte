@@ -69,6 +69,7 @@
 #include "src/util/pmix_argv.h"
 #include "src/util/pmix_printf.h"
 #include "src/runtime/prte_globals.h"
+#include "src/runtime/prte_wait.h"
 #include "src/util/attr.h"
 #include "src/util/proc_info.h"
 
@@ -1114,6 +1115,82 @@ static int test_kill_during_launch(void)
     return failures;
 }
 
+/* A child as launch_local leaves it for its fork to report on */
+static prte_wait_tracker_t *ended_child(prte_proc_t **child, pmix_rank_t rank, int status)
+{
+    prte_wait_tracker_t *t2;
+
+    *child = PMIX_NEW(prte_proc_t);
+    PMIX_LOAD_PROCID(&(*child)->name, "odls-early-exit", rank);
+    (*child)->pid = 12345;
+    (*child)->state = PRTE_PROC_STATE_INIT;
+    PRTE_FLAG_SET(*child, PRTE_PROC_FLAG_ALIVE);
+    (*child)->launch = PRTE_PROC_LAUNCH_IN_FLIGHT;
+
+    /* ...and what the reaper hands us once it has ended */
+    (*child)->exit_code = status;
+    t2 = PMIX_NEW(prte_wait_tracker_t);
+    PMIX_RETAIN(*child);
+    t2->child = *child;
+    t2->cbfunc = prte_odls_base_default_wait_local_proc;
+    return t2;
+}
+
+/*
+ * A child that ends before its launch has reported.
+ *
+ * The fork's worker thread and the SIGCHLD reaper reach the progress thread
+ * separately. A child whose exec failed exits with a status of 1, and reaped
+ * first it was reported as a program that ran and returned 1; reaped second,
+ * its wait status replaced the reason the launch had failed.
+ */
+static int test_early_exit(void)
+{
+    int failures = 0;
+    prte_proc_t *early, *failed;
+    prte_wait_tracker_t *t2;
+    prte_state_base_module_activate_proc_state_fn_t save;
+
+    nreported = 0;
+    save = prte_state.activate_proc_state;
+    prte_state.activate_proc_state = recording_activate;
+
+    t2 = ended_child(&early, 0, 1 << 8);
+    prte_odls_base_default_wait_local_proc(-1, 0, t2);
+    CHECK("an exit is not reported ahead of the launch", 0 == nreported);
+    CHECK("...but is kept",
+          1 == pmix_list_get_size(&prte_odls_globals.early_exits));
+    pmix_list_remove_item(&prte_odls_globals.early_exits, &t2->super);
+
+    /* once the launch is known to have worked, it is an ordinary exit */
+    early->launch = PRTE_PROC_LAUNCH_STARTED;
+    prte_odls_base_default_wait_local_proc(-1, 0, t2);
+    CHECK("the exit is reported once the launch has been",
+          was_reported(&early->name, PRTE_PROC_STATE_WAITPID_FIRED));
+    CHECK("...with the status decoded", 1 == early->exit_code);
+
+    /* and once it is known to have failed, that is what counts */
+    nreported = 0;
+    t2 = ended_child(&failed, 1, PRTE_ERR_SILENT);
+    failed->launch = PRTE_PROC_LAUNCH_FAILED;
+    prte_odls_base_default_wait_local_proc(-1, 0, t2);
+    CHECK("the exit of a failed start keeps the reason it failed",
+          PRTE_ERR_SILENT == failed->exit_code);
+    CHECK("...and is still reported as abnormal",
+          was_reported(&failed->name, PRTE_PROC_STATE_TERM_NON_ZERO));
+    CHECK("...and as reaped",
+          was_reported(&failed->name, PRTE_PROC_STATE_WAITPID_FIRED));
+
+    prte_state.activate_proc_state = save;
+    PMIX_RELEASE(early);
+    PMIX_RELEASE(failed);
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_early_exit\n");
+    }
+    return failures;
+}
+
 /*
  * The cpuset-slice rendezvous (odls_base_default_fns.c).
  *
@@ -1358,6 +1435,7 @@ int main(void)
     failures += test_mempolicy();
     failures += test_slice_discard();
     failures += test_kill_during_launch();
+    failures += test_early_exit();
 
     /* frameworks before PMIx: under --enable-mca-dso, finalizing PMIx
      * unloads the components the close would call into */

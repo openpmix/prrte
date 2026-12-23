@@ -9827,15 +9827,48 @@ test_errmgr() {
     for n in 2 3; do
         EXEC_SH "$n" "printf '#!/no/such/interpreter\n' > /tmp/noexec.sh; chmod +x /tmp/noexec.sh"
     done
+    # Count them on a persistent DVM: a prterun is told that its job failed on
+    # the first report and can be gone before it has read the rest.
+    RUN "rm -f $PRTED_URI" >/dev/null 2>&1
+    EXEC_TOOL_BG 1 "prte --prtemca plm_base_verbose 5 --report-uri $PRTED_URI \
+                         --host node2:2,node3:2 > /tmp/reports.log 2>&1"
+    for w in 1 2 3 4 5 6 7 8 9 10; do
+        RUN "test -s $PRTED_URI" && break
+        sleep 1
+    done
+    sleep 2
     for w in /no/such/executable /tmp/noexec.sh /bin/false; do
-        out=$(RUN "timeout -k 5 90 prterun --prtemca plm_base_verbose 5 \
-                      --host node2:2,node3:2 -np 4 --map-by node $w" 2>&1); rc=$?
+        left=$(RUN 'wc -l < /tmp/reports.log')
+        PRUN "-np 4 --map-by node $w" >/dev/null 2>&1; rc=$?
+        # a daemon ordered to kill procs whose launch is failing takes a
+        # second over it before it reports them
+        sleep 4
+        out=$(RUN "tail -n +$((left + 1)) /tmp/reports.log" 2>&1)
         n=$(echo "$out" | grep -c 'got update_proc_state for vpid')
         c=$(echo "$out" | grep -o 'got update_proc_state for vpid [0-9]*' | sort -u | wc -l | tr -d ' ')
         [ "$rc" != 0 ] && [ "$n" = 4 ] && [ "$c" = 4 ] \
             && ok "each of the 4 procs of $w is reported to the HNP once" \
             || bad "$n reports naming $c procs for the 4 of $w (rc=$rc)"
     done
+    RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
+    # The process forked for a proc whose exec fails exits as well, and that
+    # exit can be reaped before the daemon has recorded the failed launch.  It
+    # was then taken for a program that ran and returned 1 - or, reaped after,
+    # its wait status replaced the reason for the failure - and prterun exited
+    # with 255 or 254 in place of the status of a failed start.  The daemon's
+    # own logging widens the window, so a few runs are enough.
+    w=''
+    for n in 1 2 3 4 5 6 7 8 9 10 11 12; do
+        RUN "timeout -k 5 90 prterun --prtemca odls_base_verbose 5 --prtemca state_base_verbose 5 \
+                --host node2:2,node3:2 -np 4 --map-by node /tmp/noexec.sh" >/dev/null 2>&1
+        w="$w $?"
+    done
+    RUN 'timeout -k 5 90 prterun --host node2:2,node3:2 -np 4 --map-by node /no/such/executable' >/dev/null 2>&1
+    c=$?
+    n=$(echo $w | tr ' ' '\n' | sort -u | tr '\n' ' ')
+    [ "$n" = "$c " ] \
+        && ok "a failed exec always gives the status of a failed start ($c)" \
+        || bad "a failed exec gave statuses$w, want $c every time"
     c=$(prted_count 1 2 3 4 5 6 7 8 9 10)
     [ "$c" = 0 ] && ok "...and no daemon is left behind" \
                  || bad "$c stray prted after a failed start"

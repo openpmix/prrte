@@ -73,6 +73,8 @@ typedef struct {
     bool scatter_cpusets;
     /* launches and cpuset slices that are waiting for each other */
     pmix_list_t pending_slices;
+    /* wait trackers of children that ended before their launch reported */
+    pmix_list_t early_exits;
     /* microseconds to stall between fork() and the store of the child's
      * pid - a fault-injection hook, see odls_base_frame.c */
     int fork_publish_delay;
