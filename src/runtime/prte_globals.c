@@ -1230,6 +1230,7 @@ static void prte_proc_construct(prte_proc_t *proc)
     proc->app_rank = -1;
     proc->last_errmgr_state = PRTE_PROC_STATE_UNDEF;
     proc->state = PRTE_PROC_STATE_UNDEF;
+    proc->launch = PRTE_PROC_LAUNCH_UNKNOWN;
     proc->app_idx = 0;
     proc->node = NULL;
     proc->obj = NULL;

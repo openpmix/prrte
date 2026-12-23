@@ -261,7 +261,12 @@ static void wait_signal_callback(int fd, short event, void *arg)
             if (pid == t2->child->pid) {
                 /* found it! */
                 found = true;
-                t2->child->exit_code = status;
+                /* a child whose launch failed already has its exit code: the
+                 * reason it could not be started. The process we forked for
+                 * it only says that it gave up */
+                if (PRTE_PROC_LAUNCH_FAILED != t2->child->launch) {
+                    t2->child->exit_code = status;
+                }
                 pmix_list_remove_item(&pending_cbs, &t2->super);
                 if (NULL != t2->cbfunc) {
                     prte_event_set(prte_event_base, &t2->ev, -1, PRTE_EV_WRITE, t2->cbfunc, t2);

@@ -1804,6 +1804,47 @@ static void kill_batch_fire(int fd, short sd, void *cbdata)
     PMIX_RELEASE(kb);
 }
 
+/* The child has ended, but its launch has yet to report: the fork's worker
+ * thread and the SIGCHLD reaper reach the progress thread by separate paths,
+ * and nothing makes the first arrive first. Until it does nobody can say what
+ * the end means - a child whose exec failed exits too, and would be taken for
+ * a program that ran and returned an error. Keep the tracker, and with it the
+ * reference it holds on the child, for spawn_done to act on. */
+static bool hold_early_exit(prte_wait_tracker_t *t2)
+{
+    if (PRTE_PROC_LAUNCH_IN_FLIGHT != t2->child->launch) {
+        return false;
+    }
+    PMIX_OUTPUT_VERBOSE((5, prte_odls_base_framework.framework_output,
+                         "%s odls:wait_local_proc child %s ended before its launch reported",
+                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                         PRTE_NAME_PRINT(&t2->child->name)));
+    pmix_list_append(&prte_odls_globals.early_exits, &t2->super);
+    return true;
+}
+
+/* Act on what was held for this child, now that its launch has reported.
+ * Returns whether the child is known to be gone. errmgr/prted hands us a lost
+ * connection as if it were an exit, so there can be two of these - and that
+ * one, which no waitpid registration made, does not mean the process ended. */
+static bool release_early_exits(prte_proc_t *child)
+{
+    prte_wait_tracker_t *t2, *next;
+    bool gone = false;
+
+    PMIX_LIST_FOREACH_SAFE(t2, next, &prte_odls_globals.early_exits, prte_wait_tracker_t)
+    {
+        if (t2->child == child) {
+            pmix_list_remove_item(&prte_odls_globals.early_exits, &t2->super);
+            if (NULL != t2->cbfunc) {
+                gone = true;
+            }
+            prte_odls_base_default_wait_local_proc(-1, 0, t2);
+        }
+    }
+    return gone;
+}
+
 static void spawn_done(int fd, short sd, void *cbdata)
 {
     prte_odls_spawn_result_t *res = (prte_odls_spawn_result_t *) cbdata;
@@ -1832,14 +1873,24 @@ static void spawn_done(int fd, short sd, void *cbdata)
             prte_wait_cb_cancel(child);
         }
         if (PRTE_PROC_STATE_TERMINATED != res->state) {
+            /* from here on the reaper leaves the exit code alone */
+            child->launch = PRTE_PROC_LAUNCH_FAILED;
             child->exit_code = res->rc;
+        } else {
+            child->launch = PRTE_PROC_LAUNCH_UNKNOWN;
         }
         PRTE_ACTIVATE_PROC_STATE(&child->name, res->state);
+        (void) release_early_exits(child);
         PMIX_RELEASE(res);
         return;
     }
 
+    child->launch = PRTE_PROC_LAUNCH_STARTED;
     PRTE_ACTIVATE_PROC_STATE(&child->name, PRTE_PROC_STATE_RUNNING);
+    if (release_early_exits(child)) {
+        /* nothing is left to kill */
+        kill_now = false;
+    }
     if (kill_now) {
         PMIX_OUTPUT_VERBOSE((5, prte_odls_base_framework.framework_output,
                              "%s odls:spawn_done child %s was ordered to die during its launch",
@@ -2466,6 +2517,7 @@ static void launch_reset(prte_job_t *jobdat, prte_proc_t *child)
 {
     child->exit_code = 0;
     child->pid = 0;
+    child->launch = PRTE_PROC_LAUNCH_UNKNOWN;
     PRTE_FLAG_UNSET(child, PRTE_PROC_FLAG_WAITPID);
     PRTE_FLAG_UNSET(child, PRTE_PROC_FLAG_KILL_PENDING);
     /* its next end is its own to report */
@@ -2820,6 +2872,7 @@ void prte_odls_base_default_launch_local(int fd, short sd, void *cbdata)
             /* set the waitpid callback here for thread protection and
              * to ensure we can capture the callback on shortlived apps */
             PRTE_FLAG_SET(child, PRTE_PROC_FLAG_ALIVE);
+            child->launch = PRTE_PROC_LAUNCH_IN_FLIGHT;
             prte_wait_cb(child, prte_odls_base_default_wait_local_proc, NULL);
 
             /* dispatch this child to the next available launch thread */
@@ -3007,10 +3060,25 @@ void prte_odls_base_default_wait_local_proc(int fd, short sd, void *cbdata)
 
     PMIX_ACQUIRE_OBJECT(t2);
 
+    if (hold_early_exit(t2)) {
+        return;
+    }
+
     pmix_output_verbose(5, prte_odls_base_framework.framework_output,
                         "%s odls:wait_local_proc child process %s pid %ld terminated",
                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(&proc->name),
                         (long) proc->pid);
+
+    /* The child we forked for a proc that could not be started. Its exit says
+     * nothing the failed launch did not, and its exit code is the reason for
+     * that failure and not a wait status. It is still reported as an abnormal
+     * end: a daemon passes on a failed start by itself only once every local
+     * proc of the job is accounted for, and this is what tells the HNP of one
+     * whose siblings are running. */
+    if (PRTE_PROC_LAUNCH_FAILED == proc->launch) {
+        state = PRTE_PROC_STATE_TERM_NON_ZERO;
+        goto MOVEON;
+    }
 
     /* if the child was previously flagged as dead, then just
      * update its exit status and
@@ -3699,6 +3767,7 @@ int prte_odls_base_default_restart_proc(prte_proc_t *child,
      * would have been decoded down the already-dead path, skipping the
      * sync/exit-status interpretation entirely. */
     PRTE_FLAG_SET(child, PRTE_PROC_FLAG_ALIVE);
+    child->launch = PRTE_PROC_LAUNCH_IN_FLIGHT;
     prte_wait_cb(child, prte_odls_base_default_wait_local_proc, NULL);
 
     PMIX_OUTPUT_VERBOSE((5, prte_odls_base_framework.framework_output, "%s restarting app %s",

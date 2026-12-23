@@ -73,7 +73,8 @@ prte_odls_globals_t prte_odls_globals = {
     .signal_direct_children_only = false,
     .exec_agent = NULL,
     .scatter_cpusets = true,
-    .pending_slices = PMIX_LIST_STATIC_INIT(prte_odls_globals.pending_slices)
+    .pending_slices = PMIX_LIST_STATIC_INIT(prte_odls_globals.pending_slices),
+    .early_exits = PMIX_LIST_STATIC_INIT(prte_odls_globals.early_exits)
 };
 
 static int prte_odls_base_register(pmix_mca_base_register_flag_t flags)
@@ -135,6 +136,7 @@ static int prte_odls_base_close(void)
     /* anything still here is a launch that never completed, or a slice for
      * one - PMIX_DESTRUCT would leave the items themselves behind */
     PMIX_LIST_DESTRUCT(&prte_odls_globals.pending_slices);
+    PMIX_LIST_DESTRUCT(&prte_odls_globals.early_exits);
 
     /* cleanup the global list of local children and job data */
     for (i = 0; i < prte_local_children->size; i++) {
@@ -166,6 +168,7 @@ static int prte_odls_base_open(pmix_mca_base_open_flag_t flags)
 
     /* initialize ODLS globals */
     PMIX_CONSTRUCT(&prte_odls_globals.pending_slices, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_odls_globals.early_exits, pmix_list_t);
 
     /* ensure that SIGCHLD is unblocked as we need to capture it */
     sigemptyset(&unblock);
