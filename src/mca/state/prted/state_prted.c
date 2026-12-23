@@ -710,13 +710,31 @@ static void track_procs(int fd, short argc, void *cbdata)
             /* release the resources */
             release_map(jdata);
 
-            /* Tell the PMIx subsystem the job is complete, and resume the
-             * teardown when it says so.  The caddy carries the job across
-             * the hop; a proc-state activation leaves caddy->jdata NULL, so
-             * take a reference of our own for it here. */
+            /* The caddy carries the job into the teardown; a proc-state
+             * activation leaves caddy->jdata NULL, so take a reference of
+             * our own for it here. */
             caddy->jdata = jdata;
             PMIX_RETAIN(jdata);
             prte_pmix_server_access_job_done(jdata->nspace);
+#if PRTE_HAVE_DPP
+            if (prte_pmix_server_globals.dpp) {
+                /* With DPP the namespace stays registered with the PMIx
+                 * server: our procs are done, but the job is not - it is
+                 * deregistered when the DVM says the job is over everywhere
+                 * (DVM_CLEANUP_JOB), and each of our procs was deregistered
+                 * as it departed.  Until then a local proc of another job,
+                 * such as one a set operation added, may form a group or
+                 * fence with the job's remaining procs, and the server
+                 * cannot count the participants of a namespace it no longer
+                 * knows: it waits for the namespace to be registered, and
+                 * the collective hangs. */
+                job_teardown(0, 0, caddy);
+                /* the teardown released the caddy */
+                return;
+            }
+#endif
+            /* Tell the PMIx subsystem the job is complete, and resume the
+             * teardown when it says so. */
             PMIx_server_deregister_nspace(jdata->nspace, dereg_complete, caddy);
             /* the continuation owns the caddy now */
             return;

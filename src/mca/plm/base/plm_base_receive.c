@@ -659,6 +659,17 @@ int prte_plm_base_job_owner(prte_job_t *jdata, const pmix_proc_t *sender,
         jdata->gid = prte_process_info.egid;
         return PRTE_SUCCESS;
     }
+    /* The scheduler launches the jobs it schedules with PMIx_Spawn.
+     * It holds no job object here; its jobs belong to the user it
+     * connected as, which PMIx established and the connection admitted
+     * (prte_pmix_server_scheduler_permitted) */
+    if (prte_pmix_server_globals.scheduler_connected &&
+        PMIX_CHECK_PROCID_STRICT(proxy, &prte_pmix_server_globals.scheduler) &&
+        PRTE_INVALID_UID != prte_pmix_server_globals.scheduler_uid) {
+        jdata->uid = prte_pmix_server_globals.scheduler_uid;
+        jdata->gid = prte_pmix_server_globals.scheduler_gid;
+        return PRTE_SUCCESS;
+    }
     parent = prte_get_job_data_object(proxy->nspace);
     if (NULL == parent) {
         return PRTE_ERR_NOT_FOUND;

@@ -534,6 +534,20 @@ void pmix_server_register_params(void)
                                       PMIX_MCA_BASE_VAR_TYPE_BOOL,
                                       &prte_pmix_server_globals.require_pid_match);
 
+#if PRTE_HAVE_DPP
+    /* whether DPP (operations on process sets) is enabled */
+    prte_pmix_server_globals.dpp = true;
+    (void) pmix_mca_base_var_register("prte", "pmix", NULL, "dpp",
+                                      "Whether to carry out set operations on process sets (DPP) "
+                                      "offered through PMIx_Allocation_request(PMIX_ALLOC_SETOP); "
+                                      "when false they are refused with PMIX_ERR_NOT_SUPPORTED and "
+                                      "jobs get no launch process set of their own",
+                                      PMIX_MCA_BASE_VAR_TYPE_BOOL,
+                                      &prte_pmix_server_globals.dpp);
+#else
+    prte_pmix_server_globals.dpp = false;
+#endif
+
     /* whether or not to drop a session-level tool rendezvous point */
     prte_pmix_server_globals.session_server = false;
     (void) pmix_mca_base_var_register("prte", "pmix", NULL, "session_server",
@@ -1064,6 +1078,8 @@ int pmix_server_init(void)
     PMIX_CONSTRUCT(&prte_pmix_server_globals.notifications, pmix_list_t);
     prte_pmix_server_globals.server = *PRTE_NAME_INVALID;
     prte_pmix_server_globals.scheduler_connected = false;
+    prte_pmix_server_globals.scheduler_uid = PRTE_INVALID_UID;
+    prte_pmix_server_globals.scheduler_gid = PRTE_INVALID_GID;
     prte_pmix_server_globals.scheduler_lookup_done = false;
     prte_pmix_server_globals.scheduler_directives = NULL;
     prte_pmix_server_globals.nscheddirs = 0;
@@ -1763,6 +1779,7 @@ void pmix_server_finalize(void)
     PMIX_DESTRUCT(&prte_pmix_server_globals.dmdx_waiting);
     PMIX_DESTRUCT(&prte_pmix_server_globals.dmdx_wait_list);
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.notifications);
+    prte_pmix_server_dpp_finalize();
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.psets);
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.departed_jobs);
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.groups);

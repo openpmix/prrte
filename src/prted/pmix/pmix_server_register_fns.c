@@ -779,15 +779,29 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
             } else {
                 newpset = false;
             }
-            free(tmp);
-            /* and its membership */
+            /* and its membership: the procs of every app of the job that
+             * names this pset, as several apps may name the same one */
             PMIX_CONSTRUCT(&members, pmix_list_t);
             for (k = 0; k < jdata->procs->size; k++) {
+                prte_app_context_t *papp;
+                char *pname = NULL;
+                bool member;
+
                 pptr = (prte_proc_t*)pmix_pointer_array_get_item(jdata->procs, k);
                 if (NULL == pptr) {
                     continue;
                 }
-                if (app->idx == pptr->app_idx) {
+                member = (app->idx == pptr->app_idx);
+                if (!member &&
+                    NULL != (papp = (prte_app_context_t *)
+                             pmix_pointer_array_get_item(jdata->apps, pptr->app_idx)) &&
+                    prte_get_attribute(&papp->attributes, PRTE_APP_PSET_NAME,
+                                       (void **) &pname, PMIX_STRING) &&
+                    NULL != pname) {
+                    member = (0 == strcmp(pname, tmp));
+                }
+                free(pname);
+                if (member) {
                     nm = PMIX_NEW(prte_namelist_t);
                     PMIX_LOAD_PROCID(&nm->name, pptr->name.nspace, pptr->name.rank);
                     pmix_list_append(&members, &nm->super);
@@ -817,6 +831,7 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
                 PMIX_DATA_ARRAY_DESTRUCT(&darray);
             }
             PMIX_LIST_DESTRUCT(&members);
+            free(tmp);
         }
         /* add to the main payload - see the node array above for why the
          * conversion is checked */

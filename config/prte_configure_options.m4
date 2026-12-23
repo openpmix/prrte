@@ -63,6 +63,13 @@ AC_DEFINE_UNQUOTED([PRTE_WANT_PRTE_PREFIX_BY_DEFAULT],
                    [Whether we want prte to effect "--prefix $prefix" by default])
 
 #
+# Dynamic Processes with Process Sets (DPP)
+#
+AC_ARG_ENABLE([dpp],
+    [AS_HELP_STRING([--enable-dpp],
+        [Enable Dynamic Processes with Process Sets (DPP): set operations on process sets offered through PMIx_Allocation_request(PMIX_ALLOC_SETOP). Needs a PMIx with the PMIX_CAP_PSETOP capability (default: disabled)])])
+
+#
 # Developer debugging
 #
 AC_MSG_CHECKING([if want developer-level debugging code])

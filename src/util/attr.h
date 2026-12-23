@@ -359,6 +359,11 @@ typedef uint16_t prte_job_flags_t;
                                                                        // to run under (PMIX_SPAWN_RLIMITS), checked at the spawn. Each
                                                                        // daemon lowers a child's limits to them before it execs
 
+#define PRTE_JOB_PSET_NAME                  (PRTE_JOB_START_KEY + 146) // char* - name of the job's launch process set
+#define PRTE_JOB_PSETOP_ID                  (PRTE_JOB_START_KEY + 147) // char* - id of the set operation that launched the job
+#define PRTE_JOB_DPP_ROOT                   (PRTE_JOB_START_KEY + 148) // char* - nspace of the job a set operation launched
+                                                                       //         this job's procs for
+
 #define PRTE_JOB_MAX_KEY (PRTE_JOB_START_KEY + 200)
 
 /*** PROC FLAGS - never sent anywhere ***/

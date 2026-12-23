@@ -968,6 +968,9 @@ void prte_plm_base_complete_setup(int fd, short args, void *cbdata)
     /* convenience */
     jdata = caddy->jdata;
 
+    /* name the job's launch process set - see pmix_server_dpp.c */
+    prte_pmix_server_dpp_job_setup(jdata);
+
     /* set the job state to the next position */
     PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_LAUNCH_APPS);
 
@@ -1721,6 +1724,9 @@ void prte_plm_base_registered(int fd, short args, void *cbdata)
     if (PRTE_JOB_STATE_UNTERMINATED > jdata->state) {
         jdata->state = caddy->job_state;
     }
+
+    /* a set operation that launched the job may be answered now */
+    prte_pmix_server_dpp_job_registered(jdata);
 
     PMIX_RELEASE(caddy);
 }
