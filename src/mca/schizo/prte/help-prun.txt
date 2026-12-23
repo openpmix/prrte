@@ -1292,6 +1292,9 @@ the command, and converted to an absolute path.
 User-specified name assigned to the processes in their given application
 context. The processes are told it as the name of the PMIx process set
 ("PMIX_PSET_NAME") they belong to.
+
+The name must be unique in the DVM: a job is refused if another job that has
+not ended, or another application context of the same job, uses it.
 #
 [preload-files]
 

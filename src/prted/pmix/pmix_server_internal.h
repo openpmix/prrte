@@ -559,6 +559,10 @@ PRTE_EXPORT extern void pmix_server_monitor_resp(int status, pmix_proc_t *sender
  * command carries nothing of its own - the id does not depend on anything the
  * requestor knows - so the relay packs only the common header. */
 #define PRTE_PMIX_GROUP_CTXID    2
+/* Define or delete a process set. Which one, and its name, are in the
+ * directives; the targets of the request follow the common header. */
+#define PRTE_PMIX_PSET           3
+
 PRTE_EXPORT extern pmix_status_t
 pmix_server_session_ctrl_fn(const pmix_proc_t *requestor,
                             uint32_t sessionID,
@@ -631,6 +635,42 @@ typedef struct {
     size_t num_members;
 } prte_pmix_server_pset_t;
 PRTE_EXPORT PMIX_CLASS_DECLARATION(prte_pmix_server_pset_t);
+
+/* The process sets. One named at launch holds the job it is part of (jdata);
+ * one defined while the DVM runs, by a job-control request, has no job of its
+ * own, and lasts until it is deleted or the jobs of all its members have ended.
+ * The master decides what may be defined and deleted, does it here at once, and
+ * then tells the other daemons. */
+
+/* the set of this name, NULL if there is none */
+PRTE_EXPORT prte_pmix_server_pset_t *prte_pmix_server_pset_find(const char *name);
+
+/* Is the job of any member of this set still here? */
+PRTE_EXPORT bool prte_pmix_server_pset_live(const prte_pmix_server_pset_t *set);
+
+/* Drop our record of the set of this name, and nothing else */
+PRTE_EXPORT void prte_pmix_server_pset_forget(const char *name);
+
+/* Record a set defined while the DVM runs, in place of any of the same name,
+ * and tell our PMIx server of it. The members are copied. */
+PRTE_EXPORT void prte_pmix_server_pset_define(const char *name, const pmix_proc_t *members,
+                                              size_t nmembers);
+
+/* Forget the set of this name, however it was defined, and tell our PMIx
+ * server that it is gone. A job that named it at launch no longer does. */
+PRTE_EXPORT void prte_pmix_server_pset_delete(char *name);
+
+/* A set on the wire: its name, a count, and its members. The caller of unpack
+ * frees the name, and the members with PMIx_Proc_free. */
+PRTE_EXPORT pmix_status_t prte_pmix_server_pset_pack(pmix_data_buffer_t *buf, const char *name,
+                                                     const pmix_proc_t *members, size_t nmembers);
+PRTE_EXPORT pmix_status_t prte_pmix_server_pset_unpack(pmix_data_buffer_t *buf, char **name,
+                                                       pmix_proc_t **members, int32_t *nmembers);
+
+/* Serve a job-control request to define or delete a process set. Master only.
+ * On PMIX_SUCCESS the request is answered, through its infocbfunc, once every
+ * daemon has been told; on an error it is still the caller's to answer. */
+PRTE_EXPORT pmix_status_t prte_pmix_server_pset_request(prte_pmix_server_req_t *req);
 
 /* A set of processes recorded as "connected" by PMIx_Connect.
  *

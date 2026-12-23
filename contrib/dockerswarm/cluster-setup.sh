@@ -121,6 +121,7 @@ devinfo    contrib/dockerswarm/devinfo.c
 spawnloop  contrib/dockerswarm/spawnloop.c
 dataserver contrib/dockerswarm/dataserver.c
 proctable  contrib/dockerswarm/proctable.c
+psetmember contrib/dockerswarm/psetmember.c
 groupcon   contrib/dockerswarm/groupcon.c
 connector  contrib/dockerswarm/connector.c
 groupinv   contrib/dockerswarm/groupinv.c
