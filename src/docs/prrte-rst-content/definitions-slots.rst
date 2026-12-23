@@ -27,7 +27,8 @@ that node in one of two ways:
 
 #. Default behavior: By default, PRRTE will attempt to discover the
    number of processor cores on the node, and use that as the number
-   of slots available.
+   of slots available. If the system does not report any cores,
+   PRRTE uses the number of hardware threads.
 
 #. When hardware threads are the CPUs: If a job asks for hardware
    threads as its CPUs |mdash| the ``HWTCPUS`` qualifier to

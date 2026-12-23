@@ -430,6 +430,12 @@ included) and in `prun` did nothing, leaving a hwthread job half the procs
 by default and unbound at the full count. The option is still accepted; it
 just no longer touches the global.
 
+**Some systems report hwthreads but no cores**, OpenBSD among them. There
+`prte_plm_base_set_slots()` counts the hwthreads instead, without setting
+`PRTE_NODE_FLAG_SLOTS_FROM_CORES`, and `prte_rmaps_base_map_job()` sets
+`options.use_hwthreads`, so that the default mapping is not by an object the
+node does not have. `HWLOC_SYNTHETIC=pu:8` reproduces such a node anywhere.
+
 The default binding follows the same setting: a job or app that counts
 hwthreads and maps by core (or `ppr:N:core`) binds each proc to its hwthread,
 in both `prte_hwloc_base_set_default_binding()` and the per-app
@@ -731,7 +737,7 @@ without a node pool, a topology, or a DVM:
 | `test_resolve_options.c` | `resolve_app_options` and the rank/bind default derivations |
 | `test_ranking.c` | `compute_vpids`: by-slot/by-node traversal, the per-app cursor, by-user pass-through, and that a cycling scheme terminates |
 | `test_check_avail.c` | `check_avail`: the map-add-once rule, `max_slots`, and the node-removal contract above |
-| `test_hwt_slots.c` | `get_target_nodes` on a real SMT topology: a hwthread job sees the PU count, the next job the core count, apps of one map each see their own, stated counts are left alone |
+| `test_hwt_slots.c` | `get_target_nodes` on a real SMT topology: a hwthread job sees the PU count, the next job the core count, apps of one map each see their own, stated counts are left alone; and that a node with no cores is sized by its hwthreads |
 | `test_resize.c` | `record_resize`/`restore_resized`: a node re-sized for one map goes back — the count and the SLOTS_GIVEN flag — and the hostfile `slots=` cap that rides the same list |
 | `test_dispatch.c`, `test_<component>.c` | each mapper's accept/defer gate |
 

@@ -1008,6 +1008,12 @@ void prte_rmaps_base_map_job(int fd, short args, void *cbdata)
         inherit = true;
     }
 
+    /* some systems do not report cores - in this case, the hwthreads
+     * are the cpus. The default mapping depends on this. */
+    if (0 == prte_hwloc_base_get_nbobjs_by_type(prte_hwloc_topology, HWLOC_OBJ_CORE)) {
+        options.use_hwthreads = true;
+    }
+
     pmix_output_verbose(5, prte_rmaps_base_framework.framework_output,
                         "mca:rmaps: setting mapping policies for job %s inherit %s hwtcpus %s",
                         PRTE_JOBID_PRINT(jdata->nspace),
