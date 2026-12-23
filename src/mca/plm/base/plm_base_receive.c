@@ -113,6 +113,7 @@ int prte_plm_base_pack_state_update(pmix_data_buffer_t *alert, prte_job_t *jobda
 {
     int rc, i;
     prte_proc_t *child;
+    bool failed;
     pmix_rank_t null = PMIX_RANK_INVALID;
 
     /* pack the jobid */
@@ -131,9 +132,19 @@ int prte_plm_base_pack_state_update(pmix_data_buffer_t *alert, prte_job_t *jobda
             if (!PMIX_CHECK_NSPACE(child->name.nspace, jobdat->nspace)) {
                 continue;
             }
-            /* ...and, if the caller is reporting a normal termination,
-             * has not already been reported */
-            if (skip_reported && PRTE_FLAG_TEST(child, PRTE_PROC_FLAG_TERM_REPORTED)) {
+            /* A failure is final: the HNP counts the proc as gone on
+             * hearing of it, whichever failure it was.  But we can come here
+             * for one more than once - the odls and errmgr/prted each activate
+             * the job's failure to launch, and a proc whose exec failed also
+             * exits, which is a second failure state for the same proc.  A
+             * second report can reach the HNP just as it releases the job the
+             * first one completed, to be taken for the death of a proc whose
+             * job was lost. */
+            failed = (PRTE_PROC_STATE_ERROR < child->state);
+            /* ...and, if the caller is reporting a normal termination or
+             * the proc failed, has not already been reported */
+            if ((skip_reported || failed) &&
+                PRTE_FLAG_TEST(child, PRTE_PROC_FLAG_TERM_REPORTED)) {
                 continue;
             }
             rc = prte_plm_base_pack_state_for_proc(alert, child);
@@ -141,7 +152,7 @@ int prte_plm_base_pack_state_update(pmix_data_buffer_t *alert, prte_job_t *jobda
                 PMIX_ERROR_LOG(rc);
                 return rc;
             }
-            if (skip_reported) {
+            if (skip_reported || failed) {
                 PRTE_FLAG_SET(child, PRTE_PROC_FLAG_TERM_REPORTED);
             }
         }

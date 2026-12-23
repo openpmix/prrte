@@ -536,7 +536,8 @@ static void proc_errors(int fd, short args, void *cbdata)
     if (PRTE_PROC_STATE_CALLED_ABORT == state) {
         /* update the state */
         child->state = state;
-        if (!PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_FAIL_NOTIFIED)) {
+        if (!PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_FAIL_NOTIFIED) &&
+            !PRTE_FLAG_TEST(child, PRTE_PROC_FLAG_TERM_REPORTED)) {
             PMIX_DATA_BUFFER_CREATE(alert);
             /* pack update state command */
             cmd = PRTE_PLM_UPDATE_PROC_STATE;
@@ -573,6 +574,9 @@ static void proc_errors(int fd, short args, void *cbdata)
                 PRTE_ERROR_LOG(rc);
                 PMIX_DATA_BUFFER_RELEASE(alert);
             }
+            /* mark that we reported termination of this proc so we
+             * don't do it again */
+            PRTE_FLAG_SET(child, PRTE_PROC_FLAG_TERM_REPORTED);
             /* mark that we notified the HNP for this job so we don't do it again;
              * recoverable jobs need to receive every notifications, though. */
             if (!PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_RECOVERABLE)) {
@@ -601,7 +605,8 @@ static void proc_errors(int fd, short args, void *cbdata)
         child->state = state;
         /* report this as abnormal termination to the HNP, unless we already have
          * done so for this job */
-        if (!PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_FAIL_NOTIFIED)) {
+        if (!PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_FAIL_NOTIFIED) &&
+            !PRTE_FLAG_TEST(child, PRTE_PROC_FLAG_TERM_REPORTED)) {
             PMIX_DATA_BUFFER_CREATE(alert);
             /* pack update state command */
             cmd = PRTE_PLM_UPDATE_PROC_STATE;
@@ -638,6 +643,9 @@ static void proc_errors(int fd, short args, void *cbdata)
                 PRTE_ERROR_LOG(rc);
                 PMIX_DATA_BUFFER_RELEASE(alert);
             }
+            /* mark that we reported termination of this proc so we
+             * don't do it again */
+            PRTE_FLAG_SET(child, PRTE_PROC_FLAG_TERM_REPORTED);
             /* mark that we notified the HNP for this job so we don't do it again;
              * recoverable jobs need to receive every notifications, though. */
             if (!PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_RECOVERABLE)) {
@@ -725,7 +733,8 @@ static void proc_errors(int fd, short args, void *cbdata)
          * terminated, then we need to alert the HNP right away - but
          * only do this once!
          */
-        if (!PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_FAIL_NOTIFIED)) {
+        if (!PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_FAIL_NOTIFIED) &&
+            !PRTE_FLAG_TEST(child, PRTE_PROC_FLAG_TERM_REPORTED)) {
             PMIX_DATA_BUFFER_CREATE(alert);
             /* pack update state command */
             cmd = PRTE_PLM_UPDATE_PROC_STATE;
