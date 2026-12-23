@@ -269,7 +269,11 @@ The discriminator is `mdxcbfunc`, not `tproc`: `PRTE_DMX_REQ` is the only
 thing that builds a direct-modex request and it always sets one, and no other
 operation sets it at all. Both halves of `pmix_server_dmdx_resp()` test it —
 the sweep, and the indexed lookup above it, where the index arrived on the
-wire and names a slot that is reused the moment its occupant retires. **So
+wire and names a slot that is reused the moment its occupant retires. The
+de-duplication loop in `dmodex_req()` tests it too: a modex request parked
+behind an allocation request passed on to the master was never answered, since
+that one's answer completes nothing but itself (`dmdx_beside_alloc` in
+`test_prted.c`). **So
 if you add an operation to `local_reqs`, do not set `mdxcbfunc`**, and if you
 ever need to clear it, remember that `rqcon()` NULLing it is the only reason
 a recycled block does not carry the previous occupant's — which this code

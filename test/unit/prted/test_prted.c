@@ -2748,13 +2748,59 @@ done:
     return failures;
 }
 
+/* An allocation request passed on to the master records the process that made it
+ * as its target, and is tracked beside the requests for data. One for the job of
+ * that process, or for the process itself, is not on its way because of it. */
+static int dmdx_beside_alloc(const pmix_proc_t *client)
+{
+    int failures = 0, room;
+    prte_job_t *jdata;
+    prte_pmix_server_req_t *alloc;
+    pmix_proc_t target;
+
+    memset(dmdx_calls, 0, sizeof(dmdx_calls));
+    jdata = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(jdata->nspace, client->nspace);
+    prte_set_bool_attribute(&jdata->attributes, PRTE_JOB_NSPACE_REGISTERED, PRTE_ATTR_LOCAL,
+                            true);
+    if (PRTE_SUCCESS != prte_set_job_data_object(jdata)) {
+        fprintf(stderr, "FAIL [dmdx_beside_alloc]: could not register a job\n");
+        PMIX_RELEASE(jdata);
+        return 1;
+    }
+    alloc = PMIX_NEW(prte_pmix_server_req_t);
+    PMIX_XFER_PROCID(&alloc->tproc, client);
+    prte_pmix_server_req_track(alloc, PRTE_PMIX_SERVER_REQ_SCHED);
+    room = alloc->local_index;
+
+    PMIX_LOAD_PROCID(&target, client->nspace, PMIX_RANK_WILDCARD);
+    (void) pmix_server_dmodex_req_fn(&target, NULL, 0, dmdx_cbfunc, (void *) 0);
+    dmdx_spin();
+    CHECK("a job-level request does not wait behind an allocation request",
+          1 == dmdx_calls[0] && PMIX_ERR_NOT_FOUND == dmdx_status[0]);
+    /* the job has no such process, which is answered at once too */
+    (void) pmix_server_dmodex_req_fn(client, NULL, 0, dmdx_cbfunc, (void *) 1);
+    dmdx_spin();
+    CHECK("...nor does one for the process that made it",
+          1 == dmdx_calls[1] && PMIX_ERR_NOT_FOUND == dmdx_status[1]);
+    CHECK("...and the allocation request is still there",
+          1 == dmdx_tracked() &&
+          alloc == prte_pmix_server_req_find(room, PRTE_PMIX_SERVER_REQ_SCHED));
+
+    pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, room, NULL);
+    PMIX_RELEASE(alloc);
+    pmix_pointer_array_set_item(prte_job_data, jdata->index, NULL);
+    PMIX_RELEASE(jdata);
+    return failures;
+}
+
 static int test_dmodex_job_wait(void)
 {
     int failures = 0;
     unsigned int saved_wait = prte_pmix_server_globals.dmdx_job_wait;
     unsigned int saved_max = prte_pmix_server_globals.dmdx_wait_max;
     bool made_array = false;
-    pmix_proc_t ghost, ghost1, other, own;
+    pmix_proc_t ghost, ghost1, other, own, client;
     prte_job_t *jdata;
     time_t start;
 
@@ -2776,6 +2822,7 @@ static int test_dmodex_job_wait(void)
     PMIX_LOAD_PROCID(&other, "unit-test-dmdx-ghost@2", 0);
     PMIX_LOAD_PROCID(&ghost1, "unit-test-dmdx-ghost@1", 1);
     PMIX_LOAD_PROCID(&own, "unit-test-dmdx-own@1", 0);
+    PMIX_LOAD_PROCID(&client, "unit-test-dmdx-client@1", 0);
 
     /* one may wait for each namespace, for one second */
     prte_pmix_server_globals.dmdx_job_wait = 1;
@@ -2883,6 +2930,7 @@ static int test_dmodex_job_wait(void)
     PMIX_RELEASE(jdata);
 
     failures += dmdx_own_proc(&own);
+    failures += dmdx_beside_alloc(&client);
 
     prte_pmix_server_globals.dmdx_job_wait = saved_wait;
     prte_pmix_server_globals.dmdx_wait_max = saved_max;
