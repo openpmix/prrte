@@ -1838,6 +1838,10 @@ and send synchronously before returning, on the thread that just designated
 the primary — so nothing can switch it out from under an in-flight request.
 `PMIx_tool_set_server()` blocks until the PMIx progress thread completes it,
 which is fine from the PRRTE progress thread and fatal from the PMIx one.
+For the scheduler it passes the users one may run as (`PMIX_SERVER_UID`,
+from `prte_pmix_server_scheduler_uid_list()`): PMIx makes a tool that
+attached to us our server only if it runs as our own user or one it is told
+to accept.
 
 The flag this replaced (`scheduler_set_as_server`) recorded "the scheduler has
 been made primary" once and never reconsidered — correct only for as long as
