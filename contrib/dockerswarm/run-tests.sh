@@ -6204,7 +6204,7 @@ test_connect() {
 SL=/opt/prte/prte/bin/spawnloop
 
 test_spawn_repeat() {
-    local out n a b iters nsps uniq phost aranks held cnr
+    local out n a b iters nsps uniq phost aranks held cnr hosts
 
     iters=40
 
@@ -6269,6 +6269,34 @@ test_spawn_repeat() {
     echo "$out" | grep -q '^SPWN FAIL' \
         && bad "spawnloop reported: $(echo "$out" | grep '^SPWN FAIL' | head -2 | tr '\n' ' ')" \
         || ok "...with no failed spawn, connect or disconnect along the way"
+
+    banner "spawn: a child that fails at once was still spawned"
+    # The requestor is answered when its job reaches RUNNING, which takes a
+    # report of every launch - and a child that ends at once can be over
+    # before those are in.  The spawn was then answered with the child's exit
+    # status, as an error, for a child that had started.  It is a race, most
+    # often lost when the child is on the master's own node, so spawn many of
+    # them there and as many on another node.  What must still fail is a child
+    # that does not start, however quickly that is known.  A failed child takes
+    # the parent it is connected to with it unless told not to, and its slots
+    # are not free until it is gone, hence the parameter and the slot count.
+    for n in 1 2; do
+        ON $n 'printf "#!/bin/sh\nexit 7\n" > /tmp/fastfail; chmod +x /tmp/fastfail;
+               printf "#!/no/such/interpreter\n" > /tmp/noexec.sh; chmod +x /tmp/noexec.sh' >/dev/null 2>&1
+    done
+    for hosts in node1:64 node2:64; do
+        out=$(RUN "timeout -k 5 90 prterun --prtemca pmix_terminate_connected 0 --host $hosts -np 1 $SL --iters 100 --kids 2 --cmd /tmp/fastfail" 2>&1)
+        a=$(echo "$out" | grep -c '^SPWN ITER .* OK ')
+        [ "$a" = 100 ] \
+            && ok "100 spawns of a child that fails at once all succeeded on ${hosts%:*}" \
+            || bad "only $a of 100 spawns of a child that fails at once succeeded on ${hosts%:*}: $(echo "$out" | grep '^SPWN FAIL' | head -1)"
+        out=$(RUN "timeout -k 5 60 prterun --prtemca pmix_terminate_connected 0 --host $hosts -np 1 $SL --iters 25 --kids 2 --cmd /tmp/noexec.sh" 2>&1)
+        a=$(echo "$out" | grep -c '^SPWN FAIL spawn ')
+        [ "$a" = 25 ] \
+            && ok "...and 25 of a child that cannot be started all failed" \
+            || bad "only $a of 25 spawns of a child that cannot be started failed on ${hosts%:*}"
+    done
+    for n in 1 2; do ON $n 'rm -f /tmp/fastfail /tmp/noexec.sh' >/dev/null 2>&1; done
 
     banner "spawn: a node rank is not reissued while its holder is still running"
     # A node rank names a proc among everything alive on its node, across

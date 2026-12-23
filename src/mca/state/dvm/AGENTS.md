@@ -137,6 +137,11 @@ PMIx thread) does nothing but `PRTE_PMIX_THREADSHIFT` the caddy back onto
 to block instead — see the framework guide's *Never block a state handler
 on PMIx*, which explains why that stalled the whole HNP and why the
 `PMIx_server_IOF_deliver` further down is a deliberate exception.
+The spawn requestor is normally answered when the job reaches `RUNNING`, but
+a job that ends at once can get here first. It is answered here then, and
+with **success** if every proc was started (`all_procs_started()`, which asks
+`prte_proc_t.launch`): how the job ended is reported separately. A job with a
+proc that was never started, or that was cancelled, is answered with an error.
 `check_complete_resume` also owns the exit-status decision, including
 `report_child_jobs_separately()`.
 It: cancels the job timeout; if the job is the daemon job (or NULL),
