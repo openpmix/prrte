@@ -155,7 +155,9 @@ Then, per specific application-proc state:
   `PRTE_JOB_FAIL_NOTIFIED`, pack just this proc and reliable-send to the
   HNP, then set the dedup flag (skipped for recoverable jobs).
 - **not local** → ignore (only the owning daemon reports a proc).
-- **`TERM_NON_ZERO`** → same report-once-to-HNP dance.
+- **`TERM_NON_ZERO`** → same report-once-to-HNP dance. The state is left
+  alone if the proc failed to start: the process forked for it exits too, and
+  the report is to name the failed start.
 - **`FAILED_TO_START` / `FAILED_TO_LAUNCH`** → set state, bump
   `jdata->num_terminated`, and **defer to the state machine**: only when
   `num_local_procs == num_terminated` (all local procs have attempted
