@@ -251,6 +251,10 @@ pmix_status_t prte_pmix_set_scheduler(void)
 pmix_status_t prte_pmix_set_primary_server(const pmix_proc_t *target)
 {
     pmix_status_t rc;
+#if PRTE_PMIX_HAVE_SERVER_UID_LIST
+    pmix_info_t info;
+    char *uids;
+#endif
 
     /* STRICT: PMIX_CHECK_PROCID answers "true" for an empty nspace, so it
      * would call an undesignated primary server the same process as whoever
@@ -261,7 +265,25 @@ pmix_status_t prte_pmix_set_primary_server(const pmix_proc_t *target)
         return PMIX_SUCCESS;
     }
 
-    rc = PMIx_tool_set_server(target, NULL, 0);
+#if PRTE_PMIX_HAVE_SERVER_UID_LIST
+    if (prte_pmix_server_is_scheduler(target)) {
+        /* One that attached to us is a tool of ours as far as PMIx knows,
+         * and PMIx takes a tool as a server only from a user it would
+         * connect to. Name the users our scheduler may run as, as when we
+         * are the one attaching (prte_pmix_set_scheduler) */
+        uids = prte_pmix_server_scheduler_uid_list();
+        if (NULL == uids) {
+            return PMIX_ERR_NOMEM;
+        }
+        PMIX_INFO_LOAD(&info, PMIX_SERVER_UID, uids, PMIX_STRING);
+        free(uids);
+        rc = PMIx_tool_set_server(target, &info, 1);
+        PMIX_INFO_DESTRUCT(&info);
+    } else
+#endif
+    {
+        rc = PMIx_tool_set_server(target, NULL, 0);
+    }
     if (PMIX_SUCCESS != rc) {
         return rc;
     }

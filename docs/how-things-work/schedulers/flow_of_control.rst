@@ -44,7 +44,8 @@ one connecting - started with ``PMIX_CONNECT_TO_SCHEDULER``, or told of a
 scheduler later. Where its PMIx accepts a list of uids in
 ``PMIX_SERVER_UID``, the DVM passes root, its own user and the
 ``prte_pmix_scheduler_uids`` users there, and its PMIx connects only to a
-server running as one of them.
+server running as one of them. It names the same users when it makes a
+scheduler that connected to it the server its requests go to.
 
 PRRTE's role in the ``PMIx_Allocation_request`` flow is generally to
 pass the request on to the scheduler, and transport the reply back

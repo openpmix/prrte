@@ -6159,6 +6159,35 @@ test_requesters() {
             && ok "a scheduler running as a user prte_pmix_scheduler_uids names was accepted" \
             || bad "a scheduler running as a listed user was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
         sleep 2
+
+        banner "requesters: requests go to a scheduler of a user the DVM names"
+        # The DVM makes the scheduler that attached to it its PMIx server to
+        # pass a request on, and PMIx takes one only from a user it is told
+        # to accept. A session request is the scheduler's to decide while
+        # one is attached, and this one has no support for it, so it comes
+        # back unsupported. Were the scheduler not made our server, the DVM
+        # would create the session itself.
+        RUN "timeout 60 $rq scheduler 40 >/tmp/rqlsched.out 2>&1 &"
+        for i in $(seq 1 20); do
+            RUN 'grep -q "ROLE INIT" /tmp/rqlsched.out' 2>/dev/null && break
+            sleep 0.5
+        done
+        if ! RUN 'grep -q "ROLE INIT PMIX_SUCCESS" /tmp/rqlsched.out' 2>/dev/null; then
+            bad "the listed user's scheduler did not connect: $(RUN 'cat /tmp/rqlsched.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
+        else
+            out=$(RUN "timeout 30 $ROLETOOL '$uri' instantiate 4285 node2:2" 2>&1)
+            if echo "$out" | grep -q "ROLE SESSION PMIX_ERR_NOT_SUPPORTED"; then
+                ok "a session request went to the listed user's scheduler"
+            else
+                bad "a session request did not go to the listed user's scheduler: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+                echo "$out" | grep -q "ROLE SESSION PMIX_SUCCESS" && undo=1
+            fi
+        fi
+        ON 1 'pkill -f "[r]oletool.* scheduler"; rm -f /tmp/rqlsched.out; true'
+        sleep 2
+        if [ "${undo:-0}" = 1 ]; then
+            RUN "timeout 60 $SESSCTL terminate 4285" >/dev/null 2>&1
+        fi
         out=$(PRUN '-n 2 --map-by node hostname' 2>&1)
         echo "$out" | grep -qE '^node[12]$' \
             && ok "tools start jobs again once that scheduler has gone" \
