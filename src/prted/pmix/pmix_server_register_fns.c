@@ -715,6 +715,9 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
                 }
             }
             if (NULL == pset) {
+                /* the name is this job's now, so any other set of that name
+                 * is one whose jobs have ended */
+                prte_pmix_server_pset_forget(tmp);
                 pset = PMIX_NEW(prte_pmix_server_pset_t);
                 pset->name = strdup(tmp);
                 PMIX_RETAIN(jdata);

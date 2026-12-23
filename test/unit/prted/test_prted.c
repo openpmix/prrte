@@ -2959,6 +2959,7 @@ static int test_departed_jobs(void)
      * pmix_server_init() would have constructed for us */
     PMIX_CONSTRUCT(&prte_pmix_server_globals.departed_jobs, pmix_list_t);
     PMIX_CONSTRUCT(&prte_pmix_server_globals.groups, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.psets, pmix_list_t);
 
     PMIX_LOAD_NSPACE(ns, "unit-test-never-existed");
     CHECK("an unknown job has not departed", !prte_pmix_server_job_has_departed(ns));
@@ -2992,6 +2993,7 @@ static int test_departed_jobs(void)
      * and would leak every entry still on it */
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.departed_jobs);
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.groups);
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.psets);
 
     if (0 == failures) {
         fprintf(stdout, "PASSED test_departed_jobs\n");
@@ -6267,6 +6269,193 @@ static bool have_group(const char *name)
     return false;
 }
 
+/* what the master answers a job-control request of user uid with, for the set
+ * this directive names and up to two members. An accepted one is answered once
+ * its broadcast completes, which nothing here waits for. */
+static pmix_status_t pr_run(const char *key, uint32_t uid, const void *name,
+                            pmix_data_type_t type, const char *first, const char *second)
+{
+    prte_pmix_server_req_t *req = PMIX_NEW(prte_pmix_server_req_t);
+    const char *ns[2] = {first, second};
+    pmix_status_t rc;
+    size_t n;
+
+    PMIX_LOAD_PROCID(&req->tproc, "unit-test-pr", 0);
+    req->copy = true;
+    req->ninfo = 2;
+    PMIX_INFO_CREATE(req->info, req->ninfo);
+    PMIX_INFO_LOAD(&req->info[0], PMIX_USERID, &uid, PMIX_UINT32);
+    PMIX_INFO_LOAD(&req->info[1], key, name, type);
+    PMIX_PROC_CREATE(req->procs, 2);
+    for (n = 0; n < 2 && NULL != ns[n]; n++) {
+        PMIX_LOAD_PROCID(&req->procs[n], ns[n], 0);
+        req->nprocs++;
+    }
+    rc = prte_pmix_server_pset_request(req);
+    if (PMIX_SUCCESS != rc) {
+        req->nprocs = 2;
+        PMIX_RELEASE(req);
+    }
+    return rc;
+}
+
+/* how many members the set of this name has, 0 if there is none */
+static size_t pr_members(const char *name)
+{
+    prte_pmix_server_pset_t *set = prte_pmix_server_pset_find(name);
+
+    return (NULL == set) ? 0 : set->num_members;
+}
+
+/*
+ * A process set can be defined, and any set deleted, while the DVM runs. The
+ * master decides: a name in use is refused, and so is a set over a job its
+ * requester may not access. The set is found from then on, until it is deleted
+ * or the jobs of all its members have ended.
+ */
+static int test_pset_requests(void)
+{
+    int failures = 0, n;
+    const uint32_t uids[2] = {4242, 7777};
+    const char *ns[2] = {"prted-test-pr-a", "prted-test-pr-b"};
+    uint32_t dvm = (uint32_t) prte_process_info.euid;
+    size_t number = 4242;
+    pmix_pointer_array_t *save_jobs = prte_job_data;
+    prte_event_base_t *save_base = prte_event_base;
+    prte_app_context_t *app;
+    prte_job_t *jobs[2];
+    pmix_proc_t proc;
+
+    if (uids[0] == dvm || uids[1] == dvm) {
+        fprintf(stdout, "SKIP test_pset_requests: needs to run as another user\n");
+        return 0;
+    }
+    /* an accepted request is broadcast from an event. There is nobody to send
+     * it to here, so leave those on a base that never runs. */
+    prte_event_base = prte_event_base_create();
+    prte_job_data = PMIX_NEW(pmix_pointer_array_t);
+    pmix_pointer_array_init(prte_job_data, 8, INT32_MAX, 8);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.psets, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.groups, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.departed_jobs, pmix_list_t);
+    for (n = 0; n < 2; n++) {
+        jobs[n] = PMIX_NEW(prte_job_t);
+        PMIX_LOAD_NSPACE(jobs[n]->nspace, ns[n]);
+        jobs[n]->uid = (uid_t) uids[n];
+        jobs[n]->gid = (gid_t) uids[n];
+        jobs[n]->state = PRTE_JOB_STATE_RUNNING;
+        prte_set_job_data_object(jobs[n]);
+    }
+    /* the first job was launched with a set */
+    app = PMIX_NEW(prte_app_context_t);
+    prte_set_attribute(&app->attributes, PRTE_APP_PSET_NAME, PRTE_ATTR_GLOBAL, "launched",
+                       PMIX_STRING);
+    pmix_pointer_array_set_item(jobs[0]->apps, 0, app);
+    add_pset("launched", jobs[0]);
+
+    CHECK("pset request: a name that is not a string is refused",
+          PMIX_ERR_BAD_PARAM ==
+              pr_run(PMIX_JOB_CTRL_DEFINE_PSET, uids[0], &number, PMIX_SIZE, ns[0], NULL) &&
+          PMIX_ERR_BAD_PARAM ==
+              pr_run(PMIX_JOB_CTRL_DELETE_PSET, uids[0], &number, PMIX_SIZE, NULL, NULL));
+    CHECK("pset request: an empty name is refused",
+          PMIX_ERR_BAD_PARAM ==
+              pr_run(PMIX_JOB_CTRL_DEFINE_PSET, uids[0], "", PMIX_STRING, ns[0], NULL));
+    CHECK("pset request: a set with no members is refused",
+          PMIX_ERR_BAD_PARAM ==
+              pr_run(PMIX_JOB_CTRL_DEFINE_PSET, uids[0], "ocean", PMIX_STRING, NULL, NULL));
+    CHECK("pset request: a set over another user's job is refused",
+          PMIX_ERR_NO_PERMISSIONS ==
+              pr_run(PMIX_JOB_CTRL_DEFINE_PSET, uids[0], "ocean", PMIX_STRING, ns[0], ns[1]));
+    CHECK("pset request: a set over no job there is is refused",
+          PMIX_ERR_NOT_FOUND ==
+              pr_run(PMIX_JOB_CTRL_DEFINE_PSET, dvm, "ocean", PMIX_STRING, "no-such-job", NULL));
+    CHECK("pset request: none of those was recorded", 0 == pr_members("ocean"));
+
+    CHECK("pset request: a set is defined",
+          PMIX_SUCCESS ==
+              pr_run(PMIX_JOB_CTRL_DEFINE_PSET, uids[0], "ocean", PMIX_STRING, ns[0], NULL) &&
+          1 == pr_members("ocean"));
+    CHECK("pset request: a name in use is refused, and its set is as it was",
+          PMIX_ERR_EXISTS ==
+              pr_run(PMIX_JOB_CTRL_DEFINE_PSET, dvm, "ocean", PMIX_STRING, ns[0], ns[1]) &&
+          1 == pr_members("ocean"));
+    CHECK("pset request: the name of a set given at launch is refused",
+          PMIX_ERR_EXISTS ==
+              pr_run(PMIX_JOB_CTRL_DEFINE_PSET, uids[0], "launched", PMIX_STRING, ns[0], NULL));
+    CHECK("pset request: a job's namespace is refused",
+          PMIX_ERR_EXISTS ==
+              pr_run(PMIX_JOB_CTRL_DEFINE_PSET, uids[0], ns[1], PMIX_STRING, ns[0], NULL));
+
+    CHECK("pset request: a set that is not there cannot be deleted",
+          PMIX_ERR_NOT_FOUND ==
+              pr_run(PMIX_JOB_CTRL_DELETE_PSET, dvm, "no-such-set", PMIX_STRING, NULL, NULL));
+
+    /* changing the members */
+    CHECK("pset request: a set is deleted",
+          PMIX_SUCCESS ==
+              pr_run(PMIX_JOB_CTRL_DELETE_PSET, uids[0], "ocean", PMIX_STRING, NULL, NULL) &&
+          0 == pr_members("ocean"));
+    CHECK("pset request: ...and defined again with other members",
+          PMIX_SUCCESS ==
+              pr_run(PMIX_JOB_CTRL_DEFINE_PSET, dvm, "ocean", PMIX_STRING, ns[0], ns[1]) &&
+          2 == pr_members("ocean"));
+
+    /* one named at launch */
+    CHECK("pset request: a set given at launch is deleted",
+          PMIX_SUCCESS ==
+              pr_run(PMIX_JOB_CTRL_DELETE_PSET, uids[0], "launched", PMIX_STRING, NULL, NULL) &&
+          NULL == prte_pmix_server_pset_find("launched"));
+    CHECK("pset request: ...so the job no longer names it",
+          !prte_get_attribute(&app->attributes, PRTE_APP_PSET_NAME, NULL, PMIX_STRING));
+    CHECK("pset request: ...and the name is free",
+          PMIX_SUCCESS ==
+              pr_run(PMIX_JOB_CTRL_DEFINE_PSET, uids[1], "launched", PMIX_STRING, ns[1], NULL) &&
+          1 == pr_members("launched"));
+
+    /* the jobs end */
+    prte_pmix_server_job_departed(jobs[1]->nspace);
+    CHECK("pset request: a set goes with the last job of its members",
+          0 == pr_members("launched"));
+    CHECK("pset request: ...and not before", 2 == pr_members("ocean"));
+    prte_pmix_server_job_departed(jobs[0]->nspace);
+    CHECK("pset request: ...whichever that is", 0 == pr_members("ocean"));
+
+    /* what goes to the other daemons */
+    {
+        pmix_data_buffer_t buf;
+        pmix_proc_t *members = NULL;
+        int32_t num = 0;
+        char *name = NULL;
+
+        PMIX_LOAD_PROCID(&proc, ns[0], 3);
+        PMIX_DATA_BUFFER_CONSTRUCT(&buf);
+        CHECK("pset request: a set packs",
+              PMIX_SUCCESS == prte_pmix_server_pset_pack(&buf, "ocean", &proc, 1));
+        CHECK("pset request: ...and unpacks",
+              PMIX_SUCCESS == prte_pmix_server_pset_unpack(&buf, &name, &members, &num) &&
+              0 == strcmp(name, "ocean") && 1 == num && PMIX_CHECK_PROCID(&members[0], &proc));
+        CHECK("pset request: ...and nothing is left",
+              PMIX_SUCCESS != prte_pmix_server_pset_unpack(&buf, &name, &members, &num) &&
+              NULL == name && NULL == members && 0 == num);
+        PMIX_DATA_BUFFER_DESTRUCT(&buf);
+    }
+
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.psets);
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.groups);
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.departed_jobs);
+    for (n = 0; n < 2; n++) {
+        PMIX_RELEASE(jobs[n]);
+    }
+    PMIX_RELEASE(prte_job_data);
+    prte_job_data = save_jobs;
+    prte_event_base = save_base;
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_pset_requests\n");
+    }
+    return failures;
+}
+
 /*
  * A job may end without destructing its groups.  A daemon's record of a
  * group goes when the last job with a member in it ends, and not before.
@@ -6281,6 +6470,7 @@ static int test_groups_of_departed_jobs(void)
     prte_job_data = PMIX_NEW(pmix_pointer_array_t);
     pmix_pointer_array_init(prte_job_data, 3, INT_MAX, 2);
     PMIX_CONSTRUCT(&prte_pmix_server_globals.groups, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.psets, pmix_list_t);
     PMIX_CONSTRUCT(&prte_pmix_server_globals.departed_jobs, pmix_list_t);
     for (n = 0; n < 3; n++) {
         PMIX_LOAD_NSPACE(ns[n], (0 == n) ? "prted-test-grp-a"
@@ -6309,6 +6499,7 @@ static int test_groups_of_departed_jobs(void)
           0 == pmix_list_get_size(&prte_pmix_server_globals.groups));
 
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.groups);
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.psets);
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.departed_jobs);
     for (n = 0; n < 3; n++) {
         PMIX_RELEASE(jobs[n]);
@@ -6428,6 +6619,7 @@ int main(void)
     failures += test_daemon_commands_from_master();
     failures += test_daemon_job_done();
     failures += test_groups_of_departed_jobs();
+    failures += test_pset_requests();
 
     (void) pmix_mca_base_framework_close(&prte_schizo_base_framework);
     (void) pmix_mca_base_framework_close(&prte_state_base_framework);

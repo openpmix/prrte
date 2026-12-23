@@ -357,6 +357,7 @@ static char *prte_attrs_jobctrl[] = {"PMIX_JOB_CTRL_KILL",
                                      "PMIX_JOB_CTRL_TERMINATE",
                                      "PMIX_JOB_CTRL_SIGNAL",
                                      "PMIX_JOB_CTRL_DEFINE_PSET",
+                                     "PMIX_JOB_CTRL_DELETE_PSET",
                                      "PMIX_GROUP_ASSIGN_CONTEXT_ID",
                                      NULL};
 
@@ -1553,34 +1554,37 @@ static void send_error(int status, pmix_proc_t *idreq, pmix_proc_t *remote, int 
  * runs jobs without end and this list would otherwise grow with all of them. */
 #define PRTE_MAX_DEPARTED_JOBS 256
 
-/* Whether a job other than "except" that has a member in this group is still
- * here. A departed job is not, even if something still holds its object. */
-static bool group_has_job(const prte_pmix_server_pset_t *grp, const pmix_nspace_t except)
+/* Whether a job other than "except" that has a member in this group or process
+ * set is still here. A departed job is not, even if something still holds its
+ * object. */
+static bool set_has_job(const prte_pmix_server_pset_t *set, const pmix_nspace_t except)
 {
     size_t n;
 
-    for (n = 0; n < grp->num_members; n++) {
-        if (!PMIX_CHECK_NSPACE_STRICT(grp->members[n].nspace, except) &&
-            NULL != prte_get_job_data_object(grp->members[n].nspace) &&
-            !prte_pmix_server_job_has_departed(grp->members[n].nspace)) {
+    for (n = 0; n < set->num_members; n++) {
+        if (!PMIX_CHECK_NSPACE_STRICT(set->members[n].nspace, except) &&
+            NULL != prte_get_job_data_object(set->members[n].nspace) &&
+            !prte_pmix_server_job_has_departed(set->members[n].nspace)) {
             return true;
         }
     }
     return false;
 }
 
-/* This job is ending: forget every group with no member job left. A destruct
- * removes a group's record, but nothing obliges a job to destruct its groups
- * before it ends. The master frees such a group's ID by the same rule
- * (prte_grpcomm_group_id_taken). */
-static void groups_purge(const pmix_nspace_t nspace)
+/* This job is ending: forget every group, or every process set defined while
+ * the DVM runs, with no member job left. A destruct removes a group's record,
+ * and a delete a set's, but nothing obliges a job to do either before it ends.
+ * The master frees such a group's ID by the same rule
+ * (prte_grpcomm_group_id_taken). A set named at launch goes with its job
+ * (prte_pmix_server_psets_drop). */
+static void sets_purge(pmix_list_t *sets, const pmix_nspace_t nspace)
 {
-    prte_pmix_server_pset_t *grp, *next;
+    prte_pmix_server_pset_t *set, *next;
 
-    PMIX_LIST_FOREACH_SAFE(grp, next, &prte_pmix_server_globals.groups, prte_pmix_server_pset_t) {
-        if (!group_has_job(grp, nspace)) {
-            pmix_list_remove_item(&prte_pmix_server_globals.groups, &grp->super);
-            PMIX_RELEASE(grp);
+    PMIX_LIST_FOREACH_SAFE(set, next, sets, prte_pmix_server_pset_t) {
+        if (NULL == set->jdata && !set_has_job(set, nspace)) {
+            pmix_list_remove_item(sets, &set->super);
+            PMIX_RELEASE(set);
         }
     }
 }
@@ -1589,10 +1593,11 @@ void prte_pmix_server_job_departed(const pmix_nspace_t nspace)
 {
     prte_namelist_t *nm;
 
-    /* an assemblage or a group this job belonged to may now have nobody
-     * left in it */
+    /* an assemblage, a group or a process set this job belonged to may now
+     * have nobody left in it */
     prte_pmix_server_connection_purge(nspace);
-    groups_purge(nspace);
+    sets_purge(&prte_pmix_server_globals.groups, nspace);
+    sets_purge(&prte_pmix_server_globals.psets, nspace);
 
     if (prte_pmix_server_job_has_departed(nspace)) {
         return;
@@ -1622,6 +1627,172 @@ void prte_pmix_server_psets_drop(prte_job_t *jdata)
             PMIX_RELEASE(pst);
         }
     }
+}
+
+prte_pmix_server_pset_t *prte_pmix_server_pset_find(const char *name)
+{
+    prte_pmix_server_pset_t *pst;
+
+    PMIX_LIST_FOREACH(pst, &prte_pmix_server_globals.psets, prte_pmix_server_pset_t) {
+        if (NULL != pst->name && 0 == strcmp(name, pst->name)) {
+            return pst;
+        }
+    }
+    return NULL;
+}
+
+bool prte_pmix_server_pset_live(const prte_pmix_server_pset_t *set)
+{
+    pmix_nspace_t none;
+
+    PMIX_LOAD_NSPACE(none, NULL);
+    return (NULL != set->jdata || set_has_job(set, none));
+}
+
+void prte_pmix_server_pset_forget(const char *name)
+{
+    prte_pmix_server_pset_t *pst;
+
+    while (NULL != (pst = prte_pmix_server_pset_find(name))) {
+        pmix_list_remove_item(&prte_pmix_server_globals.psets, &pst->super);
+        PMIX_RELEASE(pst);
+    }
+}
+
+void prte_pmix_server_pset_define(const char *name, const pmix_proc_t *members, size_t nmembers)
+{
+    prte_pmix_server_pset_t *pst;
+    pmix_status_t rc;
+
+    /* one whose jobs have ended can still be here */
+    prte_pmix_server_pset_forget(name);
+
+    pst = PMIX_NEW(prte_pmix_server_pset_t);
+    pst->name = strdup(name);
+    pst->members = (pmix_proc_t *) malloc(nmembers * sizeof(pmix_proc_t));
+    if (NULL == pst->members) {
+        PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
+        PMIX_RELEASE(pst);
+        return;
+    }
+    memcpy(pst->members, members, nmembers * sizeof(pmix_proc_t));
+    pst->num_members = nmembers;
+    pmix_list_append(&prte_pmix_server_globals.psets, &pst->super);
+
+    rc = PMIx_server_define_process_set(members, nmembers, name);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+    }
+}
+
+void prte_pmix_server_pset_delete(char *name)
+{
+    prte_job_t *jdata;
+    prte_app_context_t *app;
+    pmix_status_t rc;
+    char *pset;
+    int n, k;
+
+    prte_pmix_server_pset_forget(name);
+
+    /* A job is registered from its apps' attributes - again, on a daemon that
+     * is asked for a key it does not hold, and for the first time on one that
+     * joins the DVM later - and the name is in use for as long as an app has
+     * it. So take it from the app that was given it. */
+    for (n = 0; n < prte_job_data->size; n++) {
+        jdata = (prte_job_t *) pmix_pointer_array_get_item(prte_job_data, n);
+        if (NULL == jdata) {
+            continue;
+        }
+        for (k = 0; k < jdata->apps->size; k++) {
+            app = (prte_app_context_t *) pmix_pointer_array_get_item(jdata->apps, k);
+            pset = NULL;
+            if (NULL == app ||
+                !prte_get_attribute(&app->attributes, PRTE_APP_PSET_NAME, (void **) &pset,
+                                    PMIX_STRING) ||
+                NULL == pset) {
+                continue;
+            }
+            if (0 == strcmp(name, pset)) {
+                prte_remove_attribute(&app->attributes, PRTE_APP_PSET_NAME);
+            }
+            free(pset);
+        }
+    }
+
+    rc = PMIx_server_delete_process_set(name);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+    }
+}
+
+pmix_status_t prte_pmix_server_pset_pack(pmix_data_buffer_t *buf, const char *name,
+                                         const pmix_proc_t *members, size_t nmembers)
+{
+    pmix_status_t rc;
+    int32_t num;
+
+    if (INT32_MAX < nmembers) {
+        return PMIX_ERR_BAD_PARAM;
+    }
+    num = (int32_t) nmembers;
+    rc = PMIx_Data_pack(NULL, buf, (void *) &name, 1, PMIX_STRING);
+    if (PMIX_SUCCESS == rc) {
+        rc = PMIx_Data_pack(NULL, buf, &num, 1, PMIX_INT32);
+    }
+    if (PMIX_SUCCESS == rc) {
+        rc = PMIx_Data_pack(NULL, buf, (void *) members, num, PMIX_PROC);
+    }
+    return rc;
+}
+
+pmix_status_t prte_pmix_server_pset_unpack(pmix_data_buffer_t *buf, char **name,
+                                           pmix_proc_t **members, int32_t *nmembers)
+{
+    pmix_status_t rc;
+    int32_t cnt, num = 0;
+
+    *name = NULL;
+    *members = NULL;
+    *nmembers = 0;
+
+    cnt = 1;
+    rc = PMIx_Data_unpack(NULL, buf, name, &cnt, PMIX_STRING);
+    if (PMIX_SUCCESS == rc && NULL == *name) {
+        rc = PMIX_ERR_BAD_PARAM;
+    }
+    if (PMIX_SUCCESS == rc) {
+        cnt = 1;
+        rc = PMIx_Data_unpack(NULL, buf, &num, &cnt, PMIX_INT32);
+    }
+    if (PMIX_SUCCESS == rc && (0 >= num || !prte_pmix_count_fits(buf, (size_t) num))) {
+        rc = PMIX_ERR_BAD_PARAM;
+    }
+    if (PMIX_SUCCESS == rc) {
+        *members = PMIx_Proc_create(num);
+        if (NULL == *members) {
+            rc = PMIX_ERR_NOMEM;
+        }
+    }
+    if (PMIX_SUCCESS == rc) {
+        /* all of them, or the set is not the one sent */
+        cnt = num;
+        rc = PMIx_Data_unpack(NULL, buf, *members, &cnt, PMIX_PROC);
+        if (PMIX_SUCCESS == rc && cnt != num) {
+            rc = PMIX_ERR_UNPACK_READ_PAST_END_OF_BUFFER;
+        }
+    }
+    if (PMIX_SUCCESS != rc) {
+        if (NULL != *members) {
+            PMIx_Proc_free(*members, num);
+            *members = NULL;
+        }
+        free(*name);
+        *name = NULL;
+        return rc;
+    }
+    *nmembers = num;
+    return PMIX_SUCCESS;
 }
 
 bool prte_pmix_server_job_has_departed(const pmix_nspace_t nspace)
@@ -1881,17 +2052,6 @@ bool prte_pmix_server_proc_has_left(prte_proc_t *proc)
            PRTE_PROC_STATE_UNTERMINATED < proc->state;
 }
 
-/* Has this proc of ours terminated, along with every other proc of its job on
- * this node? The job's namespace was then deregistered from our PMIx server
- * (see track_procs in state/prted), though the job may still be running on
- * other nodes. The server cannot answer for such a proc: it takes a namespace
- * it does not know for one it has yet to be told of, and holds the request. */
-static bool proc_nspace_gone(prte_job_t *jdata, prte_proc_t *proc)
-{
-    return PRTE_PROC_STATE_UNTERMINATED < proc->state &&
-           PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_TERM_NOTIFIED);
-}
-
 static void dmdx_check(int sd, short args, void *cbdata)
 {
     prte_pmix_server_req_t *req = (prte_pmix_server_req_t*)cbdata;
@@ -1960,17 +2120,6 @@ static void dmdx_check(int sd, short args, void *cbdata)
         }
         pmix_pointer_array_set_item(&prte_pmix_server_globals.remote_reqs,
                                     req->local_index, NULL);
-        PMIX_RELEASE(req);
-        return;
-    }
-
-    if (proc_nspace_gone(jdata, proc)) {
-        send_error(PRTE_ERR_NOT_FOUND, &req->tproc, &req->proxy, req->remote_index);
-        if (req->event_active) {
-            /* delete the timeout event */
-            prte_event_del(&req->ev);
-        }
-        pmix_pointer_array_set_item(&prte_pmix_server_globals.remote_reqs, req->local_index, NULL);
         PMIX_RELEASE(req);
         return;
     }
@@ -2241,17 +2390,6 @@ static void pmix_server_dmdx_recv(int status, pmix_proc_t *sender,
             PMIX_INFO_FREE(info, ninfo);
         }
         free(key);
-        return;
-    }
-
-    if (proc_nspace_gone(jdata, proc)) {
-        send_error(PRTE_ERR_NOT_FOUND, &pproc, sender, index);
-        if (NULL != info) {
-            PMIX_INFO_FREE(info, ninfo);
-        }
-        if (NULL != key) {
-            free(key);
-        }
         return;
     }
 
@@ -2953,6 +3091,8 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
     prte_pmix_server_req_t *req = NULL;
     size_t ctxid;
     int refid;
+    pmix_proc_t *procs = NULL;
+    size_t nprocs = 0;
     PRTE_HIDE_UNUSED_PARAMS(status, tg, cbdata);
 
     /* unpack the command */
@@ -2993,6 +3133,27 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
         /* session control request */
         cnt = 1;
         rc = PMIx_Data_unpack(NULL, buffer, &sessionID, &cnt, PMIX_UINT32);
+        if (PMIX_SUCCESS != rc) {
+            PMIX_ERROR_LOG(rc);
+            goto reply;
+        }
+    } else if (PRTE_PMIX_PSET == cmd) {
+        /* a process set to define or delete: the targets of the request */
+        cnt = 1;
+        rc = PMIx_Data_unpack(NULL, buffer, &nprocs, &cnt, PMIX_SIZE);
+        if (PMIX_SUCCESS == rc && !prte_pmix_count_fits(buffer, nprocs)) {
+            nprocs = 0;
+            rc = PMIX_ERR_BAD_PARAM;
+        }
+        if (PMIX_SUCCESS == rc && 0 < nprocs) {
+            procs = PMIx_Proc_create(nprocs);
+            if (NULL == procs) {
+                rc = PMIX_ERR_NOMEM;
+            } else {
+                cnt = (int32_t) nprocs;
+                rc = PMIx_Data_unpack(NULL, buffer, procs, &cnt, PMIX_PROC);
+            }
+        }
         if (PMIX_SUCCESS != rc) {
             PMIX_ERROR_LOG(rc);
             goto reply;
@@ -3068,6 +3229,27 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
         /* the reply is packed after a thread shift, so the array is handed
          * over with a release function rather than freed here */
         send_alloc_resp(PMIX_SUCCESS, ctxinfo, 1, req, ctxid_relfn, ctxinfo);
+        return;
+    }
+
+    if (PRTE_PMIX_PSET == cmd) {
+        req = PMIX_NEW(prte_pmix_server_req_t);
+        pmix_asprintf(&req->operation, "PSET");
+        req->procs = procs;
+        req->nprocs = nprocs;
+        req->remote_index = refid;
+        req->copy = true;
+        req->info = info;
+        req->ninfo = ninfo;
+        PMIX_PROC_LOAD(&req->proxy, sender->nspace, sender->rank);
+        PMIX_PROC_LOAD(&req->tproc, source.nspace, source.rank);
+        prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_LOCAL);
+        req->infocbfunc = send_alloc_resp;
+        req->cbdata = req;
+        rc = prte_pmix_server_pset_request(req);
+        if (PMIX_SUCCESS != rc) {
+            send_alloc_resp(rc, NULL, 0, req, NULL, NULL);
+        }
         return;
     }
 
@@ -3152,6 +3334,9 @@ reply:
         send_sched_error(sender, refid, rc);
         if (0 < ninfo) {
             PMIX_INFO_FREE(info, ninfo);
+        }
+        if (NULL != procs) {
+            PMIx_Proc_free(procs, nprocs);
         }
     } else {
         /* send an error response */

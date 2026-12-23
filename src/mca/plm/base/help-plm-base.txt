@@ -150,6 +150,18 @@ that user. With the requester's job no longer known - a tool that left
 before its request was served, for example - there is no user to run the
 job as.
 #
+[pset-exists]
+A job was refused because the name it gave a process set is already in use:
+
+  Job:               %s
+  Process set name:  %s
+
+A process set name must be unique among the jobs running on the DVM, the
+process sets that programs have defined there, and the application contexts
+of one job, and may not be the namespace of a job. Give the set another name,
+delete the set that has this one (see "pctrl --delete-pset"), or wait for the
+jobs of its members to end.
+#
 [target-unknown]
 A job was refused because it asked to be placed with the processes of a
 job this DVM does not hold:

@@ -23,7 +23,7 @@ Files:
 | File | Contents |
 |------|----------|
 | `state_prted_component.c` | Registration; `query` returns priority 100 + the module only when `PRTE_PROC_IS_DAEMON`. |
-| `state_prted.c` | The module vtable, the short job/proc state tables, `init`/`finalize`, and the daemon-side handlers (`track_jobs`, `track_procs`, `job_teardown`). The state-update packers it uses now live in `plm/base`. |
+| `state_prted.c` | The module vtable, the short job/proc state tables, `init`/`finalize`, and the daemon-side handlers (`track_jobs`, `track_procs`). The state-update packers it uses now live in `plm/base`. |
 | `state_prted.h` | Extern decls for `prte_mca_state_prted_component` and `prte_state_prted_module`. |
 
 Like the DVM component, `prte_state_prted_module` points all ten vtable
@@ -89,11 +89,11 @@ Keyed on `caddy->name` / `caddy->proc_state`. Per incoming proc state:
   is terminating and its routes/children are gone, activate
   `PRTE_JOB_STATE_DAEMONS_TERMINATED`. When all local procs of the job
   have terminated (and not already notified), pack and send
-  `PRTE_PLM_UPDATE_PROC_STATE` to the HNP, then locally tear the job
-  down: deregister the nspace from the PMIx server, release the job's
-  mapped node/proc resources (decrement counters, drop procs/nodes, free
-  the map), optionally run the fd-leak check, notify a data server, and
-  release the job object.
+  `PRTE_PLM_UPDATE_PROC_STATE` to the HNP, then release the job's mapped
+  node/proc resources (`release_map()`: decrement counters, drop procs/nodes,
+  free the map), and optionally run the fd-leak check. The job object, and
+  the namespace in our PMIx server, stay until the HNP says the job is over
+  everywhere (`DVM_CLEANUP_JOB`, in `prted_comm.c`).
 
   **The batch is the point — do not report each proc as it exits.** One
   message per node per job, sent once every one of that job's local procs
@@ -178,13 +178,10 @@ touch `ras`/`rmaps`/`plm` launch logic — those run on the HNP.
   a use-after-free that only shows up when the refcount happens to line
   up. The same ordering bug existed in the DVM component and in
   `prte_state_base_recover_resources`.
-- **`track_procs` hands its caddy to `job_teardown`; it must not release
-  it.** The TERMINATED path ends by issuing
-  `PMIx_server_deregister_nspace` with `dereg_complete` and returning; that
-  callback thread-shifts the caddy back onto `prte_event_base`, where
-  `job_teardown` releases the job's resources and the caddy. It used to
-  block on the deregistration instead, which parked the only thread
-  driving `prte_event_base` and left the daemon deaf for the duration —
-  see the framework guide's *Never block a state handler on PMIx*.
-  Because a **proc**-state activation leaves `caddy->jdata` NULL,
-  `track_procs` takes its own reference on the job before the hand-off.
+- **Do not deregister the namespace when the local procs have ended.** That
+  is this daemon's share finishing, and the job may be running on every other
+  node. PMIx takes a deregistration to mean the job is over: it answers no
+  more requests for the data of the procs that ran here, asks us about the
+  job instead of answering its own clients, and tells group operations that
+  the job has ended. Only the HNP knows when that is so, and it tells every
+  daemon.

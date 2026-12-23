@@ -31,6 +31,7 @@
 #include "src/runtime/prte_globals.h"
 
 #include "src/prted/pmix/pmix_server.h"
+#include "src/prted/pmix/pmix_server_internal.h"
 #include "src/util/nidmap.h"
 
 int prte_util_nidmap_create(pmix_pointer_array_t *pool, pmix_data_buffer_t *buffer)
@@ -791,7 +792,7 @@ static bool catchup_worthy(prte_job_t *jptr, prte_job_t *exclude)
     return true;
 }
 
-int prte_util_pack_job_catchup(pmix_data_buffer_t *buffer, prte_job_t *exclude)
+static int pack_jobs(pmix_data_buffer_t *buffer, prte_job_t *exclude)
 {
     prte_job_t *jptr;
     pmix_status_t rc;
@@ -848,7 +849,47 @@ int prte_util_pack_job_catchup(pmix_data_buffer_t *buffer, prte_job_t *exclude)
     return PRTE_SUCCESS;
 }
 
-int prte_util_decode_job_catchup(pmix_data_buffer_t *buffer)
+/* The process sets defined while the DVM runs. The ones named at launch are
+ * recorded with their jobs, which are packed ahead of these. */
+static int pack_psets(pmix_data_buffer_t *buffer)
+{
+    prte_pmix_server_pset_t *set;
+    pmix_status_t rc;
+    int32_t nsets = 0;
+
+    PMIX_LIST_FOREACH(set, &prte_pmix_server_globals.psets, prte_pmix_server_pset_t) {
+        if (NULL == set->jdata && prte_pmix_server_pset_live(set)) {
+            ++nsets;
+        }
+    }
+    rc = PMIx_Data_pack(NULL, buffer, &nsets, 1, PMIX_INT32);
+    PMIX_LIST_FOREACH(set, &prte_pmix_server_globals.psets, prte_pmix_server_pset_t) {
+        if (PMIX_SUCCESS != rc) {
+            break;
+        }
+        if (NULL == set->jdata && prte_pmix_server_pset_live(set)) {
+            rc = prte_pmix_server_pset_pack(buffer, set->name, set->members, set->num_members);
+        }
+    }
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+        return prte_pmix_convert_status(rc);
+    }
+    return PRTE_SUCCESS;
+}
+
+int prte_util_pack_job_catchup(pmix_data_buffer_t *buffer, prte_job_t *exclude)
+{
+    int rc;
+
+    rc = pack_jobs(buffer, exclude);
+    if (PRTE_SUCCESS == rc) {
+        rc = pack_psets(buffer);
+    }
+    return rc;
+}
+
+static int decode_jobs(pmix_data_buffer_t *buffer)
 {
     prte_job_t *jptr, *daemons;
     prte_proc_t *pptr, *dmn;
@@ -950,4 +991,47 @@ int prte_util_decode_job_catchup(pmix_data_buffer_t *buffer)
     }
 
     return PRTE_SUCCESS;
+}
+
+static int decode_psets(pmix_data_buffer_t *buffer)
+{
+    prte_pmix_server_pset_t *set;
+    pmix_proc_t *members;
+    pmix_status_t rc;
+    int32_t nsets, nmembers, cnt, n;
+    char *name;
+
+    cnt = 1;
+    rc = PMIx_Data_unpack(NULL, buffer, &nsets, &cnt, PMIX_INT32);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+        return prte_pmix_convert_status(rc);
+    }
+    for (n = 0; n < nsets; n++) {
+        rc = prte_pmix_server_pset_unpack(buffer, &name, &members, &nmembers);
+        if (PMIX_SUCCESS != rc) {
+            PMIX_ERROR_LOG(rc);
+            return prte_pmix_convert_status(rc);
+        }
+        /* The master has its own, which may have changed since it packed this.
+         * As with the jobs, a daemon that was here already knows it. */
+        set = prte_pmix_server_pset_find(name);
+        if (!PRTE_PROC_IS_MASTER && (NULL == set || NULL != set->jdata)) {
+            prte_pmix_server_pset_define(name, members, nmembers);
+        }
+        free(name);
+        PMIx_Proc_free(members, nmembers);
+    }
+    return PRTE_SUCCESS;
+}
+
+int prte_util_decode_job_catchup(pmix_data_buffer_t *buffer)
+{
+    int rc;
+
+    rc = decode_jobs(buffer);
+    if (PRTE_SUCCESS == rc) {
+        rc = decode_psets(buffer);
+    }
+    return rc;
 }

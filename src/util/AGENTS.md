@@ -270,7 +270,9 @@ running in the DVM** — a daemon that has just joined never saw their launch
 messages and so cannot resolve their namespaces. They live beside the nidmap
 because they answer the same question, *what does the DVM currently consist
 of*, and because that message is sent on exactly the event that changes the
-answer. Four things about them:
+answer. After the jobs come the process sets defined while the DVM runs, for
+the same reason; a set named at launch is part of its job, and is registered
+with it. Four things about them:
 
 - **No job whose launch message is still to come is caught up** — not the
   job being launched, and not the jobs the elastic launch fence is holding

@@ -18,6 +18,7 @@
  *   roletool <uri> parent <nspace> <rank>
  *   roletool <uri> instantiate <session-id> <hosts>
  *   roletool <uri> pset <name> <nspace> <rank>
+ *   roletool <uri> pset-delete <name>
  *   roletool <uri> claim <nspace> <rank> [seconds]
  *   roletool <uri> purge <nspace> <rank>
  *   roletool <uri> notify <nspace>
@@ -49,6 +50,7 @@
  *                allocation id roletool.<session-id> (PMIX_ALLOC_ID), as
  *                every instantiate op gives it
  *   pset         define process set <name> holding <nspace>:<rank>
+ *   pset-delete  delete process set <name>
  *   claim        connect naming itself <nspace>:<rank>, then leave - after
  *                [seconds], when given, so its namespace is held meanwhile
  *   purge        unpublish everything, naming <nspace>:<rank> as the
@@ -336,6 +338,7 @@ int main(int argc, char **argv)
     if ((0 == strcmp(op, "parent") && 5 != argc) ||
         (0 == strcmp(op, "instantiate") && 5 != argc) ||
         (0 == strcmp(op, "pset") && 6 != argc) ||
+        (0 == strcmp(op, "pset-delete") && 4 != argc) ||
         (0 == strcmp(op, "claim") && 5 != argc && 6 != argc) ||
         (0 == strcmp(op, "purge") && 5 != argc) ||
         (0 == strcmp(op, "signal") && 5 > argc) ||
@@ -832,6 +835,12 @@ int main(int argc, char **argv)
         }
         rc = lock.status;
         printf("ROLE PSET %s\n", PMIx_Error_string(rc));
+        PMIX_INFO_DESTRUCT(&dirs[0]);
+
+    } else if (0 == strcmp(op, "pset-delete")) {
+        PMIX_INFO_LOAD(&dirs[0], PMIX_JOB_CTRL_DELETE_PSET, argv[3], PMIX_STRING);
+        rc = PMIx_Job_control(NULL, 0, dirs, 1, NULL, NULL);
+        printf("ROLE PSET-DELETE %s\n", PMIx_Error_string(rc));
         PMIX_INFO_DESTRUCT(&dirs[0]);
 
     } else {

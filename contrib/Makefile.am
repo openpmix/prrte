@@ -65,12 +65,15 @@ MULTINODE_HARNESS = \
 	dockerswarm/fencer.c \
 	dockerswarm/groupcon.c \
 	dockerswarm/groupinv.c \
+	dockerswarm/jobend.c \
 	dockerswarm/jobinfo.c \
 	dockerswarm/mpinoop.c \
 	dockerswarm/oobpoke.py \
 	dockerswarm/peerinfo.c \
 	dockerswarm/pmixloop.c \
 	dockerswarm/proctable.c \
+	dockerswarm/psetmember.c \
+	dockerswarm/roletool.c \
 	dockerswarm/run-tests.sh \
 	dockerswarm/scaletest.sh \
 	dockerswarm/slotinfo.c \
