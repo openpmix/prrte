@@ -54,6 +54,15 @@ Each stage is idempotent behind its own `static bool` (`min_initialized`,
 `util_initialized`, `prte_initialized`). `prte_register_params()` has its
 own `passed_thru` guard because `mpirun` reaches it twice.
 
+**A parameter given a value it cannot have stops us.** PMIx reports it when
+the parameter is registered, and keeps the default. Few registrations look at
+what they are returned, so each tool asks
+`pmix_mca_base_var_check_settings("prte")` once every framework it opens has
+registered: the HNP and the daemons at the end of `prte_ess.init()`, `prun`,
+`pterm` and `prte_info` in their `main()`. Open another framework after that,
+and its parameters need another check. Covered by
+`test/unit/tools/check_bad_setting.py`.
+
 **Consequences for anything you add here:**
 
 - Something registered in `prte_register_params()` is available to *tools*
