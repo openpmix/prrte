@@ -35,7 +35,7 @@ upcall; each file below implements a related group of them.
 
 | File | Upcalls / role |
 |------|----------------|
-| `pmix_server.c` | Init/finalize, MCA params, the module table, the request trackers, direct-modex RML plumbing (`dmdx_recv`/`dmdx_resp`), logging relay, the scheduler relay (`pmix_server_sched`). The biggest file. |
+| `pmix_server.c` | Init/finalize, MCA params, the module table, the request trackers, direct-modex RML plumbing (`dmdx_recv`/`dmdx_resp`), logging relay, the allocation and session request relay (`pmix_server_sched`). The biggest file. |
 | `pmix_server_internal.h` | `prte_pmix_server_req_t` (the universal request tracker), `prte_pmix_server_op_caddy_t`, the globals struct, and the thread-shift macros. **Read this first.** |
 | `pmix_server_register_fns.c` | Turning a `prte_job_t` into the info arrays PMIx needs (`PMIx_server_register_nspace`, `register_client`), and a tool's job object. |
 | `pmix_server_dyn.c` | `spawn` — plus `prte_pmix_xfer_job_info()`/`prte_pmix_xfer_app()`, the translators from PMIx directives to PRRTE job/app attributes. Also `connect`/`disconnect`. |
@@ -47,7 +47,7 @@ upcall; each file below implements a related group of them.
 | `pmix_server_group.c` | `group` — a thin pass-through to grpcomm. |
 | `pmix_server_job_ctrl.c` | `job_control` — kill/terminate/signal/define-pset, as daemon commands. |
 | `pmix_server_monitor.c` | `monitor` — heartbeat/file monitoring, fanned out to all daemons and collected. |
-| `pmix_server_alloc*.c` | `allocate`, relayed to the DVM master and on to a scheduler. |
+| `pmix_server_alloc*.c` | `allocate`, relayed to the DVM master. |
 | `pmix_server_session.c` | `session_control` — see its own section below. |
 
 ---
@@ -250,7 +250,7 @@ Without the guard the first parks a request that is never answered, and the
 other two *release* a request somebody is still waiting on.
 
 **...and the sentinel screen is still not enough, because some requests that
-are not modexes name a real proc.** The three scheduler relays — allocate,
+are not modexes name a real proc.** The three relays to the master — allocate,
 session control, and the group context id — deliberately record the
 *requesting* process in `tproc`, at both ends of the relay
 (`assign_group_ctxid()` in `pmix_server_job_ctrl.c`, and the branches of
@@ -666,7 +666,7 @@ are load bearing:
   and not a tool (`PMIx_ERR_NOT_FOUND` rather than a request parked pending
   a commit), and a daemon's `pmix_globals.mypeer` stays server-only:
   `PMIx_tool_attach_to_server()` builds a peer for the server it attached to
-  and never restamps ours, so even the master with a scheduler attached does
+  and never restamps ours, so even the master attached to an external data server does
   not take the tool branch.  What is left is a local datastore lookup on the
   other thread.  Two things would break that: making our own peer a tool,
   and letting a `PMIX_GET_REFRESH_CACHE` through — the refresh runs *ahead*
@@ -952,34 +952,17 @@ order, and a topology that no listed node has is not sent. They used to go
 as bare `PMIX_HWLOC_XML_V2` strings in slot order, where leaving one out
 would have shifted every later one onto the wrong nodes.
 
-`PMIx_Resource_block()` reaches us through the `resource_block` upcall
-(`pmix_server_resource_block_fn()` in `pmix_server_allocate.c`). A block is
-the scheduler's to keep, so:
-- a daemon relays the call to the master (`PRTE_PMIX_RESBLK`);
-- the master passes it to the scheduler with `PMIx_Resource_block_nb()`,
-  adding `PMIX_REQUESTOR` and, for a process in one of our sessions,
-  `PMIX_SESSION_ID` and `PMIX_ALLOC_ID`. Those two are ours to say: the
-  requester's own are dropped, since a block's name is scoped to its
-  definer's session;
-- without a scheduler the call is refused `PMIX_ERR_NOT_SUPPORTED`. It is
-  never handed back to PMIx, which would only bring it here again.
+There is no `resource_block` entry in the server module: a v5.0 DVM works
+under no attached scheduler, and there is nothing else to keep a block. PMIx
+answers `PMIx_Resource_block()` with `PMIX_ERR_NOT_SUPPORTED` itself.
 
 A query naming `PMIX_QUERY_ALLOCATION` that reaches the master before the
 DVM has first started (`prte_dvm_started`) is held, not answered: until
-then the nodes are not all known. A system controller attaches to its
-scheduler inside `pmix_server_init()`, well before the allocation is
-read, and a scheduler asking at once would be told of nodes without their
-slots. The held queries are answered when the DVM is first ready
+then the nodes are not all known. The PMIx server is up well before the
+allocation is read, and a tool asking at once would be told of nodes without
+their slots. The held queries are answered when the DVM is first ready
 (`prte_pmix_server_release_early_queries()`, from `state_dvm.c`), or
 refused with `PMIX_ERR_UNREACH` if the server finalizes first.
-
-That startup attach (`PMIX_CONNECT_TO_SCHEDULER` on `PMIx_server_init()`)
-is made by PMIx, which makes the scheduler its primary server and tells us
-nothing. So `pmix_server_init()` asks `PMIx_tool_get_servers()` for the
-primary server right after, and records it as the scheduler, as the
-tool-connected upcall does for a scheduler that attaches to us later.
-Without that, the first request bound for the scheduler tried to attach
-again and was refused `PMIX_ERR_EXISTS`.
 
 `PMIX_QUERY_ALLOC_PROPERTIES` answers about one of the caller's
 reservations only. Its properties are what lets a user
@@ -1548,22 +1531,20 @@ dissolved.
 
 ## Session control (`pmix_server_session.c`)
 
-`PMIx_Session_control` is the scheduler's API for creating, operating on and
+`PMIx_Session_control` is the API for creating, operating on and
 reclaiming a `prte_session_t` — PRRTE's allocation object. The whole surface
 is implemented here; the user-facing description of what each directive does
 (and where PRRTE deliberately deviates) is
 [`docs/how-things-work/schedulers/session_control.rst`](../../../docs/how-things-work/schedulers/session_control.rst).
 The parts that matter when editing this file:
 
-- **Who decides.** A request from the scheduler is a directive *to* this DVM
-  and is executed here. One from anybody else is forwarded to the scheduler —
-  **unless there is no scheduler**, in which case the DVM master is the
-  authority and answers for itself, gated on
-  `prte_pmix_server_session_permitted`. That
-  decision is made in **two** places, `pass_request()` here and
+- **Who decides.** The DVM master, gated on
+  `prte_pmix_server_session_permitted` and `grant_permitted()`. A request
+  reaches it by **two** routes, `pass_request()` here and
   `pmix_server_sched()` in `pmix_server.c` (the relay from a peer daemon), and
-  they must agree: otherwise the same request is served or refused depending
-  on which daemon the caller happened to attach to.
+  both end in `prte_pmix_server_session_ctrl_local()`: otherwise the same
+  request could be served or refused depending on which daemon the caller
+  happened to attach to.
 - **Parse first, act second.** `parse_directives()` walks the whole array and
   records; nothing acts during the walk. An info array has no defined order,
   and the previous single-pass version mis-handled an `INSTANTIATE` that
@@ -1583,7 +1564,7 @@ The parts that matter when editing this file:
   while the request was being parsed. `get_string_directive()` is the one
   place they are read; keep it that way. `PMIX_ALLOC_INHERITANCE` is the quiet
   half of the same rule — it decides whether the session's nodes are handed
-  *away* to the scheduler, so it is read with `PMIx_Value_get_number()`,
+  *away* to the resource manager, so it is read with `PMIx_Value_get_number()`,
   naming `PMIX_ALLOC_INHERIT`, rather than off a fixed union member. PMIx
   accepts that value under the attribute's own type and as a plain integer
   of any width that can hold it, so a host need not care which spelling the
@@ -1621,19 +1602,14 @@ The parts that matter when editing this file:
   branch takes. Without it the last release runs the destructor while the
   object lock is held and the master deadlocks against itself
   (`futex_wait_queue` in `pmix_obj_update`, from `ardes`).
-- **Who a session belongs to** is set once, at instantiation, as a user and
-  group together. The scheduler names them with `PMIX_ALLOC_UID`/`_GID`, and
-  must: an instantiation from the scheduler without them is
-  `PMIX_ERR_BAD_PARAM`. Only the scheduler (`from_scheduler()`) may name
-  them - from anyone else they are `PMIX_ERR_NO_PERMISSIONS`, since they
-  would be a request to own a session as someone else. A session made with
-  no scheduler attached is the requester's, as PMIx identified it
-  (`prte_pmix_server_requester_uid()`/`_gid()`). `PMIX_USERID` cannot carry
-  the scheduler's choice: PMIx stamps it with the caller's own identity. Nor
-  can `PMIX_REQUESTOR`, which names whom to notify, not whom the session is
-  for. The session's apps are the owner's too: `build_session_job()` puts
-  the owner on the job as `PRTE_JOB_OWNER_UID`/`_GID`, which the launch
-  path takes from a job the master built (see `src/mca/plm/base/AGENTS.md`).
+- **Who a session belongs to** is set once, at instantiation: the
+  requester's user and group, as PMIx identified it
+  (`prte_pmix_server_requester_uid()`/`_gid()`). `PMIX_ALLOC_UID`/`_GID` in
+  a directive are refused with `PMIX_ERR_NO_PERMISSIONS`, since they would be
+  a request to own a session as someone else. `PMIX_REQUESTOR` does not
+  decide it either. The session's apps are the owner's too: the launch path
+  gives a job the owner of its requester's job (see
+  `src/mca/plm/base/AGENTS.md`).
 - **An allocation request says whom it is for** with the same two
   attributes, and there the requester may name them: its own uid (root:
   any), and any group it is in. The RAS base settles that before a module
@@ -1645,53 +1621,36 @@ The parts that matter when editing this file:
   the DVM makes for itself without a scheduler, which dies with the tool
   that took it. A session is named and addressable and must outlive the
   request that created it, or its own jobs would be reclaimed the moment
-  the requesting tool exited. That holds when it was made for a request
-  PRRTE passed on, too (`prte_ras_base_adopt_session()`): it follows its
-  owner only if the request asked for that.
+  the requesting tool exited.
 - **Reclaiming a session is `reclaim_session()`, and it is not a terminate.**
   It runs when the last job of an auto-completing or terminating session
   retires (`prte_pmix_server_session_job_terminated()`, called from
   `state_dvm.c`'s `check_complete`). Whether the nodes go back to the
-  *scheduler* or back to the DVM's general pool is the session's
+  *resource manager* or back to the DVM's general pool is the session's
   `PMIX_ALLOC_INHERITANCE` disposition, and the default is the general pool:
   handing them away is destructive and must be asked for. Note that
   `prte_ras_base_teardown_reservation` never shrinks the master's own daemon
   out of the DVM — a single-node DVM whose whole allocation is one session
   would otherwise terminate itself when that session ended.
-- **The completion report is accumulated, not gathered.** `PMIX_SESSION_COMPLETE`
-  must carry every job's termination status, and the job objects do not survive
-  to the end of the session — so each one is recorded on `session->results` as
-  it retires.
 
 ---
 
 ## Servers we are a client OF, and which one is primary
 
 A daemon is a PMIx server, but the master is also a PMIx **tool** of anything
-it has to reach outside this DVM. There are two such things, and they are
-reached the same way — `PMIx_tool_attach_to_server()`:
+it has to reach outside this DVM: an **external data server**, attached with
+`PMIx_tool_attach_to_server()` in `init_server()` (`pmix_server_pub.c`) - a
+data server living in another DVM, which the RML cannot address at all
+because it names a peer by rank in the sender's own namespace. See
+[`../../runtime/data_server/AGENTS.md`](../../runtime/data_server/AGENTS.md).
 
-- a **scheduler**, in `prte_pmix_set_scheduler()` (`pmix_server_alloc*.c`).
-  *Where* to look for it is not knowable here: the parameters that say so
-  belong to `ras/pmix`, which may be a plugin, so nothing in `libprrte`
-  may name its symbols. That component pushes them in at selection with
-  `prte_pmix_set_scheduler_directives()` and they are held in
-  `prte_pmix_server_globals` until the attach — which happens **once**,
-  triggered by whichever of allocation, session control or tool connection
-  needs a scheduler first, which is why they have to be recorded ahead of
-  all three rather than supplied by the caller that happens to get there;
-- an **external data server**, in `init_server()` (`pmix_server_pub.c`) — a
-  data server living in another DVM, which the RML cannot address at all
-  because it names a peer by rank in the sender's own namespace. See
-  [`../../runtime/data_server/AGENTS.md`](../../runtime/data_server/AGENTS.md).
-
-Both pass `PMIX_SERVER_UID` = the DVM's own uid: in v5.0 the scheduler and
-the data server must run as the DVM's user, and a server of any other -
-root's included - is refused at connect with `PMIX_ERR_INVALID_CRED`.
+It passes `PMIX_SERVER_UID` = the DVM's own uid: in v5.0 the data server must
+run as the DVM's user, and a server of any other - root's included - is
+refused at connect with `PMIX_ERR_INVALID_CRED`.
 
 **PMIx sends a client-side call to whichever attached server is currently
 primary, and only one may be primary at a time.** So *every* operation that
-uses one of these connections must name its own server first:
+uses such a connection must name its own server first:
 `prte_pmix_set_primary_server()` is the single point that does it, it is a
 no-op when the named server is already primary, and it must not be treated as
 a once-at-startup step. This is race-free because the PMIx client calls pack
@@ -1699,10 +1658,6 @@ and send synchronously before returning, on the thread that just designated
 the primary — so nothing can switch it out from under an in-flight request.
 `PMIx_tool_set_server()` blocks until the PMIx progress thread completes it,
 which is fine from the PRRTE progress thread and fatal from the PMIx one.
-
-The flag this replaced (`scheduler_set_as_server`) recorded "the scheduler has
-been made primary" once and never reconsidered — correct only for as long as
-the scheduler was the sole connection.
 
 **A failed attach to the external data server is not a state the DVM can
 carry on from, and it looks exactly like one.** `init_server()` sets
@@ -1725,9 +1680,9 @@ here that can fail once and be skipped forever needs the same treatment.
 sharing a DVM between users is not available in v5.0. These places hold
 that, and each is the whole of it for what it covers:
 
-- `prte_pmix_no_foreign_tools` and `prte_pmix_scheduler_uids` are **not
-  MCA parameters** - their registrations are gone, the variables stay, at
-  `true` and `NULL`. So no daemon tells PMIx
+- `prte_pmix_no_foreign_tools` is **not an
+  MCA parameter** - its registration is gone, the variable stays, at
+  `true`. So no daemon tells PMIx
   `PMIX_SERVER_ALLOW_FOREIGN_TOOLS`, `open_to_foreign_tools()` is never
   reached, PMIx refuses another user's tool at every daemon, and
   `_toolconn()` refuses it again (root's included, on a DVM not run as
@@ -1738,8 +1693,7 @@ that, and each is the whole of it for what it covers:
   files a job names) goes through it.
 - A request is the connected process's own: `prte_pmix_server_requester_uid`
   and `_gid` read only the `PMIX_USERID` and `PMIX_GRPID` PMIx stamped for
-  the connection, and `prte_pmix_server_relay_copy` passes on that process,
-  never an incoming `PMIX_ORIGIN_*`. The data server
+  the connection, never an incoming `PMIX_ORIGIN_*`. The data server
   (`prte_ds_check_requestor`) still lets a tool name the *process* it acts
   for (`PMIX_REQUESTOR`) - one of a job we hold only if
   `prte_pmix_server_relay_permitted()`, which is `relay == origin`, says the
@@ -1748,22 +1702,20 @@ that, and each is the whole of it for what it covers:
   carrying `PMIX_ACCESS_PERMISSIONS`, `PMIX_ACCESS_USERIDS` or
   `PMIX_ACCESS_GRPIDS` is refused with `PMIX_ERR_NOT_SUPPORTED`, and the
   publish attributes the DVM reports supporting no longer list them.
-- A session (`pmix_server_session.c`, after the owner pair is checked) or
-  an allocation (`prte_ras_base_alloc_owner`) naming another user with
-  `PMIX_ALLOC_UID` is refused, from root and the scheduler too.
+- An allocation (`prte_ras_base_alloc_owner`) naming another user with
+  `PMIX_ALLOC_UID` is refused, from root too, and a session
+  (`pmix_server_session.c`) naming any owner is.
 - What the DVM and its tools connect *to* is their own user's as well.
   `prun` and `pterm` give `PMIx_tool_init` `PMIX_SERVER_UID` = their
-  `geteuid()`, and the master's two attaches (below) give it the DVM's
+  `geteuid()`, and the master's attach (above) gives it the DVM's
   `prte_process_info.euid`, so PMIx connects only to a server the kernel
   reports running as that uid - not root's, not one
   `ptl_base_server_access` names, and not one the kernel cannot name, even
-  where its address was passed directly. The scheduler attach puts it last,
-  after the directives `ras/pmix` pushed in, so none of those can name
-  another.
+  where its address was passed directly.
 
 `--rtos users=`/`groups=` are gone from the directive table. The code that
 served other users - the access-list records and checks, the DVM rule, the
-group checks, the scheduler-uid list - is left in place, unreachable for
+group checks - is left in place, unreachable for
 another user; what
 follows describes it as it stands, and where it names "another user", read
 it as what the code would do if one got this far, which none can.
@@ -1778,7 +1730,7 @@ daemon that passes a request to the master packs the info array as PMIx
 gave it, so the master reads the same values, and the RML header already
 says which daemon sent it. A request naming no user is one the DVM made of
 itself. `PMIX_ORIGIN_*` exists only for the hops where PRRTE is itself a
-tool of another PMIx server (the scheduler, an external data server): there
+tool of another PMIx server (an external data server): there
 the far server stamps the DVM's identity, so the requester's travels as the
 origin. PRRTE receiving one does not take it: a v5.0 DVM is single-user,
 and a request is the connected process's own.
@@ -1789,14 +1741,14 @@ Every up-call, and what it is judged by:
 |---|---|---|
 | `spawn` | a parent outside the requester's job; placing the job on a reservation, for its owner; directives naming hosts, and preloading; files it names are read and written as its owner, in a bounded child (`prte_pmix_server_work_as`) | `interim()` (`prte_pmix_server_parent_permitted`); `plm_base_receive.c` (`session_usable`, `grow_directive`, `foreign_directive`) |
 | `allocate` | naming hosts to grow onto or activate; a release, by allocation, node or count; extending a reservation; cancelling a pending request | `prte_ras_base_modify()`, `ras_base_prepare_grow()`, `prte_ras_slurm_pending_req_permitted()` |
-| `session_control` | instantiation and extension (`prte_pmix_server_dvm_permitted`); a `user@host` in a node list, refused from anyone; naming a session's owner, which only the scheduler may do; every other directive (`prte_pmix_server_session_permitted`) | `pmix_server_session.c` (`grant_permitted`) |
+| `session_control` | instantiation and extension (`prte_pmix_server_dvm_permitted`); a `user@host` in a node list, refused from anyone; naming a session's owner, likewise; every other directive (`prte_pmix_server_session_permitted`) | `pmix_server_session.c` (`grant_permitted`) |
 | `job_control` | each target, by its job's rule; untargeted signal and kill reach only permitted jobs; a DVM halt is root's and our user's | `pmix_server_job_ctrl.c` |
 | `query` | a job it names; job listings, resolve and allocation ids leave out what the requester may not access | `pmix_server_queries.c` |
 | `iof_pull`, `push_stdin` | the job whose output or input it is | `pmix_server_gen.c` |
 | `abort` | processes outside the caller's own job, by the owner of the caller's job | `_client_abort()` |
 | `notify_event` | the jobs an event is carried on to; a debugger release must reach only jobs the raiser may access | `pmix_server_notify.c` (`narrow_event`, `release_permitted`) |
 | `publish`, `lookup`, `unpublish` | the item's recorded publisher, its access list, and any relay's claim; an unpublish of everything takes only the requester's own items | `src/runtime/data_server/` (`prte_data_server_owns`, `prte_ds_check_requestor`) |
-| `tool_connected2` | that a user is named at all; foreign tools; the scheduler role; joining a namespace held here | `_toolconn()`, `prte_pmix_server_tool_may_join()` |
+| `tool_connected2` | that a user is named at all; foreign tools; the scheduler role, which is refused; joining a namespace held here | `_toolconn()`, `prte_pmix_server_tool_may_join()` |
 | `direct_modex`, `monitor` | judged by PMIx where the data or the process is, with the requester's info relayed | "Who may have a job's data", below |
 | `fence_nb`, `connect`, `disconnect`, `group` | collectives each participant joins itself | - |
 | `log`, `register_events`, `deregister_events`, `client_connected2`, `client_finalized` | concern only the caller | - |
@@ -1868,9 +1820,7 @@ no thread-shift, and no pointer from one side into the other.
 - **Session operations** - pause, signal, shrink, release, terminate
   (`pmix_server_session.c`, and extending a reservation in
   `ras_base_allocate.c`) - are decided by who is asking and nothing else
-  (`prte_pmix_server_session_permitted`): the scheduler (which identified
-  itself when it connected - matched against the requester PMIx names,
-  `req->tproc`, never a `PMIX_REQUESTOR` in the request's info), root, our
+  (`prte_pmix_server_session_permitted`): root, our
   own user, or the session's owner (`session->owner_uid` - see "Session
   control" below for where it comes from). The owner's group may not: its
   members may *use* the session when the group was named for it
@@ -1882,7 +1832,7 @@ no thread-shift, and no pointer from one side into the other.
 - **Creating a session** (`PMIX_SESSION_INSTANTIATE`) is a different kind of
   request: there is no session yet to be the owner of, and the new one takes
   nodes - out of the pool, or new ones the DVM grows onto - so it changes
-  what the DVM consists of. That is for the scheduler, ourselves, root, our
+  what the DVM consists of. That is for ourselves, root, our
   own user, and the users and groups on the DVM's own access list -
   `prte_pmix_server_dvm_permitted`. With `--rtos users=` gone nothing
   names any, so the list is empty. They would come from the DVM job's info
@@ -1891,28 +1841,20 @@ no thread-shift, and no pointer from one side into the other.
   (`prte_pmix_server_globals.dvm_access`). That rule is deliberately **not**
   the DVM job's `jdata->access`: job control judges its targets by their
   job's rule, so a user who may change the DVM would otherwise also be one
-  who may signal or kill its daemons. With a scheduler attached, anyone
-  else's request goes up to the scheduler and never reaches this check; the
-  scheduler's answer comes back down as its own request.
+  who may signal or kill its daemons.
 - **Extending or reducing a session** (`PMIX_SESSION_EXTEND`,
   `PMIX_SESSION_REDUCE`) is held to the same rule as creating one, and that
   includes the session's owner. Extend adds nodes or time, or sets the
   limit (`PMIX_ALLOC_TIME_LIMIT`); reduce releases the nodes its
-  `PMIX_SESSION_RESOURCES` names - shrunk out of the DVM and reported
-  `PMIX_SESSION_RETURNED`, through `prte_ras_base_release_session_nodes()` -
+  `PMIX_SESSION_RESOURCES` names - shrunk out of the DVM through `prte_ras_base_release_session_nodes()` -
   takes time off, or sets the limit. Time is changed by
   `prte_pmix_server_session_change_limit()`: added to or taken from what the
   limit has left, or set from now, and a limit taken or set to nothing ends
   the session on a fresh event. The two APIs do
   different jobs: `PMIx_Allocation_request` is how a user *asks* for
-  resources - including more nodes or time for its own session - and the
-  scheduler decides; `PMIx_Session_control` instantiate and extend are how
-  the scheduler *tells* the DVM what it decided. They exist separately
-  because the DVM may never see an allocation request's answer (it goes to
-  the requester, which may be a tool the DVM knows nothing of), and because
-  a scheduler may change a session for reasons no request asked for. So an
-  extend is the scheduler's directive, or - with no scheduler - that of
-  whoever may change the DVM. The owner's own directives (pause, resume,
+  resources - including more nodes or time for its own session;
+  `PMIx_Session_control` instantiate and extend *tell* the DVM what to do.
+  So an extend is the directive of whoever may change the DVM. The owner's own directives (pause, resume,
   signal, terminate) are judged by `prte_pmix_server_session_permitted`.
   Both are judged in `grant_permitted()`, before the session is looked up.
 - **A `user@host`** in a session's node list (`PMIX_ALLOC_NODE_LIST`, on the
@@ -1931,23 +1873,10 @@ no thread-shift, and no pointer from one side into the other.
   not know - a tool's job lives only on the HNP - is accepted only from root,
   our own user and ourselves.
 - **The scheduler role** is claimed at tool connection
-  (`PMIX_SERVER_SCHEDULER`), and is accepted only from our own user - not
-  root (`prte_pmix_server_scheduler_permitted`) - judged by the uid PMIx
-  authenticated for the connection, and only our own reaches it, since no
-  other user's tool connects. The `prte_pmix_scheduler_uids` list it also
-  consults is not an MCA parameter in v5.0, so it is empty and
-  `prte_pmix_server_scheduler_uids_resolve()` resolves nothing. A tool connection whose info names no user is
-  refused before this, and the caddy's `uid` starts as `PRTE_INVALID_UID`,
-  never root. A scheduler that departs is forgotten
-  (`prte_pmix_server_tool_departed`), so the DVM stops deferring session
-  requests to it and tools may spawn into the default session again.
-- **The scheduler is known by its name.** It attaches to the master only -
-  `_toolconn()` refuses the role at any other daemon - and everything after
-  that recognizes it by name, through `prte_pmix_server_is_scheduler()` and
-  `prte_pmix_server_scheduler_nspace()`. Both compare strictly, so another
-  rank of its namespace, or a wildcard, is not taken for it. The scheduler
-  chooses its own namespace and holds no job object, so the master names no
-  job or tool into it (`prte_plm_base_next_jobid()`).
+  (`PMIX_SERVER_SCHEDULER`), and is refused at every daemon with
+  `PMIX_ERR_NOT_SUPPORTED`: a v5.0 DVM works under no attached scheduler. A
+  tool connection whose info names no user is refused before this, and the
+  caddy's `uid` starts as `PRTE_INVALID_UID`, never root.
 - **A tool attached to another daemon is served nothing until the master
   accepts it.** PMIx reads nothing from the tool until `_toolconn()`
   answers, and that daemon answers only when the master's reply arrives.

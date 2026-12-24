@@ -113,10 +113,7 @@ int prte_plm_base_next_jobid(pmix_nspace_t nspace)
             jid = 1;
         }
         (void) snprintf(pjid, PMIX_MAX_NSLEN - 1, "%s@%u", prte_plm_globals.base_nspace, jid);
-        /* nor the scheduler's, which it chose itself and holds no job
-         * object for */
-        if (NULL == prte_get_job_data_object(pjid) &&
-            !prte_pmix_server_scheduler_nspace(pjid)) {
+        if (NULL == prte_get_job_data_object(pjid)) {
             PMIX_LOAD_NSPACE(nspace, pjid);
             prte_plm_globals.next_jobid = jid + 1;
             return PRTE_SUCCESS;

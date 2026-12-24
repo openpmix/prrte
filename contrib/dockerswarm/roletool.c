@@ -24,7 +24,6 @@
  *   roletool <uri> allocids
  *   roletool <uri> instantiate-for <session-id> <hosts> <nspace> <rank>
  *   roletool <uri> instantiate-owned <session-id> <hosts> <uid> <gid>
- *   roletool <uri> sched-instantiate <session-id> <hosts> [<uid> <gid> [cmd...]]
  *   roletool <uri> terminate <session-id>
  *   roletool <uri> alloc [<uid> <gid> [seconds]]
  *   roletool <uri> alloc-release <alloc-id>
@@ -41,7 +40,8 @@
  * connects to the daemon on this node by its rendezvous file instead, which
  * is how a tool reaches a non-master daemon.
  *
- *   scheduler    connect declaring itself the DVM's scheduler, then leave
+ *   scheduler    connect declaring itself the DVM's scheduler, then leave -
+ *                a v5.0 DVM takes none, and refuses it
  *   spawn        start /bin/true, naming no parent
  *   parent       start /bin/true, naming <nspace>:<rank> as its parent
  *   instantiate  create session <session-id> holding <hosts>, with
@@ -59,9 +59,6 @@
  *                <nspace>:<rank> as the requester (PMIX_REQUESTOR)
  *   instantiate-owned  create session <session-id> holding <hosts>, naming
  *                <uid>:<gid> as its owner (PMIX_ALLOC_UID/GID)
- *   sched-instantiate  the same, connected declaring itself the scheduler -
- *                naming no owner when <uid> <gid> are left out, and running
- *                [cmd...] in the session when it is given
  *   terminate    terminate session <session-id>
  *   alloc        ask for a new allocation of no nodes, naming <uid> and
  *                <gid> as whom it is for (PMIX_ALLOC_UID/GID) - either may
@@ -187,7 +184,6 @@ static void usage(const char *name)
             " claim <nspace> <rank> | purge <nspace> <rank> | notify <nspace> |"
             " allocids | instantiate-for <session-id> <hosts> <nspace> <rank> |"
             " instantiate-owned <session-id> <hosts> <uid> <gid> |"
-            " sched-instantiate <session-id> <hosts> [<uid> <gid> [cmd...]] |"
             " terminate <session-id> | extend <session-id> <hosts|-> [<time>] |"
             " alloc [<uid> <gid> [<seconds> [<time>]]] |"
             " alloc-release <alloc-id> | alloc-extend <alloc-id> <time> |"
@@ -339,7 +335,6 @@ int main(int argc, char **argv)
         (0 == strcmp(op, "notify") && 4 != argc) ||
         (0 == strcmp(op, "instantiate-for") && 7 != argc) ||
         (0 == strcmp(op, "instantiate-owned") && 7 != argc) ||
-        (0 == strcmp(op, "sched-instantiate") && 5 != argc && 7 > argc) ||
         (0 == strcmp(op, "terminate") && 4 != argc) ||
         (0 == strcmp(op, "extend") && 5 != argc && 6 != argc) ||
         (0 == strcmp(op, "alloc") && 3 != argc && 5 != argc && 6 != argc && 7 != argc) ||
@@ -374,7 +369,7 @@ int main(int argc, char **argv)
         rank = (pmix_rank_t) ul;
         PMIX_INFO_LOAD(&iinfo[ninit++], PMIX_TOOL_NSPACE, argv[3], PMIX_STRING);
         PMIX_INFO_LOAD(&iinfo[ninit++], PMIX_TOOL_RANK, &rank, PMIX_PROC_RANK);
-    } else if (0 == strcmp(op, "scheduler") || 0 == strcmp(op, "sched-instantiate")) {
+    } else if (0 == strcmp(op, "scheduler")) {
         /* a scheduler names itself */
         pmix_rank_t rank = 0;
         PMIX_INFO_LOAD(&iinfo[ninit++], PMIX_SERVER_SCHEDULER, &flag, PMIX_BOOL);
@@ -437,14 +432,13 @@ int main(int argc, char **argv)
         PMIX_APP_DESTRUCT(&app);
 
     } else if (0 == strcmp(op, "instantiate") || 0 == strcmp(op, "instantiate-for") ||
-               0 == strcmp(op, "instantiate-owned") || 0 == strcmp(op, "sched-instantiate")) {
+               0 == strcmp(op, "instantiate-owned")) {
         size_t ndirs = 3;
         uint32_t id;
         char allocid[64];
 
         sid = (uint32_t) strtoul(argv[3], NULL, 10);
-        /* the id a scheduler would give the allocation - an instantiation
-         * must carry one */
+        /* the allocation's id - an instantiation must carry one */
         snprintf(allocid, sizeof(allocid), "roletool.%u", sid);
         PMIX_INFO_LOAD(&dirs[0], PMIX_SESSION_INSTANTIATE, &flag, PMIX_BOOL);
         PMIX_INFO_LOAD(&dirs[1], PMIX_ALLOC_NODE_LIST, argv[4], PMIX_STRING);
@@ -460,27 +454,6 @@ int main(int argc, char **argv)
             id = (uint32_t) strtoul(argv[6], NULL, 10);
             PMIX_INFO_LOAD(&dirs[ndirs], PMIX_ALLOC_GID, &id, PMIX_UINT32);
             ++ndirs;
-        }
-        if (0 == strcmp(op, "sched-instantiate") && 8 <= argc) {
-            pmix_data_array_t apps;
-            int i;
-
-            PMIX_APP_CONSTRUCT(&app);
-            app.cmd = strdup(argv[7]);
-            app.argv = (char **) calloc((size_t) (argc - 6), sizeof(char *));
-            for (i = 7; i < argc; i++) {
-                app.argv[i - 7] = strdup(argv[i]);
-            }
-            app.maxprocs = 1;
-            /* somewhere whoever the session is for may be */
-            app.cwd = strdup("/tmp");
-            apps.type = PMIX_APP;
-            apps.size = 1;
-            apps.array = &app;
-            /* the info takes a copy of the array */
-            PMIX_INFO_LOAD(&dirs[ndirs], PMIX_SESSION_APP, &apps, PMIX_DATA_ARRAY);
-            ++ndirs;
-            PMIX_APP_DESTRUCT(&app);
         }
         lock_init(&lock);
         rc = PMIx_Session_control(sid, dirs, ndirs, ctrl_cb, &lock);

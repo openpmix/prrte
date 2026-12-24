@@ -11,7 +11,7 @@ between users is not available in the v5.0 series.
 
 * What a DVM connects to is its user's too. ``prun`` and ``pterm``
   connect only to a DVM the operating system reports running as the user
-  that runs them, and the DVM attaches only to a scheduler or an external
+  that runs them, and the DVM attaches only to an external
   data server (``prte_pmix_server_uri``) running as its own
   user. A server of any other user - root's included - or one whose user
   the operating system cannot report is refused, however it was named,
@@ -25,10 +25,8 @@ between users is not available in the v5.0 series.
   instead.
 
 * A session or an allocation is for the DVM's own user. A request that
-  names another with ``PMIX_ALLOC_UID`` - including one from root, or
-  from a scheduler instantiating a session - is refused with
-  ``PMIX_ERR_NO_PERMISSIONS``. A scheduler that instantiates a session must
-  still name its owner with ``PMIX_ALLOC_UID`` and ``PMIX_ALLOC_GID``.
+  names another with ``PMIX_ALLOC_UID`` - including one from root - is
+  refused with ``PMIX_ERR_NO_PERMISSIONS``.
 
 * A request is always taken as that of the process that sent it, with the
   user and group the operating system reports for its connection. A
@@ -55,17 +53,16 @@ Allocations and time limits
 ---------------------------
 
 A user asks for resources - a new allocation, or more nodes or time for one
-of its own - with ``PMIx_Allocation_request``, and any scheduler attached
-decides. ``PMIx_Session_control`` with ``PMIX_SESSION_INSTANTIATE`` or
-``PMIX_SESSION_EXTEND`` is how the scheduler tells the DVM what it has
-decided. With no scheduler attached, the DVM's own user's tools may use
-them directly.
+of its own - with ``PMIx_Allocation_request``. The DVM's own user's tools may
+also direct the DVM to create or extend a session, with
+``PMIx_Session_control`` and ``PMIX_SESSION_INSTANTIATE`` or
+``PMIX_SESSION_EXTEND``.
 
 An allocation request may name a group its requester belongs to with
 ``PMIX_ALLOC_GID``; any other group is refused with
 ``PMIX_ERR_NO_PERMISSIONS``.
 
-With no scheduler attached, the DVM applies the time an allocation request
+With no resource manager, the DVM applies the time an allocation request
 asks for (``PMIX_ALLOC_TIME``): the allocation ends that long after the
 request is granted. A later ``PMIX_ALLOC_EXTEND`` naming a time sets a new
 limit, that long from then.

@@ -283,10 +283,9 @@ PRTE_EXPORT PMIX_CLASS_DECLARATION(prte_topology_t);
 
 /* Object for tracking allocations. Two different operations create one:
  * a granted allocation request (PMIx_Allocation_request PMIX_ALLOC_NEW -
- * a user asking for resources, decided by the scheduler or, with none, by
- * the selected ras module; see prte_ras_base_modify), and a scheduler's
- * directive to instantiate a session over resources it has already decided
- * on (PMIx_Session_control PMIX_SESSION_INSTANTIATE; see
+ * a user asking for resources, decided by the selected ras module; see
+ * prte_ras_base_modify), and a directive to instantiate a session over
+ * named resources (PMIx_Session_control PMIX_SESSION_INSTANTIATE; see
  * pmix_server_session.c). The object is the same either way. */
 typedef struct{
     pmix_object_t super;
@@ -306,13 +305,6 @@ typedef struct{
      * PRTE_SESSION_FLAG_LIMIT_HELD for who may change it. Cancelled when the
      * session is torn down. NULL whenever no limit is in force. */
     prte_timer_t *timer;
-    /* Termination status of each job that ran in this session, accumulated as
-     * the jobs retire because the job objects themselves do not survive to
-     * the end of the session. Reported to the instantiating scheduler in the
-     * PMIX_SESSION_COMPLETE notification, which is required to carry them.
-     * Only populated for a scheduler-instantiated session. */
-    pmix_info_t *results;
-    size_t nresults;
     pmix_pointer_array_t *nodes;
     pmix_pointer_array_t *jobs;
     /* The single namespace the reservation was created for (PMIX_ALLOC_TARGET,
@@ -882,10 +874,6 @@ typedef struct {
     char            *alloc_id;       /* PMIX_ALLOC_ID of the allocation, or NULL */
     char            *req_id;         /* requester's PMIX_ALLOC_REQ_ID, or NULL */
     bool             have_requester;
-    /* a session the scheduler instantiated, torn down whole, whose nodes
-     * this campaign returns: reported complete to the scheduler once they
-     * have gone, and not before (retained, or NULL) */
-    prte_session_t  *session;
     /* used to thread-shift the shrink-broadcast completion callback off the
      * grpcomm xcast call stack and onto a fresh event (see the collective
      * shrink-completion handler in ras_base_allocate.c) */

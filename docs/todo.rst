@@ -60,46 +60,6 @@ across DVMs at publish and to name the same identity at purge.
 surface exists for SLURM only.  Everything above the component is
 RM-agnostic; what is missing is the Flux-side conversation.
 
-**``ras_pmix_rank`` names nothing PMIx can act on.**  Every other
-``ras_pmix_*`` connection parameter is the name of a PMIx attach attribute
-and is now handed to ``PMIx_tool_attach_to_server`` (see
-``src/mca/ras/pmix/``).  This one has no counterpart: ``PMIX_SERVER_RANK`` is
-a ``PMIx_server_init`` attribute — the rank a server takes for *itself* — and
-PMIx identifies an attach target by namespace and rendezvous, so a rank
-selects nothing.  ``ras_pmix_server_host`` is a milder version of the same
-thing: ``PMIX_SERVER_HOSTNAME`` is the attribute defined for what the
-parameter means, but no PTL reads it, so it is forwarded to the server rather
-than used to choose one.  Either PMIx grows a way to name a scheduler by
-these, or the parameters should go; they are registered and reported by
-``prte_info`` today, which is a promise neither can keep.
-
-**``ras/pmix`` forwards allocation requests to a scheduler, and two things
-around it are unfinished.**  The component (``src/mca/ras/pmix/``) exists to
-relay a runtime ``PMIx_Allocation_request`` to a host PMIx server acting as the
-system scheduler, and it does that — but the two things below became visible
-only once ``ras`` selection went single-owner.
-
-Its ``allocate()`` returns ``PRTE_ERR_TAKE_NEXT_OPTION``: it discovers no
-initial allocation at all.  While every component that answered the query was
-kept, the next one down did that job.  Now the component that answers *is* the
-allocator, so pointing a DVM at a PMIx scheduler — a ``ras_pmix_uri``, an
-``ras_pmix_server_host``, ``ras_pmix_system_scheduler`` — makes this the
-allocator and leaves the base falling through to its one-slot local-node
-fabrication.  Asking the scheduler for the DVM's own allocation is the missing
-piece.  Until it exists, a DVM can be started on nodes named by ``--host``,
-``--hostfile`` or the default hostfile, for the scheduler to allocate, by
-setting ``ras_pmix_seed_pool`` - meant for testing and development, since a
-scheduler normally obtains its nodes itself.  Without it, a ``--host`` or
-``--hostfile`` given to such a DVM is not used, and PRRTE says so.
-
-And a request the scheduler *grants* but PRRTE then fails to apply locally is
-not compensated: ``passthru`` reports the local failure to the requester and
-nothing issues the ``PMIX_ALLOC_RELEASE`` that would return the nodes.  The
-self-inflicted version of this is fixed — the answer is now merged into the
-request rather than substituted for it, so the routing directives the local
-completion needs are still there — but a genuinely malformed request still
-reaches the scheduler before it is refused here.
-
 **Mixed allocators are not supported, and would need more than the ``ras``
 framework.**  The motivating case is a cloud/local combination: an allocation
 from a scheduler plus a set of unmanaged nodes outside it.  The ``ras``
@@ -492,7 +452,7 @@ Reviewed and current
 
 ``src/event``, ``src/include``, ``src/pmix``, ``src/tools``,
 ``src/mca/common``, ``src/mca/ess``, ``src/mca/iof``, ``src/mca/ras/base``,
-``src/mca/ras/hosts``, ``src/mca/ras/pmix``,
+``src/mca/ras/hosts``,
 ``src/mca/prtereachable/netlink``, ``src/util/hostfile`` and
 ``src/util/rankfile``.
 

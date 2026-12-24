@@ -29,10 +29,7 @@ Files:
 ## How `allocate()` works
 
 `allocate()` is `prte_ras_base_allocate_from_hosts()`
-(`base/ras_base_hosts.c`). The reader lives in the base because `ras/pmix`
-calls it too, when `ras_pmix_seed_pool` asks it to start the DVM on these
-hosts for its scheduler to allocate; one reader means the two can never take
-a different pool from the same command line. It tries sources in order and returns `PRTE_SUCCESS` the moment
+(`base/ras_base_hosts.c`). It tries sources in order and returns `PRTE_SUCCESS` the moment
 one yields nodes; if all are empty it returns `PRTE_ERR_TAKE_NEXT_OPTION`
 (letting the base fall back to the local host):
 
@@ -72,11 +69,8 @@ first — which is why only `prte` ever arrives here with an empty string.
 ## `modify()` — schedulerless elastic authority
 
 `hosts.modify` is the DVM's local resource authority for runtime changes.
-Selection keeps exactly one module, and `ras/pmix` declines the query unless
-it has been pointed at a scheduler — so in a schedulerless DVM `hosts` *is*
-the selected allocator and is asked directly. (It is not reached by falling
-through `ras/pmix` any more; that component now answers `PMIX_ERR_UNREACH`
-when it is selected and its scheduler is out of touch.) It serves:
+Selection keeps exactly one module, so in a schedulerless DVM `hosts` *is*
+the selected allocator and is asked directly. It serves:
 
 - `PMIX_ADD_HOSTFILE` — comma-list of hostfiles parsed by the local
   `process_hostfile` (its own parser, *not* `src/util/hostfile`,

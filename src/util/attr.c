@@ -1286,9 +1286,6 @@ char* prte_print_session_flags(struct prte_session_t *ptr)
     if (PRTE_FLAG_TEST(p, PRTE_SESSION_FLAG_PAUSED)) {
         PMIx_Argv_append_nosize(&tmp, "PAUSED");
     }
-    if (PRTE_FLAG_TEST(p, PRTE_SESSION_FLAG_SCHEDULER)) {
-        PMIx_Argv_append_nosize(&tmp, "SCHEDULER");
-    }
     ans = PMIx_Argv_join(tmp, '|');
     PMIx_Argv_free(tmp);
     return ans;

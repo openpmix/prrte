@@ -174,61 +174,36 @@ static bool top_requester(const prte_job_t *jdata, const pmix_proc_t *proc, pmix
     return true;
 }
 
-/* Whether a requester is reached through the scheduler: one with no job
- * here - neither a tool connected to us nor one of our jobs - made its
- * request through the scheduler, which knows where it is. */
-static bool via_scheduler(const pmix_proc_t *top)
-{
-    return !PMIX_CHECK_NSPACE(top->nspace, PRTE_PROC_MY_NAME->nspace) &&
-           NULL == prte_get_job_data_object(top->nspace) &&
-           prte_pmix_server_globals.scheduler_connected &&
-           !PMIX_NSPACE_INVALID(prte_pmix_server_globals.scheduler.nspace);
-}
-
-/* PMIX_LOG_TARGET for the top requesters, into dirs[0] - each once, and the
- * scheduler in place of any it is reached through - and PMIX_REQUESTOR
- * into dirs[1] when exactly one is reached that way, to say which. Returns
- * how many it loaded: 0 only when out of memory, and then the message goes
- * to everyone, as it always did. */
-static size_t load_targets(const pmix_proc_t *tops, size_t ntops, pmix_info_t dirs[2])
+/* PMIX_LOG_TARGET for the top requesters, into *dir - each once. Returns how
+ * many directives it loaded: 0 only when out of memory, and then the message
+ * goes to everyone, as it always did. */
+static size_t load_targets(const pmix_proc_t *tops, size_t ntops, pmix_info_t *dir)
 {
     pmix_data_array_t darray;
     pmix_proc_t *targets;
-    const pmix_proc_t *t, *via = NULL;
-    size_t n, k, nt = 0, nvia = 0;
+    size_t n, k, nt = 0;
 
     targets = (pmix_proc_t *) calloc(ntops, sizeof(pmix_proc_t));
     if (NULL == targets) {
         return 0;
     }
     for (n = 0; n < ntops; n++) {
-        t = &tops[n];
-        if (via_scheduler(t)) {
-            if (NULL == via || !PMIX_CHECK_PROCID(via, t)) {
-                ++nvia;
-            }
-            via = t;
-            t = &prte_pmix_server_globals.scheduler;
-        }
         for (k = 0; k < nt; k++) {
-            if (PMIX_CHECK_NSPACE(targets[k].nspace, t->nspace) && targets[k].rank == t->rank) {
+            if (PMIX_CHECK_NSPACE(targets[k].nspace, tops[n].nspace) &&
+                targets[k].rank == tops[n].rank) {
                 break;
             }
         }
         if (k == nt) {
-            PMIX_XFER_PROCID(&targets[nt], t);
+            PMIX_XFER_PROCID(&targets[nt], &tops[n]);
             ++nt;
         }
     }
     darray.type = PMIX_PROC;
     darray.size = nt;
     darray.array = targets;
-    PMIX_INFO_LOAD(&dirs[0], PMIX_LOG_TARGET, &darray, PMIX_DATA_ARRAY);
+    PMIX_INFO_LOAD(dir, PMIX_LOG_TARGET, &darray, PMIX_DATA_ARRAY);
     free(targets);
-    if (1 == nvia) {
-        PMIX_INFO_LOAD(&dirs[1], PMIX_REQUESTOR, via, PMIX_PROC);
-        return 2;
-    }
     return 1;
 }
 
@@ -239,7 +214,7 @@ static void resolve_target(sh_about_t about, const char *nspace, const prte_job_
                            const pmix_proc_t *who, size_t nwho, const pmix_info_t *dirs,
                            size_t ndirs, pmix_info_t **out, size_t *nout)
 {
-    pmix_info_t tgt[2];
+    pmix_info_t tgt[1];
     pmix_proc_t top, *tops = NULL;
     size_t n, ntops = 0, ntgt = 0;
 
@@ -294,7 +269,7 @@ static void resolve_target(sh_about_t about, const char *nspace, const prte_job_
  * the others say whose permissions to use, which a message has no use for */
 static bool is_delivery_key(const pmix_info_t *info)
 {
-    return PMIX_CHECK_KEY(info, PMIX_LOG_TARGET) || PMIX_CHECK_KEY(info, PMIX_REQUESTOR);
+    return PMIX_CHECK_KEY(info, PMIX_LOG_TARGET);
 }
 
 /* Carries a rendered message from whatever thread produced it over to the
@@ -628,14 +603,14 @@ int prte_show_help_info(const pmix_info_t *req, size_t nreq, const char *filenam
                         const char *topic, int want_error_header, ...)
 {
     va_list arglist;
-    pmix_info_t dirs[2];
+    pmix_info_t dirs[1];
     size_t n, ndirs = 0;
     const char *nspace = PRTE_PROC_MY_NAME->nspace;
     int rc;
 
     /* shallow: vdeliver copies what it keeps */
     for (n = 0; NULL != req && n < nreq; n++) {
-        if (is_delivery_key(&req[n]) && ndirs < 2) {
+        if (is_delivery_key(&req[n]) && ndirs < 1) {
             memcpy(&dirs[ndirs++], &req[n], sizeof(pmix_info_t));
         } else if (PMIX_CHECK_KEY(&req[n], PMIX_NSPACE) && PMIX_STRING == req[n].value.type &&
                    NULL != req[n].value.data.string) {
@@ -653,7 +628,7 @@ int prte_show_help_info(const pmix_info_t *req, size_t nreq, const char *filenam
 static int requester_info(const char *nspace, const pmix_proc_t *top, bool have, uid_t uid,
                           gid_t gid, pmix_info_t **info, size_t *ninfo)
 {
-    pmix_info_t tgt[2];
+    pmix_info_t tgt[1];
     size_t n, ntgt = 0;
 
     *info = NULL;

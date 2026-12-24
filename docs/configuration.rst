@@ -11,8 +11,7 @@ resource manager) and start a PRRTE shepherd daemon (:ref:`prted(1)
 The other method, however, is to bootstrap the DVM at time of cluster
 startup. Bootstrapping PRRTE allows the DVM to serve as the system-level
 runtime, providing a full-service PMIx environment to sessions under
-its purview. Integration to an appropriately enabled scheduler can
-provide a full workload managed environment for users.
+its purview.
 
 Establishing the DVM using the bootstrap method requires that a PRRTE
 configuration file be created and made available on every node of the

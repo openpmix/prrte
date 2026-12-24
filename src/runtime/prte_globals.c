@@ -94,16 +94,12 @@ static void campaign_construct(prte_shrink_campaign_t *p)
     p->alloc_id = NULL;
     p->req_id = NULL;
     p->have_requester = false;
-    p->session = NULL;
 }
 static void campaign_destruct(prte_shrink_campaign_t *p)
 {
     free(p->targets);
     free(p->alloc_id);
     free(p->req_id);
-    if (NULL != p->session) {
-        PMIX_RELEASE(p->session);
-    }
 }
 PMIX_CLASS_INSTANCE(prte_shrink_campaign_t, pmix_list_item_t,
                     campaign_construct, campaign_destruct);
@@ -1340,8 +1336,6 @@ static void session_con(prte_session_t *s)
     memset(&s->timeout, 0, sizeof(struct timeval));
     s->expires = 0;
     s->timer = NULL;
-    s->results = NULL;
-    s->nresults = 0;
     s->nodes = PMIX_NEW(pmix_pointer_array_t);
     pmix_pointer_array_init(s->nodes, PRTE_GLOBAL_ARRAY_BLOCK_SIZE,
                             PRTE_GLOBAL_ARRAY_MAX_SIZE,
@@ -1377,11 +1371,6 @@ static void session_des(prte_session_t *s)
         prte_event_evtimer_del(s->timer->ev);
         PMIX_RELEASE(s->timer);
         s->timer = NULL;
-    }
-    if (NULL != s->results) {
-        PMIX_INFO_FREE(s->results, s->nresults);
-        s->results = NULL;
-        s->nresults = 0;
     }
 
     if (NULL != s->user_refid) {

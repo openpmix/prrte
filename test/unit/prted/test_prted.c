@@ -3584,63 +3584,6 @@ static int test_node_resources_check(void)
     return failures;
 }
 
-/*
- * A resource block is the scheduler's to keep. A DVM with no scheduler has
- * nothing to keep it, and says so - the call must not be handed back to
- * PMIx, which would only bring it here again.
- */
-static pmix_status_t rb_status;
-static bool rb_done;
-
-static void rb_opcb(pmix_status_t status, void *cbdata)
-{
-    PRTE_HIDE_UNUSED_PARAMS(cbdata);
-    rb_status = status;
-    rb_done = true;
-}
-
-static int test_resource_block_no_scheduler(void)
-{
-    int failures = 0, spins = 0;
-    bool saved_done = prte_pmix_server_globals.scheduler_lookup_done;
-    bool saved_conn = prte_pmix_server_globals.scheduler_connected;
-    pmix_resource_unit_t unit = {.type = PMIX_DEVTYPE_CORE, .count = 4};
-    pmix_proc_t requestor;
-    pmix_status_t rc;
-
-    /* the request is tracked in local_reqs, which nothing has set up here */
-    PMIX_CONSTRUCT(&prte_pmix_server_globals.local_reqs, pmix_pointer_array_t);
-    pmix_pointer_array_init(&prte_pmix_server_globals.local_reqs, 8, INT32_MAX, 8);
-    /* the one look for a scheduler has been made, and found none */
-    prte_pmix_server_globals.scheduler_lookup_done = true;
-    prte_pmix_server_globals.scheduler_connected = false;
-    PMIX_LOAD_PROCID(&requestor, "unit-test-rb", 0);
-    rb_done = false;
-    rb_status = PMIX_SUCCESS;
-    rc = pmix_server_resource_block_fn(&requestor, PMIX_RESOURCE_BLOCK_DEFINE, "unit-test-block",
-                                       &unit, 1, NULL, 0, rb_opcb, NULL);
-    while (PMIX_SUCCESS == rc && !rb_done && spins < 1000) {
-        prte_event_loop(prte_event_base, PRTE_EVLOOP_ONCE | PRTE_EVLOOP_NONBLOCK);
-        ++spins;
-    }
-    CHECK("resource block: refused without a scheduler",
-          PMIX_SUCCESS == rc && rb_done && PMIX_ERR_NOT_SUPPORTED == rb_status);
-    CHECK("resource block: a block with no name is refused at once",
-          PMIX_ERR_BAD_PARAM == pmix_server_resource_block_fn(&requestor, PMIX_RESOURCE_BLOCK_DEFINE,
-                                                              NULL, &unit, 1, NULL, 0,
-                                                              rb_opcb, NULL));
-
-    CHECK("resource block: the request is not left tracked",
-          NULL == pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs, 0));
-    PMIX_DESTRUCT(&prte_pmix_server_globals.local_reqs);
-    prte_pmix_server_globals.scheduler_lookup_done = saved_done;
-    prte_pmix_server_globals.scheduler_connected = saved_conn;
-    if (0 == failures) {
-        fprintf(stdout, "PASSED test_resource_block_no_scheduler\n");
-    }
-    return failures;
-}
-
 static int test_query_qualifiers(void)
 {
     int failures = 0;
@@ -5160,7 +5103,6 @@ static int test_access(void)
     struct passwd *pw;
     char spec[128];
     bool made_array = false, found;
-    pmix_proc_t savesched;
 
     /* an access list is kept as a data array, which PMIx copies - and
      * will only once it has been initialized, as a daemon's always is */
@@ -5342,20 +5284,9 @@ static int test_access(void)
     CHECK("session/ourselves",
           prte_pmix_server_session_permitted(session, PRTE_PROC_MY_NAME, NULL, 0));
     CHECK("session/unnamed", !prte_pmix_server_session_permitted(session, &other, NULL, 0));
-    /* the scheduler, which said so when it connected - whoever it runs as */
-    savesched = prte_pmix_server_globals.scheduler;
-    PMIX_LOAD_PROCID(&prte_pmix_server_globals.scheduler, "unit-test-access-sched", 0);
-    id = ACC_STRANGER;
-    PMIX_INFO_LOAD(&info[0], PMIX_USERID, &id, PMIX_UINT32);
-    CHECK("session/scheduler",
-          prte_pmix_server_session_permitted(session, &prte_pmix_server_globals.scheduler, info,
-                                             1));
-    CHECK("session/not-scheduler", !prte_pmix_server_session_permitted(session, &other, info, 1));
-    PMIX_INFO_DESTRUCT(&info[0]);
-    prte_pmix_server_globals.scheduler = savesched;
     PMIX_RELEASE(session);
 
-    /* a requester that may change what the DVM consists of: the scheduler,
+    /* a requester that may change what the DVM consists of:
      * root, our own user, ourselves - and the users the DVM was started
      * with */
     {
@@ -5372,42 +5303,12 @@ static int test_access(void)
         }
         CHECK("dvm/ourselves", prte_pmix_server_dvm_permitted(PRTE_PROC_MY_NAME, NULL, 0));
         CHECK("dvm/unnamed", !prte_pmix_server_dvm_permitted(&other, NULL, 0));
-        savesched = prte_pmix_server_globals.scheduler;
-        PMIX_LOAD_PROCID(&prte_pmix_server_globals.scheduler, "unit-test-access-sched", 0);
-        id = ACC_STRANGER;
-        PMIX_INFO_LOAD(&info[0], PMIX_USERID, &id, PMIX_UINT32);
-        CHECK("dvm/scheduler",
-              prte_pmix_server_dvm_permitted(&prte_pmix_server_globals.scheduler, info, 1));
-        CHECK("dvm/not-scheduler", !prte_pmix_server_dvm_permitted(&other, info, 1));
-        PMIX_INFO_DESTRUCT(&info[0]);
-        /* with no scheduler, an empty name matches nothing */
-        PMIX_LOAD_PROCID(&prte_pmix_server_globals.scheduler, NULL, PMIX_RANK_INVALID);
+        /* an empty name matches nothing */
         PMIX_LOAD_PROCID(&other, NULL, 0);
         id = ACC_STRANGER;
         PMIX_INFO_LOAD(&info[0], PMIX_USERID, &id, PMIX_UINT32);
-        CHECK("dvm/no-scheduler-empty-name", !prte_pmix_server_dvm_permitted(&other, info, 1));
+        CHECK("dvm/empty-name", !prte_pmix_server_dvm_permitted(&other, info, 1));
         PMIX_INFO_DESTRUCT(&info[0]);
-        /* the scheduler is its own name exactly: another rank of its
-         * namespace, or a wildcard, is not it */
-        PMIX_LOAD_PROCID(&prte_pmix_server_globals.scheduler, "unit-test-access-sched", 0);
-        CHECK("scheduler/exact", prte_pmix_server_is_scheduler(&prte_pmix_server_globals.scheduler));
-        PMIX_LOAD_PROCID(&other, "unit-test-access-sched", 1);
-        CHECK("scheduler/other-rank", !prte_pmix_server_is_scheduler(&other));
-        PMIX_LOAD_PROCID(&other, "unit-test-access-sched", PMIX_RANK_WILDCARD);
-        CHECK("scheduler/wildcard-rank", !prte_pmix_server_is_scheduler(&other));
-        CHECK("scheduler/namespace", prte_pmix_server_scheduler_nspace("unit-test-access-sched"));
-        CHECK("scheduler/other-namespace",
-              !prte_pmix_server_scheduler_nspace("unit-test-access-sched2"));
-        id = ACC_STRANGER;
-        PMIX_INFO_LOAD(&info[0], PMIX_USERID, &id, PMIX_UINT32);
-        CHECK("dvm/scheduler-other-rank", !prte_pmix_server_dvm_permitted(&other, info, 1));
-        PMIX_INFO_DESTRUCT(&info[0]);
-        PMIX_LOAD_PROCID(&prte_pmix_server_globals.scheduler, NULL, PMIX_RANK_INVALID);
-        CHECK("scheduler/none-reserves-nothing",
-              !prte_pmix_server_scheduler_nspace("unit-test-access-sched") &&
-              !prte_pmix_server_scheduler_nspace(""));
-        PMIX_LOAD_PROCID(&other, "unit-test-access-tool", 0);
-        prte_pmix_server_globals.scheduler = savesched;
 
         /* the users a DVM's access list names: those users too, and only
          * through the DVM's rule - not as members of its job */
@@ -5457,32 +5358,6 @@ static int test_access(void)
         CHECK("dvm/released", !prte_pmix_server_dvm_permitted(&other, info, 1));
         PMIX_INFO_DESTRUCT(&info[0]);
         PMIX_RELEASE(dvm);
-    }
-
-    /* the users a scheduler may run as: our own user - not root - and the
-     * ones prte_pmix_scheduler_uids names, by number or by name */
-    {
-        char *saveuids = prte_pmix_server_globals.scheduler_uids;
-        uid_t save_euid = prte_process_info.euid;
-        char list[64];
-
-        /* a DVM that is not root's, so root is another user */
-        prte_process_info.euid = ACC_OWNER;
-        CHECK("sched/root-refused", !prte_pmix_server_scheduler_permitted(0));
-        CHECK("sched/our-user", prte_pmix_server_scheduler_permitted(ACC_OWNER));
-        CHECK("sched/unlisted", !prte_pmix_server_scheduler_permitted(ACC_LISTED));
-        snprintf(list, sizeof(list), "%u,root", (unsigned) ACC_LISTED);
-        prte_pmix_server_globals.scheduler_uids = list;
-        CHECK("sched/resolve", PRTE_SUCCESS == prte_pmix_server_scheduler_uids_resolve());
-        CHECK("sched/listed", prte_pmix_server_scheduler_permitted(ACC_LISTED));
-        CHECK("sched/still-stranger", !prte_pmix_server_scheduler_permitted(ACC_STRANGER));
-        snprintf(list, sizeof(list), "prte-unit-no-such-user");
-        prte_pmix_server_globals.scheduler_uids = list;
-        CHECK("sched/unknown-name", PRTE_SUCCESS != prte_pmix_server_scheduler_uids_resolve());
-        CHECK("sched/unknown-cleared", !prte_pmix_server_scheduler_permitted(ACC_LISTED));
-        prte_pmix_server_globals.scheduler_uids = saveuids;
-        (void) prte_pmix_server_scheduler_uids_resolve();
-        prte_process_info.euid = save_euid;
     }
 
     /* naming a spawn's parent: a process of one's own job, or of a job one
@@ -5566,14 +5441,13 @@ static int test_access(void)
         PMIX_RELEASE(prte_job_data);
         prte_job_data = NULL;
     }
-    /* relaying a request: whom a relay may speak for, whom we attribute
-     * its request to, and whom we say we act for when we pass it on */
+    /* relaying a request: whom a relay may speak for, and whom we
+     * attribute its request to */
     {
-        pmix_info_t rel[4], out[4 + PRTE_PMIX_ORIGIN_MAX];
+        pmix_info_t rel[4];
         uint32_t ruid = ACC_LISTED, rgid = ACC_OWNGRP, claim = 4242, reqg = 77;
-        uint32_t myuid = (uint32_t) prte_process_info.euid, v = 0;
+        uint32_t myuid = (uint32_t) prte_process_info.euid;
         uid_t got = 0;
-        size_t nout, k, nuid, norig, nreq;
 
         CHECK("relay/same-user-permitted",
               prte_pmix_server_relay_permitted(ACC_LISTED, ACC_LISTED));
@@ -5626,107 +5500,6 @@ static int test_access(void)
         PMIX_INFO_DESTRUCT(&rel[1]);
         PMIX_INFO_DESTRUCT(&rel[2]);
         PMIX_INFO_DESTRUCT(&rel[3]);
-
-        /* passing one on: our own stamped identity does not travel, the
-         * process we heard from goes as the origin, the rest as it was */
-        PMIX_INFO_LOAD(&rel[0], PMIX_USERID, &ruid, PMIX_UINT32);
-        PMIX_INFO_LOAD(&rel[1], "prte.unit.other", "x", PMIX_STRING);
-        PMIX_INFO_LOAD(&rel[2], PMIX_GRPID, &rgid, PMIX_UINT32);
-        PMIX_INFO_LOAD(&rel[3], PMIX_REQUESTED_GRPID, &reqg, PMIX_UINT32);
-        PMIX_INFO_CONSTRUCT(&out[0]);
-        nout = prte_pmix_server_relay_copy(out, rel, 4);
-        nuid = norig = nreq = 0;
-        for (k = 0; k < nout; k++) {
-            if (PMIX_CHECK_KEY(&out[k], PMIX_USERID) || PMIX_CHECK_KEY(&out[k], PMIX_GRPID)) {
-                ++nuid;
-            } else if (PMIX_CHECK_KEY(&out[k], PMIX_ORIGIN_USERID)) {
-                ++norig;
-                v = out[k].value.data.uint32;
-            } else if (PMIX_CHECK_KEY(&out[k], PMIX_REQUESTED_GRPID)) {
-                ++nreq;
-            }
-        }
-        CHECK("relay/stamped-identity-not-copied", 0 == nuid);
-        CHECK("relay/requester-goes-as-origin", 1 == norig && ACC_LISTED == v);
-        CHECK("relay/requested-group-copied", 1 == nreq);
-        CHECK("relay/origin-uid-and-gid-added", 4 == nout);
-        for (k = 0; k < nout; k++) {
-            PMIX_INFO_DESTRUCT(&out[k]);
-        }
-        PMIX_INFO_DESTRUCT(&rel[0]);
-
-        /* a claim of another user is not passed on, even from our own
-         * user: the process we heard from goes as the origin */
-        PMIX_INFO_LOAD(&rel[0], PMIX_ORIGIN_USERID, &claim, PMIX_UINT32);
-        PMIX_INFO_DESTRUCT(&rel[2]);
-        PMIX_INFO_LOAD(&rel[2], PMIX_USERID, &myuid, PMIX_UINT32);
-        nout = prte_pmix_server_relay_copy(out, rel, 4);
-        norig = 0;
-        for (k = 0; k < nout; k++) {
-            if (PMIX_CHECK_KEY(&out[k], PMIX_ORIGIN_USERID)) {
-                ++norig;
-                v = out[k].value.data.uint32;
-            }
-        }
-        CHECK("relay/own-user-claim-of-another-not-passed-on", 1 == norig && myuid == v);
-        for (k = 0; k < nout; k++) {
-            PMIX_INFO_DESTRUCT(&out[k]);
-        }
-
-        /* nor a claim of its own user with another group: the group that
-         * goes on is the one PMIx gave us for the process we heard from */
-        {
-            pmix_info_t own[4];
-            size_t ngrp = 0;
-
-            PMIX_INFO_LOAD(&own[0], PMIX_USERID, &myuid, PMIX_UINT32);
-            PMIX_INFO_LOAD(&own[1], PMIX_GRPID, &rgid, PMIX_UINT32);
-            PMIX_INFO_LOAD(&own[2], PMIX_ORIGIN_USERID, &myuid, PMIX_UINT32);
-            PMIX_INFO_LOAD(&own[3], PMIX_ORIGIN_GRPID, &reqg, PMIX_UINT32);
-            nout = prte_pmix_server_relay_copy(out, own, 4);
-            for (k = 0; k < nout; k++) {
-                if (PMIX_CHECK_KEY(&out[k], PMIX_ORIGIN_GRPID)) {
-                    ++ngrp;
-                    v = out[k].value.data.uint32;
-                }
-            }
-            CHECK("relay/claimed-group-not-passed-on", 1 == ngrp && rgid == v);
-            for (k = 0; k < nout; k++) {
-                PMIX_INFO_DESTRUCT(&out[k]);
-            }
-            for (k = 0; k < 4; k++) {
-                PMIX_INFO_DESTRUCT(&own[k]);
-            }
-        }
-
-        /* a requestor the up-call names is not passed on: the caller adds
-         * the one it acts for, and two would leave the server to guess */
-        {
-            pmix_proc_t claimed;
-            size_t nreqr = 0, nother = 0;
-
-            PMIX_LOAD_PROCID(&claimed, "prte.unit.someone-else", 3);
-            PMIX_INFO_DESTRUCT(&rel[1]);
-            PMIX_INFO_LOAD(&rel[1], PMIX_REQUESTOR, &claimed, PMIX_PROC);
-            PMIX_INFO_DESTRUCT(&rel[3]);
-            PMIX_INFO_LOAD(&rel[3], "prte.unit.other", "x", PMIX_STRING);
-            nout = prte_pmix_server_relay_copy(out, rel, 4);
-            for (k = 0; k < nout; k++) {
-                if (PMIX_CHECK_KEY(&out[k], PMIX_REQUESTOR)) {
-                    ++nreqr;
-                } else if (PMIX_CHECK_KEY(&out[k], "prte.unit.other")) {
-                    ++nother;
-                }
-            }
-            CHECK("relay/requestor-not-copied", 0 == nreqr);
-            CHECK("relay/requestor-rest-still-copied", 1 == nother);
-            for (k = 0; k < nout; k++) {
-                PMIX_INFO_DESTRUCT(&out[k]);
-            }
-        }
-        for (k = 0; k < 4; k++) {
-            PMIX_INFO_DESTRUCT(&rel[k]);
-        }
     }
     PMIX_RELEASE(jdata);
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.users);
@@ -5809,7 +5582,6 @@ int main(void)
     failures += test_query_held_until_ready();
     failures += test_query_inventory();
     failures += test_node_resources_check();
-    failures += test_resource_block_no_scheduler();
     failures += test_group_left();
     failures += test_prefix_normalization();
     failures += test_singleton_id();

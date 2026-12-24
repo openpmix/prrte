@@ -120,7 +120,7 @@ struct prte_ras_base_module_2_0_0_t {
     /** Does an external resource manager own this allocation?
      *
      * True when the nodes came from a scheduler that alone decides what this
-     * DVM holds - Slurm, PBS, LSF, Flux, gridengine, or a PMIx scheduler.
+     * DVM holds - Slurm, PBS, LSF, Flux or gridengine.
      * PRRTE may then SELECT from the allocation but must never add to it: a
      * node the scheduler did not grant cannot be launched on, and pretending
      * otherwise produces a daemon launch that fails and takes the DVM with

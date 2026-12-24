@@ -572,10 +572,8 @@ from its own data (`top_requester()`):
 - a tool's own job is that tool, and our own namespace is the DVM - under
   `prterun`, the HNP *is* the tool, so its messages stay on its terminal;
 - a requester with no job here - neither a connected tool nor one of our
-  jobs - made its request through the scheduler, so the message goes to the
-  scheduler with `PMIX_REQUESTOR` naming whom it is for. Without a
-  scheduler it is targeted at the requester itself, which, not being
-  connected, sends it to the master's stream.
+  jobs - is targeted itself, which, not being connected, sends the message
+  to the master's stream.
 
 A job with no requester at all - the DVM's own daemon job - is the DVM,
 and its messages still go to everyone.

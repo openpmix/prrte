@@ -452,25 +452,12 @@ the requester is permitted to access, may be named. The job was not
 started.
 #
 [scheduler-refused]
-A tool asked to be this DVM's scheduler, but it does not run as a user
-that may hold that role:
+A tool asked to be this DVM's scheduler:
 
-   Tool:     %s
-   User id:  %u%s
+   Tool:  %s
 
-The scheduler decides every session and receives every allocation
-request, so it has to run as the user the DVM runs as. The connection
-was refused.
-#
-[scheduler-uid-unknown]
-The "prte_pmix_scheduler_uids" MCA parameter names a user this system
-does not know:
-
-   User:   %s
-   Value:  %s
-
-It must be a comma-separated list of user names or numeric user ids.
-Please correct it and try again.
+This version of PRRTE does not work under an attached scheduler. The
+connection was refused.
 #
 [spawn-env-entry]
 A request to start a job gave an application an environment entry that

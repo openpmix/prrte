@@ -276,7 +276,7 @@ static bool query_permitted(prte_pmix_server_op_caddy_t *cd, pmix_query_t *q, pr
  * reservation granted to a user, whose nodes no one else may use. So a
  * reservation, and the nodes in it, are told only to those who may
  * use it (prte_pmix_server_session_usable: its owner, its group's members
- * where the group was named, root, our own user and the scheduler),
+ * where the group was named, root and our own user),
  * whether or not the query names it. Anyone else naming one
  * is refused with PMIX_ERR_NO_PERMISSIONS.
  *
@@ -461,9 +461,8 @@ static int visible_alloc_nodes(prte_pmix_server_op_caddy_t *cd, pmix_query_t *q,
 }
 
 /* Queries for the allocation that reach the master before the DVM has
- * first started. Until then its nodes are not all known - the system
- * controller attaches to its scheduler while its PMIx server starts,
- * well before the allocation is read - so an answer then would describe
+ * first started. Until then its nodes are not all known - its PMIx
+ * server starts well before the allocation is read - so an answer then would describe
  * nodes without their slots, or none at all. They are held, and answered
  * once the DVM is first ready (prte_pmix_server_release_early_queries).
  * Only the DVM's progress thread touches the list. */
@@ -1581,7 +1580,7 @@ static void _query(int sd, short args, void *cbdata)
                         /* the general pool, which everyone uses, and of
                          * the reservations only those the requester may
                          * operate on - its own, its group's, or any for
-                         * root, our own user and the scheduler */
+                         * root and our own user */
                         if (!session_visible(cd, q, session)) {
                             continue;
                         }

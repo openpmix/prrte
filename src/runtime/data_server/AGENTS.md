@@ -146,8 +146,7 @@ Three things follow, and each is load-bearing:
   jobs, and the first job-end purge took everything any of them had
   published.
 - **The primary server must be named per operation.** PMIx sends a tool's
-  client-side call to whichever attached server is currently primary, and a
-  master may also be attached to a scheduler. `prte_pmix_set_primary_server()`
+  client-side call to whichever attached server is currently primary. `prte_pmix_set_primary_server()`
   is the one place that designates one; call it immediately before the PMIx
   call, never once at startup.
 

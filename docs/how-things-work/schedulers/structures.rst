@@ -2,7 +2,7 @@ Objects and Definitions
 =======================
 
 The following objects and definitions are used in PRRTE for support of
-scheduler operations. Where applicable, modifications to previously
+allocations and sessions. Where applicable, modifications to previously
 existing structures is highlighted.
 
 
@@ -34,16 +34,13 @@ with the following fields:
 
 * super: the usual PRRTE object header
 
-* session_id: the numerical ID assigned by the scheduler to
-  the session. Schedulers can assign both a numerical ID and
-  a string ID for a session - the two do not necessarily relate
+* session_id: the numerical ID of the session. A session has both a
+  numerical ID and a string ID - the two do not necessarily relate
   to one another. Both IDs are provided as the numerical ID
   can provide a faster lookup of the session, while the string ID
-  is considered more user-friendly. Note that the scheduler is
-  required to provide the numerical ID, but the string ID is
-  optional. The session ID is included in both the response to
-  the allocation request and in the ``PMIx_Session_control``
-  directive given to the RTE via the ``PMIX_SESSION_ID`` attribute.
+  is considered more user-friendly. The session ID is included in the
+  response to an allocation request via the ``PMIX_SESSION_ID`` attribute,
+  and names the session in a ``PMIx_Session_control`` directive.
 
 * user_refid: the user's string ID provided to the allocation request
   that generated this session via the ``PMIX_ALLOC_REQ_ID``. This will
@@ -52,11 +49,11 @@ with the following fields:
   and only if that job made one request under it; anything else names
   the session by its ``alloc_refid``.
 
-* alloc_refid: the string ID assigned by the scheduler to the session.
-  It is communicated in the ``PMIx_Session_control`` directive to the RTE
-  via the ``PMIX_ALLOC_ID`` attribute, which an instantiation must carry,
-  or in the scheduler's answer to an allocation request. With no
-  scheduler, the ``hosts`` RAS component assigns it. A requester cannot
+* alloc_refid: the string ID of the session's allocation. It is given in
+  the ``PMIx_Session_control`` directive that instantiates a session, via
+  the ``PMIX_ALLOC_ID`` attribute, or assigned by the resource manager when
+  it grants an allocation request. With no resource manager, the ``hosts``
+  RAS component assigns it. A requester cannot
   supply it: a new allocation request carrying ``PMIX_ALLOC_ID`` is
   refused.
 
@@ -79,9 +76,10 @@ with the following fields:
   ``PMIx_Allocation_request``, or by issuing a ``PMIx_Session_control`` request
   with the ``PMIX_SESSION_SEP`` attribute.
 
-The session object is created upon receiving a ``PMIx_Session_control``
-directive from the scheduler - this occurs in ``src/prted/pmix/pmix_server_session.c``
-as an upcall from the PMIx server library. Session objects are stored in the
+A session object is created when an allocation request is granted
+(``src/mca/ras/base/ras_base_allocate.c``), and upon receiving a
+``PMIx_Session_control`` directive to instantiate a session, an upcall from
+the PMIx server library served in ``src/prted/pmix/pmix_server_session.c``. Session objects are stored in the
 ``prte_sessions`` global pointer array.
 
 

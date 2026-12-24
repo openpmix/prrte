@@ -1,46 +1,15 @@
 Flow-of-Control
 ===============
 
-Describe how allocation requests are flowed to the scheduler,
-scheduler attachment upon startup of either side, where response
-to allocation requests are returned and how they get back to
-the requestor, where session controls are received for allocation
-instantiation and how that is done, where session control is
-called to indicate all jobs complete in session.
+An allocation request (``PMIx_Allocation_request``) can be made by a tool or
+by an application process, and can arrive at any daemon in the DVM. A daemon
+other than the DVM master relays it to the master, which returns the answer
+by the same path.
 
-Probably best to start with an overview of how things flow
-and then drill down into the respective steps.
-
-Allocation requests have to be serviced by the scheduler. Since
-a requestor could attach directly to the scheduler (e.g., in the
-case of a tool submitting a session request) or to a daemon within
-the RM (who must then relay it to its system controller for forwarding
-to the scheduler), the scheduler must inform the RM of the allocation
-via the ``PMIx_Session_control`` API - i.e., the RM cannot guarantee
-its ability to intercept and process an allocation response to learn
-of a session that needs to be instantiated.
-
-A scheduler attaches to the DVM master as a tool that declares itself the
-scheduler (``PMIX_SERVER_SCHEDULER``), naming its own namespace and rank.
-The master accepts that only from a tool running as the user the DVM runs
-as: a v5.0 DVM serves one user (see :doc:`/launching-apps/multi-user`), so
-a scheduler runs as that user. It forgets the scheduler
-when it disconnects, after which the DVM answers session and allocation
-requests itself again.
-
-PRRTE's role in the ``PMIx_Allocation_request`` flow is generally to
-pass the request on to the scheduler, and transport the reply back
-to the requestor.
-
-When PRRTE passes a request on - to the scheduler, or to another DVM's
-data server - the scheduler's PMIx tells it that PRRTE is asking, and
-PRRTE says whom it asks for in ``PMIX_ORIGIN_USERID``,
-``PMIX_ORIGIN_GRPID`` and the other ``PMIX_ORIGIN_*`` attributes, beside
-``PMIX_REQUESTOR``. Whether to believe that is the receiving host's
-decision. PRRTE, receiving a relayed request itself, takes it as the
-relay's own, with the user and group the operating system reports for the
-relay's connection: a ``PMIX_ORIGIN_USERID`` or ``PMIX_ORIGIN_GRPID`` it
-gives is not taken.
+The master hands the request to the ``ras`` component that provided the
+DVM's own allocation. Under a resource manager PRRTE can ask for more - Slurm
+is the one supported - that component passes the request to it. With no
+resource manager, the DVM serves the request itself.
 
 Every request for new or extended resources (``PMIX_ALLOC_NEW``,
 ``PMIX_ALLOC_EXTEND``) also says whom the allocation is for, as
@@ -48,21 +17,17 @@ Every request for new or extended resources (``PMIX_ALLOC_NEW``,
 user, which must be the user the DVM runs as, and any group it belongs to;
 naming anything else is refused with ``PMIX_ERR_NO_PERMISSIONS`` before
 the request goes anywhere. Where the requester names neither, PRRTE adds its
-own user and group. The scheduler is to grant the allocation for exactly
-that user and group and return both in its answer; an answer that names
-another, or none, is an error, and PRRTE hands what was granted back.
-The allocation then belongs to that user and group - they are who may
-later extend or release it.
+own user and group. The allocation then belongs to that user and group.
 
-``PMIX_ALLOC_ACTIVATE`` is the exception: PRRTE answers it itself,
-without involving any resource manager. It asks for a daemon on nodes
+``PMIX_ALLOC_ACTIVATE`` never involves a resource manager: PRRTE answers it
+itself. It asks for a daemon on nodes
 the requestor **already holds** - an allocated node the DVM is not
 spanning, because a ``--host``/``--hostfile`` given at startup narrowed
 which nodes got one, or because a released reservation handed it back
 without one. Nothing is added to the allocation and no slot count
-changes, so there is nothing to ask a scheduler for and nothing a
-scheduler could refuse; for the same reason the request is served even
-where the scheduler owns the allocation, which is where a request for
+changes, so there is nothing to ask a resource manager for and nothing it
+could refuse; for the same reason the request is served even where a
+resource manager owns the allocation, which is where a request for
 new resources cannot be. The nodes are named with ``PMIX_HOST`` and/or
 ``PMIX_HOSTFILE``, in the same syntax the ``--activate`` command line
 option takes, and the request is answered when it is granted - the
@@ -99,33 +64,8 @@ names its owner with ``PMIX_ALLOC_TARGET``, keeps that owner. This saves a calle
 "request, wait, read the id, spawn into it" sequence, and closes the window
 in that sequence where resources are held for a job that does not exist.
 
-PRRTE only creates a session object as a result of a call from the
-scheduler via ``PMIx_Session_control``. That holds for a new allocation
-PRRTE passed on, too: the scheduler grants it by instantiating the session
-(``PMIX_SESSION_INSTANTIATE``) under its own session id and the
-allocation's ``PMIX_ALLOC_ID``, naming the requester in
-``PMIX_REQUESTOR``, and answers the request only once PRRTE has done so.
-The answer then only tells the requester what was granted. PRRTE finds the
-session the answer names, and finishes it from the request - what only the
-request says: the namespace that owns it (``PMIX_ALLOC_TARGET``, or the
-requester), and what becomes of its nodes when that namespace ends
-(``PMIX_ALLOC_INHERITANCE``). The allocation stands on its own: it lasts
-until it is released, its time runs out or the scheduler ends it, and the
-tool that asked for it may leave as soon as it has its answer. It lasts
-only as long as its owner when the request asks for that - by naming
-``PMIX_ALLOC_INHERITANCE``, or with ``PMIX_SESSION_SEP`` set to false - and
-the allocation a spawn carries lasts as long as the job. A session made to
-run apps ends when they do. A request that is not waiting
-(``PMIX_ALLOC_NOT_WAITING``) is only acknowledged; its session is the one
-the scheduler's directive makes, when it is granted.
-
-PRRTE tells the scheduler which session a requester runs in
-(``PMIX_SESSION_ID``) on every request it passes on that does not name one
-- on a new allocation, always, in place of any the requester named. That is
-where the scheduler finds the resource blocks the requester defined there.
-A request for a new allocation that asks for its resources to be put in
-the general pool (``PMIX_ALLOC_SHARE``) is not supported under a scheduler
-yet, which grants from that pool. What it does with each directive
-of that API - and where it deviates from the letter of the attribute
-description, as it must for preemption - is documented in
-:ref:`Session Control <session-control-label>`.
+PRRTE creates a session object for each allocation it is granted, and for
+each session it is directed to instantiate with ``PMIx_Session_control``.
+What it does with each directive of that API - and where it deviates from
+the letter of the attribute description, as it must for preemption - is
+documented in :ref:`Session Control <session-control-label>`.

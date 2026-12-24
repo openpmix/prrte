@@ -536,33 +536,11 @@ bool prte_pmix_server_parent_permitted(const pmix_proc_t *requestor, const pmix_
                                               prte_get_job_data_object(parent->nspace));
 }
 
-/* Whether a name is the scheduler's, and whether a namespace is its.
- * Compared strictly: an empty namespace or a wildcard rank is a wildcard
- * to PMIX_CHECK_PROCID, so another rank of the scheduler's namespace, or a
- * wildcard, would otherwise be taken for it - and there may be no
- * scheduler at all. */
-bool prte_pmix_server_scheduler_nspace(const char *nspace)
-{
-    return (NULL != nspace &&
-            !PMIX_NSPACE_INVALID(prte_pmix_server_globals.scheduler.nspace) &&
-            PMIX_CHECK_NSPACE_STRICT(prte_pmix_server_globals.scheduler.nspace, nspace));
-}
-
-bool prte_pmix_server_is_scheduler(const pmix_proc_t *proc)
-{
-    return (NULL != proc && prte_pmix_server_scheduler_nspace(proc->nspace) &&
-            proc->rank == prte_pmix_server_globals.scheduler.rank);
-}
-
 bool prte_pmix_server_dvm_permitted(const pmix_proc_t *requestor, const pmix_info_t *info,
                                     size_t ninfo)
 {
     uid_t uid;
 
-    /* the scheduler - see prte_pmix_server_is_scheduler */
-    if (prte_pmix_server_is_scheduler(requestor)) {
-        return true;
-    }
     if (!prte_pmix_server_requester_uid(info, ninfo, &uid)) {
         /* a request we made of ourselves - see
          * prte_pmix_server_request_permitted */
@@ -605,10 +583,6 @@ bool prte_pmix_server_grow_permitted(const pmix_proc_t *requestor, const pmix_in
 {
     uid_t uid;
 
-    /* the scheduler - see prte_pmix_server_is_scheduler */
-    if (prte_pmix_server_is_scheduler(requestor)) {
-        return true;
-    }
     if (!prte_pmix_server_requester_uid(info, ninfo, &uid)) {
         /* a request we made of ourselves - see
          * prte_pmix_server_request_permitted */
@@ -676,89 +650,8 @@ int prte_pmix_server_access_record_dvm(prte_job_t *daemons)
     return PRTE_SUCCESS;
 }
 
-/* Resolve a comma-separated list of user names and numbers into *ids. A
- * name nobody has is refused (PRTE_ERR_NOT_FOUND), and handed back in
- * *bad for the caller to report - each under its own help topic */
-static int resolve_uid_list(const char *list, uint32_t **idsout, size_t *nout, char **bad)
-{
-    char **names;
-    uint32_t *ids;
-    size_t n, nnames;
-    int rc = PRTE_SUCCESS;
-
-    free(*idsout);
-    *idsout = NULL;
-    *nout = 0;
-    *bad = NULL;
-    if (NULL == list) {
-        return PRTE_SUCCESS;
-    }
-    names = PMIx_Argv_split(list, ',');
-    nnames = PMIx_Argv_count(names);
-    if (0 == nnames) {
-        PMIx_Argv_free(names);
-        return PRTE_SUCCESS;
-    }
-    ids = (uint32_t *) malloc(nnames * sizeof(uint32_t));
-    if (NULL == ids) {
-        PMIx_Argv_free(names);
-        return PRTE_ERR_OUT_OF_RESOURCE;
-    }
-    for (n = 0; n < nnames; n++) {
-        if (PMIX_SUCCESS != pmix_util_uid_from_string(names[n], &ids[n])) {
-            *bad = strdup(names[n]);
-            rc = PRTE_ERR_NOT_FOUND;
-            break;
-        }
-    }
-    PMIx_Argv_free(names);
-    if (PRTE_SUCCESS != rc) {
-        free(ids);
-        return rc;
-    }
-    *idsout = ids;
-    *nout = nnames;
-    return PRTE_SUCCESS;
-}
-
-int prte_pmix_server_scheduler_uids_resolve(void)
-{
-    char *bad = NULL;
-    int rc;
-
-    rc = resolve_uid_list(prte_pmix_server_globals.scheduler_uids,
-                          &prte_pmix_server_globals.sched_uids,
-                          &prte_pmix_server_globals.nsched_uids, &bad);
-    if (PRTE_ERR_NOT_FOUND == rc) {
-        prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prte-runtime.txt",
-                       "scheduler-uid-unknown", true, (NULL == bad) ? "" : bad,
-                       prte_pmix_server_globals.scheduler_uids);
-        rc = PRTE_ERR_SILENT;
-    }
-    free(bad);
-    return rc;
-}
-
-bool prte_pmix_server_scheduler_permitted(uid_t uid)
-{
-    size_t n;
-
-    /* a v5.0 DVM serves only its own user, so its scheduler is that
-     * user's too: root is another user like any other */
-    if (prte_process_info.euid == uid) {
-        return true;
-    }
-    for (n = 0; n < prte_pmix_server_globals.nsched_uids; n++) {
-        if ((uint32_t) uid == prte_pmix_server_globals.sched_uids[n]) {
-            return true;
-        }
-    }
-    return false;
-}
-
-/* Who is asking about session, as an up-call's info says: the scheduler
- * and a request we made of ourselves are decided here, anyone else by
- * their uid - by the rule for managing the session or, if use, the rule
+/* Who is asking about session, as an up-call's info says: a
+ * request we made of ourselves is decided here, anyone else by their uid - by the rule for managing the session or, if use, the rule
  * for using it */
 static bool session_requester_permitted(prte_session_t *session, const pmix_proc_t *requestor,
                                         const pmix_info_t *info, size_t ninfo, bool use)
@@ -767,12 +660,6 @@ static bool session_requester_permitted(prte_session_t *session, const pmix_proc
 
     if (NULL == session) {
         return false;
-    }
-    /* the scheduler manages every session - it said so when it connected,
-     * and requestor is who PMIx says is asking, not a PMIX_REQUESTOR the
-     * request names for itself */
-    if (prte_pmix_server_is_scheduler(requestor)) {
-        return true;
     }
     if (!prte_pmix_server_requester_uid(info, ninfo, &uid)) {
         /* a request we made of ourselves - see
@@ -981,69 +868,3 @@ void prte_pmix_server_access_job_done(const pmix_nspace_t nspace)
 /* ------------------------------------------------------------------ */
 /* relaying a request                                                  */
 /* ------------------------------------------------------------------ */
-
-size_t prte_pmix_server_relay_copy(pmix_info_t *dst, const pmix_info_t *src, size_t nsrc)
-{
-    size_t n, m = 0;
-    /* the process we heard from, as PMIx established it - which is the one
-     * we act for: a v5.0 DVM is single-user, so whatever the process says
-     * about whoever first asked is not passed on */
-    const pmix_info_t *ouid = NULL, *ogid = NULL, *opid = NULL, *otool = NULL, *oclient = NULL;
-
-    for (n = 0; NULL != src && n < nsrc; n++) {
-        if (PMIX_CHECK_KEY(&src[n], PMIX_USERID)) {
-            ouid = &src[n];
-        } else if (PMIX_CHECK_KEY(&src[n], PMIX_GRPID)) {
-            ogid = &src[n];
-        } else if (PMIX_CHECK_KEY(&src[n], PMIX_REQUESTOR_PID)) {
-            opid = &src[n];
-        } else if (PMIX_CHECK_KEY(&src[n], PMIX_REQUESTOR_IS_TOOL)) {
-            otool = &src[n];
-        } else if (PMIX_CHECK_KEY(&src[n], PMIX_REQUESTOR_IS_CLIENT)) {
-            oclient = &src[n];
-        } else if (PMIX_CHECK_KEY(&src[n], PMIX_ORIGIN_USERID) ||
-                   PMIX_CHECK_KEY(&src[n], PMIX_ORIGIN_GRPID) ||
-                   PMIX_CHECK_KEY(&src[n], PMIX_ORIGIN_PID) ||
-                   PMIX_CHECK_KEY(&src[n], PMIX_ORIGIN_IS_TOOL) ||
-                   PMIX_CHECK_KEY(&src[n], PMIX_ORIGIN_IS_CLIENT)) {
-            /* a claim its sender made - ours replaces it below */
-            continue;
-        } else if (PMIX_CHECK_KEY(&src[n], PMIX_REQUESTOR)) {
-            /* whom we act for is ours to say, and every caller says it
-             * after the copy - a PMIX_REQUESTOR the up-call carried is a
-             * claim its sender made, and passing it on would put two
-             * requestors in front of the server, of which only one is
-             * the process we heard from */
-            continue;
-        } else {
-            PMIX_INFO_XFER(&dst[m], (pmix_info_t *) &src[n]);
-            ++m;
-        }
-    }
-    if (NULL != ouid) {
-        PMIX_INFO_XFER(&dst[m], (pmix_info_t *) ouid);
-        PMIX_LOAD_KEY(dst[m].key, PMIX_ORIGIN_USERID);
-        ++m;
-    }
-    if (NULL != ogid) {
-        PMIX_INFO_XFER(&dst[m], (pmix_info_t *) ogid);
-        PMIX_LOAD_KEY(dst[m].key, PMIX_ORIGIN_GRPID);
-        ++m;
-    }
-    if (NULL != opid) {
-        PMIX_INFO_XFER(&dst[m], (pmix_info_t *) opid);
-        PMIX_LOAD_KEY(dst[m].key, PMIX_ORIGIN_PID);
-        ++m;
-    }
-    if (NULL != otool) {
-        PMIX_INFO_XFER(&dst[m], (pmix_info_t *) otool);
-        PMIX_LOAD_KEY(dst[m].key, PMIX_ORIGIN_IS_TOOL);
-        ++m;
-    }
-    if (NULL != oclient) {
-        PMIX_INFO_XFER(&dst[m], (pmix_info_t *) oclient);
-        PMIX_LOAD_KEY(dst[m].key, PMIX_ORIGIN_IS_CLIENT);
-        ++m;
-    }
-    return m;
-}

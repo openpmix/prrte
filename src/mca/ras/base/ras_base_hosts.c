@@ -14,10 +14,7 @@
  */
 
 /* The DVM's initial node pool as the command line and the default hostfile
- * give it: a rankfile, -host, -hostfile, then the default hostfile.  ras/hosts
- * is the allocator that reads them, and ras/pmix reads them too when it has
- * been told to seed the scheduler's pool from them - one reader, so the two
- * can never take a different pool from the same command line. */
+ * give it: a rankfile, -host, -hostfile, then the default hostfile. */
 
 #include "prte_config.h"
 #include "constants.h"
