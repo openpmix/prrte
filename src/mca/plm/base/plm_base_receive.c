@@ -916,7 +916,7 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
         jdata = NULL;
         if (PRTE_SUCCESS == rc) {
             jdata = prte_get_job_data_object(name.nspace);
-            rc = prte_pmix_server_tool_may_join(jdata, name.rank, tooluid);
+            rc = prte_pmix_server_tool_may_join(jdata, name.rank, tooluid, sender->rank);
         }
         /* a tool that named itself - not one we just named - takes a name
          * of the DVM's own family only to join a job there */

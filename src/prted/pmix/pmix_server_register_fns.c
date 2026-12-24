@@ -1123,10 +1123,13 @@ errout:
  * own tool registration and its relay for a tool attached to another daemon
  * ask this, so both refuse the same attaches.
  *
- * A tool may take a rank a job already has - one started from a job script
- * inherits it - but may add one only to a tool's namespace: a tool's
- * departure retires its rank only there, so a rank added to an application
- * job would keep the job from ever completing.
+ * A job is made of tools or of clients, never both. The one rank of an
+ * application job a tool may take is that of the job script that started it:
+ * the script is no PMIx client, and the tool inherits its rank from its
+ * environment. So the rank must be one the job has, and daemon - the one the
+ * tool connected to - must be the one hosting that process. A tool may add a
+ * rank only to a tool's namespace: its departure retires the rank only there,
+ * so one added to an application job would keep the job from ever completing.
  * PRTE_EXISTS reaches the tool as PMIX_ERR_EXISTS, and its PMIx_tool_init
  * fails - unless the refused name came from its environment, when PMIx
  * connects it again under a namespace of its own.
@@ -1147,8 +1150,11 @@ errout:
  * (prte_pmix_server_job_permitted). A tool refused for that is told the
  * name exists, as for a rank it may not add, so one that took the name
  * from its environment is connected again under a namespace of its own. */
-int prte_pmix_server_tool_may_join(prte_job_t *jdata, pmix_rank_t rank, uid_t uid)
+int prte_pmix_server_tool_may_join(prte_job_t *jdata, pmix_rank_t rank, uid_t uid,
+                                   pmix_rank_t daemon)
 {
+    prte_proc_t *proc;
+
     if (PMIX_RANK_VALID <= rank || (pmix_rank_t) INT_MAX < rank) {
         return PRTE_ERR_BAD_PARAM;
     }
@@ -1161,7 +1167,9 @@ int prte_pmix_server_tool_may_join(prte_job_t *jdata, pmix_rank_t rank, uid_t ui
         }
         return PRTE_SUCCESS;
     }
-    if (NULL == pmix_pointer_array_get_item(jdata->procs, rank)) {
+    proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, rank);
+    if (NULL == proc || NULL == proc->node || NULL == proc->node->daemon ||
+        daemon != proc->node->daemon->name.rank) {
         return PRTE_EXISTS;
     }
     return PRTE_SUCCESS;
@@ -1264,7 +1272,7 @@ int prte_pmix_server_register_tool(prte_pmix_server_req_t *cd)
 
     // see if we already did this
     jdata = prte_get_job_data_object(cd->target.nspace);
-    rc = prte_pmix_server_tool_may_join(jdata, cd->target.rank, cd->uid);
+    rc = prte_pmix_server_tool_may_join(jdata, cd->target.rank, cd->uid, PRTE_PROC_MY_NAME->rank);
     if (PRTE_SUCCESS != rc) {
         return rc;
     }
