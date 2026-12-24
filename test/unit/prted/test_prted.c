@@ -5444,9 +5444,8 @@ static int test_access(void)
     /* relaying a request: whom a relay may speak for, and whom we
      * attribute its request to */
     {
-        pmix_info_t rel[4];
-        uint32_t ruid = ACC_LISTED, rgid = ACC_OWNGRP, claim = 4242, reqg = 77;
-        uint32_t myuid = (uint32_t) prte_process_info.euid;
+        pmix_info_t rel[2];
+        uint32_t ruid = ACC_LISTED, rgid = ACC_OWNGRP;
         uid_t got = 0;
 
         CHECK("relay/same-user-permitted",
@@ -5458,48 +5457,18 @@ static int test_access(void)
         CHECK("relay/root-speaks-only-for-itself", !prte_pmix_server_relay_permitted(0, 4242));
         CHECK("relay/other-user-refused", !prte_pmix_server_relay_permitted(ACC_LISTED, 4242));
 
-        /* a claim from a relay that may not make it is not believed */
-        PMIX_INFO_LOAD(&rel[0], PMIX_USERID, &ruid, PMIX_UINT32);
-        PMIX_INFO_LOAD(&rel[1], PMIX_ORIGIN_USERID, &claim, PMIX_UINT32);
-        CHECK("relay/unpermitted-claim-is-the-relays",
-              prte_pmix_server_requester_uid(rel, 2, &got) && ACC_LISTED == got);
-        PMIX_INFO_DESTRUCT(&rel[0]);
-        PMIX_INFO_LOAD(&rel[0], PMIX_USERID, &myuid, PMIX_UINT32);
-        CHECK("relay/own-user-claim-is-the-relays",
-              prte_pmix_server_requester_uid(rel, 2, &got) && myuid == got);
-        PMIX_INFO_DESTRUCT(&rel[1]);
-        PMIX_INFO_LOAD(&rel[1], PMIX_ORIGIN_USERID, &myuid, PMIX_UINT32);
-        CHECK("relay/claim-of-its-own-user-is-its-own",
-              prte_pmix_server_requester_uid(rel, 2, &got) && myuid == got);
-        PMIX_INFO_DESTRUCT(&rel[0]);
-        PMIX_INFO_DESTRUCT(&rel[1]);
-
-        /* the group is always that of the process the request is
-         * attributed to - never one process's user with another's group */
+        /* the user and group PMIx gave for the request are whose it is */
         PMIX_INFO_LOAD(&rel[0], PMIX_USERID, &ruid, PMIX_UINT32);
         PMIX_INFO_LOAD(&rel[1], PMIX_GRPID, &rgid, PMIX_UINT32);
-        PMIX_INFO_LOAD(&rel[2], PMIX_ORIGIN_USERID, &claim, PMIX_UINT32);
-        PMIX_INFO_LOAD(&rel[3], PMIX_ORIGIN_GRPID, &reqg, PMIX_UINT32);
-        CHECK("relay/unpermitted-claim-group-is-the-relays",
-              (gid_t) ACC_OWNGRP == prte_pmix_server_requester_gid(rel, 4));
-        PMIX_INFO_DESTRUCT(&rel[0]);
-        PMIX_INFO_LOAD(&rel[0], PMIX_USERID, &myuid, PMIX_UINT32);
-        CHECK("relay/own-user-claim-group-is-the-relays",
-              (gid_t) ACC_OWNGRP == prte_pmix_server_requester_gid(rel, 4));
-        /* nor is a group claimed for the relay's own user: the group is
-         * the relay's, whether or not one is claimed */
-        PMIX_INFO_DESTRUCT(&rel[2]);
-        PMIX_INFO_LOAD(&rel[2], PMIX_ORIGIN_USERID, &myuid, PMIX_UINT32);
-        CHECK("relay/claimed-group-not-taken",
-              (gid_t) ACC_OWNGRP == prte_pmix_server_requester_gid(rel, 4));
-        CHECK("relay/group-is-the-relays-with-none-claimed",
-              (gid_t) ACC_OWNGRP == prte_pmix_server_requester_gid(rel, 3));
+        CHECK("relay/user-is-the-one-pmix-gave",
+              prte_pmix_server_requester_uid(rel, 2, &got) && ACC_LISTED == got);
+        CHECK("relay/group-is-the-one-pmix-gave",
+              (gid_t) ACC_OWNGRP == prte_pmix_server_requester_gid(rel, 2));
         CHECK("relay/no-group-given",
               PRTE_INVALID_GID == prte_pmix_server_requester_gid(rel, 1));
+        CHECK("relay/no-user-given", !prte_pmix_server_requester_uid(&rel[1], 1, &got));
         PMIX_INFO_DESTRUCT(&rel[0]);
         PMIX_INFO_DESTRUCT(&rel[1]);
-        PMIX_INFO_DESTRUCT(&rel[2]);
-        PMIX_INFO_DESTRUCT(&rel[3]);
     }
     PMIX_RELEASE(jdata);
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.users);

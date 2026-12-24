@@ -28,10 +28,9 @@ between users is not available in the v5.0 series.
   names another with ``PMIX_ALLOC_UID`` - including one from root - is
   refused with ``PMIX_ERR_NO_PERMISSIONS``.
 
-* A request is always taken as that of the process that sent it, with the
-  user and group the operating system reports for its connection. A
-  ``PMIX_ORIGIN_USERID`` or ``PMIX_ORIGIN_GRPID`` naming whom it acts for
-  is not taken.
+* A request is taken as that of the user and group PMIx gives for it: those
+  the operating system reports for the connection of the process that made
+  it.
 
 * The DVM keeps no access lists. A spawn, or a ``PMIx_Publish``, that
   gives ``PMIX_ACCESS_PERMISSIONS``, ``PMIX_ACCESS_USERIDS`` or

@@ -115,22 +115,17 @@ Three things follow, and each is load-bearing:
   exactly as it does for a local store, so a DVM holds one connection however
   many daemons it has. At the master itself the RML send is a send to self.
 - **The requesting process is carried in `PMIX_REQUESTOR`, and its uid and
-  gid in `PMIX_ORIGIN_USERID` / `PMIX_ORIGIN_GRPID`.** Otherwise the far end
-  attributes the operation to the relaying daemon's *tool* identity, and
-  every ownership rule — who may unpublish, what `PMIX_RANGE_NAMESPACE`
-  admits, what a job-end purge takes — is answered about the wrong process.
-  The far end's PMIx stamps the *relay's* `PMIX_USERID` and `PMIX_GRPID` on
-  the call the relay makes and passes the `PMIX_ORIGIN_*` pair to its host
-  untouched beside them, so without the pair the far end would store the
-  item under the relaying daemon's user and test every later removal against
-  it. On the receiving side, a v5.0 DVM is single-user and does not take
-  the pair: `prte_ds_check_requestor()` leaves the uid and gid the
-  caller's, as its PMIx server stamped them, so an item a relay stores is
-  the relay's user's - which, as only our own user's tools connect, is the
-  requester's user too - under the relay's group. What it still honors,
-  and **only from a tool**, is the process the tool names in
+  gid in `PMIX_USERID` / `PMIX_GRPID`, as our PMIx stamped them.** Otherwise
+  the far end attributes the operation to the relaying daemon's *tool*
+  identity, and every ownership rule — who may unpublish, what
+  `PMIX_RANGE_NAMESPACE` admits, what a job-end purge takes — is answered
+  about the wrong process. The far end's PMIx keeps the pair when the relay
+  runs as root or as that server's own user (`PMIX_CAP_RELAYED_ID`, which
+  configure requires), and stamps the relay's in its place otherwise.
+  `prte_ds_check_requestor()` leaves the uid and gid as PMIx passed them.
+  What it judges, and **only from a tool**, is the process the tool names in
   `PMIX_REQUESTOR`: a process of a job this DVM holds only if that job's
-  owner is the tool's user (`prte_pmix_server_relay_permitted()`, which is
+  owner is the request's user (`prte_pmix_server_relay_permitted()`, which is
   `relay == origin`). A request naming no user is held to nothing, so its
   claim is dropped, and an application process making the claim is
   dropped as well. Call it *after* your own directive scan.
@@ -140,7 +135,12 @@ Three things follow, and each is load-bearing:
   tool*, carrying `PMIX_REQUESTOR`. `prte_ds_relay_directives()` resolves the
   requester through `prte_ds_check_requestor()` — the same rule a local store
   applies, so the process it claims goes on under its own uid and gid —
-  strips every incoming claim key, and appends exactly one. It
+  strips every incoming claim key, and appends exactly one. The
+  identity goes with it as PMIx stamped it: `PMIX_USERID`, `PMIX_GRPID`
+  and, on a lookup or unpublish, `PMIX_REQUESTOR_PID` (PMIx stamps none on
+  a publish, where it would be stored as data).
+  `PMIX_REQUESTOR_IS_TOOL`/`_IS_CLIENT` are dropped: PMIx
+  stamps them only on a spawn, so here they are the sender's own word. It
   used to relay the tool itself, so every item that first DVM published
   belonged to one tool: a `NAMESPACE`-range item was visible to all of its
   jobs, and the first job-end purge took everything any of them had

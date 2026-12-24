@@ -1691,13 +1691,13 @@ that, and each is the whole of it for what it covers:
   is another user like any other, and a root DVM does not take on another
   user. Every run-as decision (launch, registration, session dirs, the
   files a job names) goes through it.
-- A request is the connected process's own: `prte_pmix_server_requester_uid`
-  and `_gid` read only the `PMIX_USERID` and `PMIX_GRPID` PMIx stamped for
-  the connection, never an incoming `PMIX_ORIGIN_*`. The data server
+- A request is that of the process PMIx names: `prte_pmix_server_requester_uid`
+  and `_gid` read only the `PMIX_USERID` and `PMIX_GRPID` PMIx gave us. The
+  data server
   (`prte_ds_check_requestor`) still lets a tool name the *process* it acts
   for (`PMIX_REQUESTOR`) - one of a job we hold only if
   `prte_pmix_server_relay_permitted()`, which is `relay == origin`, says the
-  job's owner is the tool's user - but the uid and gid stay the tool's.
+  job's owner is the request's user - but never changes the uid and gid.
 - A spawn (`prte_pmix_xfer_job_info`) or a publish (`prte_ds_publish`)
   carrying `PMIX_ACCESS_PERMISSIONS`, `PMIX_ACCESS_USERIDS` or
   `PMIX_ACCESS_GRPIDS` is refused with `PMIX_ERR_NOT_SUPPORTED`, and the
@@ -1729,11 +1729,13 @@ the requester writes (`PMIX_REQUESTOR`, a uid of its own) is identity. A
 daemon that passes a request to the master packs the info array as PMIx
 gave it, so the master reads the same values, and the RML header already
 says which daemon sent it. A request naming no user is one the DVM made of
-itself. `PMIX_ORIGIN_*` exists only for the hops where PRRTE is itself a
-tool of another PMIx server (an external data server): there
-the far server stamps the DVM's identity, so the requester's travels as the
-origin. PRRTE receiving one does not take it: a v5.0 DVM is single-user,
-and a request is the connected process's own.
+itself. Where PRRTE is itself a tool of another PMIx server (an external
+data server), it passes the identity PMIx gave it on unchanged
+(`prte_ds_relay_directives()`); the far server's PMIx keeps it if the DVM
+runs as root or as the far server's own user, and stamps the DVM's
+otherwise. The relay drops `PMIX_REQUESTOR_IS_TOOL`/`_IS_CLIENT`: PMIx
+stamps the requester's type only on a spawn, so on a publish, lookup or
+unpublish the flags would be the sender's own.
 
 Every up-call, and what it is judged by:
 

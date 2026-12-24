@@ -415,10 +415,10 @@ void prte_ds_check_requestor(pmix_proc_t *owner, uint32_t *uid, uint32_t *gid,
     uint32_t relay;
     size_t n;
 
-    /* A v5.0 DVM is single-user, so the uid and gid are always the
-     * caller's own, as PMIx established them: a PMIX_ORIGIN_USERID or
-     * PMIX_ORIGIN_GRPID beside them is not taken. All a relay may still
-     * say is which process it acts for (PMIX_REQUESTOR) */
+    /* The uid and gid are PMIx's: those of the process that made the
+     * request, whether it is connected to us or a peer of root or of our
+     * own user relays for it. What is left to judge is the process a relay
+     * names as the one it acts for (PMIX_REQUESTOR) */
     PRTE_HIDE_UNUSED_PARAMS(gid);
     for (n = 0; n < ninfo; n++) {
         if (PMIx_Check_key(info[n].key, PMIX_REQUESTOR)) {
@@ -444,7 +444,7 @@ void prte_ds_check_requestor(pmix_proc_t *owner, uint32_t *uid, uint32_t *gid,
                             PRTE_NAME_PRINT(owner));
         return;
     }
-    /* A process it names of a job we hold must belong to the tool's own
+    /* A process it names of a job we hold must belong to the request's
      * user (prte_pmix_server_relay_permitted), so a tool cannot pass a
      * request off as one from another user's job */
     relay = (NULL == uid) ? UINT32_MAX : *uid;
