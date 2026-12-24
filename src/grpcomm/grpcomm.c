@@ -1101,6 +1101,38 @@ pmix_status_t prte_grpcomm_merge_procs(pmix_proc_t **have, size_t *nhave,
     return rc;
 }
 
+/* The only proc of p's job on daemon vpid's node, if there is just one:
+ * then PMIX_RANK_LOCAL_PEERS, from that node, is its rank. */
+static bool name_only_peer(pmix_rank_t vpid, pmix_proc_t *p)
+{
+    pmix_proc_t dname;
+    prte_proc_t *dmn, *proc;
+    pmix_rank_t rank = PMIX_RANK_INVALID;
+    int i;
+
+    PMIX_LOAD_PROCID(&dname, PRTE_PROC_MY_NAME->nspace, vpid);
+    dmn = prte_get_proc_object(&dname);
+    if (NULL == dmn || NULL == dmn->node || NULL == dmn->node->procs) {
+        return false;
+    }
+    for (i = 0; i < dmn->node->procs->size; i++) {
+        proc = (prte_proc_t *) pmix_pointer_array_get_item(dmn->node->procs, i);
+        if (NULL == proc || !PMIX_CHECK_NSPACE_STRICT(proc->name.nspace, p->nspace) ||
+            proc->name.rank == rank) {
+            continue;
+        }
+        if (PMIX_RANK_INVALID != rank) {
+            return false;
+        }
+        rank = proc->name.rank;
+    }
+    if (PMIX_RANK_INVALID == rank) {
+        return false;
+    }
+    p->rank = rank;
+    return true;
+}
+
 pmix_status_t prte_grpcomm_blob_procs(const pmix_byte_object_t *bo, pmix_proc_t **procs,
                                       size_t *nprocs)
 {
@@ -1142,6 +1174,13 @@ pmix_status_t prte_grpcomm_blob_procs(const pmix_byte_object_t *bo, pmix_proc_t 
                                   : PMIx_Data_unpack(NULL, &buf, *procs, &cnt, PMIX_PROC);
             if (PMIX_SUCCESS == rc) {
                 *nprocs = n;
+                if (1 == n && PMIX_RANK_LOCAL_PEERS == (*procs)[0].rank &&
+                    !name_only_peer(vpid, &(*procs)[0])) {
+                    /* one call, and no telling whose */
+                    PMIX_PROC_FREE(*procs, n);
+                    *procs = NULL;
+                    *nprocs = 0;
+                }
             } else if (NULL != *procs) {
                 PMIX_PROC_FREE(*procs, n);
                 *procs = NULL;
