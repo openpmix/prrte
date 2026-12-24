@@ -60,10 +60,9 @@ bool prte_pmix_server_requester_uid(const pmix_info_t *info, size_t ninfo, uid_t
     bool have_id = false;
     size_t n;
 
-    /* PMIx says who we are talking to, from the kernel's view of the
-     * socket. A v5.0 DVM is single-user, so whom that process says it
-     * speaks for (PMIX_ORIGIN_USERID) changes nothing: the request is the
-     * connected process's own */
+    /* PMIx says who made the request: the process connected to us, or the
+     * one a peer of root or of our own user relays it for, as the server
+     * that process connected to established it */
     for (n = 0; NULL != info && n < ninfo; n++) {
         if (PMIX_CHECK_KEY(&info[n], PMIX_USERID)) {
             if (PMIX_SUCCESS != PMIx_Value_get_number(&info[n].value, &id, PMIX_UINT32)) {
@@ -85,9 +84,7 @@ gid_t prte_pmix_server_requester_gid(const pmix_info_t *info, size_t ninfo)
     bool have_gid = false;
     size_t n;
 
-    /* the group of the process prte_pmix_server_requester_uid names - the
-     * connected one, as PMIx established it. A group it claims for whoever
-     * first asked (PMIX_ORIGIN_GRPID) is not taken */
+    /* the group of the process prte_pmix_server_requester_uid names */
     for (n = 0; NULL != info && n < ninfo; n++) {
         if (PMIX_CHECK_KEY(&info[n], PMIX_GRPID)) {
             have_gid = (PMIX_SUCCESS == PMIx_Value_get_number(&info[n].value, &gid, PMIX_UINT32));
@@ -107,10 +104,13 @@ bool prte_pmix_server_relay_permitted(uid_t relay, uid_t origin)
 bool prte_pmix_server_is_identity_key(const char *key)
 {
     return (PMIx_Check_key(key, PMIX_USERID) || PMIx_Check_key(key, PMIX_GRPID) ||
-            PMIx_Check_key(key, PMIX_REQUESTOR_PID) ||
-            PMIx_Check_key(key, PMIX_ORIGIN_USERID) || PMIx_Check_key(key, PMIX_ORIGIN_GRPID) ||
-            PMIx_Check_key(key, PMIX_ORIGIN_PID) || PMIx_Check_key(key, PMIX_ORIGIN_IS_TOOL) ||
-            PMIx_Check_key(key, PMIX_ORIGIN_IS_CLIENT));
+            PMIx_Check_key(key, PMIX_REQUESTOR_PID));
+}
+
+bool prte_pmix_server_is_requester_type_key(const char *key)
+{
+    return (PMIx_Check_key(key, PMIX_REQUESTOR_IS_TOOL) ||
+            PMIx_Check_key(key, PMIX_REQUESTOR_IS_CLIENT));
 }
 
 bool prte_pmix_server_privileged(uid_t uid)

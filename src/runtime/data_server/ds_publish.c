@@ -367,7 +367,8 @@ pmix_status_t prte_ds_publish(pmix_proc_t *sender,
     }
     /* Now let a relay's claimed process stand in for the caller, which for
      * a relayed request is the relaying daemon's own tool. The uid and gid
-     * stay the caller's (prte_ds_check_requestor). */
+     * are left as PMIx passed them: for a relayed publish they are already
+     * the originating process's (prte_ds_check_requestor). */
     prte_ds_check_requestor(&data->owner, &data->uid, &data->gid, info, ninfo);
 
     /* A publisher that named no persistence, or named PMIX_PERSIST_INVALID,

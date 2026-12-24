@@ -327,13 +327,15 @@ PRTE_EXPORT pmix_status_t prte_ds_relay(pmix_proc_t *sender, int room_number,
                                         pmix_data_buffer_t *buffer);
 
 /* Build the directive array prte_ds_relay() hands to PMIx: the requester's
- * own directives, less any identity claim, plus exactly one claim of our
- * own - PMIX_REQUESTOR, PMIX_ORIGIN_USERID and PMIX_ORIGIN_GRPID -
- * naming the process the far end must attribute the operation to.  A
- * requester that is itself a relay (a tool, under the rule
- * prte_ds_check_requestor() applies) has the process it claims passed on,
- * under its own uid and gid; anybody else is named as itself.  "requestor" is updated to the identity relayed, and
- * *out is the caller's to PMIX_INFO_FREE. */
+ * own directives, less any identity key and any requester type, plus
+ * exactly one of each of our own - PMIX_REQUESTOR, PMIX_USERID and
+ * PMIX_GRPID, and PMIX_REQUESTOR_PID where one positive pid came with
+ * them - naming the process the far end must attribute the operation to
+ * and the identity PMIx gave us for it.  A requester that is itself a
+ * relay (a tool, under the rule prte_ds_check_requestor() applies) has the
+ * process it names passed on; anybody else is named as itself.
+ * "requestor" is updated to the process relayed, and *out is the caller's
+ * to PMIX_INFO_FREE. */
 PRTE_EXPORT pmix_status_t prte_ds_relay_directives(const pmix_info_t *info, size_t ninfo,
                                                    pmix_proc_t *requestor,
                                                    pmix_info_t **out, size_t *nout);
@@ -342,11 +344,10 @@ PRTE_EXPORT pmix_status_t prte_ds_relay_directives(const pmix_info_t *info, size
  * process it is being made on behalf of.  Only a TOOL may claim one: a
  * daemon of another DVM attaches to us as a tool and reissues what its own
  * client asked for, whereas an application process has no such standing.
- * A process of a job we hold must belong to the tool's own user.  A v5.0
- * DVM is single-user, so the uid and gid stay the caller's own:
- * PMIX_ORIGIN_USERID and PMIX_ORIGIN_GRPID are not taken.
+ * A process of a job we hold must belong to the request's own user.
+ * The uid and gid themselves are PMIx's to decide, and are not changed.
  *
- * *uid is the caller's uid, as PMIx established it, and may be NULL where
+ * *uid is the request's uid, as PMIx gave it to us, and may be NULL where
  * the caller has none; *gid is left as it is. */
 PRTE_EXPORT void prte_ds_check_requestor(pmix_proc_t *owner,
                                          uint32_t *uid, uint32_t *gid,

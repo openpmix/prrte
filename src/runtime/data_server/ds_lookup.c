@@ -432,9 +432,10 @@ pmix_status_t prte_ds_lookup(pmix_proc_t *sender, int room_number,
                 range = u8;
             }
         }
-        /* a relay looking up on behalf of a process in its own DVM.  After
-         * the scan: the uid PMIx appended is the RELAY's, and the access
-         * rules have to be answered about the process actually asking. */
+        /* a relay looking up on behalf of a process in its own DVM - the
+         * process it names, under the rule check_requestor applies. A v5.0
+         * DVM is single-user, so the uid PMIx gave is both the relay's and
+         * that of the process it asks for */
         relay_uid = uid;
         prte_ds_check_requestor(&requestor, &uid, &gid, info, ninfo);
         /* a relay that may act for any user reissues every process of its

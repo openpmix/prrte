@@ -787,18 +787,16 @@ PRTE_EXPORT extern prte_pmix_server_globals_t prte_pmix_server_globals;
  * pmix_server_access.c and PMIx's docs/security-plan.rst. All of these run
  * on the PRRTE progress thread.
  *
- * prte_pmix_server_requester_uid: the uid to attribute an up-call to. PMIx
- * names the process connected to it (PMIX_USERID, from the identity it
- * connected with) - a relay, if the request was relayed. A v5.0 DVM is
- * single-user, so a relay's claim about who first asked
- * (PMIX_ORIGIN_USERID) is not taken. false when the info names no
- * requester at all. */
+ * prte_pmix_server_requester_uid: the uid to attribute an up-call to - the
+ * PMIX_USERID PMIx gave us. That is the process connected to us, as its
+ * connection established it, or the one a peer running as root or as our
+ * own user relays the request for, as the server that process connected
+ * to established it. false when the info names no requester at all. */
 PRTE_EXPORT bool prte_pmix_server_requester_uid(const pmix_info_t *info, size_t ninfo, uid_t *uid);
 
 /* prte_pmix_server_requester_gid: the group of the process
- * prte_pmix_server_requester_uid attributes the up-call to - PMIX_GRPID;
- * a PMIX_ORIGIN_GRPID is not taken. PRTE_INVALID_GID when that process's
- * group is not given. */
+ * prte_pmix_server_requester_uid attributes the up-call to - PMIX_GRPID.
+ * PRTE_INVALID_GID when that process's group is not given. */
 PRTE_EXPORT gid_t prte_pmix_server_requester_gid(const pmix_info_t *info, size_t ninfo);
 
 /* May a process running as relay speak for one running as origin? A v5.0
@@ -808,8 +806,13 @@ PRTE_EXPORT gid_t prte_pmix_server_requester_gid(const pmix_info_t *info, size_t
 PRTE_EXPORT bool prte_pmix_server_relay_permitted(uid_t relay, uid_t origin);
 
 /* True for the keys that say who made a request - the ones PMIx stamps on
- * an up-call, and a relay's PMIX_ORIGIN_* claims */
+ * an up-call */
 PRTE_EXPORT bool prte_pmix_server_is_identity_key(const char *key);
+
+/* True for PMIX_REQUESTOR_IS_TOOL and PMIX_REQUESTOR_IS_CLIENT. PMIx stamps
+ * them on a spawn only; on any other request they are what the sender
+ * put there */
+PRTE_EXPORT bool prte_pmix_server_is_requester_type_key(const char *key);
 
 /* root, or the user this DVM runs as */
 PRTE_EXPORT bool prte_pmix_server_privileged(uid_t uid);
