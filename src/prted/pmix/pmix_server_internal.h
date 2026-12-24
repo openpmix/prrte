@@ -827,7 +827,6 @@ typedef struct {
     void *dvm_access;
     bool system_controller;
     bool tool_support;
-    bool require_pid_match;
     /* PMIx directs a tool's client-side operations at whichever attached
      * server is currently PRIMARY, and only one server may be primary at a
      * time.  A daemon can be attached to more than one - its

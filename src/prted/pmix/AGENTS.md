@@ -2073,6 +2073,27 @@ clients, never both. A script that starts a `prun` is no PMIx client, so the
 allocation. `prte_pmix_server_tool_may_join()` therefore takes a tool on a
 rank of an application job only through the daemon hosting that process.
 
+**A job is of one type for good.** PMIx says which a connection is by the
+upcall it makes, and the first to connect settles it for the job
+(`prte_job_note_conn()`, `prte_job_t.conn_type`). The hosting daemon refuses
+one of the other type: a client with `PMIX_ERR_NOT_SUPPORTED`, a tool with
+`PMIX_ERR_EXISTS`, which sends a `prun` back under a namespace of its own. A
+daemon sees only its own node, so the type goes to the master with each
+report on a proc (`REGISTERED_CMD`, `UPDATE_PROC_STATE`) and with a tool's
+attach; if two nodes accepted different types, the master ends the job
+(`note_conn()` in `plm_base_receive.c`).
+
+**A connection comes from the process we started.** The pid the kernel
+reports for a client or tool on a rank must be that of the process started
+for it, or of a descendant (`prte_pid_descends_from()`), since a script runs
+the client or `prun` as its child. There is no option to turn this off. It is
+asked where the process is, so `_toolconn()` asks before it relays to the
+master. A process whose own parent has exited descends from nothing of ours
+and is refused. Where PMIx reports no pid - the kernel gave none - there is
+nothing to compare. A client is marked `PRTE_PROC_FLAG_REG` only once it has
+passed every check: the mark holds a proc to finalizing, so a refused
+connection that set it would fail its job.
+
 **A tool joins a namespace we hold only as a user permitted on its job.**
 Whatever later asks who a request came from by namespace - the owner a
 spawn inherits from its requester's job, the process a data-server request

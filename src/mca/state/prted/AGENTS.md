@@ -75,8 +75,8 @@ Keyed on `caddy->name` / `caddy->proc_state`. Per incoming proc state:
   equals `num_local_procs`, activate `PRTE_JOB_STATE_LOCAL_LAUNCH_COMPLETE`
   (which fires `track_jobs` to notify the HNP).
 - **`REGISTERED`** — bump `num_reported`; when all local procs have
-  registered, pack `PRTE_PLM_REGISTERED_CMD` + local vpids and send to
-  the HNP.
+  registered, pack `PRTE_PLM_REGISTERED_CMD` + each local vpid and what it
+  connected as, and send to the HNP.
 - **`IOF_COMPLETE` / `WAITPID_FIRED`** — hand the half that fired to
   `prte_state_base_join()`, which records it and, when *both* have fired
   and the proc is not already recorded, activates
@@ -117,8 +117,8 @@ then reliable-sends the assembled buffer to `PRTE_PROC_MY_HNP`.
 
 ### Packers
 `PRTE_PLM_UPDATE_PROC_STATE` is built by
-`prte_plm_base_pack_state_for_proc` (vpid/pid/state/exit-code for one
-proc) and `prte_plm_base_pack_state_update` (a job's local children,
+`prte_plm_base_pack_state_for_proc` (vpid/pid/state/exit-code/
+connection type for one proc) and `prte_plm_base_pack_state_update` (a job's local children,
 terminated with a `PMIX_RANK_INVALID` sentinel). This component passes
 `skip_reported = true`, which packs only children not already flagged
 `PRTE_PROC_FLAG_TERM_REPORTED` and flags the ones it packs, so a proc is

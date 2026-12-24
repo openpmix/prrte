@@ -1172,6 +1172,10 @@ int prte_pmix_server_tool_may_join(prte_job_t *jdata, pmix_rank_t rank, uid_t ui
         daemon != proc->node->daemon->name.rank) {
         return PRTE_EXISTS;
     }
+    /* a job of clients stays one */
+    if (PRTE_CONN_NONE != jdata->conn_type && PRTE_CONN_TOOL != jdata->conn_type) {
+        return PRTE_EXISTS;
+    }
     return PRTE_SUCCESS;
 }
 
@@ -1199,7 +1203,7 @@ int prte_pmix_server_tool_may_name(const char *nspace, const prte_job_t *jdata)
  * to be counted, or the first to go takes the job with it. One that left
  * and is back is counted as present again. An application job's processes
  * are its own: a tool takes the place of one (prte_pmix_server_tool_may_join)
- * and changes nothing here. The node is where the tool connected, or NULL
+ * and changes nothing here but the type of the job. The node is where the tool connected, or NULL
  * if that is not known. */
 int prte_pmix_server_tool_joined(prte_job_t *jdata, const pmix_proc_t *tool, pid_t pid,
                                  prte_node_t *node)
@@ -1208,6 +1212,10 @@ int prte_pmix_server_tool_joined(prte_job_t *jdata, const pmix_proc_t *tool, pid
     prte_proc_t *proc;
 
     if (!PRTE_FLAG_TEST(jdata, PRTE_JOB_FLAG_TOOL)) {
+        proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, tool->rank);
+        if (NULL == proc || !prte_job_note_conn(jdata, proc, PRTE_CONN_TOOL)) {
+            return PRTE_EXISTS;
+        }
         return PRTE_SUCCESS;
     }
     if (0 < jdata->num_terminated && jdata->num_terminated == jdata->num_procs) {
