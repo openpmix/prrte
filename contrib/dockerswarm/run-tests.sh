@@ -8381,6 +8381,7 @@ test_grpcomm() {
     test_grpcomm_reuse
     test_grpcomm_collision
     test_grpcomm_nonparticipants
+    test_grpcomm_added_members
     test_fence_other_jobs
     test_group_other_jobs
     test_pset_changes
@@ -8471,6 +8472,74 @@ test_grpcomm_collision() {
         || bad "the DVM could not run a follow-on job after the collision ($n of 5)"
 
     RUN 'rm -f /tmp/grp-collide-a.out' >/dev/null 2>&1
+    RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+    cleanup_swarm
+}
+
+test_grpcomm_added_members() {
+    local out n mode
+
+    if ! have_nodes 5; then
+        skp "group added members: needs 5 nodes, this run has $NNODES"
+        return
+    fi
+
+    banner "grpcomm: a construct adds members that name nobody"
+    # Ranks 0-2, on node1-node3, found the group and name ranks 3-6 as the
+    # ones to add; those call with no procs at all. The founders' calls come
+    # up the routing tree and the added members' go straight to the HNP, and
+    # the group is complete when it has both. Ranks 5 and 6 share node1 and
+    # node2 with a founder, while node4 and node5 host only added members:
+    # the first is a daemon that both passes a call straight up and takes
+    # part in the rollup, on one tracker, and the second takes no part in
+    # the rollup at all but has to answer its client from the release.
+    #
+    # Each order is run, as each used to fail in its own way: with the
+    # founders first the group formed without waiting for the others, which
+    # then waited for good, and with an added member first nobody finished.
+    # So is a bootstrap, whose founders each name only themselves and go
+    # straight up too. Ranks 2, 3 and 4 are each the only one on their node,
+    # which is how their PMIx servers name them - so to the HNP all three had
+    # the same name, and it took the second and third for the first again.
+    cleanup_swarm
+    if ! RUN "test -x $GC"; then
+        skp "groupcon client not installed -- re-run ./build.sh"
+        return
+    fi
+    if ! prted_dvm_start 'node1:2,node2:2,node3:1,node4:1,node5:1'; then
+        bad "could not start a DVM for the group added-members test"
+        cleanup_swarm
+        return
+    fi
+    for mode in "--hold-last 3" "--delay-founders 3" \
+                "--bootstrap --hold-last 3" "--bootstrap --delay-founders 3"; do
+        out=$(PRUN "-n 7 --map-by node $GC --founders 3 --timeout 20 $mode addgrp" 2>&1)
+        n=$(echo "$out" | grep -c 'CONSTRUCT PMIX_SUCCESS')
+        [ "$n" = 7 ] \
+            && ok "all 7 ranks constructed the group ($mode)" \
+            || bad "$n of 7 ranks constructed the group ($mode): $(echo "$out" | tr '\n' ' ' | tail -c 400)"
+        n=$(echo "$out" | grep -c 'MEMBERS 7$')
+        [ "$n" = 7 ] \
+            && ok "...and each was given all 7 members" \
+            || bad "$n of 7 ranks were given all 7 members ($mode)"
+        n=$(echo "$out" | grep -c 'CID-OK 7$')
+        [ "$n" = 7 ] \
+            && ok "...and what each of them contributed" \
+            || bad "$n of 7 ranks read back all 7 contributions ($mode)"
+    done
+
+    # rank 6 never calls in time: the founders are not handed a group it is
+    # not in, and everyone that called is told who was missing
+    out=$(PRUN "-n 7 --map-by node $GC --founders 3 --timeout 4 --hold-last 12 addtmo 20" 2>&1)
+    n=$(echo "$out" | awk '$1=="GRP" && $3=="CONSTRUCT" && $4=="PMIX_ERR_TIMEOUT" && $2!="6"' | wc -l | tr -d ' ')
+    [ "$n" = 6 ] \
+        && ok "with one added member missing, the 6 that called timed out" \
+        || bad "$n of 6 that called timed out: $(echo "$out" | tr '\n' ' ' | tail -c 400)"
+    n=$(echo "$out" | awk '$1=="GRP" && $2!="6" && $3=="NONPART" && $4=="1" && $5 ~ /:6$/' | wc -l | tr -d ' ')
+    [ "$n" = 6 ] \
+        && ok "...and each was told that rank 6, and only rank 6, never called" \
+        || bad "$n of 6 were told rank 6 alone did not call: $(echo "$out" | grep NONPART | tr '\n' ' ')"
+
     RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
     cleanup_swarm
 }

@@ -818,6 +818,24 @@ typedef struct {
     prte_grpcomm_procidx_t *members_idx;
     prte_grpcomm_procidx_t *addmembers_idx;
 
+    /*** ADDED MEMBERS ***/
+    // a construct's added members each call on their own, naming nobody, and
+    // their daemon passes the call straight to the controller. "rollup" says
+    // that a call naming the members has been seen, and so that dmns and
+    // nexpected are set: until one is, or a bootstrap leader's, the tracker
+    // holds only calls from added members and cannot complete
+    bool rollup;
+    // on the controller, for a construct that is not a bootstrap: the added
+    // members yet to call - keyed as solo_seen is - and how many calls came
+    // from a server that did not say whose they were
+    pmix_hash_table_t *added_due;
+    size_t nunnamed;
+    // on the controller: what the added members' calls carried. Kept apart,
+    // as no daemon sends it again when a fault restarts the rollup, and put
+    // with the rest when the operation completes
+    void *added_grpinfo;
+    void *added_endpts;
+
     /*** BOOTSTRAP TRACKERS ***/
     // "leaders" are group members reporting as
     // themselves for bootstrap - they know how
