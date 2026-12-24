@@ -170,6 +170,47 @@ static bool session_usable(prte_session_t *session, uid_t uid)
     return prte_pmix_server_session_usable_uid(session, uid);
 }
 
+/* see plm_private.h */
+int prte_plm_base_check_targets(prte_job_t *jdata, pmix_nspace_t ns)
+{
+    pmix_data_array_t *darray = NULL;
+    pmix_proc_t *target = NULL, *procs;
+    int rc = PRTE_SUCCESS;
+    size_t n;
+
+    /* a debug target places the job only when daemons are colocated with
+     * it; otherwise it only names the job being debugged */
+    if ((prte_get_attribute(&jdata->attributes, PRTE_JOB_DEBUG_DAEMONS_PER_PROC, NULL,
+                            PMIX_UINT16) ||
+         prte_get_attribute(&jdata->attributes, PRTE_JOB_DEBUG_DAEMONS_PER_NODE, NULL,
+                            PMIX_UINT16)) &&
+        prte_get_attribute(&jdata->attributes, PRTE_JOB_DEBUG_TARGET, (void **) &target,
+                           PMIX_PROC) &&
+        NULL != target) {
+        if (NULL == prte_get_job_data_object(target->nspace)) {
+            PMIX_LOAD_NSPACE(ns, target->nspace);
+            rc = PRTE_ERR_NOT_FOUND;
+        }
+        PMIX_PROC_RELEASE(target);
+    }
+    if (PRTE_SUCCESS == rc &&
+        prte_get_attribute(&jdata->attributes, PRTE_JOB_COLOCATE_PROCS, (void **) &darray,
+                           PMIX_DATA_ARRAY) &&
+        NULL != darray) {
+        if (PMIX_PROC == darray->type) {
+            procs = (pmix_proc_t *) darray->array;
+            for (n = 0; n < darray->size && PRTE_SUCCESS == rc; n++) {
+                if (NULL == prte_get_job_data_object(procs[n].nspace)) {
+                    PMIX_LOAD_NSPACE(ns, procs[n].nspace);
+                    rc = PRTE_ERR_NOT_FOUND;
+                }
+            }
+        }
+        PMIX_DATA_ARRAY_FREE(darray);
+    }
+    return rc;
+}
+
 /* Resolve the PRTE_JOB_SPAWN_TARGET list (a comma-delimited list of
  * PMIX_ALLOC_ID strings, with an empty token denoting the default session)
  * into the job's validated target_sessions set. The job's owner must be
@@ -972,6 +1013,7 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
             gid_t rgid;
             bool change;
             const char *what;
+            pmix_nspace_t tns;
 
             rc = prte_pmix_server_job_run_as(jdata, &ruid, &rgid, &change);
             if (PRTE_ERR_PERM == rc) {
@@ -1004,6 +1046,14 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
                 prte_show_help_job(jdata, "help-ras-base.txt",
                                    "ras-base:grow-not-permitted", true, "spawn", what);
                 rc = PRTE_ERR_PERM;
+                goto ANSWER_LAUNCH;
+            }
+            /* and the job it would be placed with has to be one we hold */
+            rc = prte_plm_base_check_targets(jdata, tns);
+            if (PRTE_SUCCESS != rc) {
+                prte_show_help_job(jdata, "help-plm-base.txt", "target-unknown", true,
+                                   PRTE_JOB_NSPACE(jdata), tns);
+                rc = PRTE_ERR_BAD_PARAM;
                 goto ANSWER_LAUNCH;
             }
         }

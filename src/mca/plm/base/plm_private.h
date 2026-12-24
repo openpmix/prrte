@@ -91,6 +91,14 @@ PRTE_EXPORT int prte_plm_base_create_jobid(prte_job_t *jdata);
 PRTE_EXPORT int prte_plm_base_job_owner(prte_job_t *jdata, const pmix_proc_t *proxy);
 /* Load nspace with the next "base@N" no job or tool of ours holds */
 PRTE_EXPORT int prte_plm_base_next_jobid(pmix_nspace_t nspace);
+
+/* Check the jobs jdata names to be placed with - a debugger daemons' target
+ * (PMIX_DEBUG_TARGET) or a colocation target (PMIX_COLOCATE_PROCS).
+ * PRTE_ERR_NOT_FOUND if we hold no job for a target that places the job - a
+ * colocation target, or a debug target daemons are colocated with: it could
+ * only be one created later under that name. The first such namespace is
+ * copied into ns. PRTE_SUCCESS otherwise. */
+PRTE_EXPORT int prte_plm_base_check_targets(prte_job_t *jdata, pmix_nspace_t ns);
 /* Whether nspace is one of the DVM's own names: "base@N", N a number.
  * Those are the DVM's to hand out - see prte_pmix_server_tool_may_name */
 PRTE_EXPORT bool prte_plm_base_dvm_nspace(const char *nspace);

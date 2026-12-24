@@ -1064,6 +1064,82 @@ static prte_node_t *pool_node(const char *name, prte_node_state_t state)
     return nd;
 }
 
+/*
+ * A job to be placed with another job's processes - debugger daemons for a
+ * target, or colocated with a job's procs - is taken only where the DVM
+ * holds that job.
+ */
+static int test_check_targets(void)
+{
+    int failures = 0;
+    uint16_t one = 1;
+    prte_job_t *held, *jdata;
+    pmix_proc_t target, *procs;
+    pmix_data_array_t darray;
+    pmix_nspace_t ns;
+
+    held = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(held->nspace, "target.held");
+    CHECK("target: register the held job", PRTE_SUCCESS == prte_set_job_data_object(held));
+    PMIX_PROC_CREATE(procs, 2);
+    PMIX_LOAD_PROCID(&procs[0], "target.held", 0);
+    PMIX_LOAD_PROCID(&procs[1], "target.held", 1);
+    darray.type = PMIX_PROC;
+    darray.size = 2;
+    darray.array = procs;
+
+    /* both a debug target and a colocation target we hold */
+    jdata = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(jdata->nspace, "target.new");
+    PMIX_LOAD_PROCID(&target, "target.held", 0);
+    prte_set_attribute(&jdata->attributes, PRTE_JOB_DEBUG_TARGET, PRTE_ATTR_GLOBAL, &target,
+                       PMIX_PROC);
+    prte_set_attribute(&jdata->attributes, PRTE_JOB_DEBUG_DAEMONS_PER_NODE, PRTE_ATTR_GLOBAL,
+                       &one, PMIX_UINT16);
+    prte_set_attribute(&jdata->attributes, PRTE_JOB_COLOCATE_PROCS, PRTE_ATTR_GLOBAL, &darray,
+                       PMIX_DATA_ARRAY);
+    CHECK("target: a job we hold is not refused",
+          PRTE_SUCCESS == prte_plm_base_check_targets(jdata, ns));
+    PMIX_RELEASE(jdata);
+
+    /* colocating with procs of a job we do not hold, whichever names it */
+    jdata = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(jdata->nspace, "target.new");
+    PMIX_LOAD_PROCID(&procs[1], "target.unknown", 1);
+    prte_set_attribute(&jdata->attributes, PRTE_JOB_COLOCATE_PROCS, PRTE_ATTR_GLOBAL, &darray,
+                       PMIX_DATA_ARRAY);
+    memset(ns, 0, sizeof(ns));
+    CHECK("target: colocating with a job not yet held is refused",
+          PRTE_ERR_NOT_FOUND == prte_plm_base_check_targets(jdata, ns) &&
+          PMIX_CHECK_NSPACE(ns, "target.unknown"));
+    PMIX_RELEASE(jdata);
+
+    /* a debug target daemons are colocated with must be held too; one that
+     * only names the job being debugged need not */
+    jdata = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(jdata->nspace, "target.new");
+    PMIX_LOAD_PROCID(&target, "target.unknown", 0);
+    prte_set_attribute(&jdata->attributes, PRTE_JOB_DEBUG_TARGET, PRTE_ATTR_GLOBAL, &target,
+                       PMIX_PROC);
+    CHECK("target: an unknown debug target that places nothing is not refused",
+          PRTE_SUCCESS == prte_plm_base_check_targets(jdata, ns));
+    prte_set_attribute(&jdata->attributes, PRTE_JOB_DEBUG_DAEMONS_PER_NODE, PRTE_ATTR_GLOBAL,
+                       &one, PMIX_UINT16);
+    memset(ns, 0, sizeof(ns));
+    CHECK("target: an unknown debug target daemons are placed beside is refused",
+          PRTE_ERR_NOT_FOUND == prte_plm_base_check_targets(jdata, ns) &&
+          PMIX_CHECK_NSPACE(ns, "target.unknown"));
+    PMIX_RELEASE(jdata);
+
+    PMIX_PROC_FREE(procs, 2);
+    pmix_pointer_array_set_item(prte_job_data, held->index, NULL);
+    PMIX_RELEASE(held);
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_check_targets\n");
+    }
+    return failures;
+}
+
 /* a job that looks like a dynamic spawn: it has an originator, which is what
  * routes setup_virtual_machine down the "only absorb nodes this request
  * added" branch */
@@ -1952,6 +2028,7 @@ int main(void)
     failures += test_append_basic_args();
     failures += test_naming();
     failures += test_job_owner();
+    failures += test_check_targets();
     failures += test_state_update_wire();
     failures += test_remote_launch_wire();
     failures += test_launch_answered_without_job();
