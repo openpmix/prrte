@@ -10531,7 +10531,9 @@ test_errmgr() {
     [ "$n" = "$c " ] \
         && ok "a failed exec always gives the status of a failed start ($c)" \
         || bad "a failed exec gave statuses$w, want $c every time"
-    c=$(prted_count 1 2 3 4 5 6 7 8 9 10)
+    # prterun does not wait for the daemons after a failed start: they are
+    # gone within a second or so, not by the time it returns
+    c=$(prted_settle 10 1 2 3 4 5 6 7 8 9 10)
     [ "$c" = 0 ] && ok "...and no daemon is left behind" \
                  || bad "$c stray prted after a failed start"
     cleanup_swarm
