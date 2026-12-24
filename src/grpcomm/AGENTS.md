@@ -1244,7 +1244,10 @@ repeated by the same proc does not count twice. A solo call goes up from
 its server alone, so its blob names exactly one proc. A blob naming more
 counts for nothing and notes nobody: no server makes one. A blob naming
 nobody, or one that cannot be read, still counts, because without a list
-its calls cannot be told apart. The procs counted are kept in a hash table
+its calls cannot be told apart. The PMIx server names a caller that is its
+job's only proc on its node as `PMIX_RANK_LOCAL_PEERS`, which is the same name
+on every node, so `prte_grpcomm_blob_procs()` looks up the rank from the
+daemon the blob came from. The procs counted are kept in a hash table
 (`solo_seen`, made on first use, keyed by zero-padded namespace and rank).
 A bootstrap of N leaders and followers counts N of them on the HNP's
 progress thread, and a list searched end to end cost N²/2 comparisons.
