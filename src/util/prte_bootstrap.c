@@ -29,6 +29,7 @@
 #include "src/util/pmix_show_help.h"
 #include "src/util/prte_show_help.h"
 #include "src/util/pmix_string_copy.h"
+#include "src/util/prte_cmd_line.h"
 #include "src/util/prte_config_file.h"
 
 #include "src/mca/prteinstalldirs/prteinstalldirs.h"
@@ -51,18 +52,6 @@ static pmix_status_t regex_parse_value_ranges(char *base, char *ranges, int num_
 static pmix_status_t regex_parse_value_range(char *base, char *range, int num_digits,
                                              char *suffix, char ***names);
 static pmix_status_t read_file(char *regexp, char ***names);
-
-static bool parse_bool(const char *value)
-{
-    if (NULL == value) {
-        return false;
-    }
-    if (0 == strcasecmp(value, "true") || 0 == strcasecmp(value, "yes")
-        || 0 == strcasecmp(value, "on") || 0 == strcmp(value, "1")) {
-        return true;
-    }
-    return false;
-}
 
 /* A numeric value is the whole string, a decimal number from lo to hi.
  * strtoul() alone read "abc" as 0 and "80x" as 80, and took "-1" as a huge
@@ -258,7 +247,10 @@ int prte_bootstrap_parse(prte_bootstrap_config_t *cfg)
             dvmnodes = strdup(ptr);
 
         } else if (0 == strcmp(line, "KeepFQDNHostnames")) {
-            cfg->keep_fqdn = parse_bool(ptr);
+            /* a blank value was left out, where the shared test takes it for
+             * a bare directive */
+            good = ('\0' != ptr[strspn(ptr, " \t")]
+                    && PRTE_SUCCESS == prte_cli_bool_value(ptr, &cfg->keep_fqdn));
 
         } else if (0 == strcmp(line, "DVMNetworks")) {
             if (NULL != cfg->dvm_networks) {

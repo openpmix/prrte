@@ -4250,6 +4250,11 @@ static int test_bootstrap_values(void)
         {"DVMConnectMaxTime=2147483648", false},
         {"DVMRetryMaxDelay=10", true},
         {"DVMRetryMaxDelay=10s", false},
+        {"KeepFQDNHostnames=ON", true},
+        {"KeepFQDNHostnames=off", true},
+        {"KeepFQDNHostnames=0", true},
+        {"KeepFQDNHostnames=maybe", false},
+        {"KeepFQDNHostnames= ", false},
     };
     size_t n;
 
@@ -4297,6 +4302,30 @@ static int test_bootstrap_values(void)
               65535 == cfg.port && 6 == cfg.ip_version && 16 == cfg.radix &&
               7 == cfg.connect_max_time && 9 == cfg.retry_max_delay);
         prte_bootstrap_config_free(&cfg);
+    }
+    {
+        static const struct {
+            const char *word;
+            bool value;
+        } words[] = {{"ON", true}, {"enable", true}, {"Yes", true}, {"1", true},
+                     {"OFF", false}, {"no", false}, {"0", false}, {"false", false}};
+
+        for (n = 0; n < sizeof(words) / sizeof(words[0]); n++) {
+            FILE *fp = fopen(conf, "w");
+            char label[96];
+
+            snprintf(label, sizeof(label), "bootvalues: KeepFQDNHostnames=%s is %s",
+                     words[n].word, words[n].value ? "true" : "false");
+            if (NULL != fp) {
+                fprintf(fp, "DVMControllerHost=ctrl\nDVMNodes=ctrl\nKeepFQDNHostnames=%s\n",
+                        words[n].word);
+                fclose(fp);
+                chmod(conf, 0644);
+            }
+            CHECK(label, NULL != fp && PRTE_SUCCESS == prte_bootstrap_parse(&cfg) &&
+                             words[n].value == cfg.keep_fqdn);
+            prte_bootstrap_config_free(&cfg);
+        }
     }
     prte_install_dirs.sysconfdir = savedir;
     unlink(conf);
