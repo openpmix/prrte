@@ -149,14 +149,9 @@ static int prep_singleton(const char *name);
 static bool keepalive = false;
 
 /* The options that are shorthand for MCA parameters (see
- * pmix_cmd_line_apply_shortcuts). --scheduler names the scheduler to
- * attach to in the forms dsched's --controller names a controller */
+ * pmix_cmd_line_apply_shortcuts) */
 static const pmix_cli_shortcut_t prte_shortcuts[] = {
     {PRTE_CLI_SYSTEM_SERVER, NULL, PRTE_CLI_PRTEMCA, "PRTE_MCA_", "pmix_system_server", "1"},
-    {PRTE_CLI_SCHEDULER, "pid:", PRTE_CLI_PRTEMCA, "PRTE_MCA_", "ras_pmix_server_pid", NULL},
-    {PRTE_CLI_SCHEDULER, "uri:", PRTE_CLI_PRTEMCA, "PRTE_MCA_", "ras_pmix_uri", NULL},
-    {PRTE_CLI_SCHEDULER, "ns:", PRTE_CLI_PRTEMCA, "PRTE_MCA_", "ras_pmix_nspace", NULL},
-    {PRTE_CLI_SCHEDULER, "system", PRTE_CLI_PRTEMCA, "PRTE_MCA_", "ras_pmix_system_scheduler", "1"},
     {NULL, NULL, NULL, NULL, NULL, NULL}
 };
 

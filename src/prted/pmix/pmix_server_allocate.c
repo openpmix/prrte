@@ -55,7 +55,7 @@ void pmix_server_alloc_request_resp(int status, pmix_proc_t *sender,
     }
 
     pmix_output_verbose(2, prte_pmix_server_globals.output,
-                        "%s sched response received for local req %d: %s",
+                        "%s response received for local req %d: %s",
                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), req_index,
                         PMIx_Error_string(ret));
 
@@ -66,7 +66,7 @@ void pmix_server_alloc_request_resp(int status, pmix_proc_t *sender,
          * early and whoever is waiting on it will wait forever. There is
          * nothing to complete, so say so rather than returning in silence. */
         pmix_output_verbose(2, prte_pmix_server_globals.output,
-                            "%s sched response names local req %d, which is gone",
+                            "%s response names local req %d, which is gone",
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), req_index);
         return;
     }
@@ -130,86 +130,6 @@ ANSWER:
                                     req->local_index, NULL);
         PMIX_RELEASE(req);
     }
-}
-
-void prte_pmix_set_scheduler_directives(pmix_info_t *directives, size_t ndirs)
-{
-    if (NULL != prte_pmix_server_globals.scheduler_directives) {
-        PMIX_INFO_FREE(prte_pmix_server_globals.scheduler_directives,
-                       prte_pmix_server_globals.nscheddirs);
-    }
-    prte_pmix_server_globals.scheduler_directives = directives;
-    prte_pmix_server_globals.nscheddirs = (NULL == directives) ? 0 : ndirs;
-}
-
-pmix_status_t prte_pmix_set_scheduler(void)
-{
-    pmix_status_t rc;
-    pmix_info_t *info;
-    size_t n, ninfo;
-    uint32_t u32;
-
-    if (!prte_pmix_server_globals.scheduler_connected) {
-        /* Look for a scheduler to attach to - ONCE.
-         *
-         * PMIx_tool_attach_to_server is a BLOCKING call, and this runs on the
-         * PRRTE progress thread, which is the only thread driving the DVM. It
-         * hunts for a rendezvous and tries to connect to what it finds, so
-         * repeating it per request puts a filesystem scan and a connect
-         * attempt in front of every allocation and every session-control
-         * request. Against a DVM with no scheduler - the ordinary case, where
-         * it can only ever fail - that is pure cost on the one thread that
-         * must not be spent.
-         *
-         * Nothing is lost by looking only once. A scheduler that appears
-         * later announces itself by attaching to US, and the tool-connect
-         * upcall (pmix_server_gen.c) sets scheduler_connected from there. */
-        if (prte_pmix_server_globals.scheduler_lookup_done) {
-            return PMIX_ERR_UNREACH;
-        }
-        /* Whatever the allocator told us about where the scheduler is, plus
-         * the two directives that are ours in every case.  Built before the
-         * search is latched as done: an array we could not allocate is not a
-         * search that happened. */
-        ninfo = prte_pmix_server_globals.nscheddirs + 3;
-        PMIX_INFO_CREATE(info, ninfo);
-        if (NULL == info) {
-            return PMIX_ERR_NOMEM;
-        }
-        for (n = 0; n < prte_pmix_server_globals.nscheddirs; n++) {
-            PMIX_INFO_XFER(&info[n], &prte_pmix_server_globals.scheduler_directives[n]);
-        }
-        /* make it optional so we don't hang if there is no scheduler */
-        PMIX_INFO_LOAD(&info[ninfo - 3], PMIX_CONNECT_TO_SCHEDULER, NULL, PMIX_BOOL);
-        PMIX_INFO_LOAD(&info[ninfo - 2], PMIX_TOOL_CONNECT_OPTIONAL, NULL, PMIX_BOOL);
-        /* a v5.0 DVM serves only its own user, and the scheduler it takes
-         * runs as that user too - not as root. Last, so a directive the
-         * allocation passed cannot name another */
-        u32 = (uint32_t) prte_process_info.euid;
-        PMIX_INFO_LOAD(&info[ninfo - 1], PMIX_SERVER_UID, &u32, PMIX_UINT32);
-        prte_pmix_server_globals.scheduler_lookup_done = true;
-        pmix_output_verbose(2, prte_pmix_server_globals.output,
-                            "%s looking for a scheduler to attach to with %"
-                            PRIsize_t " directives",
-                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), ninfo);
-        rc = PMIx_tool_attach_to_server(NULL, &prte_pmix_server_globals.scheduler,
-                                        info, ninfo);
-        pmix_output_verbose(2, prte_pmix_server_globals.output,
-                            "%s scheduler attach returned %s",
-                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
-                            PMIx_Error_string(rc));
-        PMIX_INFO_FREE(info, ninfo);
-        if (PMIX_SUCCESS != rc) {
-            return rc;
-        }
-        prte_pmix_server_globals.scheduler_connected = true;
-    }
-
-    /* direct our client-side calls at the scheduler.  This is not a
-     * once-only step: an external data server is a second connection we may
-     * hold, and whichever of the two was used last is the one PMIx would
-     * otherwise send this request to. */
-    return prte_pmix_set_primary_server(&prte_pmix_server_globals.scheduler);
 }
 
 pmix_status_t prte_pmix_set_primary_server(const pmix_proc_t *target)
@@ -282,23 +202,6 @@ pmix_status_t prte_server_send_request(uint8_t cmd, prte_pmix_server_req_t *req)
     } else if (PRTE_PMIX_SESSION_CTRL == cmd) {
         /* pack the sessionID */
         rc = PMIx_Data_pack(NULL, buf, &req->sessionID, 1, PMIX_UINT32);
-        if (PMIX_SUCCESS != rc) {
-            PMIX_ERROR_LOG(rc);
-            PMIX_DATA_BUFFER_RELEASE(buf);
-            return rc;
-        }
-    } else if (PRTE_PMIX_RESBLK == cmd) {
-        /* the directive, the block's name, and its units */
-        rc = PMIx_Data_pack(NULL, buf, &req->rbdir, 1, PMIX_RESBLOCK_DIRECTIVE);
-        if (PMIX_SUCCESS == rc) {
-            rc = PMIx_Data_pack(NULL, buf, &req->block, 1, PMIX_STRING);
-        }
-        if (PMIX_SUCCESS == rc) {
-            rc = PMIx_Data_pack(NULL, buf, &req->nunits, 1, PMIX_SIZE);
-        }
-        if (PMIX_SUCCESS == rc && 0 < req->nunits) {
-            rc = PMIx_Data_pack(NULL, buf, req->units, req->nunits, PMIX_RESOURCE_UNIT);
-        }
         if (PMIX_SUCCESS != rc) {
             PMIX_ERROR_LOG(rc);
             PMIX_DATA_BUFFER_RELEASE(buf);
@@ -379,8 +282,8 @@ callback:
  * request support. Since we are going to touch global structures
  * (e.g., the local request tracker array), we have to threadshift
  * this request into our own internal progress thread. Note that the
- * allocation request could have come to this host from the
- * scheduler, or a tool, or even an application process. */
+ * allocation request could have come to this host from a tool,
+ * or even an application process. */
 pmix_status_t pmix_server_alloc_fn(const pmix_proc_t *client,
                                    pmix_alloc_directive_t directive,
                                    const pmix_info_t data[], size_t ndata,
@@ -404,269 +307,6 @@ pmix_status_t pmix_server_alloc_fn(const pmix_proc_t *client,
     req->answer_when_queued = true;
 
     prte_event_set(prte_event_base, &req->ev, -1, PRTE_EV_WRITE, _alloc_request, req);
-    PMIX_POST_OBJECT(req);
-    prte_event_active(&req->ev, PRTE_EV_WRITE, 1);
-    return PMIX_SUCCESS;
-}
-
-/* ------------------------------------------------------------------ */
-/* Resource blocks                                                     */
-/* ------------------------------------------------------------------ */
-
-/* A process defines, extends, shrinks or deletes a resource block with
- * PMIx_Resource_block(), and its daemon's PMIx server hands the call to us.
- * A block is the scheduler's to keep: it is what decides, when an allocation
- * names a block, which resources make one up. So a daemon relays the call to
- * the master, and the master passes it to the scheduler, saying who made it
- * and which of our sessions that process belongs to - a block's name is
- * unique only within the session of whoever defined it. A DVM with no
- * scheduler has nothing to keep a block, and refuses the call. */
-
-typedef struct {
-    pmix_object_t super;
-    prte_event_t ev;
-    prte_pmix_server_req_t *req;
-    pmix_info_t *sent;      // what the scheduler was sent - ours to free
-    size_t nsent;
-    pmix_status_t status;
-} prte_resblk_caddy_t;
-
-static void rbcon(prte_resblk_caddy_t *p)
-{
-    p->req = NULL;
-    p->sent = NULL;
-    p->nsent = 0;
-    p->status = PMIX_SUCCESS;
-}
-static void rbdes(prte_resblk_caddy_t *p)
-{
-    if (NULL != p->sent) {
-        PMIX_INFO_FREE(p->sent, p->nsent);
-    }
-    if (NULL != p->req) {
-        PMIX_RELEASE(p->req);
-    }
-}
-static PMIX_CLASS_INSTANCE(prte_resblk_caddy_t, pmix_object_t, rbcon, rbdes);
-
-/* Answer a resource-block request. One a process attached to us made is
- * answered through PMIx's callback. One a daemon relayed to the master is
- * answered through send_alloc_resp, which replies to that daemon and takes
- * the request's reference with it. */
-static void resblk_complete(prte_pmix_server_req_t *req, pmix_status_t status)
-{
-    if (NULL != req->opcbfunc) {
-        req->opcbfunc(status, req->cbdata);
-        pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, req->local_index, NULL);
-        PMIX_RELEASE(req);
-        return;
-    }
-    req->infocbfunc(status, NULL, 0, req->cbdata, NULL, NULL);
-}
-
-static void resblk_done(int sd, short args, void *cbdata)
-{
-    prte_resblk_caddy_t *cd = (prte_resblk_caddy_t *) cbdata;
-    PRTE_HIDE_UNUSED_PARAMS(sd, args);
-
-    PMIX_ACQUIRE_OBJECT(cd);
-    pmix_output_verbose(2, prte_pmix_server_globals.output,
-                        "%s scheduler answered %s: %s",
-                        PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), cd->req->operation,
-                        PMIx_Error_string(cd->status));
-    resblk_complete(cd->req, cd->status);
-    PMIX_RELEASE(cd);
-}
-
-static void resblk_cb(pmix_status_t status, void *cbdata)
-{
-    prte_resblk_caddy_t *cd = (prte_resblk_caddy_t *) cbdata;
-
-    /* GOLDEN RULE: on the PMIx progress thread - capture and post */
-    cd->status = status;
-    PRTE_PMIX_THREADSHIFT(cd, prte_event_base, resblk_done);
-}
-
-prte_session_t *prte_pmix_server_requestor_session(const pmix_proc_t *proc)
-{
-    prte_job_t *jdata;
-
-    jdata = prte_get_job_data_object(proc->nspace);
-    if (NULL == jdata || NULL == jdata->session || prte_default_session == jdata->session) {
-        return NULL;
-    }
-    return jdata->session;
-}
-
-void prte_pmix_server_resource_block_forward(prte_pmix_server_req_t *req)
-{
-    prte_resblk_caddy_t *cd;
-    prte_session_t *session;
-    pmix_info_t *xfer;
-    size_t n, k, m;
-    pmix_status_t rc;
-
-    /* Only the scheduler keeps blocks. Without one there is nothing to pass
-     * this to - and handing it to PMIx anyway would bring it straight back
-     * to this upcall */
-    rc = prte_pmix_set_scheduler();
-    if (PMIX_SUCCESS != rc) {
-        pmix_output_verbose(2, prte_pmix_server_globals.output,
-                            "%s no scheduler for %s: %s",
-                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), req->operation,
-                            PMIx_Error_string(rc));
-        resblk_complete(req, (PMIX_ERR_UNREACH == rc) ? PMIX_ERR_NOT_SUPPORTED : rc);
-        return;
-    }
-
-    /* the requester's directives, saying whom we pass them on for - plus the
-     * requestor itself, and the session it belongs to */
-    PMIX_INFO_CREATE(xfer, req->ninfo + 3 + PRTE_PMIX_ORIGIN_MAX);
-    if (NULL == xfer) {
-        resblk_complete(req, PMIX_ERR_NOMEM);
-        return;
-    }
-    n = prte_pmix_server_relay_copy(xfer, req->info, req->ninfo);
-    /* the session the definition belongs to is ours to say, from the
-     * requestor's job - not one the requester named for itself */
-    for (k = 0, m = 0; k < n; k++) {
-        if (PMIX_CHECK_KEY(&xfer[k], PMIX_SESSION_ID) || PMIX_CHECK_KEY(&xfer[k], PMIX_ALLOC_ID)) {
-            PMIX_INFO_DESTRUCT(&xfer[k]);
-            PMIX_INFO_CONSTRUCT(&xfer[k]);
-            continue;
-        }
-        if (m != k) {
-            PMIX_INFO_XFER(&xfer[m], &xfer[k]);
-            PMIX_INFO_DESTRUCT(&xfer[k]);
-            PMIX_INFO_CONSTRUCT(&xfer[k]);
-        }
-        ++m;
-    }
-    n = m;
-    PMIX_INFO_LOAD(&xfer[n], PMIX_REQUESTOR, &req->tproc, PMIX_PROC);
-    ++n;
-    session = prte_pmix_server_requestor_session(&req->tproc);
-    if (NULL != session) {
-        PMIX_INFO_LOAD(&xfer[n], PMIX_SESSION_ID, &session->session_id, PMIX_UINT32);
-        ++n;
-        if (NULL != session->alloc_refid) {
-            PMIX_INFO_LOAD(&xfer[n], PMIX_ALLOC_ID, session->alloc_refid, PMIX_STRING);
-            ++n;
-        }
-    }
-
-    cd = PMIX_NEW(prte_resblk_caddy_t);
-    if (NULL == cd) {
-        PMIX_INFO_FREE(xfer, n);
-        resblk_complete(req, PMIX_ERR_NOMEM);
-        return;
-    }
-    PMIX_RETAIN(req);
-    cd->req = req;
-    cd->sent = xfer;
-    cd->nsent = n;
-
-    pmix_output_verbose(2, prte_pmix_server_globals.output,
-                        "%s passing %s from %s to the scheduler",
-                        PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), req->operation,
-                        PRTE_NAME_PRINT(&req->tproc));
-    rc = PMIx_Resource_block_nb(req->rbdir, req->block, req->units, req->nunits,
-                                cd->sent, cd->nsent, resblk_cb, cd);
-    if (PMIX_SUCCESS != rc) {
-        /* answered without a callback - nothing else will consume the caddy */
-        PMIX_RELEASE(cd);
-        resblk_complete(req, rc);
-    }
-}
-
-/* A daemon's relayed request has been answered by the master. The answer
- * arrives through the relay's reply handler, which hands us the request as
- * the release data; the requester is told through PMIx's own callback. */
-static void resblk_relay_answered(pmix_status_t status, pmix_info_t info[], size_t ninfo,
-                                  void *cbdata, pmix_release_cbfunc_t release_fn,
-                                  void *release_cbdata)
-{
-    prte_pmix_server_req_t *req = (prte_pmix_server_req_t *) release_cbdata;
-    PRTE_HIDE_UNUSED_PARAMS(info, ninfo);
-
-    req->opcbfunc(status, cbdata);
-    if (NULL != release_fn) {
-        release_fn(release_cbdata);
-    }
-}
-
-static void _resblk_request(int sd, short args, void *cbdata)
-{
-    prte_pmix_server_req_t *req = (prte_pmix_server_req_t *) cbdata;
-    pmix_status_t rc;
-    PRTE_HIDE_UNUSED_PARAMS(sd, args);
-
-    PMIX_ACQUIRE_OBJECT(req);
-
-    req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
-
-    if (!PRTE_PROC_IS_MASTER) {
-        /* the scheduler is the master's to reach */
-        req->infocbfunc = resblk_relay_answered;
-        rc = prte_server_send_request(PRTE_PMIX_RESBLK, req);
-        if (PMIX_SUCCESS != rc) {
-            resblk_complete(req, rc);
-        }
-        return;
-    }
-    prte_pmix_server_resource_block_forward(req);
-}
-
-/* The upcall from the PMIx server for PMIx_Resource_block(). The arrays are
- * PMIx's until we answer, so the block and its units are copied - a relayed
- * request outlives this call by a message round trip - and the directives,
- * which are only read before the answer, are not. */
-pmix_status_t pmix_server_resource_block_fn(const pmix_proc_t *requestor,
-                                            pmix_resource_block_directive_t directive,
-                                            const char *block,
-                                            const pmix_resource_unit_t *units, size_t nunits,
-                                            const pmix_info_t *info, size_t ninfo,
-                                            pmix_op_cbfunc_t cbfunc, void *cbdata)
-{
-    prte_pmix_server_req_t *req;
-
-    if (NULL == block || (0 < nunits && NULL == units)) {
-        return PMIX_ERR_BAD_PARAM;
-    }
-
-    pmix_output_verbose(2, prte_pmix_server_globals.output,
-                        "%s resource block %s upcalled on behalf of proc %s:%u",
-                        PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), block,
-                        requestor->nspace, requestor->rank);
-
-    req = PMIX_NEW(prte_pmix_server_req_t);
-    if (NULL == req) {
-        return PMIX_ERR_NOMEM;
-    }
-    pmix_asprintf(&req->operation, "RESOURCE BLOCK: %s %s",
-                  PMIx_Resource_block_directive_string(directive), block);
-    PMIX_PROC_LOAD(&req->tproc, requestor->nspace, requestor->rank);
-    req->rbdir = directive;
-    req->block = strdup(block);
-    if (NULL == req->block) {
-        PMIX_RELEASE(req);
-        return PMIX_ERR_NOMEM;
-    }
-    if (0 < nunits) {
-        req->units = PMIx_Resource_unit_create(nunits);
-        if (NULL == req->units) {
-            PMIX_RELEASE(req);
-            return PMIX_ERR_NOMEM;
-        }
-        memcpy(req->units, units, nunits * sizeof(pmix_resource_unit_t));
-        req->nunits = nunits;
-    }
-    req->info = (pmix_info_t *) info;
-    req->ninfo = ninfo;
-    req->opcbfunc = cbfunc;
-    req->cbdata = cbdata;
-
-    prte_event_set(prte_event_base, &req->ev, -1, PRTE_EV_WRITE, _resblk_request, req);
     PMIX_POST_OBJECT(req);
     prte_event_active(&req->ev, PRTE_EV_WRITE, 1);
     return PMIX_SUCCESS;

@@ -5,7 +5,7 @@ Session Control
 
 A *session* in PRRTE is an allocation: a named set of nodes, together with
 the jobs running on them. The ``PMIx_Session_control`` API is how a
-scheduler creates, operates on, and reclaims one. This section describes
+tool creates, operates on, and reclaims one. This section describes
 what PRRTE does with each directive of that API, and — where PRRTE cannot
 do exactly what the directive describes — what it does instead and why.
 
@@ -16,58 +16,33 @@ Two PMIx APIs touch sessions, and they do different jobs:
 
 * ``PMIx_Allocation_request`` is how a user *asks* for resources to be
   assigned to it: a new allocation, or more nodes or more time for one it
-  already holds (``PMIX_ALLOC_EXTEND``). The scheduler decides, and answers
-  the requester.
+  already holds (``PMIX_ALLOC_EXTEND``). The resource manager decides, or the
+  DVM where there is none.
 
 * ``PMIx_Session_control`` issues directives to a session. Its
   ``PMIX_SESSION_INSTANTIATE`` and ``PMIX_SESSION_EXTEND`` directives are not
-  requests for resources: they are how the scheduler tells the DVM what it
-  has decided — start a session over these nodes for this user, or give this
-  session more nodes or more time.
-
-The answer to an allocation request may carry much the same information, but
-it goes to the requester, not to the DVM, and the DVM cannot count on seeing
-it: the requester may have been a tool rather than one of the DVM's own
-processes, so the DVM may not know the request was made at all. And a
-scheduler sometimes changes a session for reasons no request asked for. So
-the scheduler tells the DVM directly, with session control.
+  requests for resources: they tell the DVM what to do - start a session over
+  these nodes, or give this session more nodes or more time.
 
 Both produce the same PRRTE object, a session; they differ in who may ask.
 
 Who answers a request
 ---------------------
 
-A session control request can reach PRRTE from the scheduler, from a tool,
-or from an application process, and it can arrive at any daemon in the DVM.
-Where it is decided depends on who asked:
+A session control request can reach PRRTE from a tool or from an application
+process, and it can arrive at any daemon in the DVM. The DVM master is the
+authority over the DVM's sessions, and executes it. A request arriving at any
+other daemon is relayed to the master, which applies the same rules it would
+to a request that arrived directly, so a caller gets the same answer whichever
+daemon it happens to be attached to.
 
-* A request arriving at a **non-master daemon** is relayed to the DVM master.
-  The master applies the same rules it would to a request that arrived
-  directly, so a caller gets the same answer whichever daemon it happens to
-  be attached to.
-
-* A request that **originated with the scheduler** is a directive *to* this
-  DVM, and the DVM master executes it.
-
-* A request from **anyone else**, when a scheduler is attached, is passed up
-  to the scheduler. The scheduler owns the decision and calls back down to
-  the DVM to carry it out. The requestor's identity is added to the
-  forwarded request as ``PMIX_REQUESTOR``.
-
-* A request from anyone else when **no scheduler is attached** is executed by
-  the DVM master, which is the only authority present. This is what makes
-  session control usable on a standalone ``prte`` DVM.
-
-In the last case the requestor must be entitled to act on the session. A
-v5.0 DVM serves one user (see :doc:`/launching-apps/multi-user`), and a
-session may be created or extended - the directives a scheduler would
-otherwise give - by that user's tools. A user asks for more for its own
-session with ``PMIx_Allocation_request``. To pause, resume, signal or
-terminate an existing session, it is enough to be the user it was granted
-to. Ownership is by user, not by namespace, so a
-second command run by the same person reaches an allocation their first
-command created, even though the tool namespace of the first command is
-long gone.
+The requestor must be entitled to act on the session. A v5.0 DVM serves one
+user (see :doc:`/launching-apps/multi-user`), and a session may be created or
+extended by that user's tools. A user can also ask for more for its own
+session with ``PMIx_Allocation_request``. Ownership is by user, not by
+namespace, so a second command run by the same person reaches an allocation
+their first command created, even though the tool namespace of the first
+command is long gone.
 
 Operations
 ----------
@@ -85,7 +60,7 @@ session id. The resources it is to hold are named by ``PMIX_SESSION_RESOURCES``
 (an array that may carry ``PMIX_ALLOC_NODE_LIST``, ``PMIX_ALLOC_ID``,
 ``PMIX_ALLOC_REQ_ID``, ``PMIX_ALLOC_TIME`` and ``PMIX_ALLOC_INHERITANCE``), or
 by those same keys given directly on the request. ``PMIX_ALLOC_ID`` is
-required: it is the id the scheduler assigned to the allocation, and the one
+required: it is the id the requester assigns to the allocation, and the one
 the session is named by in allocation requests from then on. An
 instantiation without one is refused with ``PMIX_ERR_BAD_PARAM``, and one
 whose id already names a session with ``PMIX_ERR_EXISTS``. Those nodes join the DVM's
@@ -114,8 +89,7 @@ Two constraints are worth knowing:
 * **An instantiation that names no apps is a standing reservation.** It
   persists until it is explicitly terminated (or its time limit expires). One
   that *does* name apps exists in order to run them, and is reclaimed when the
-  last of them retires — at which point its nodes return to the general pool
-  and, if a scheduler instantiated it, ``PMIX_SESSION_COMPLETE`` is sent.
+  last of them retires — at which point its nodes return to the general pool.
 
 * **A node belongs to one session at a time.** A request naming a node that
   another session holds is refused; the node becomes available again when
@@ -151,7 +125,7 @@ recovering their resources*. Recovering them would mean checkpointing the
 jobs out of memory and restoring them later; PRRTE has no such facility, and
 terminating them instead would make the paired ``PMIX_SESSION_RESTORE``
 impossible to honor at all. So a preempted job stops and holds its
-resources, and a restored job resumes exactly where it was. A scheduler that
+resources, and a restored job resumes exactly where it was. A caller that
 genuinely needs the nodes back should terminate the session.
 
 Signal
@@ -176,9 +150,8 @@ Extend
 which also extends the DVM across them), revises its time limit
 (``PMIX_ALLOC_TIME`` or ``PMIX_TIMEOUT``), or revises what becomes of its
 nodes at the end (``PMIX_ALLOC_INHERITANCE``). An extend that extends nothing
-is an error. Like instantiation, it is the scheduler's directive (see
-`Allocation requests and session control`_), so with no scheduler attached
-it is accepted only from those who may create a session. A host given as
+is an error. Like instantiation, it is accepted only from those who may
+create a session. A host given as
 ``user@host``, here or on instantiation, names an account to reach it as,
 which is refused from anyone: the DVM reaches every node as its own user.
 
@@ -204,60 +177,40 @@ requester lifetime.
 Completion
 ^^^^^^^^^^
 
-``PMIX_SESSION_COMPLETE`` is what the RTE says to its scheduler, not the
-other way round: PRRTE is the only party that knows when the jobs have
-finished and the nodes are free. A request carrying it is refused with
+``PMIX_SESSION_COMPLETE`` is something a runtime reports, not something it is
+told: PRRTE is the only party that knows when the jobs have finished and the
+nodes are free. A request carrying it is refused with
 ``PMIX_ERR_NOT_SUPPORTED``.
-
-PRRTE **sends** it when a session the scheduler instantiated ends, however
-it ends: its jobs finishing, a terminate, its time limit, a release by its
-allocation id, or the namespace that owns it ending. The notification
-carries the session id, the allocation id, and a
-``PMIX_JOB_INFO_ARRAY`` for each job that ran in the session, giving that
-job's ``PMIX_NSPACE`` and ``PMIX_JOB_TERM_STATUS``. Those statuses are
-accumulated as the jobs retire, because the job objects themselves do not
-survive to the end of the session. The notification is sent only once the
-resources have been recovered: where the session's nodes go back to the
-scheduler, they are shrunk out of the DVM first, and the notification
-follows the shrink's completion, so the scheduler never grants a node that
-still has the old session's daemon on it.
-
-PRRTE also tells the scheduler when some of a session's nodes come back
-while the session goes on - nodes released from it by name, once they
-have been shrunk out of the DVM - with ``PMIX_SESSION_RETURNED``, naming
-them in ``PMIX_SESSION_RESOURCES`` (``PMIX_ALLOC_NODE_LIST``). It does so
-only with a PMIx that defines that attribute.
 
 Session lifetime
 ----------------
 
-A scheduler may impose a time limit on a session with ``PMIX_ALLOC_TIME`` (in
+A time limit may be imposed on a session with ``PMIX_ALLOC_TIME`` (in
 ``months:days:hours:minutes:seconds``, scanned from the right, so a bare
 ``"2"`` is two seconds) or ``PMIX_TIMEOUT`` (in seconds) on the instantiation.
 When the limit expires PRRTE terminates the session exactly as an explicit
 ``PMIX_SESSION_TERMINATE`` would. ``PMIX_SESSION_EXTEND`` re-arms the limit.
 No limit is in force unless one was asked for.
 
-With no scheduler attached, an allocation request (``PMIx_Allocation_request``)
+With no resource manager, an allocation request (``PMIx_Allocation_request``)
 may ask for a time limit with ``PMIX_ALLOC_TIME`` as well, on
 ``PMIX_ALLOC_NEW`` or ``PMIX_ALLOC_EXTEND``, and the DVM applies it the same
 way.
 
 When a session is reclaimed, ``PMIX_ALLOC_INHERITANCE`` decides what becomes
 of its nodes: ``PMIX_ALLOC_INHERIT_NONE`` and ``PMIX_ALLOC_INHERIT_CHILD``
-hand them back to the scheduler, and the default returns them to the DVM's
+hand them back to the resource manager, and the default returns them to the DVM's
 general pool. Handing the nodes away is the destructive choice, so it is the
-one a scheduler has to ask for rather than the one it gets by saying nothing.
+one a caller has to ask for rather than the one it gets by saying nothing.
 The DVM master's own node is never shrunk out of its own DVM, even when it is
 a member of the reservation being handed back.
 
-Handing nodes back shrinks the DVM, so it needs a scheduler to hand them to
+Handing nodes back shrinks the DVM, so it needs a resource manager to hand them to
 and a DVM that can change size (``prte_elastic_mode``). Without either, the
 nodes go back to the DVM's general pool instead, daemons and all, whatever
 the disposition says. The same holds for a release of a reservation, by
-allocation id or by naming its nodes: with no scheduler attached the nodes
-return to the general pool. Taking a node out of a DVM that has no
-scheduler is a release of a node of the general pool, which only those who
+allocation id or by naming its nodes: with no resource manager the nodes
+return to the general pool. Taking a node out of a DVM that has none is a release of a node of the general pool, which only those who
 may change the DVM may ask for.
 
 What PRRTE does not support
@@ -270,25 +223,14 @@ What PRRTE does not support
 
 * **Resource selection.** A resource description that asks PRRTE to *choose*
   machines — a node count, a cpu count, a memory size, a queue — is refused.
-  PRRTE is the thing being scheduled; naming the nodes is the scheduler's
-  job. Node lists (plain, regex, or regex2) are what PRRTE acts on.
+  Naming the nodes is the caller's job. Node lists (plain, regex, or regex2) are what PRRTE acts on.
 
-* **Who a session belongs to.** A session belongs to a user and that
-  user's group, and they are who may later act on it. A scheduler
-  instantiating a session on a user's behalf must name them with
-  ``PMIX_ALLOC_UID`` and ``PMIX_ALLOC_GID``, given together; an
-  instantiation from the scheduler without them is refused with
-  ``PMIX_ERR_BAD_PARAM``. Only the attached scheduler may name them; from
-  anyone else the request is refused with ``PMIX_ERR_NO_PERMISSIONS``. A
-  session created by anyone else, when no scheduler is attached, belongs to
-  the user and group PMIx identified for the request. ``PMIX_USERID`` and
-  ``PMIX_GRPID`` cannot say whom a session is for: PMIx sets them to the
-  identity of the process that made the request.
-
-  The owner must be the user the DVM runs as: a session for any other user
-  is refused with ``PMIX_ERR_NO_PERMISSIONS``, whoever asks for it. The
-  applications a session is created to run (``PMIX_SESSION_APP``) run as
-  that user.
+* **Creating a session for someone else.** A session belongs to the user and
+  group PMIx identified for the request that created it, and they are who may
+  later act on it. A request that names an owner, with ``PMIX_ALLOC_UID`` or
+  ``PMIX_ALLOC_GID``, is refused with ``PMIX_ERR_NO_PERMISSIONS``. The
+  applications a session is created to run (``PMIX_SESSION_APP``) run as the
+  user the DVM runs as.
 
 An unrecognized directive is not an error. A request may be addressed at more
 than one kind of RTE, and refusing on a key PRRTE simply has no opinion about
@@ -298,8 +240,7 @@ Trying it out
 -------------
 
 ``examples/sessionctrl.c`` is a tool that drives each of these operations
-against a running DVM. Because a DVM with no scheduler answers for itself,
-it works against an ordinary ``prte --daemonize``::
+against a running DVM. It works against an ordinary ``prte --daemonize``::
 
     prte --daemonize
     ./sessionctrl instantiate 42 --hosts $(hostname -s) -- /bin/sleep 300

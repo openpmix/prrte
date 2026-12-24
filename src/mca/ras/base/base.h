@@ -260,26 +260,16 @@ PRTE_EXPORT void prte_ras_base_abort_dvm_shrink(prte_shrink_campaign_t *campaign
 PRTE_EXPORT void prte_ras_base_complete_request(prte_pmix_server_req_t *req);
 
 /* Release the named nodes of a session (PMIX_SESSION_REDUCE): every one must
- * be the session's. They are shrunk out of the DVM, and the session reports
- * them returned to its scheduler once they have gone; a node with no daemon
- * of its own just leaves the session and is reported at once. */
+ * be the session's. They are shrunk out of the DVM; a node with no daemon of
+ * its own just leaves the session. */
 PRTE_EXPORT int prte_ras_base_release_session_nodes(prte_session_t *session, char **names,
                                                     const pmix_proc_t *requester);
-
-/* A scheduler that directs us by session control grants a NEW by
- * instantiating the session (pmix_server_session.c) before it answers the
- * request. Finish that session from the request whose answer names it by
- * alloc_id: whose it is, how long it lives, and what becomes of it - what
- * only the request says. A request that cannot have it fails, and the
- * session is given back. */
-PRTE_EXPORT pmix_status_t prte_ras_base_adopt_session(prte_pmix_server_req_t *req,
-                                                      const char *alloc_id);
 
 /* Settle whom a PMIX_ALLOC_NEW or PMIX_ALLOC_EXTEND is for, before any
  * module sees it. A requester may name its own user (root: any user) and
  * any group it belongs to as PMIX_ALLOC_UID/GID - PMIX_ERR_NO_PERMISSIONS
  * otherwise - and where it names none, its own are added to the request.
- * A module serving the request passes them to its scheduler, checks that
+ * A module serving the request passes them to its resource manager, checks that
  * the answer says the same, and returns them in its answer; the base
  * records them as the reservation's owner (prte_ras_base_complete_request).
  * Requests that grow the general pool by --add-host/--add-hostfile ask for

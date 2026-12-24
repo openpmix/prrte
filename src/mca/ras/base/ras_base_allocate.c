@@ -1013,19 +1013,6 @@ static bool ras_base_names_hosts(prte_pmix_server_req_t *req, bool *files, bool 
     return named;
 }
 
-/* is the request decided by a scheduler the DVM hands it to? Only ras/pmix
- * does that, telling it who asked; every other module acts on the names
- * itself - with ras/hosts, or with a resource manager's grant made in the
- * DVM's own name */
-static bool ras_base_scheduler_decides(void)
-{
-    prte_ras_base_selected_module_t *mod;
-
-    mod = (prte_ras_base_selected_module_t *) pmix_list_get_first(&prte_ras_base.selected_modules);
-    return (pmix_list_get_end(&prte_ras_base.selected_modules) != &mod->super &&
-            0 == strcmp(mod->component->pmix_mca_component_name, "pmix"));
-}
-
 /* May the requester take what this release names out of the DVM? A release
  * naming an allocation is its owner's to make (prte_pmix_server_session_permitted).
  * One naming nodes is, node by node, the owner's of the reservation holding
@@ -1185,7 +1172,7 @@ pmix_status_t prte_ras_base_alloc_owner(prte_pmix_server_req_t *req)
         return PMIX_ERR_BAD_PARAM;
     }
 
-    /* the component, and any scheduler behind it, is always told whom the
+    /* the component, and any resource manager behind it, is always told whom the
      * allocation is for - the requester, unless it said otherwise */
     nadd = (have_uid ? 0 : 1) + (have_gid ? 0 : 1);
     if (0 == nadd || add_host) {
@@ -1212,8 +1199,7 @@ pmix_status_t prte_ras_base_alloc_owner(prte_pmix_server_req_t *req)
         PMIX_INFO_LOAD(&xfer[n], PMIX_ALLOC_GID, &gid, PMIX_UINT32);
         ++n;
     }
-    /* the original array is the caller's unless the request already owned
-     * it - see ras/pmix's modify */
+    /* the original array is the caller's unless the request already owned it */
     if (req->copy && NULL != req->info) {
         PMIX_INFO_FREE(req->info, req->ninfo);
     }
@@ -1364,17 +1350,12 @@ void prte_ras_base_modify(int fd, short args, void *cbdata)
     /* Naming hosts to bring into the DVM, or to start daemons on, is for
      * whoever may change the DVM - whether named directly or in a file of
      * them, which is read as the requester (prte_pmix_server_grow_permitted).
-     * Activation is served here, so it is always judged here; a grow is
-     * judged here unless a scheduler is to decide it. A host naming an
-     * account to reach it as is refused from anyone, and before a scheduler
-     * is asked: the DVM runs no daemon as another user, so it would only
-     * refuse the grant once the scheduler had made it. */
+     * A host naming an account to reach it as is refused from anyone, and
+     * before a resource manager is asked: the DVM runs no daemon as another
+     * user, so it would only refuse the grant once it had been made. */
     {
-        bool files, user, named, activate = false;
+        bool files, user, named;
 
-#if defined(PMIX_ALLOC_ACTIVATE)
-        activate = (PMIX_ALLOC_ACTIVATE == req->allocdir);
-#endif
         named = ras_base_names_hosts(req, &files, &user);
         if (user) {
             prte_show_help_proc(&req->tproc, "help-ras-base.txt",
@@ -1383,7 +1364,7 @@ void prte_ras_base_modify(int fd, short args, void *cbdata)
             req->pstatus = PMIX_ERR_BAD_PARAM;
             goto respond;
         }
-        if (named && (activate || !ras_base_scheduler_decides()) &&
+        if (named &&
             !prte_pmix_server_grow_permitted(&req->tproc, req->info, req->ninfo)) {
             prte_show_help_proc(&req->tproc, "help-ras-base.txt",
                                 "ras-base:grow-not-permitted", true,
@@ -1394,9 +1375,8 @@ void prte_ras_base_modify(int fd, short args, void *cbdata)
         }
     }
 
-    /* Taking nodes out of the DVM is judged the same way, unless a
-     * scheduler is to decide it */
-    if (PMIX_ALLOC_RELEASE == req->allocdir && !ras_base_scheduler_decides()) {
+    /* Taking nodes out of the DVM is judged the same way */
+    if (PMIX_ALLOC_RELEASE == req->allocdir) {
         const char *what = "nodes";
 
         if (!ras_base_release_permitted(req, &what)) {
@@ -1408,8 +1388,8 @@ void prte_ras_base_modify(int fd, short args, void *cbdata)
     }
 
     /* A request names its allocation, the nodes it means, and the user and
-     * group it is for, once: the paths after this - and the scheduler the
-     * request is passed to - read whichever entry they look for first or
+     * group it is for, once: the paths after this - and the resource
+     * manager the request is passed to - read whichever entry they look for first or
      * last, and must all read the same one */
     {
         static const char *const once[] = {PMIX_ALLOC_ID, PMIX_ALLOC_NODE_LIST,
@@ -1661,72 +1641,26 @@ static void release_node_procs(prte_node_t *node)
     }
 }
 
-/* A campaign that returned a session the scheduler instantiated has run its
- * course - completed, or abandoned with the nodes back in the general pool -
- * and the scheduler is told the session is over */
-static void ras_base_report_returned(prte_shrink_campaign_t *camp)
+/* Take a node out of the reservation holding it, back into the general
+ * pool. */
+static void ras_base_unreserve_node(prte_node_t *node)
 {
-    if (NULL != camp->session) {
-        prte_pmix_server_session_complete(camp->session);
-        PMIX_RELEASE(camp->session);
-        camp->session = NULL;
-    }
-}
-
-/* Nodes a shrink took out of a session that goes on: the session no longer
- * holds them, and the scheduler, if it instantiated the session, is told
- * they have come back (prte_pmix_server_session_returned) */
-typedef struct {
-    pmix_list_item_t super;
-    prte_session_t *session;    /* retained */
-    char **nodes;
-} ras_base_returned_t;
-
-static void rtcon(ras_base_returned_t *p)
-{
-    p->session = NULL;
-    p->nodes = NULL;
-}
-static void rtdes(ras_base_returned_t *p)
-{
-    if (NULL != p->session) {
-        PMIX_RELEASE(p->session);
-    }
-    PMIx_Argv_free(p->nodes);
-}
-static PMIX_CLASS_INSTANCE(ras_base_returned_t, pmix_list_item_t, rtcon, rtdes);
-
-static void ras_base_leave_session(pmix_list_t *returned, prte_node_t *node)
-{
-    prte_session_t *s = node->session;
-    ras_base_returned_t *rt;
+    prte_session_t *session = node->session;
+    prte_node_t *nd;
     int k;
 
-    for (k = 0; k < s->nodes->size; k++) {
-        if (node == (prte_node_t *) pmix_pointer_array_get_item(s->nodes, k)) {
-            pmix_pointer_array_set_item(s->nodes, k, NULL);
-            PMIX_RELEASE(node);
+    if (NULL == session || prte_default_session == session) {
+        return;
+    }
+    for (k = 0; k < session->nodes->size; k++) {
+        nd = (prte_node_t *) pmix_pointer_array_get_item(session->nodes, k);
+        if (nd == node) {
+            pmix_pointer_array_set_item(session->nodes, k, NULL);
+            PMIX_RELEASE(nd);
             break;
         }
     }
     node->session = NULL;
-    if (!(s->flags & PRTE_SESSION_FLAG_SCHEDULER)) {
-        return;
-    }
-    PMIX_LIST_FOREACH(rt, returned, ras_base_returned_t) {
-        if (rt->session == s) {
-            PMIx_Argv_append_nosize(&rt->nodes, node->name);
-            return;
-        }
-    }
-    rt = PMIX_NEW(ras_base_returned_t);
-    if (NULL == rt) {
-        return;
-    }
-    PMIX_RETAIN(s);
-    rt->session = s;
-    PMIx_Argv_append_nosize(&rt->nodes, node->name);
-    pmix_list_append(returned, &rt->super);
 }
 
 /* A completed shrink campaign waiting for its departing daemons to go before
@@ -1735,13 +1669,12 @@ static void ras_base_leave_session(pmix_list_t *returned, prte_node_t *node)
  * broadcast's acknowledgement is through (prted_comm.c), and until it exits
  * it still holds its node - its PMIx session rendezvous among other things,
  * so a daemon started there in the meantime cannot start. So the campaign's
- * completion event, and the nodes it returns to a scheduler, wait until the
- * targets are seen to go (prte_ras_base_daemon_departed), or for
+ * completion event, and the release of its nodes to a resource manager, wait
+ * until the targets are seen to go (prte_ras_base_daemon_departed), or for
  * prte_ras_base.departure_timeout seconds if that is never seen. */
 typedef struct {
     pmix_list_item_t super;
     prte_shrink_campaign_t *camp;   // owned: released once reported
-    pmix_list_t returned;           // ras_base_returned_t to report
     pmix_rank_t *waiting;           // the targets not yet seen to go
     int nwaiting;
     prte_event_t timer;
@@ -1751,7 +1684,6 @@ typedef struct {
 static void dpcon(ras_base_departure_t *p)
 {
     p->camp = NULL;
-    PMIX_CONSTRUCT(&p->returned, pmix_list_t);
     p->waiting = NULL;
     p->nwaiting = 0;
     /* set when the wait begins; armed says whether it has */
@@ -1766,25 +1698,18 @@ static void dpdes(ras_base_departure_t *p)
     if (NULL != p->camp) {
         PMIX_RELEASE(p->camp);
     }
-    PMIX_LIST_DESTRUCT(&p->returned);
     free(p->waiting);
 }
 static PMIX_CLASS_INSTANCE(ras_base_departure_t, pmix_list_item_t, dpcon, dpdes);
 
 /* Report what a shrink campaign returns, now its targets have gone: the RAS
- * modules' release hook, a whole session's completion, the sessions it took
- * nodes from, and the requester's phase-two completion event */
+ * modules' release hook, and the requester's phase-two completion event */
 static void ras_base_report_departed(ras_base_departure_t *dp)
 {
     prte_shrink_campaign_t *camp = dp->camp;
-    ras_base_returned_t *rt;
 
     pmix_list_remove_item(&prte_ras_base.departures, &dp->super);
     prte_ras_base_shrink_complete(camp);
-    ras_base_report_returned(camp);
-    PMIX_LIST_FOREACH(rt, &dp->returned, ras_base_returned_t) {
-        prte_pmix_server_session_returned(rt->session, rt->nodes);
-    }
     if (camp->have_requester) {
         prte_plm_base_dvm_mod_notify(&camp->requester, camp->alloc_id,
                                      camp->req_id, true, PMIX_SUCCESS);
@@ -1855,13 +1780,9 @@ static void shrink_campaign_complete(int sd, short args, void *cbdata)
     prte_node_t *node;
     pmix_data_array_t failed = PMIX_DATA_ARRAY_STATIC_INIT;
     pmix_rank_t *fr;
-    pmix_list_t returned;
-    ras_base_returned_t *rt;
     int t;
 
     PRTE_HIDE_UNUSED_PARAMS(sd, args);
-
-    PMIX_CONSTRUCT(&returned, pmix_list_t);
 
     dp = PMIX_NEW(ras_base_departure_t);
     dp->waiting = (pmix_rank_t *) malloc((0 < camp->ntargets ? camp->ntargets : 1) *
@@ -1910,11 +1831,9 @@ static void shrink_campaign_complete(int sd, short args, void *cbdata)
                 }
             }
             if (NULL != node) {
-                if (NULL != node->session && node->session != prte_default_session) {
-                    /* a session torn down whole has let go of its nodes
-                     * already; this one goes on without the node */
-                    ras_base_leave_session(&returned, node);
-                }
+                /* a session torn down whole has let go of its nodes already;
+                 * any other goes on without the node */
+                ras_base_unreserve_node(node);
                 if (node->daemon == dproc) {
                     node->daemon = NULL;
                     PMIX_RELEASE(dproc);
@@ -1937,13 +1856,8 @@ static void shrink_campaign_complete(int sd, short args, void *cbdata)
     }
 
     /* What the campaign reports waits for its targets to go. The campaign
-     * passes to the departure record, with the list's reference on it, and so
-     * do the sessions it took nodes from. */
+     * passes to the departure record, with the list's reference on it. */
     dp->camp = camp;
-    while (NULL != (rt = (ras_base_returned_t *) pmix_list_remove_first(&returned))) {
-        pmix_list_append(&dp->returned, &rt->super);
-    }
-    PMIX_LIST_DESTRUCT(&returned);
     pmix_list_append(&prte_ras_base.departures, &dp->super);
     if (0 == dp->nwaiting) {
         ras_base_report_departed(dp);
@@ -2131,36 +2045,28 @@ void prte_ras_base_teardown_reservation(prte_session_t *session,
     pmix_rank_t *ranks = NULL;
     int32_t m = 0;
     int ret;
-    bool report;
 
     if (NULL == session || session == prte_default_session) {
         return;
     }
-    /* A session the scheduler instantiated is reported complete when it is
-     * over (prte_pmix_server_session_complete) - whatever ended it, and
-     * whether its nodes leave the DVM or stay in its general pool: either
-     * way no session holds them any more. The report says everything has
-     * been recovered, so where the nodes are shrunk out of the DVM it waits
-     * until they have gone. Hold the session until then: teardown gives up
-     * the registry's reference below, which may be the last. */
-    report = (0 != (session->flags & PRTE_SESSION_FLAG_SCHEDULER));
+    /* teardown gives up the registry's reference below, which may be the
+     * last, so hold the session until we are done with it */
     PMIX_RETAIN(session);
 
     /* Returning the nodes means shrinking their daemons out of the DVM, so
-     * that whoever holds the allocation - the scheduler, or the resource
-     * manager - has them back. That needs both someone to return them to
-     * and a DVM that can change size. Without a scheduler the nodes are the
+     * that the resource manager that holds the allocation has them back. That needs both someone to return them to
+     * and a DVM that can change size. Without one the nodes are the
      * DVM's own and there is nobody to hand them to, and a DVM that is not
      * elastic cannot shed a daemon: either way the nodes go back to the
      * DVM's general pool, as any other teardown sends them. Taking nodes out
-     * of a DVM with no scheduler is for whoever may change the DVM, by
+     * of such a DVM is for whoever may change the DVM, by
      * releasing them from the general pool (ras_base_release_permitted). */
     if (return_to_scheduler && !(prte_ras_base.scheduler_owned && prte_elastic_mode)) {
         pmix_output_verbose(2, prte_ras_base_framework.framework_output,
                             "%s ras:base: session %u returns its nodes to the general pool: %s",
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), session->session_id,
                             prte_ras_base.scheduler_owned ? "the DVM is not elastic"
-                                                          : "there is no scheduler");
+                                                          : "there is no resource manager");
         return_to_scheduler = false;
     }
 
@@ -2273,12 +2179,6 @@ void prte_ras_base_teardown_reservation(prte_session_t *session,
          * repair and one node reset for the whole set - and it costs nothing
          * to go through it. */
         ret = ras_base_create_shrink_campaign(NULL, ranks, m, &camp);
-        if (PRTE_SUCCESS == ret && NULL != camp && report) {
-            /* reported when the campaign is done with the nodes */
-            PMIX_RETAIN(session);
-            camp->session = session;
-            report = false;
-        }
         if (PRTE_SUCCESS == ret) {
             ret = ras_base_send_dvm_shrink(camp, ranks, m, false);
         }
@@ -2288,9 +2188,6 @@ void prte_ras_base_teardown_reservation(prte_session_t *session,
     }
     if (NULL != ranks) {
         free(ranks);
-    }
-    if (report) {
-        prte_pmix_server_session_complete(session);
     }
     PMIX_RELEASE(session);
 }
@@ -2706,10 +2603,10 @@ static pmix_status_t ras_base_scan_routing(prte_pmix_server_req_t *req,
  *
  * `limit` is the time limit the request asks for (-1 for none). Without a
  * scheduler the DVM serves it - see ras_base_complete_grow_request - and a
- * limit the scheduler or a user who may change the DVM set
+ * limit a user who may change the DVM set
  * (PRTE_SESSION_FLAG_LIMIT_HELD) is changed only by them, which is judged
- * here, before anything about the session is changed. Under a scheduler the
- * scheduler decided the time, and tells us by session control. */
+ * here, before anything about the session is changed. Under a
+ * resource manager, it decided the time. */
 static pmix_status_t ras_base_prepare_grow(prte_pmix_server_req_t *req,
                                            uid_t owner_uid, gid_t owner_gid,
                                            long limit,
@@ -3048,8 +2945,8 @@ static void ras_base_complete_grow_request(prte_pmix_server_req_t *req)
     /* With no scheduler, we are what serves the time a request asks for:
      * the session is terminated when it runs out, as a session control
      * PMIX_SESSION_TERMINATE would. Whoever may change the DVM sets a limit
-     * the owner may not then change. Under a scheduler the scheduler decided
-     * the time, and tells us so with session control. */
+     * the owner may not then change. Under a resource manager, it
+     * decided the time. */
     if (0 <= limit && !prte_ras_base.scheduler_owned) {
         bool held = prte_pmix_server_dvm_permitted(&req->tproc, req->info, req->ninfo);
 
@@ -3088,158 +2985,18 @@ unwind:
     }
 }
 
-pmix_status_t prte_ras_base_adopt_session(prte_pmix_server_req_t *req, const char *alloc_id)
-{
-    ras_base_routing_t r;
-    prte_session_t *s;
-    prte_job_t *reqjob, *ownerjob;
-    uint32_t auid = 0, agid = 0;
-    bool have_uid, have_gid, is_tool, follow;
-    char answered[64];
-    pmix_status_t rc;
-
-    if (NULL == alloc_id) {
-        prte_show_help_proc(&req->tproc, "help-ras-base.txt", "ras-base:alloc-id-missing", true);
-        return PMIX_ERR_BAD_PARAM;
-    }
-    s = prte_get_session_object_from_id(alloc_id);
-    if (NULL == s || !(s->flags & PRTE_SESSION_FLAG_SCHEDULER)) {
-        /* the scheduler granted it, but never had us make it */
-        prte_show_help_proc(&req->tproc, "help-ras-base.txt", "ras-base:grant-not-instantiated",
-                            true, PMIx_Alloc_directive_string(req->allocdir), alloc_id);
-        return PMIX_ERR_NOT_FOUND;
-    }
-
-    rc = ras_base_scan_routing(req, &r);
-    if (PMIX_SUCCESS != rc) {
-        goto abandon;
-    }
-    reqjob = prte_get_job_data_object(req->tproc.nspace);
-    is_tool = (NULL == reqjob) || PRTE_FLAG_TEST(reqjob, PRTE_JOB_FLAG_TOOL);
-    if (r.have_share && r.share) {
-        /* refused before it was passed on (ras/pmix) - not granted to
-         * anyone's pool */
-        rc = PMIX_ERR_NOT_SUPPORTED;
-        goto abandon;
-    }
-    if (NULL != r.target && !is_tool) {
-        rc = PMIX_ERR_NO_PERMISSIONS;           /* app may not retarget */
-        goto abandon;
-    }
-    /* the scheduler made it for the user and group it was asked for
-     * (prte_ras_base_alloc_owner put them in the request), or the grant is
-     * not the one asked for */
-    rc = ras_base_get_alloc_owner(req->info, req->ninfo, &auid, &have_uid, &agid, &have_gid);
-    if (PMIX_SUCCESS != rc) {
-        goto abandon;
-    }
-    if (have_uid && have_gid &&
-        ((uid_t) auid != s->owner_uid || (gid_t) agid != s->owner_gid)) {
-        snprintf(answered, sizeof(answered), "uid %u, gid %u", (unsigned) s->owner_uid,
-                 (unsigned) s->owner_gid);
-        prte_show_help_proc(&req->tproc, "help-ras-base.txt", "ras-base:alloc-owner-mismatch",
-                            true, PMIx_Alloc_directive_string(req->allocdir), auid, agid,
-                            answered);
-        rc = PMIX_ERROR;
-        goto abandon;
-    }
-
-    /* Everything the directive could not know: it is the requester's
-     * reservation, owned by the namespace it named (or its own), with the
-     * disposition it asked for. */
-    PMIX_LOAD_NSPACE(s->owner, (NULL != r.target) ? r.target : req->tproc.nspace);
-    s->inheritance = r.inherit;
-    /* How long it lives.  The session the directive made is detached: it
-     * stands until it is released, its time runs out or the scheduler ends
-     * it, which is what an allocation asked for through the DVM is - the
-     * tool that asked for it may be gone the moment it has its answer, and
-     * the allocation is for whatever runs in it next.  It follows its owner
-     * instead only when that was asked for: by PMIX_ALLOC_CHILD_SEP or
-     * PMIX_SESSION_SEP given as false, or by naming a disposition for when
-     * the owner ends (PMIX_ALLOC_INHERITANCE) and nothing to the contrary -
-     * a requester that says outright that the allocation is separate gets
-     * that.  The allocation a spawn carries is the job's
-     * (ras_base_give_to_spawned_job) and always follows it.  A session made
-     * to run apps keeps ending when they do
-     * (PRTE_SESSION_FLAG_AUTO_COMPLETE). */
-    if (req->spawn_alloc) {
-        follow = true;
-    } else if (r.have_child_sep) {
-        follow = !r.child_sep;
-    } else if (r.have_sep) {
-        follow = !r.sep;
-    } else {
-        follow = r.have_inherit;
-    }
-    if (follow) {
-        s->flags &= ~PRTE_SESSION_FLAG_DETACHED;
-    }
-    if (req->alloc_gid_named) {
-        PRTE_FLAG_SET(s, PRTE_SESSION_FLAG_GROUP_ACCESS);
-    } else {
-        PRTE_FLAG_UNSET(s, PRTE_SESSION_FLAG_GROUP_ACCESS);
-    }
-    if (NULL == s->owner_job) {
-        ownerjob = prte_get_job_data_object(s->owner);
-        if (NULL != ownerjob) {
-            PMIX_RETAIN(ownerjob);
-            s->owner_job = ownerjob;
-        }
-    }
-    /* ...unless it is the allocation a spawn carries, which is the job's */
-    if (NULL == r.target) {
-        ras_base_give_to_spawned_job(s, req);
-    }
-    PMIX_XFER_PROCID(&s->requestor, &req->tproc);
-    prte_session_set_requested_by(s, &req->tproc);
-    if (NULL == s->user_refid && NULL != r.req_id) {
-        s->user_refid = strdup(r.req_id);
-    }
-    return PMIX_SUCCESS;
-
-abandon:
-    /* The session was made for this request alone, and the request has
-     * failed: give it back, which reports it complete to the scheduler */
-    prte_ras_base_teardown_reservation(s, true);
-    return rc;
-}
-
-/* Take a node out of the reservation holding it, back into the general
- * pool. */
-static void ras_base_unreserve_node(prte_node_t *node)
-{
-    prte_session_t *session = node->session;
-    prte_node_t *nd;
-    int k;
-
-    if (NULL == session || prte_default_session == session) {
-        return;
-    }
-    for (k = 0; k < session->nodes->size; k++) {
-        nd = (prte_node_t *) pmix_pointer_array_get_item(session->nodes, k);
-        if (nd == node) {
-            pmix_pointer_array_set_item(session->nodes, k, NULL);
-            PMIX_RELEASE(nd);
-            break;
-        }
-    }
-    node->session = NULL;
-}
-
-/* The daemons to shrink out for a release naming these nodes. With no
- * scheduler a node a reservation holds is not shrunk: there is nobody to
- * return it to, so it goes back to the general pool, as it would when the
- * reservation ended (prte_ras_base_teardown_reservation) - and a node of the
- * general pool is shrunk, which is for whoever may change the DVM
- * (ras_base_release_permitted). Every node is found before any is acted on,
- * so a name we do not know changes nothing. */
 /* The daemons a release of the named nodes shrinks out of the DVM. A node
  * that will not be shrunk - our own, since the master never orders itself
  * out of its DVM, or one with no daemon - still leaves any session holding
- * it, back to the general pool, and is added to returned to be reported
- * (ras_base_leave_session) */
+ * it, back to the general pool. Without a resource manager, a node a
+ * reservation holds is not shrunk either: there is nobody to return it to,
+ * so it goes back to the general pool, as it would when the reservation
+ * ended (prte_ras_base_teardown_reservation) - and a node of the general pool
+ * is shrunk, which is for whoever may change the DVM
+ * (ras_base_release_permitted). Every node is found before any is acted on,
+ * so a name we do not know changes nothing. */
 static int ras_base_find_shrink_targets(char **nodes, pmix_rank_t **ranks_out,
-                                        int32_t *nranks_out, pmix_list_t *returned)
+                                        int32_t *nranks_out)
 {
     pmix_rank_t *ranks;
     int32_t cnt, m;
@@ -3275,9 +3032,7 @@ static int ras_base_find_shrink_targets(char **nodes, pmix_rank_t **ranks_out,
              * master's own daemon to depart takes the whole DVM, and every
              * job on it, down with it. The node simply leaves its session,
              * as a teardown leaves it (prte_ras_base_teardown_reservation) */
-            if (NULL != node->session && prte_default_session != node->session) {
-                ras_base_leave_session(returned, node);
-            }
+            ras_base_unreserve_node(node);
             continue;
         }
         ranks[m++] = node->daemon->name.rank;
@@ -3367,8 +3122,6 @@ static void ras_base_abort_dvm_shrink(prte_shrink_campaign_t *camp,
 
     pmix_list_remove_item(&prte_shrink_campaigns, &camp->super);
     prte_dvm_launch_fence -= camp->pending;
-    /* the nodes were not shrunk out, but no session holds them any more */
-    ras_base_report_returned(camp);
     if (notify && camp->have_requester) {
         prte_plm_base_dvm_mod_notify(&camp->requester, camp->alloc_id,
                                      camp->req_id, false, status);
@@ -3410,7 +3163,7 @@ static int ras_base_send_dvm_shrink(prte_shrink_campaign_t *camp,
      * it - the daemon joins the DVM afterwards and stays, and the campaign
      * reports the shrink done when it is not.  A release asked of us waits for
      * the grow before it does anything (prte_ras_base_modify()); a shrink
-     * waits here, whatever decided it - a release, a scheduler's reduction,
+     * waits here, whatever decided it - a release, a session's reduction,
      * a session that ended - and goes out when the grow drains. */
     if (prte_ras_base_dvm_is_growing()) {
         deferred_shrink_t *ds = PMIX_NEW(deferred_shrink_t);
@@ -3565,7 +3318,7 @@ static bool ras_base_teardown_by_alloc_id(prte_pmix_server_req_t *req)
     }
 
     /* a release naming an allocation id tears down that whole reservation:
-     * any owner may release it, the scheduler may release any. The nodes
+     * any owner may release it. The nodes
      * are returned to the scheduler, where there is one, and otherwise go
      * back to the DVM's general pool (prte_ras_base_teardown_reservation). */
     rsession = prte_get_session_object_from_id(rel_alloc_id);
@@ -3616,8 +3369,7 @@ static bool ras_base_teardown_by_alloc_id(prte_pmix_server_req_t *req)
  * the release names, or PMIX_ALLOC_TIME_LIMIT set as its limit. Time belongs
  * to an allocation, so one must be named. With no scheduler the DVM serves it,
  * and a limit those who decide the DVM's sessions set is theirs to change, as
- * for an extension; under a scheduler, the scheduler decided it and applies
- * it by session control (PMIX_SESSION_REDUCE). *alone is set when the release
+ * for an extension; under a scheduler, the scheduler decided it. *alone is set when the release
  * names no nodes, and so is of time alone - not of the whole allocation. */
 static pmix_status_t ras_base_release_time(prte_pmix_server_req_t *req, long limit, bool set,
                                            bool *alone)
@@ -3667,8 +3419,6 @@ static void ras_base_complete_release_request(prte_pmix_server_req_t *req)
     char **nodes = NULL;
     pmix_rank_t *ranks = NULL;
     int32_t nranks = 0;
-    pmix_list_t returned;
-    ras_base_returned_t *rt;
     pmix_status_t rc;
     long limit;
     bool setlimit, alone;
@@ -3712,14 +3462,8 @@ static void ras_base_complete_release_request(prte_pmix_server_req_t *req)
         return;
     }
 
-    PMIX_CONSTRUCT(&returned, pmix_list_t);
-    ret = ras_base_find_shrink_targets(nodes, &ranks, &nranks, &returned);
+    ret = ras_base_find_shrink_targets(nodes, &ranks, &nranks);
     PMIx_Argv_free(nodes);
-    /* the nodes that left their sessions without a shrink are back now */
-    PMIX_LIST_FOREACH(rt, &returned, ras_base_returned_t) {
-        prte_pmix_server_session_returned(rt->session, rt->nodes);
-    }
-    PMIX_LIST_DESTRUCT(&returned);
     if (PRTE_SUCCESS != ret) {
         PRTE_ERROR_LOG(ret);
         req->pstatus = prte_pmix_convert_rc(ret);
@@ -3745,8 +3489,6 @@ int prte_ras_base_release_session_nodes(prte_session_t *session, char **names,
     prte_node_t *node;
     pmix_rank_t *ranks = NULL;
     int32_t nranks = 0;
-    pmix_list_t returned;
-    ras_base_returned_t *rt;
     int k, ret;
 
     /* every node named must be the session's - check them all first */
@@ -3756,13 +3498,7 @@ int prte_ras_base_release_session_nodes(prte_session_t *session, char **names,
             return PRTE_ERR_BAD_PARAM;
         }
     }
-    PMIX_CONSTRUCT(&returned, pmix_list_t);
-    ret = ras_base_find_shrink_targets(names, &ranks, &nranks, &returned);
-    /* the nodes that left without a shrink are back now */
-    PMIX_LIST_FOREACH(rt, &returned, ras_base_returned_t) {
-        prte_pmix_server_session_returned(rt->session, rt->nodes);
-    }
-    PMIX_LIST_DESTRUCT(&returned);
+    ret = ras_base_find_shrink_targets(names, &ranks, &nranks);
     if (PRTE_SUCCESS != ret) {
         free(ranks);
         return ret;

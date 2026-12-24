@@ -54,8 +54,8 @@
  *  - a message about a request went to every tool connected to the DVM.
  *    test_show_help_target checks whom the requester info array names as
  *    its PMIX_LOG_TARGET: a job's launch proxy, followed up to the tool at
- *    the top of the tree; the scheduler, with PMIX_REQUESTOR, for a
- *    requester the DVM has no job for; nobody for the DVM's own job.
+ *    the top of the tree; the requester itself, when the DVM has no job
+ *    for it; nobody for the DVM's own job.
  *
  * Everything is driven through the exported entry points, so the tests keep
  * working if the internals are rearranged.
@@ -3623,7 +3623,7 @@ static void set_proxy(prte_job_t *jdata, const char *nspace, pmix_rank_t rank)
 static int test_show_help_target(void)
 {
     int failures = 0;
-    prte_job_t *tool, *sched, *parent, *child, *own, *orphan, *self, *loopa, *loopb;
+    prte_job_t *tool, *parent, *child, *own, *orphan, *self, *loopa, *loopb;
     pmix_info_t *info;
     size_t ninfo;
     pmix_proc_t who;
@@ -3634,7 +3634,6 @@ static int test_show_help_target(void)
     gid_t gid;
 
     reset_globals();
-    prte_pmix_server_globals.scheduler_connected = false;
 
     tool = make_job("sh.tool");
     PRTE_FLAG_SET(tool, PRTE_JOB_FLAG_TOOL);
@@ -3695,7 +3694,7 @@ static int test_show_help_target(void)
           NULL == info_target(info, ninfo));
     PMIX_INFO_FREE(info, ninfo);
 
-    CHECK("target: a requester with no job, and no scheduler, is itself",
+    CHECK("target: a requester with no job is itself",
           PRTE_SUCCESS == prte_requester_info_job(orphan, &info, &ninfo) &&
           targets_only(info, ninfo, "sh.elsewhere", 5) &&
           NULL == info_find(info, ninfo, PMIX_REQUESTOR));
@@ -3734,32 +3733,6 @@ static int test_show_help_target(void)
           PRTE_SUCCESS == prte_requester_info_proc(NULL, 11, 12, &info, &ninfo) &&
           NULL == info_target(info, ninfo));
     PMIX_INFO_FREE(info, ninfo);
-
-    /* with a scheduler, a requester we have no job for came through it */
-    sched = make_job("sh.sched");
-    PRTE_FLAG_SET(sched, PRTE_JOB_FLAG_TOOL);
-    prte_set_job_data_object(sched);
-    PMIX_LOAD_PROCID(&prte_pmix_server_globals.scheduler, "sh.sched", 0);
-    prte_pmix_server_globals.scheduler_connected = true;
-
-    CHECK("target: through the scheduler",
-          PRTE_SUCCESS == prte_requester_info_job(orphan, &info, &ninfo) &&
-          targets_only(info, ninfo, "sh.sched", 0));
-    e = info_find(info, ninfo, PMIX_REQUESTOR);
-    CHECK("target: naming whom it is for",
-          NULL != e && PMIX_PROC == e->value.type &&
-          PMIX_CHECK_NSPACE(e->value.data.proc->nspace, "sh.elsewhere") &&
-          5 == e->value.data.proc->rank);
-    PMIX_INFO_FREE(info, ninfo);
-
-    CHECK("target: a tool of ours still directly",
-          PRTE_SUCCESS == prte_requester_info_job(parent, &info, &ninfo) &&
-          targets_only(info, ninfo, "sh.tool", 0) &&
-          NULL == info_find(info, ninfo, PMIX_REQUESTOR));
-    PMIX_INFO_FREE(info, ninfo);
-
-    prte_pmix_server_globals.scheduler_connected = false;
-    PMIX_LOAD_PROCID(&prte_pmix_server_globals.scheduler, NULL, PMIX_RANK_INVALID);
 
     /* the ids of an array that names none, or names them wrongly, are ours */
     prte_requester_ids(NULL, 0, &uid, &gid);

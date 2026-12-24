@@ -1,9 +1,9 @@
 
-Scheduler Integration
-=====================
+Allocations and Sessions
+========================
 
-This section describes PRRTE support for interactions
-with schedulers.
+This section describes how PRRTE handles requests for resources
+and directives to the sessions that hold them.
 
 .. toctree::
    :maxdepth: 2

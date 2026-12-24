@@ -48,11 +48,6 @@ test_ras_CPPFLAGS += -DPRTE_TEST_RAS_BOOTSTRAP=0
 else
 test_ras_CPPFLAGS += -DPRTE_TEST_RAS_BOOTSTRAP=1
 endif
-if MCA_BUILD_prte_ras_pmix_DSO
-test_ras_CPPFLAGS += -DPRTE_TEST_RAS_PMIX=0
-else
-test_ras_CPPFLAGS += -DPRTE_TEST_RAS_PMIX=1
-endif
 
 test_ras_LDADD = $(top_builddir)/src/libprrte.la
 

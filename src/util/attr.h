@@ -413,9 +413,6 @@ typedef uint16_t prte_session_flags_t;
                                                // disposition is not fired when that namespace ends
 #define PRTE_SESSION_FLAG_PAUSED        0x0008 // every job in the session has been stopped by a
                                                // PMIX_SESSION_PAUSE directive
-#define PRTE_SESSION_FLAG_SCHEDULER     0x0010 // session was instantiated by the scheduler via
-                                               // PMIx_Session_control, so its completion must be
-                                               // reported back to the scheduler
 #define PRTE_SESSION_FLAG_TERMINATING   0x0020 // a PMIX_SESSION_TERMINATE is in flight - the
                                                // session is reclaimed once its jobs have retired
 #define PRTE_SESSION_FLAG_AUTO_COMPLETE 0x0040 // the session exists to run the jobs it was
@@ -425,8 +422,7 @@ typedef uint16_t prte_session_flags_t;
 #define PRTE_SESSION_FLAG_GROUP_ACCESS  0x0100 // the members of owner_gid may use and change the
                                                // session: its group was named for it, not filled
                                                // in from the requester's own
-#define PRTE_SESSION_FLAG_LIMIT_HELD    0x0080 // the session's time limit was set by the scheduler
-                                               // or by a user who may change the DVM, so only they
+#define PRTE_SESSION_FLAG_LIMIT_HELD    0x0080 // the session's time limit was set by a user who may change the DVM, so only they
                                                // may change it (prte_pmix_server_session_set_limit)
 #define PRTE_SESSION_FLAG_PENDING       0x0200 // the scheduler has queued the request for this
                                                // allocation but not granted it: the session holds

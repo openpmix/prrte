@@ -249,17 +249,6 @@ void prte_pmix_server_tool_departed(pmix_proc_t *tool)
     int rc;
 
     if (PRTE_PROC_IS_MASTER) {
-        if (prte_pmix_server_is_scheduler(tool)) {
-            /* the scheduler has gone - forget it, so the DVM stops
-             * deferring to it */
-            PMIX_LOAD_PROCID(&prte_pmix_server_globals.scheduler, NULL, PMIX_RANK_INVALID);
-            prte_pmix_server_globals.scheduler_connected = false;
-            if (prte_pmix_server_globals.primary_server_set &&
-                PMIX_CHECK_PROCID_STRICT(tool, &prte_pmix_server_globals.primary_server)) {
-                prte_pmix_server_globals.primary_server = *PRTE_NAME_INVALID;
-                prte_pmix_server_globals.primary_server_set = false;
-            }
-        }
         jdata = prte_get_job_data_object(tool->nspace);
         if (NULL != jdata && PRTE_FLAG_TEST(jdata, PRTE_JOB_FLAG_TOOL)) {
             PRTE_ACTIVATE_PROC_STATE(tool, PRTE_PROC_STATE_TERMINATED);
@@ -563,7 +552,6 @@ static void _toolconn(int sd, short args, void *cbdata)
     pmix_data_buffer_t *buf;
     prte_plm_cmd_flag_t command = PRTE_PLM_TOOL_ATTACHED_CMD;
     pmix_status_t xrc = PMIX_SUCCESS, trc;
-    bool primary = false;
     bool nspace_given = false;
     bool rank_given = false;
     bool uid_given = false;
@@ -644,9 +632,6 @@ static void _toolconn(int sd, short args, void *cbdata)
             } else if (PMIX_CHECK_KEY(&cd->info[n], PMIX_SERVER_SCHEDULER)) {
                 cd->scheduler = PMIX_INFO_TRUE(&cd->info[n]);
 
-            } else if (PMIX_CHECK_KEY(&cd->info[n], PMIX_PRIMARY_SERVER)) {
-                primary = PMIX_INFO_TRUE(&cd->info[n]);
-
             } else if (PMIX_CHECK_KEY(&cd->info[n], PMIX_PROC_PID)) {
                 trc = PMIx_Value_get_number(&cd->info[n].value, (void*)&cd->pid, PMIX_PID);
                 if (PMIX_SUCCESS == xrc && PMIX_SUCCESS != trc) {
@@ -693,55 +678,15 @@ static void _toolconn(int sd, short args, void *cbdata)
                         cd->launcher ? "LAUNCHER" : (cd->scheduler ? "SCHEDULER" : "TOOL"),
                         cd->uid, cd->gid, cd->target.nspace, cd->pid);
 
-    /* if this is the scheduler and we are not the DVM master, then
-     * this is not allowed */
+    /* a v5.0 DVM does not work under an attached scheduler */
     if (cd->scheduler) {
-        if (!PRTE_PROC_IS_MASTER) {
-            if (NULL != cd->toolcbfunc) {
-                cd->toolcbfunc(PMIX_ERR_NOT_SUPPORTED, NULL, cd->cbdata);
-            }
-            PMIX_RELEASE(cd);
-            return;
-        } else if (!uid_given || !prte_pmix_server_scheduler_permitted(cd->uid)) {
-            /* the scheduler decides every session and receives every
-             * allocation request, so it has to run as the user this DVM
-             * runs as. (cd->uid is the one PMIx authenticated for the
-             * connection.) */
-            prte_show_help_proc(&cd->target, "help-prte-runtime.txt",
-                                "scheduler-refused", true, cd->target.nspace,
-                                uid_given ? (unsigned) cd->uid : 0, uid_given ? "" : " (not given)");
-            if (NULL != cd->toolcbfunc) {
-                cd->toolcbfunc(PMIX_ERR_NO_PERMISSIONS, NULL, cd->cbdata);
-            }
-            PMIX_RELEASE(cd);
-            return;
-        } else {
-            /* mark that the scheduler has attached to us */
-            prte_pmix_server_globals.scheduler_connected = true;
-            // the scheduler always self-assigns its ID
-            if (!nspace_given || !rank_given) {
-                if (NULL != cd->toolcbfunc) {
-                    cd->toolcbfunc(PMIX_ERR_NOT_SUPPORTED, NULL, cd->cbdata);
-                }
-                PMIX_RELEASE(cd);
-                return;
-            }
-            PMIX_LOAD_PROCID(&prte_pmix_server_globals.scheduler,
-                             cd->target.nspace, cd->target.rank);
-            rc = PMIX_SUCCESS;
-
-            if (!primary) {
-                /* we cannot immediately set the scheduler to be our
-                 * PMIx server as the PMIx library hasn't finished
-                 * recording it */
-                goto complete;
-            }
-            // it has been recorded in the library, so record it here
-            PMIX_XFER_PROCID(&prte_pmix_server_globals.primary_server,
-                             &prte_pmix_server_globals.scheduler);
-            prte_pmix_server_globals.primary_server_set = true;
-            goto complete;
+        prte_show_help_proc(&cd->target, "help-prte-runtime.txt",
+                            "scheduler-refused", true, cd->target.nspace);
+        if (NULL != cd->toolcbfunc) {
+            cd->toolcbfunc(PMIX_ERR_NOT_SUPPORTED, NULL, cd->cbdata);
         }
+        PMIX_RELEASE(cd);
+        return;
     }
 
     /* if they gave us a namespace but not a rank, then assume rank=0 */

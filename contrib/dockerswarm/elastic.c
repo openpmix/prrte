@@ -128,10 +128,6 @@
  * comparing: this one has no window in which the resources are held by
  * nobody's job.
  *
- * ELASTIC_TOOL_NSPACE in the environment names the tool, with rank 0, for a
- * server that accepts only tools that name themselves - a scheduler, asked
- * directly rather than through the DVM.
- *
  * Build: gcc -o elastic elastic.c -lpmix
  */
 
@@ -676,21 +672,14 @@ int main(int argc, char **argv) {
      * discovery works exactly as before. */
     {
         char *duri = getenv("PRTE_DVM_URI");
-        char *tns = getenv("ELASTIC_TOOL_NSPACE");
-        pmix_rank_t trank = 0;
-        pmix_info_t tinfo[3];
-        size_t ntinfo = 0, t;
+        pmix_info_t tinfo;
 
         if (NULL != duri) {
-            PMIX_INFO_LOAD(&tinfo[ntinfo++], PMIX_SERVER_URI, duri, PMIX_STRING);
-        }
-        if (NULL != tns) {
-            PMIX_INFO_LOAD(&tinfo[ntinfo++], PMIX_TOOL_NSPACE, tns, PMIX_STRING);
-            PMIX_INFO_LOAD(&tinfo[ntinfo++], PMIX_TOOL_RANK, &trank, PMIX_PROC_RANK);
-        }
-        rc = PMIx_tool_init(&myproc, (0 < ntinfo) ? tinfo : NULL, ntinfo);
-        for (t = 0; t < ntinfo; t++) {
-            PMIX_INFO_DESTRUCT(&tinfo[t]);
+            PMIX_INFO_LOAD(&tinfo, PMIX_SERVER_URI, duri, PMIX_STRING);
+            rc = PMIx_tool_init(&myproc, &tinfo, 1);
+            PMIX_INFO_DESTRUCT(&tinfo);
+        } else {
+            rc = PMIx_tool_init(&myproc, NULL, 0);
         }
     }
     if (PMIX_SUCCESS != rc) {

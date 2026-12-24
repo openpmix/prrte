@@ -157,18 +157,14 @@ int prte_plm_base_pack_state_update(pmix_data_buffer_t *alert, prte_job_t *jobda
 }
 
 /* May a job owned by uid, asked for by requester, be placed on session's
- * nodes? The default session is for everyone and the scheduler may use any;
- * otherwise it is for whoever may use the session - root, our own user, its
+ * nodes? The default session is for everyone; otherwise it is for whoever may use the session - root, our own user, its
  * owner and, where the group was named for it, the members of the owner's
  * group (prte_pmix_server_session_usable_uid). The job's owner is the user
  * recorded for the requester's job, so this is a question about who asked,
  * never about which namespace did. */
-static bool session_usable(prte_session_t *session, const pmix_proc_t *requestor, uid_t uid)
+static bool session_usable(prte_session_t *session, uid_t uid)
 {
     if (NULL == session || prte_default_session == session) {
-        return true;
-    }
-    if (NULL != requestor && prte_pmix_server_scheduler_nspace(requestor->nspace)) {
         return true;
     }
     return prte_pmix_server_session_usable_uid(session, uid);
@@ -180,8 +176,7 @@ static bool session_usable(prte_session_t *session, const pmix_proc_t *requestor
  * permitted on every named reservation (session_usable). On success
  * jdata->session is set to the primary (first) targeted session. Returns a
  * PRTE error code on failure. */
-static int resolve_spawn_targets(prte_job_t *jdata, pmix_proc_t *requestor,
-                                 char *target_str)
+static int resolve_spawn_targets(prte_job_t *jdata, char *target_str)
 {
     char *p, *start, saved;
     prte_session_t *s, **tlist = NULL, *primary = NULL;
@@ -209,8 +204,8 @@ static int resolve_spawn_targets(prte_job_t *jdata, pmix_proc_t *requestor,
             }
         }
         /* the requester may target only the default session and reservations
-         * its user may use (the scheduler excepted) */
-        if (!session_usable(s, requestor, prte_pmix_server_job_owner(jdata))) {
+         * its user may use */
+        if (!session_usable(s, prte_pmix_server_job_owner(jdata))) {
             free(tlist);
             return PRTE_ERR_PERM;
         }
@@ -316,7 +311,7 @@ void prte_plm_base_spawn_alloc_granted(prte_job_t *jdata, const char *alloc_id)
             NULL != proxy) {
             if (NULL != prte_get_session_object_from_id(alloc_id)) {
                 idstr = strdup(alloc_id);
-                rc = resolve_spawn_targets(jdata, proxy, idstr);
+                rc = resolve_spawn_targets(jdata, idstr);
                 free(idstr);
                 if (PRTE_SUCCESS != rc) {
                     PRTE_ERROR_LOG(rc);
@@ -520,10 +515,7 @@ static const char *grow_directive(prte_job_t *jdata, uid_t owner)
  * application - not left anonymous because the job itself never presented
  * credentials.
  *
- * The one job that arrives already naming its owner is one built here in
- * the master: the apps of a session the scheduler created for a user, which
- * are that user's. An owner on a job from any other sender is not ours to
- * take, and is dropped. A job the DVM asks for itself - prterun's own - is
+ * An owner a job arrives with is not ours to take, and is dropped. A job the DVM asks for itself - prterun's own - is
  * our user's, and our daemon job records no identity to inherit.
  *
  * Anything else whose requester's job we do not hold is refused. The owner
@@ -532,23 +524,10 @@ static const char *grow_directive(prte_job_t *jdata, uid_t owner)
  * rather than as its requester's. That can only happen when the requester's
  * job has gone before its request was served, and answering the request
  * with an error is all that is left to do. */
-int prte_plm_base_job_owner(prte_job_t *jdata, const pmix_proc_t *sender,
-                            const pmix_proc_t *proxy)
+int prte_plm_base_job_owner(prte_job_t *jdata, const pmix_proc_t *proxy)
 {
-    uint32_t oid, *oidptr = &oid;
     prte_job_t *parent;
 
-    if (PMIX_CHECK_PROCID_STRICT(sender, PRTE_PROC_MY_NAME) &&
-        prte_get_attribute(&jdata->attributes, PRTE_JOB_OWNER_UID,
-                           (void **) &oidptr, PMIX_UINT32)) {
-        jdata->uid = (uid_t) oid;
-        jdata->gid = PRTE_INVALID_GID;
-        if (prte_get_attribute(&jdata->attributes, PRTE_JOB_OWNER_GID,
-                               (void **) &oidptr, PMIX_UINT32)) {
-            jdata->gid = (gid_t) oid;
-        }
-        return PRTE_SUCCESS;
-    }
     prte_remove_attribute(&jdata->attributes, PRTE_JOB_OWNER_UID);
     prte_remove_attribute(&jdata->attributes, PRTE_JOB_OWNER_GID);
 
@@ -911,7 +890,7 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
         /* The job belongs to whoever asked for it - see
          * prte_plm_base_job_owner. A job whose requester's job we do not
          * hold has no owner to run as, and must not run as us instead. */
-        rc = prte_plm_base_job_owner(jdata, sender, nptr);
+        rc = prte_plm_base_job_owner(jdata, nptr);
         if (PRTE_SUCCESS != rc) {
             prte_show_help_job(jdata, "help-plm-base.txt", "requester-unknown",
                                true, PRTE_JOB_NSPACE(jdata), PRTE_NAME_PRINT(nptr));
@@ -981,7 +960,7 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
         tmp = NULL;
         if (prte_get_attribute(&jdata->attributes, PRTE_JOB_SPAWN_TARGET, (void **) &tmp, PMIX_STRING) &&
             NULL != tmp) {
-            rc = resolve_spawn_targets(jdata, nptr, tmp);
+            rc = resolve_spawn_targets(jdata, tmp);
             free(tmp);
             if (PRTE_SUCCESS != rc) {
                 goto ANSWER_LAUNCH;
@@ -1056,19 +1035,11 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
                 }
             }
 
-        // (RHC) This next clause merits some thought - not sure I fully
-        // understand the conditionals
-        } else if (!prte_pmix_server_globals.scheduler_connected ||
-                   prte_pmix_server_is_scheduler(nptr)) {
-            /* The proc requesting the spawn is a tool, hence does not have a session.
-             * If we don't have a scheduler connected (or the tool itself is the scheduler) we allow
-             * it to spawn into the default session, i.e. the global node pool
-             */
-            session = prte_default_session;
         } else {
-            PRTE_ERROR_LOG(PRTE_ERR_PERM);
-            rc = PRTE_ERR_PERM;
-            goto ANSWER_LAUNCH;
+            /* The proc requesting the spawn is a tool, hence does not have a
+             * session. We allow it to spawn into the default session, i.e.
+             * the global node pool */
+            session = prte_default_session;
         }
 
 moveon:
@@ -1082,7 +1053,7 @@ moveon:
         if (NULL == jdata->target_sessions && NULL != session &&
             session != prte_default_session &&
             (PRTE_SESSION_FLAG_RESERVED & session->flags)) {
-            if (!session_usable(session, nptr, prte_pmix_server_job_owner(jdata))) {
+            if (!session_usable(session, prte_pmix_server_job_owner(jdata))) {
                 rc = PRTE_ERR_PERM;
                 goto ANSWER_LAUNCH;
             }

@@ -131,9 +131,6 @@ extern prte_ras_base_module_t prte_ras_testrm_module;
 #if PRTE_TEST_RAS_BOOTSTRAP
 extern prte_ras_base_module_t prte_ras_bootstrap_module;
 #endif
-#if PRTE_TEST_RAS_PMIX
-extern prte_ras_base_module_t prte_ras_pmix_module;
-#endif
 
 /* the module symbol for a component, where this build has one */
 static prte_ras_base_module_t *ras_module_symbol(const char *name)
@@ -156,11 +153,6 @@ static prte_ras_base_module_t *ras_module_symbol(const char *name)
 #if PRTE_TEST_RAS_BOOTSTRAP
     if (0 == strcmp("bootstrap", name)) {
         return &prte_ras_bootstrap_module;
-    }
-#endif
-#if PRTE_TEST_RAS_PMIX
-    if (0 == strcmp("pmix", name)) {
-        return &prte_ras_pmix_module;
     }
 #endif
     (void) name;
@@ -957,10 +949,6 @@ static int test_module_contract(void)
         {"testrm",     true},
         {"bootstrap",  true},
         /* ras/slurm is covered the same way by test_slurm_allocation() */
-        /* ras/pmix contributes nothing to initial discovery -- its
-         * allocate is a deliberate TAKE_NEXT_OPTION stub -- but the slot
-         * must still be filled so the driver has something to call */
-        {"pmix",       true},
     };
 
     /* Ask each component for its module rather than naming the module
@@ -1036,11 +1024,7 @@ static int test_module_contract(void)
  * one" is the property under test, not an implementation detail.
  *
  * This runs with every RM environment variable unset, so the only component
- * that can answer is `hosts` -- which is also the assertion that ras/pmix
- * stays out of the way: it is priority 20 against hosts' 1 and would win if
- * it still answered unconditionally, and since its allocate() only ever
- * returns TAKE_NEXT_OPTION there would then be nothing left to read a
- * hostfile.
+ * that can answer is `hosts`.
  */
 static int test_select(void)
 {
@@ -1146,275 +1130,6 @@ static pmix_mca_base_component_t *find_ras_component(const char *name)
         }
     }
     return NULL;
-}
-
-/*
- * ras/pmix must not answer a query unless someone has pointed it at a
- * scheduler.
- *
- * It used to answer unconditionally, "in case the system includes a scheduler
- * that supports PMIx operations".  That was survivable only while the
- * framework kept every module that answered, because this component's
- * allocate() always returns TAKE_NEXT_OPTION - it forwards requests to a
- * scheduler, it never discovers nodes - so the next module down did the
- * allocating.  With one module selected, an unconditional answer at priority
- * 20 beats ras/hosts at 1 and there is nothing left to read a hostfile.
- *
- * Driven through the framework rather than by naming the component's symbols:
- * ras-pmix may be a plugin, in which case it has none in libprrte, and naming
- * prte_mca_ras_pmix_component here fails the --enable-mca-dso link outright.
- * The switch is reached the same way anything else reaches another
- * component's parameter - look the MCA variable up by name, and write through
- * the pointer to the registering code's own storage that get_value returns.
- */
-static int test_pmix_gate(void)
-{
-    int failures = 0;
-    pmix_mca_base_component_t *comp;
-    pmix_mca_base_module_t *module = NULL;
-    bool *sched_switch = NULL;
-    int pri = -1, rc, vari;
-
-    comp = find_ras_component("pmix");
-    if (NULL == comp) {
-        fprintf(stdout, "SKIP test_pmix_gate: ras/pmix component not found\n");
-        return 0;
-    }
-    vari = pmix_mca_base_var_find("prte", "ras", "pmix", "system_scheduler");
-    if (0 > vari ||
-        PMIX_SUCCESS != pmix_mca_base_var_get_value(vari, &sched_switch, NULL, NULL) ||
-        NULL == sched_switch) {
-        fprintf(stdout, "SKIP test_pmix_gate: ras_pmix_system_scheduler not registered\n");
-        return 0;
-    }
-    CHECK("pmix: has a query function", NULL != comp->pmix_mca_query_component);
-    if (NULL == comp->pmix_mca_query_component) {
-        return failures;
-    }
-
-    /* nothing configured: no scheduler to forward to, so no module */
-    rc = comp->pmix_mca_query_component(&module, &pri);
-    CHECK("pmix: refuses when not pointed at a scheduler",
-          PRTE_SUCCESS != rc || NULL == module);
-
-    /* point it at one - any one of the connection parameters is the
-     * statement of intent, and the system-scheduler switch is the one with
-     * no string to free afterwards */
-    *sched_switch = true;
-    module = NULL;
-    pri = -1;
-    rc = comp->pmix_mca_query_component(&module, &pri);
-    *sched_switch = false;
-
-    CHECK("pmix: answers once pointed at a scheduler", PRTE_SUCCESS == rc);
-    CHECK("pmix: returns a module", NULL != module);
-    CHECK("pmix: at priority 20", 20 == pri);
-    /* and what it allocates belongs to that scheduler, so add-host may not
-     * grow it */
-    CHECK("pmix: is scheduler-owned",
-          NULL == module ||
-          ((prte_ras_base_module_t *) module)->scheduler_owned);
-
-    if (NULL != module) {
-        prte_ras_base_module_t *mod = (prte_ras_base_module_t *) module;
-        pmix_list_t nodes;
-
-        /* Ordinarily it discovers nothing: this component forwards runtime
-         * requests to a scheduler and contributes no node to initial
-         * discovery - not even hosts the command line named, which it
-         * reports rather than reads.  Worth pinning because the query gate
-         * above makes it the sole selected module whenever anyone points it
-         * at a scheduler, so this return is what sends the base to its
-         * local-node fallback rather than to another allocator.
-         *
-         * ras_pmix_seed_pool is the exception: the DVM then starts on the
-         * hosts named, as ras/hosts would read them, for the scheduler to
-         * allocate. */
-        CHECK("pmix: has an allocate", NULL != mod->allocate);
-        if (NULL != mod->allocate) {
-            prte_job_t *jdata;
-            prte_app_context_t *app;
-            prte_node_t *nd;
-            bool *seed = NULL;
-            int seedvar;
-
-            jdata = PMIX_NEW(prte_job_t);
-            app = PMIX_NEW(prte_app_context_t);
-            app->idx = pmix_pointer_array_add(jdata->apps, app);
-            jdata->num_apps = 1;
-
-            PMIX_CONSTRUCT(&nodes, pmix_list_t);
-            CHECK("pmix: allocate with no hosts contributes nothing",
-                  PRTE_ERR_TAKE_NEXT_OPTION == mod->allocate(jdata, &nodes));
-            CHECK("pmix: ... and leaves the list empty",
-                  0 == pmix_list_get_size(&nodes));
-
-            prte_set_attribute(&app->attributes, PRTE_APP_DASH_HOST, PRTE_ATTR_GLOBAL,
-                               "seed-a:2,seed-b:2", PMIX_STRING);
-            CHECK("pmix: allocate does not read --host unless seeding",
-                  PRTE_ERR_TAKE_NEXT_OPTION == mod->allocate(jdata, &nodes));
-            CHECK("pmix: ... and leaves the list empty",
-                  0 == pmix_list_get_size(&nodes));
-
-            seedvar = pmix_mca_base_var_find("prte", "ras", "pmix", "seed_pool");
-            if (0 > seedvar ||
-                PMIX_SUCCESS != pmix_mca_base_var_get_value(seedvar, &seed, NULL, NULL) ||
-                NULL == seed) {
-                CHECK("pmix: ras_pmix_seed_pool is registered", false);
-            } else {
-                *seed = true;
-                rc = mod->allocate(jdata, &nodes);
-                *seed = false;
-                CHECK("pmix: seeding reads --host", PRTE_SUCCESS == rc);
-                CHECK("pmix: ... every host named", 2 == pmix_list_get_size(&nodes));
-                PMIX_LIST_FOREACH(nd, &nodes, prte_node_t) {
-                    CHECK("pmix: ... by name",
-                          0 == strcmp(nd->name, "seed-a") || 0 == strcmp(nd->name, "seed-b"));
-                    CHECK("pmix: ... with its slots", 2 == nd->slots);
-                }
-            }
-            PMIX_LIST_DESTRUCT(&nodes);
-            PMIX_RELEASE(jdata);
-        }
-
-        /* init() must hand the component's connection parameters to the code
-         * that goes looking for the scheduler.
-         *
-         * Every ras_pmix_* connection parameter is the name of a PMIx attach
-         * attribute - ras_pmix_uri is PMIX_SERVER_URI, the retry pair is
-         * PMIX_CONNECT_MAX_RETRIES/PMIX_CONNECT_RETRY_DELAY - and not one of
-         * them was ever handed to anything: the attach passed only
-         * PMIX_CONNECT_TO_SCHEDULER and PMIX_TOOL_CONNECT_OPTIONAL, so PRRTE
-         * scanned for a rendezvous and took whatever it found while the
-         * parameter naming the scheduler the site meant was accepted,
-         * reported by prte_info, used to decide that this component is the
-         * allocator - and then ignored.
-         *
-         * The retry pair is what this checks because it is the half that is
-         * always published (the parameters document defaults, so a user who
-         * reads that is entitled to get them) and because it needs no string
-         * MCA variable to be written from the test. */
-        CHECK("pmix: has an init", NULL != mod->init);
-        if (NULL != mod->init) {
-            bool sawmax = false, sawdelay = false;
-            size_t d;
-
-            CHECK("pmix: init succeeds", PRTE_SUCCESS == mod->init());
-            for (d = 0; d < prte_pmix_server_globals.nscheddirs; d++) {
-                if (PMIx_Check_key(prte_pmix_server_globals.scheduler_directives[d].key,
-                                   PMIX_CONNECT_MAX_RETRIES)) {
-                    sawmax = true;
-                } else if (PMIx_Check_key(prte_pmix_server_globals.scheduler_directives[d].key,
-                                          PMIX_CONNECT_RETRY_DELAY)) {
-                    sawdelay = true;
-                }
-            }
-            CHECK("pmix: init publishes the retry count", sawmax);
-            CHECK("pmix: init publishes the retry delay", sawdelay);
-            /* leave nothing behind for the rest of the suite */
-            prte_pmix_set_scheduler_directives(NULL, 0);
-        }
-
-        /* With no scheduler reachable, modify() must say UNREACH.
-         *
-         * It used to say PMIX_ERR_TAKE_NEXT_OPTION, from a time when the
-         * framework kept every module that answered and ras/hosts could
-         * serve the request locally further down the list.  Selection keeps
-         * exactly one module now, so there is no next option: the driver's
-         * loop simply ends and req->pstatus is left holding the
-         * PMIX_ERR_NOT_SUPPORTED it was seeded with, telling the requester
-         * the operation is unsupported when the truth is that the scheduler
-         * is out of touch - "give up" where "try again" was meant.
-         *
-         * scheduler_lookup_done is what makes this deterministic and cheap:
-         * prte_pmix_set_scheduler() looks for a scheduler exactly once, and
-         * with the search already marked done it answers UNREACH without
-         * going near PMIx_tool_attach_to_server (a blocking rendezvous scan
-         * this test has no business performing). */
-        CHECK("pmix: has a modify", NULL != mod->modify);
-        if (NULL != mod->modify) {
-            prte_pmix_server_req_t *req;
-            bool saved = prte_pmix_server_globals.scheduler_lookup_done;
-
-            prte_pmix_server_globals.scheduler_lookup_done = true;
-            req = PMIX_NEW(prte_pmix_server_req_t);
-            req->allocdir = PMIX_ALLOC_EXTEND;
-            CHECK("pmix: modify reports UNREACH with no scheduler",
-                  PMIX_ERR_UNREACH == mod->modify(req));
-            PMIX_RELEASE(req);
-            prte_pmix_server_globals.scheduler_lookup_done = saved;
-        }
-
-        /* With a scheduler, modify() sends it a relay copy of the request -
-         * the requester's PMIX_USERID and PMIX_GRPID renamed to their
-         * PMIX_ORIGIN_ forms, and PMIX_REQUESTOR added - and the request
-         * itself must keep its own info. The request is completed here once
-         * the scheduler answers, and a release by allocation id checks the
-         * requester's PMIX_USERID there: when modify() pointed the request
-         * at the copy, that check found none, and the release was refused
-         * PMIX_ERR_NO_PERMISSIONS after the scheduler had made it.
-         *
-         * A scheduler that is connected and already the primary server lets
-         * prte_pmix_set_scheduler() succeed without going near PMIx; the
-         * send itself then fails, since this process is connected to
-         * nothing, and that is the point at which the old code had already
-         * repointed the request. */
-        if (NULL != mod->modify) {
-            prte_pmix_server_req_t *req;
-            bool saved_connected = prte_pmix_server_globals.scheduler_connected;
-            bool saved_primary_set = prte_pmix_server_globals.primary_server_set;
-            pmix_proc_t saved_sched, saved_primary;
-            pmix_info_t *info;
-            uint32_t uid = 4242, gid = 4343, got = 0;
-            bool sawuid = false, sawreq = false;
-            size_t n;
-
-            PMIX_XFER_PROCID(&saved_sched, &prte_pmix_server_globals.scheduler);
-            PMIX_XFER_PROCID(&saved_primary, &prte_pmix_server_globals.primary_server);
-            PMIX_LOAD_PROCID(&prte_pmix_server_globals.scheduler, "test-scheduler", 0);
-            PMIX_XFER_PROCID(&prte_pmix_server_globals.primary_server,
-                             &prte_pmix_server_globals.scheduler);
-            prte_pmix_server_globals.scheduler_connected = true;
-            prte_pmix_server_globals.primary_server_set = true;
-
-            PMIX_INFO_CREATE(info, 3);
-            PMIX_INFO_LOAD(&info[0], PMIX_ALLOC_ID, "test-alloc", PMIX_STRING);
-            PMIX_INFO_LOAD(&info[1], PMIX_USERID, &uid, PMIX_UINT32);
-            PMIX_INFO_LOAD(&info[2], PMIX_GRPID, &gid, PMIX_UINT32);
-            req = PMIX_NEW(prte_pmix_server_req_t);
-            req->allocdir = PMIX_ALLOC_RELEASE;
-            req->info = info;
-            req->ninfo = 3;
-            req->copy = true;
-
-            CHECK("pmix: modify does not report a send that failed",
-                  PMIX_SUCCESS != mod->modify(req));
-            CHECK("pmix: modify leaves the request its own info",
-                  info == req->info && 3 == req->ninfo);
-            for (n = 0; NULL != req->info && n < req->ninfo; n++) {
-                if (PMIx_Check_key(req->info[n].key, PMIX_USERID) &&
-                    PMIX_SUCCESS == PMIx_Value_get_number(&req->info[n].value, &got,
-                                                          PMIX_UINT32)) {
-                    sawuid = (uid == got);
-                } else if (PMIx_Check_key(req->info[n].key, PMIX_REQUESTOR)) {
-                    sawreq = true;
-                }
-            }
-            CHECK("pmix: the request keeps the requester's PMIX_USERID", sawuid);
-            CHECK("pmix: the request is not given the scheduler's PMIX_REQUESTOR", !sawreq);
-            PMIX_RELEASE(req);
-
-            prte_pmix_server_globals.scheduler_connected = saved_connected;
-            prte_pmix_server_globals.primary_server_set = saved_primary_set;
-            PMIX_XFER_PROCID(&prte_pmix_server_globals.scheduler, &saved_sched);
-            PMIX_XFER_PROCID(&prte_pmix_server_globals.primary_server, &saved_primary);
-        }
-    }
-
-    if (0 == failures) {
-        fprintf(stdout, "PASSED test_pmix_gate\n");
-    }
-    return failures;
 }
 
 /*
@@ -3182,8 +2897,7 @@ static int test_alloc_time(void)
     CHECK("alloc_time: the DVM's user may extend it again",
           PMIX_SUCCESS == time_extend(me, mygrp, user, ugrp, aid, "30") && near(s, 300));
 
-    /* under a scheduler the scheduler decided the time, and says so with
-     * session control - the request's own value is not ours to apply */
+    /* under a resource manager, it decided the time - the request's own value is not ours to apply */
     prte_ras_base.scheduler_owned = true;
     (void) time_extend(user, ugrp, user, ugrp, aid, "999");
     CHECK("alloc_time: under a scheduler the request's time is not applied", near(s, 300));
@@ -3239,7 +2953,7 @@ static int test_alloc_time(void)
 }
 
 /* Returning a reservation's nodes shrinks their daemons out of the DVM, for
- * the scheduler or resource manager holding the allocation to have them back.
+ * the resource manager holding the allocation to have them back.
  * With no scheduler there is nobody to give them to, and a DVM that is not
  * elastic cannot shed a daemon: in either case the nodes go back to the
  * general pool, with their daemons, whatever the teardown was asked to do.
@@ -3697,118 +3411,6 @@ static int test_req_id_scope(void)
     return failures;
 }
 
-/* A NEW granted by a scheduler that directs us by session control: the
- * scheduler instantiated the session before answering, and the answer is
- * finished from the request (prte_ras_base_adopt_session) */
-static prte_session_t *adopt_mksession(uint32_t id, const char *aid, uid_t uid, gid_t gid)
-{
-    prte_session_t *s;
-
-    s = PMIX_NEW(prte_session_t);
-    s->session_id = id;
-    s->alloc_refid = strdup(aid);
-    /* as session_instantiate() leaves it */
-    s->flags |= PRTE_SESSION_FLAG_DYNAMIC | PRTE_SESSION_FLAG_RESERVED |
-                PRTE_SESSION_FLAG_SCHEDULER | PRTE_SESSION_FLAG_DETACHED |
-                PRTE_SESSION_FLAG_GROUP_ACCESS;
-    s->owner_uid = uid;
-    s->owner_gid = gid;
-    if (PRTE_SUCCESS != prte_set_session_object(s)) {
-        PMIX_RELEASE(s);
-        return NULL;
-    }
-    PMIX_RETAIN(s);
-    return s;
-}
-
-static prte_pmix_server_req_t *adopt_mkreq(uint32_t uid, uint32_t gid, const char *reqid)
-{
-    prte_pmix_server_req_t *req;
-    uint8_t inherit = PMIX_ALLOC_INHERIT_NONE;
-
-    req = PMIX_NEW(prte_pmix_server_req_t);
-    req->allocdir = PMIX_ALLOC_NEW;
-    PMIX_LOAD_PROCID(&req->tproc, "prte-unit-test-adopter", 0);
-    PMIX_INFO_CREATE(req->info, 4);
-    req->ninfo = 4;
-    req->copy = true;
-    PMIX_INFO_LOAD(&req->info[0], PMIX_ALLOC_UID, &uid, PMIX_UINT32);
-    PMIX_INFO_LOAD(&req->info[1], PMIX_ALLOC_GID, &gid, PMIX_UINT32);
-    PMIX_INFO_LOAD(&req->info[2], PMIX_ALLOC_REQ_ID, reqid, PMIX_STRING);
-    PMIX_INFO_LOAD(&req->info[3], PMIX_ALLOC_INHERITANCE, &inherit, PMIX_ALLOC_INHERIT);
-    return req;
-}
-
-static int test_adopt_session(void)
-{
-    int failures = 0;
-    prte_session_t *s;
-    prte_pmix_server_req_t *req;
-    uint32_t me = (uint32_t) prte_process_info.euid;
-    uint32_t mygrp = (uint32_t) prte_process_info.egid;
-    bool saved_done = prte_pmix_server_globals.scheduler_lookup_done;
-
-    /* the scheduler is told when an abandoned session is over; there is
-     * none here, and none is to be looked for */
-    prte_pmix_server_globals.scheduler_lookup_done = true;
-
-    s = adopt_mksession(4545, "prte-unit-test.4545", (uid_t) me, (gid_t) mygrp);
-    CHECK("adopt/register", NULL != s);
-    if (NULL == s) {
-        prte_pmix_server_globals.scheduler_lookup_done = saved_done;
-        return failures;
-    }
-    req = adopt_mkreq(me, mygrp, "mine");
-    CHECK("adopt: the session the answer names is adopted",
-          PMIX_SUCCESS == prte_ras_base_adopt_session(req, "prte-unit-test.4545"));
-    CHECK("adopt: ...owned by the requester's namespace",
-          PMIX_CHECK_NSPACE(s->owner, "prte-unit-test-adopter"));
-    CHECK("adopt: ...living as long as that namespace",
-          !PRTE_FLAG_TEST(s, PRTE_SESSION_FLAG_DETACHED));
-    CHECK("adopt: ...by the disposition the request asked for",
-          PMIX_ALLOC_INHERIT_NONE == s->inheritance);
-    CHECK("adopt: ...shared with no group the request did not name",
-          !PRTE_FLAG_TEST(s, PRTE_SESSION_FLAG_GROUP_ACCESS));
-    CHECK("adopt: ...under the request's own id",
-          NULL != s->user_refid && 0 == strcmp(s->user_refid, "mine"));
-    CHECK("adopt: ...still the scheduler's to be told about",
-          PRTE_FLAG_TEST(s, PRTE_SESSION_FLAG_SCHEDULER));
-    CHECK("adopt: ...and still registered", s == prte_get_session_object(4545));
-    PMIX_RELEASE(req);
-    s->flags &= ~PRTE_SESSION_FLAG_SCHEDULER;
-    prte_ras_base_teardown_reservation(s, false);
-    PMIX_RELEASE(s);
-
-    fprintf(stdout, "-- the next cases refuse grants; the messages they print are expected --\n");
-    req = adopt_mkreq(me, mygrp, "none");
-    CHECK("adopt: an answer naming no session the scheduler made is refused",
-          PMIX_ERR_NOT_FOUND == prte_ras_base_adopt_session(req, "prte-unit-test.none"));
-    CHECK("adopt: an answer naming no session at all is refused",
-          PMIX_ERR_BAD_PARAM == prte_ras_base_adopt_session(req, NULL));
-    PMIX_RELEASE(req);
-
-    /* a session made for another user than the one asked for is not this
-     * request's: it is given back */
-    s = adopt_mksession(4646, "prte-unit-test.4646", (uid_t) (me + 1), (gid_t) mygrp);
-    CHECK("adopt/register other", NULL != s);
-    if (NULL != s) {
-        req = adopt_mkreq(me, mygrp, "theirs");
-        CHECK("adopt: a session made for another user is refused",
-              PMIX_ERROR == prte_ras_base_adopt_session(req, "prte-unit-test.4646"));
-        CHECK("adopt: ...and given back", NULL == prte_get_session_object(4646));
-        CHECK("adopt: ...reported to the scheduler, once",
-              !PRTE_FLAG_TEST(s, PRTE_SESSION_FLAG_SCHEDULER));
-        PMIX_RELEASE(req);
-        PMIX_RELEASE(s);
-    }
-
-    prte_pmix_server_globals.scheduler_lookup_done = saved_done;
-    if (0 == failures) {
-        fprintf(stdout, "PASS: adopt_session\n");
-    }
-    return failures;
-}
-
 int main(void)
 {
     int rc, failures = 0;
@@ -3876,7 +3478,6 @@ int main(void)
     failures += test_spawn_alloc();
     failures += test_alloc_owner();
     failures += test_teardown_reservation();
-    failures += test_adopt_session();
     failures += test_return_to_pool();
     failures += test_alloc_time();
     failures += test_alloc_id();
@@ -3885,7 +3486,6 @@ int main(void)
     /* after test_select(), which opens the framework and latches a
      * selection made with no SLURM allocation in the environment -- so
      * nothing has called slurm's init() before this does */
-    failures += test_pmix_gate();
     failures += test_hosts_empty_hostfile();
     failures += test_hosts_add_hostfile();
     failures += test_slurm_allocation();

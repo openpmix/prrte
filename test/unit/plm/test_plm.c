@@ -625,20 +625,6 @@ static int test_naming(void)
         CHECK("next_jobid for a host-named tool succeeds",
               PRTE_SUCCESS == prte_plm_base_next_jobid(pjid));
         CHECK("it skips the name a tool holds too", PMIX_CHECK_NSPACE(pjid, expect4));
-        /* nor the scheduler's: it names itself, and holds no job object,
-         * and a request in its namespace is taken for its own */
-        {
-            pmix_proc_t savesched = prte_pmix_server_globals.scheduler;
-            char expect5[PMIX_MAX_NSLEN + 1];
-
-            PMIX_LOAD_PROCID(&prte_pmix_server_globals.scheduler, expect4, 0);
-            prte_plm_globals.next_jobid = 3;
-            CHECK("next_jobid past the scheduler's name succeeds",
-                  PRTE_SUCCESS == prte_plm_base_next_jobid(pjid));
-            snprintf(expect5, sizeof(expect5), "%s@5", prte_plm_globals.base_nspace);
-            CHECK("it skips the scheduler's namespace", PMIX_CHECK_NSPACE(pjid, expect5));
-            prte_pmix_server_globals.scheduler = savesched;
-        }
         PMIX_RELEASE(jdata3);
         pmix_pointer_array_set_item(prte_job_data, tool->index, NULL);
         PMIX_RELEASE(tool);
@@ -707,7 +693,7 @@ static void reset_children(void)
 static int test_job_owner(void)
 {
     int failures = 0;
-    pmix_proc_t save_me, sender, proxy;
+    pmix_proc_t save_me, proxy;
     prte_job_t *req, *jdata;
     uint32_t id;
     int rc;
@@ -727,20 +713,19 @@ static int test_job_owner(void)
     req->uid = 4242;
     req->gid = 4343;
     CHECK("job_owner: register the requester", PRTE_SUCCESS == prte_set_job_data_object(req));
-    PMIX_LOAD_PROCID(&sender, "prte-owner-test@0", 3);   /* a daemon relayed it */
 
     PMIX_LOAD_PROCID(&proxy, req->nspace, 0);
     jdata = PMIX_NEW(prte_job_t);
-    rc = prte_plm_base_job_owner(jdata, &sender, &proxy);
+    rc = prte_plm_base_job_owner(jdata, &proxy);
     CHECK("job_owner: a known requester's job owns it",
           PRTE_SUCCESS == rc && 4242 == jdata->uid && 4343 == jdata->gid);
     PMIX_RELEASE(jdata);
 
-    /* an owner a job brings with it from anywhere but the master is dropped */
+    /* an owner a job brings with it is dropped */
     jdata = PMIX_NEW(prte_job_t);
     id = 0;
     prte_set_attribute(&jdata->attributes, PRTE_JOB_OWNER_UID, PRTE_ATTR_GLOBAL, &id, PMIX_UINT32);
-    rc = prte_plm_base_job_owner(jdata, &sender, &proxy);
+    rc = prte_plm_base_job_owner(jdata, &proxy);
     CHECK("job_owner: an owner from a daemon is not taken",
           PRTE_SUCCESS == rc && 4242 == jdata->uid &&
           !prte_get_attribute(&jdata->attributes, PRTE_JOB_OWNER_UID, NULL, PMIX_UINT32));
@@ -749,7 +734,7 @@ static int test_job_owner(void)
     /* the requester's job is gone */
     PMIX_LOAD_PROCID(&proxy, "prte-owner-test-gone", 0);
     jdata = PMIX_NEW(prte_job_t);
-    rc = prte_plm_base_job_owner(jdata, &sender, &proxy);
+    rc = prte_plm_base_job_owner(jdata, &proxy);
     CHECK("job_owner: an unknown requester's job is refused", PRTE_ERR_NOT_FOUND == rc);
     CHECK("job_owner: ...and the job is left with no owner", PRTE_INVALID_UID == jdata->uid);
     PMIX_RELEASE(jdata);
@@ -757,31 +742,19 @@ static int test_job_owner(void)
     PMIX_LOAD_PROCID(&proxy, NULL, 0);
     jdata = PMIX_NEW(prte_job_t);
     CHECK("job_owner: an empty requester namespace is refused",
-          PRTE_ERR_NOT_FOUND == prte_plm_base_job_owner(jdata, &sender, &proxy));
+          PRTE_ERR_NOT_FOUND == prte_plm_base_job_owner(jdata, &proxy));
     PMIX_RELEASE(jdata);
     jdata = PMIX_NEW(prte_job_t);
     CHECK("job_owner: no requester at all is refused",
-          PRTE_ERR_NOT_FOUND == prte_plm_base_job_owner(jdata, &sender, NULL));
+          PRTE_ERR_NOT_FOUND == prte_plm_base_job_owner(jdata, NULL));
     PMIX_RELEASE(jdata);
 
     /* a job the DVM asks for itself - prterun's own */
     PMIX_LOAD_PROCID(&proxy, PRTE_PROC_MY_NAME->nspace, 0);
     jdata = PMIX_NEW(prte_job_t);
-    rc = prte_plm_base_job_owner(jdata, PRTE_PROC_MY_NAME, &proxy);
+    rc = prte_plm_base_job_owner(jdata, &proxy);
     CHECK("job_owner: the DVM's own job is its user's",
           PRTE_SUCCESS == rc && prte_process_info.euid == jdata->uid);
-    PMIX_RELEASE(jdata);
-
-    /* the apps of a session the master built name their owner */
-    PMIX_LOAD_PROCID(&proxy, "prte-owner-test-gone", 0);
-    jdata = PMIX_NEW(prte_job_t);
-    id = 5151;
-    prte_set_attribute(&jdata->attributes, PRTE_JOB_OWNER_UID, PRTE_ATTR_GLOBAL, &id, PMIX_UINT32);
-    id = 5252;
-    prte_set_attribute(&jdata->attributes, PRTE_JOB_OWNER_GID, PRTE_ATTR_GLOBAL, &id, PMIX_UINT32);
-    rc = prte_plm_base_job_owner(jdata, PRTE_PROC_MY_NAME, &proxy);
-    CHECK("job_owner: a session's apps keep the owner the master gave them",
-          PRTE_SUCCESS == rc && 5151 == jdata->uid && 5252 == jdata->gid);
     PMIX_RELEASE(jdata);
 
     pmix_pointer_array_set_item(prte_job_data, req->index, NULL);

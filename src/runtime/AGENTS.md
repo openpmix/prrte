@@ -213,14 +213,12 @@ user. Two rules answer them. May it be extended, released, cancelled or
 terminated - managed - is `prte_pmix_server_session_permitted_uid()`: root,
 the DVM's own user, or the owner. May a job be placed on its nodes, or may
 it be seen in a query - used - is `prte_pmix_server_session_usable_uid()`:
-those, and a member of the owner's group. The scheduler, when one is
-attached, may do either with any. The group counts only when it was **named** for
-the session - `PMIX_ALLOC_GID` on the allocation request, or the
-scheduler's on an instantiate - which `PRTE_SESSION_FLAG_GROUP_ACCESS`
+those, and a member of the owner's group. The group counts only when it was **named** for
+the session - `PMIX_ALLOC_GID` on the allocation request - which `PRTE_SESSION_FLAG_GROUP_ACCESS`
 records. One filled in from the requester's own primary group
 (`prte_ras_base_alloc_owner()`, which notes it in
 `prte_pmix_server_req_t.alloc_gid_named`) is kept as `owner_gid` and sent
-to any scheduler as the group charged, but grants its members nothing: that
+to any resource manager as the group charged, but grants its members nothing: that
 group is often one every user on the system is in, and saying nothing about
 groups is not asking to share. `prte_job_t.uid` is recorded when a tool
 connects, from the `PMIX_USERID` its PMIx server established, and descends
@@ -249,14 +247,6 @@ id that is about to be granted. A loop that walks `prte_sessions` itself
 meets pending sessions and has to decide for itself - `apply_to_all()` in
 `pmix_server_session.c` skips them. `test_session_pending` in
 `test/unit/runtime` pins all of it.
-
-Note the trap any comparison with the scheduler's name has stepped in:
-**`PMIX_CHECK_NSPACE` answers "true" when either side is an empty
-nspace** — that is its wildcard rule.
-`prte_pmix_server_globals.scheduler.nspace` is empty until a scheduler
-connects, so testing it unguarded declares every namespace to be the
-scheduler on every DVM running without one. Guard any such comparison with
-`PMIX_NSPACE_INVALID` first.
 
 ---
 

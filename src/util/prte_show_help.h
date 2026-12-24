@@ -90,9 +90,7 @@ PRTE_EXPORT int prte_show_help(const pmix_nspace_t nspace,
  * Each scopes duplicate suppression to the job the request is about, or
  * the requester's own: two tools that make the same mistake are each told.
  *
- * A requester this DVM has no connection for - the scheduler made the
- * request on the requester's behalf - is reached through the scheduler,
- * with PMIX_REQUESTOR naming it. A requester that has gone is reached
+ * A requester that has gone is reached
  * nowhere but the master's own stderr: the message is never handed to
  * anybody else instead.
  *

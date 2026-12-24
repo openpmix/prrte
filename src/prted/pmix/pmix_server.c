@@ -136,7 +136,6 @@ static pmix_server_module_t pmix_server = {
     .allocate = pmix_server_alloc_fn,
     .client_connected2 = pmix_server_client_connected2_fn,
     .session_control = pmix_server_session_ctrl_fn,
-    .resource_block = pmix_server_resource_block_fn
 };
 
 typedef struct {
@@ -398,7 +397,6 @@ static char *prte_attrs_session[] = {"PMIX_SESSION_CTRL_ID",
                                      "PMIX_SESSION_PAUSE",
                                      "PMIX_SESSION_RESUME",
                                      "PMIX_SESSION_TERMINATE",
-                                     "PMIX_SESSION_COMPLETE",
                                      "PMIX_SESSION_PREEMPT",
                                      "PMIX_SESSION_RESTORE",
                                      "PMIX_SESSION_SIGNAL",
@@ -583,11 +581,6 @@ void pmix_server_register_params(void)
                                       "new one is answered as not found at once (default 1024)",
                                       PMIX_MCA_BASE_VAR_TYPE_UNSIGNED_INT,
                                       &prte_pmix_server_globals.dmdx_job_wait_max);
-
-    /* The users a scheduler may run as besides root and our own. A v5.0
-     * DVM is single-user (see no_foreign_tools above), so there are none
-     * and this is not an MCA parameter. */
-    prte_pmix_server_globals.scheduler_uids = NULL;
 
     /* whether or not to generate device distances */
     (void) pmix_mca_base_var_register("prte", "pmix", NULL, "generate_distances",
@@ -803,115 +796,6 @@ static void regcbfunc(pmix_status_t status, size_t ref, void *cbdata)
     PRTE_PMIX_WAKEUP_THREAD(lock);
 }
 
-#if defined(PMIX_ALLOC_TIMEOUT_WARNING)
-/* Relay the scheduler's allocation-timeout warning to the process that
- * requested the allocation. PRRTE is a pure relay here: it neither sets the
- * timeout nor generates the warning, only re-emits it as a directed event to
- * the recorded requestor. */
-static void _alloc_timeout_warning(int sd, short args, void *cbdata)
-{
-    prte_pmix_server_op_caddy_t *cd = (prte_pmix_server_op_caddy_t *) cbdata;
-    size_t n, idx, nrinfo;
-    char *alloc_id = NULL;
-    uint32_t time_remaining = 0;
-    bool have_time = false;
-    prte_session_t *session;
-    pmix_info_t *rinfo;
-    pmix_data_array_t parray;
-    pmix_proc_t ptarg;
-    pmix_status_t rc;
-    PRTE_HIDE_UNUSED_PARAMS(sd, args);
-
-    PMIX_ACQUIRE_OBJECT(cd);
-
-    for (n = 0; n < cd->ninfo; n++) {
-        if (PMIx_Check_key(cd->info[n].key, PMIX_ALLOC_ID)) {
-            if (PMIX_STRING == cd->info[n].value.type) {
-                alloc_id = cd->info[n].value.data.string;
-            }
-        } else if (PMIx_Check_key(cd->info[n].key, PMIX_TIME_REMAINING)) {
-            if (PMIX_SUCCESS == PMIx_Value_get_number(&cd->info[n].value, &time_remaining,
-                                                      PMIX_UINT32)) {
-                have_time = true;
-            }
-        }
-    }
-    if (NULL == alloc_id) {
-        goto done;
-    }
-    session = prte_get_session_object_from_id(alloc_id);
-    if (NULL == session || PMIX_RANK_INVALID == session->requestor.rank) {
-        goto done;
-    }
-
-    /* assemble a directed (custom-range) notification to the requestor only.
-     * The event carries "prte.notify.donotloop" so our own notify_event
-     * server upcall short-circuits instead of thread-shifting and re-xcasting
-     * it -- the requestor is a tool local to this HNP, so PMIx delivers the
-     * event locally.  Without the marker the blocking PMIx_Notify_event below
-     * (on the progress thread) would deadlock against the deferred upcall
-     * handler (see the AGENTS.md rule on locally-originated notifications). */
-    nrinfo = 3;  /* custom range + alloc id + donotloop marker */
-    if (NULL != session->user_refid) {
-        nrinfo++;
-    }
-    if (have_time) {
-        nrinfo++;
-    }
-    PMIX_INFO_CREATE(rinfo, nrinfo);
-    idx = 0;
-    PMIX_LOAD_PROCID(&ptarg, session->requestor.nspace, session->requestor.rank);
-    parray.type = PMIX_PROC;
-    parray.size = 1;
-    parray.array = &ptarg;
-    /* PMIX_INFO_LOAD deep-copies the data array, so the stack copy is fine */
-    PMIX_INFO_LOAD(&rinfo[idx++], PMIX_EVENT_CUSTOM_RANGE, &parray, PMIX_DATA_ARRAY);
-    PMIX_INFO_LOAD(&rinfo[idx++], PMIX_ALLOC_ID, session->alloc_refid, PMIX_STRING);
-    /* keep delivery local: do not loop back through our own server upcall */
-    PMIX_INFO_LOAD(&rinfo[idx++], "prte.notify.donotloop", NULL, PMIX_BOOL);
-    if (NULL != session->user_refid) {
-        PMIX_INFO_LOAD(&rinfo[idx++], PMIX_ALLOC_REQ_ID, session->user_refid, PMIX_STRING);
-    }
-    if (have_time) {
-        PMIX_INFO_LOAD(&rinfo[idx++], PMIX_TIME_REMAINING, &time_remaining, PMIX_UINT32);
-    }
-    rc = PMIx_Notify_event(PMIX_ALLOC_TIMEOUT_WARNING, PRTE_PROC_MY_NAME,
-                           PMIX_RANGE_CUSTOM, rinfo, nrinfo, NULL, NULL);
-    if (PMIX_SUCCESS != rc && PMIX_OPERATION_SUCCEEDED != rc) {
-        PMIX_ERROR_LOG(rc);
-    }
-    PMIX_INFO_FREE(rinfo, nrinfo);
-
-done:
-    if (NULL != cd->evcbfunc) {
-        cd->evcbfunc(PMIX_EVENT_ACTION_COMPLETE, NULL, 0, NULL, NULL, cd->cbdata);
-    }
-    PMIX_RELEASE(cd);
-}
-
-static void alloc_timeout_warning_hdlr(size_t evhdlr_registration_id, pmix_status_t status,
-                                       const pmix_proc_t *source, pmix_info_t info[], size_t ninfo,
-                                       pmix_info_t *results, size_t nresults,
-                                       pmix_event_notification_cbfunc_fn_t cbfunc, void *cbdata)
-{
-    prte_pmix_server_op_caddy_t *cd;
-    PRTE_HIDE_UNUSED_PARAMS(evhdlr_registration_id, status, source, results, nresults);
-
-    /* this executes on the PMIx progress thread, and we must access
-     * the session tracker - shift to our event base. The info array
-     * remains valid until we invoke the notification callback, so
-     * carry the pointers across */
-    cd = PMIX_NEW(prte_pmix_server_op_caddy_t);
-    cd->info = info;
-    cd->ninfo = ninfo;
-    cd->evcbfunc = cbfunc;
-    cd->cbdata = cbdata;
-    prte_event_set(prte_event_base, &(cd->ev), -1, PRTE_EV_WRITE, _alloc_timeout_warning, cd);
-    PMIX_POST_OBJECT(cd);
-    prte_event_active(&(cd->ev), PRTE_EV_WRITE, 1);
-}
-#endif
-
 /*
  * Initialize global variables used w/in the server.
  */
@@ -1016,25 +900,10 @@ int pmix_server_init(void)
     pmix_pointer_array_init(&prte_pmix_server_globals.remote_reqs, 128, INT_MAX, 2);
     PMIX_CONSTRUCT(&prte_pmix_server_globals.notifications, pmix_list_t);
     prte_pmix_server_globals.server = *PRTE_NAME_INVALID;
-    prte_pmix_server_globals.scheduler_connected = false;
-    prte_pmix_server_globals.scheduler_lookup_done = false;
-    prte_pmix_server_globals.scheduler_directives = NULL;
-    prte_pmix_server_globals.nscheddirs = 0;
     prte_pmix_server_globals.primary_server = *PRTE_NAME_INVALID;
     prte_pmix_server_globals.primary_server_set = false;
-    prte_pmix_server_globals.sched_uids = NULL;
-    prte_pmix_server_globals.nsched_uids = 0;
     prte_pmix_server_globals.dvm_access = NULL;
 
-    /* only the master accepts a scheduler. Its users are looked up now -
-     * a name lookup may block, which a connection being accepted on the
-     * progress thread cannot - and one naming nobody stops us here */
-    if (PRTE_PROC_IS_MASTER) {
-        rc = prte_pmix_server_scheduler_uids_resolve();
-        if (PRTE_SUCCESS != rc) {
-            return rc;
-        }
-    }
     PMIX_INFO_LIST_START(ilist);
 
     /* tell the server our hostname so we agree on it */
@@ -1238,21 +1107,6 @@ int pmix_server_init(void)
                 rc = prte_pmix_convert_status(prc);
                 return rc;
             }
-            // connect to scheduler if one is around
-            PMIX_INFO_LIST_ADD(prc, ilist, PMIX_CONNECT_TO_SCHEDULER,
-                               NULL, PMIX_BOOL);
-            if (PMIX_SUCCESS != prc) {
-                PMIX_INFO_LIST_RELEASE(ilist);
-                rc = prte_pmix_convert_status(prc);
-                return rc;
-            }
-            PMIX_INFO_LIST_ADD(prc, ilist, PMIX_TOOL_CONNECT_OPTIONAL,
-                               NULL, PMIX_BOOL);
-            if (PMIX_SUCCESS != prc) {
-                PMIX_INFO_LIST_RELEASE(ilist);
-                rc = prte_pmix_convert_status(prc);
-                return rc;
-            }
         }
 
     } else {
@@ -1397,36 +1251,6 @@ int pmix_server_init(void)
     }
     rc = PRTE_SUCCESS;
 
-    /* A persistent system controller asked PMIx to attach to a scheduler if
-     * one is around (PMIX_CONNECT_TO_SCHEDULER, above). PMIx does so inside
-     * PMIx_server_init and makes the scheduler its primary server, but says
-     * nothing to us - the tool-connected upcall that records a scheduler
-     * attaching to US never runs for a connection we made. Left unrecorded,
-     * the first request bound for the scheduler (prte_pmix_set_scheduler)
-     * tried to attach all over again and was refused PMIX_ERR_EXISTS, and a
-     * session-control directive from the scheduler was not recognized as
-     * the scheduler's. The primary server is the first PMIx lists. */
-    if (PRTE_PROC_IS_MASTER && prte_persistent && prte_pmix_server_globals.system_controller) {
-        pmix_proc_t *servers = NULL;
-        size_t nservers = 0;
-
-        prc = PMIx_tool_get_servers(&servers, &nservers);
-        if (PMIX_SUCCESS == prc && 0 < nservers && NULL != servers) {
-            PMIX_XFER_PROCID(&prte_pmix_server_globals.scheduler, &servers[0]);
-            prte_pmix_server_globals.scheduler_connected = true;
-            prte_pmix_server_globals.scheduler_lookup_done = true;
-            PMIX_XFER_PROCID(&prte_pmix_server_globals.primary_server, &servers[0]);
-            prte_pmix_server_globals.primary_server_set = true;
-            pmix_output_verbose(2, prte_pmix_server_globals.output,
-                                "%s attached to scheduler %s at startup",
-                                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
-                                PRTE_NAME_PRINT(&servers[0]));
-        }
-        if (NULL != servers) {
-            PMIX_PROC_FREE(servers, nservers);
-        }
-    }
-
     /* find out what version of PMIx is being used - note that
      * it is NOT an error to not be able to retrieve this
      * value as it just means the PMIx library pre-dates
@@ -1515,21 +1339,6 @@ int pmix_server_init(void)
         return prte_pmix_convert_status(prc);
     }
 
-#if defined(PMIX_ALLOC_TIMEOUT_WARNING)
-    /* register the allocation-timeout-warning relay handler */
-    PRTE_PMIX_CONSTRUCT_LOCK(&lock);
-    prc = PMIX_ALLOC_TIMEOUT_WARNING;
-    ninfo = 1;
-    PMIX_INFO_CREATE(info, ninfo);
-    PMIX_INFO_LOAD(&info[0], PMIX_EVENT_HDLR_NAME, "ALLOC-TIMEOUT-WARNING", PMIX_STRING);
-    PMIx_Register_event_handler(&prc, 1, info, ninfo, alloc_timeout_warning_hdlr, regcbfunc, &lock);
-    PRTE_PMIX_WAIT_THREAD(&lock);
-    prc = lock.status;
-    PRTE_PMIX_DESTRUCT_LOCK(&lock);
-    PMIX_INFO_FREE(info, ninfo);
-    rc = prte_pmix_convert_status(prc);
-#endif
-
     return rc;
 }
 
@@ -1590,7 +1399,7 @@ void pmix_server_start(void)
          * deliver its own show_help, so it renders and sends it here */
         PRTE_RML_RECV(PRTE_NAME_WILDCARD, PRTE_RML_TAG_SHOW_HELP,
                       PRTE_RML_PERSISTENT, prte_show_help_recv, NULL);
-        /* setup recv for scheduler requests */
+        /* setup recv for allocation and session requests */
         PRTE_RML_RECV(PRTE_NAME_WILDCARD, PRTE_RML_TAG_SCHED,
                       PRTE_RML_PERSISTENT, pmix_server_sched, NULL);
         /* setup recv for queries relayed by a daemon - slot counts, node
@@ -1634,19 +1443,10 @@ void pmix_server_finalize(void)
     /* finalize our local data server */
     prte_data_server_finalize();
 
-    free(prte_pmix_server_globals.sched_uids);
-    prte_pmix_server_globals.sched_uids = NULL;
-    prte_pmix_server_globals.nsched_uids = 0;
     prte_pmix_server_access_release_dvm();
 
     /* and the users we judged access for */
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.users);
-
-    if (NULL != prte_pmix_server_globals.scheduler_directives) {
-        PMIX_INFO_FREE(prte_pmix_server_globals.scheduler_directives,
-                       prte_pmix_server_globals.nscheddirs);
-        prte_pmix_server_globals.nscheddirs = 0;
-    }
 
     /* cleanup collectives.  A request may still have a timer armed - the
      * two-second dmodex retry cycle, or a caller's timeout - and libevent
@@ -2565,7 +2365,7 @@ static void pmix_server_dmdx_resp(int status, pmix_proc_t *sender,
     /* The index arrived on the wire, and the slot it names is reused the
      * moment its previous occupant is retired - so a response that crossed
      * with a retirement can name a live request of an entirely different
-     * kind.  local_reqs holds the scheduler relays too, and completing one
+     * kind.  local_reqs holds the relayed requests too, and completing one
      * of those here would retire it without answering the daemon waiting on
      * it.  mdxcbfunc is the discriminator: PRTE_DMX_REQ is the only thing
      * that builds a direct-modex request and it always sets one, and no
@@ -2605,7 +2405,7 @@ static void pmix_server_dmdx_resp(int status, pmix_proc_t *sender,
          * operations that name no target at all - monitor, publish/lookup,
          * spawn, tool connection - carry the {"", PMIX_RANK_INVALID}
          * sentinel, and an empty nspace is PMIx's wildcard, so they match
-         * every namespace.  Worse, the scheduler relays - allocate,
+         * every namespace.  Worse, the relayed requests - allocate,
          * session control, group context id - deliberately record the
          * REQUESTING proc in tproc, which is a real identity that sails
          * past a sentinel check: a job-level fetch (rank WILDCARD) for the
@@ -2959,18 +2759,6 @@ static void _relayed_session_ctrl(int sd, short args, void *cbdata)
     prte_pmix_server_session_ctrl_local(req);
 }
 
-/* Pass a relayed resource-block definition on to the scheduler from the
- * progress thread: doing so may attach to the scheduler, which is no work for
- * an RML receive callback, so it is posted like the branches above */
-static void _relayed_resblk(int sd, short args, void *cbdata)
-{
-    prte_pmix_server_req_t *req = (prte_pmix_server_req_t *) cbdata;
-    PRTE_HIDE_UNUSED_PARAMS(sd, args);
-
-    PMIX_ACQUIRE_OBJECT(req);
-    prte_pmix_server_resource_block_forward(req);
-}
-
 static void send_alloc_resp(pmix_status_t status,
                             pmix_info_t info[], size_t ninfo,
                             void *cbdata,
@@ -3001,7 +2789,7 @@ static void send_alloc_resp(pmix_status_t status,
     PRTE_PMIX_THREADSHIFT(cd, prte_event_base, _send_alloc_resp);
 }
 
-/* Answer a relayed scheduler request that we could not even parse.
+/* Answer a relayed request that we could not even parse.
  *
  * The requesting daemon is holding a tracker under the index it sent us and
  * nothing else will ever complete it, so an error reply is the only thing
@@ -3058,10 +2846,6 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
     prte_pmix_server_req_t *req = NULL;
     size_t ctxid;
     int refid;
-    pmix_resource_block_directive_t rbdir = 0;
-    char *block = NULL;
-    pmix_resource_unit_t *units = NULL;
-    size_t nunits = 0;
     PRTE_HIDE_UNUSED_PARAMS(status, tg, cbdata);
 
     /* unpack the command */
@@ -3102,38 +2886,6 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
         /* session control request */
         cnt = 1;
         rc = PMIx_Data_unpack(NULL, buffer, &sessionID, &cnt, PMIX_UINT32);
-        if (PMIX_SUCCESS != rc) {
-            PMIX_ERROR_LOG(rc);
-            goto reply;
-        }
-    } else if (PRTE_PMIX_RESBLK == cmd) {
-        /* a resource-block definition: the directive, the block's name and
-         * its units - see the matching pack in prte_server_send_request() */
-        cnt = 1;
-        rc = PMIx_Data_unpack(NULL, buffer, &rbdir, &cnt, PMIX_RESBLOCK_DIRECTIVE);
-        if (PMIX_SUCCESS == rc) {
-            cnt = 1;
-            rc = PMIx_Data_unpack(NULL, buffer, &block, &cnt, PMIX_STRING);
-        }
-        if (PMIX_SUCCESS == rc && NULL == block) {
-            rc = PMIX_ERR_BAD_PARAM;
-        }
-        if (PMIX_SUCCESS == rc) {
-            cnt = 1;
-            rc = PMIx_Data_unpack(NULL, buffer, &nunits, &cnt, PMIX_SIZE);
-        }
-        if (PMIX_SUCCESS == rc && !prte_pmix_count_fits(buffer, nunits)) {
-            rc = PMIX_ERR_BAD_PARAM;
-        }
-        if (PMIX_SUCCESS == rc && 0 < nunits) {
-            units = PMIx_Resource_unit_create(nunits);
-            if (NULL == units) {
-                rc = PMIX_ERR_NOMEM;
-            } else {
-                cnt = (int32_t) nunits;
-                rc = PMIx_Data_unpack(NULL, buffer, units, &cnt, PMIX_RESOURCE_UNIT);
-            }
-        }
         if (PMIX_SUCCESS != rc) {
             PMIX_ERROR_LOG(rc);
             goto reply;
@@ -3212,34 +2964,6 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
         return;
     }
 
-    if (PRTE_PMIX_RESBLK == cmd) {
-        req = PMIX_NEW(prte_pmix_server_req_t);
-        pmix_asprintf(&req->operation, "RESOURCE BLOCK: %s %s",
-                      PMIx_Resource_block_directive_string(rbdir), block);
-        req->rbdir = rbdir;
-        req->block = block;
-        block = NULL;
-        req->units = units;
-        req->nunits = nunits;
-        units = NULL;
-        req->remote_index = refid;
-        req->copy = true;
-        req->info = info;
-        req->ninfo = ninfo;
-        PMIX_PROC_LOAD(&req->proxy, sender->nspace, sender->rank);
-        PMIX_PROC_LOAD(&req->tproc, source.nspace, source.rank);
-        /* answered through send_alloc_resp, which takes the reference the
-         * request was created with - so, as on the session-control branch
-         * below, no extra retain */
-        req->local_index = pmix_pointer_array_add(&prte_pmix_server_globals.local_reqs, req);
-        req->infocbfunc = send_alloc_resp;
-        req->cbdata = req;
-        prte_event_set(prte_event_base, &req->ev, -1, PRTE_EV_WRITE, _relayed_resblk, req);
-        PMIX_POST_OBJECT(req);
-        prte_event_active(&req->ev, PRTE_EV_WRITE, 1);
-        return;
-    }
-
     if (PRTE_PMIX_ALLOC_REQ == cmd) {
         req = PMIX_NEW(prte_pmix_server_req_t);
         pmix_asprintf(&req->operation, "ALLOCATE: %s",
@@ -3291,40 +3015,21 @@ static void pmix_server_sched(int status, pmix_proc_t *sender,
     req->infocbfunc = send_alloc_resp;
     req->cbdata = req;
 
-    /* see whether a scheduler is available to us - this is allowed to fail,
-     * since a DVM running without one is its own authority over its sessions */
-    rc = prte_pmix_set_scheduler();
-
-    /* A directive that originated with the scheduler is a directive to this
-     * DVM and is executed here; so is one from anybody else when there is no
-     * scheduler to defer to. This has to match the decision pass_request()
-     * makes for a request that arrives at the master directly, or the same
-     * request would be served or refused depending on which daemon the caller
-     * happened to be attached to. */
-    if (PMIX_SUCCESS != rc || prte_pmix_server_is_scheduler(&req->tproc)) {
-        /* Hand it to the progress thread; it takes over the request from
-         * there, answering through send_alloc_resp.
-         *
-         * Take the extra reference the allocation branch above takes, and for
-         * the same reason: completing through send_alloc_resp consumes TWO
-         * releases - the explicit one in _send_alloc_resp and the one its
-         * caddy's destructor performs - whereas the answering side here
-         * (answer_request) drops only the reference the request was created
-         * with. Without this the last release runs the destructor while the
-         * object lock is held, and the DVM master deadlocks against itself. */
-        PMIX_RETAIN(req);
-        prte_event_set(prte_event_base, &req->ev, -1, PRTE_EV_WRITE,
-                       _relayed_session_ctrl, req);
-        PMIX_POST_OBJECT(req);
-        prte_event_active(&req->ev, PRTE_EV_WRITE, 1);
-        return;
-    }
-
-    rc = PMIx_Session_control(sessionID, req->info, req->ninfo,
-                              send_alloc_resp, req);
-    if (PMIX_SUCCESS != rc) {
-        goto reply;
-    }
+    /* Hand it to the progress thread; it takes over the request from
+     * there, answering through send_alloc_resp.
+     *
+     * Take the extra reference the allocation branch above takes, and for
+     * the same reason: completing through send_alloc_resp consumes TWO
+     * releases - the explicit one in _send_alloc_resp and the one its
+     * caddy's destructor performs - whereas the answering side here
+     * (answer_request) drops only the reference the request was created
+     * with. Without this the last release runs the destructor while the
+     * object lock is held, and the DVM master deadlocks against itself. */
+    PMIX_RETAIN(req);
+    prte_event_set(prte_event_base, &req->ev, -1, PRTE_EV_WRITE,
+                   _relayed_session_ctrl, req);
+    PMIX_POST_OBJECT(req);
+    prte_event_active(&req->ev, PRTE_EV_WRITE, 1);
     return;
 
 reply:
@@ -3334,16 +3039,12 @@ reply:
          * can still answer, and must: the daemon that relayed this to us is
          * holding a request under that index on behalf of a blocked client. */
         pmix_output_verbose(2, prte_pmix_server_globals.output,
-                            "%s unable to parse relayed scheduler command from %s: %s",
+                            "%s unable to parse relayed request from %s: %s",
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(sender),
                             PMIx_Error_string(rc));
         send_sched_error(sender, refid, rc);
         if (0 < ninfo) {
             PMIX_INFO_FREE(info, ninfo);
-        }
-        free(block);
-        if (NULL != units) {
-            PMIx_Resource_unit_free(units, nunits);
         }
     } else {
         /* send an error response */
@@ -3475,10 +3176,6 @@ static void rqcon(prte_pmix_server_req_t *p)
     p->pid = 0;
     p->allocdir = 0;
     p->sessionID = UINT32_MAX;
-    p->rbdir = 0;
-    p->block = NULL;
-    p->units = NULL;
-    p->nunits = 0;
     p->info = NULL;
     p->ninfo = 0;
     p->monitor = NULL;
@@ -3532,12 +3229,6 @@ static void rqdes(prte_pmix_server_req_t *p)
     }
     if (NULL != p->info && p->copy) {
         PMIX_INFO_FREE(p->info, p->ninfo);
-    }
-    if (NULL != p->block) {
-        free(p->block);
-    }
-    if (NULL != p->units) {
-        PMIx_Resource_unit_free(p->units, p->nunits);
     }
     if (NULL != p->monitor && p->moncopy) {
         PMIX_INFO_FREE(p->monitor, 1);

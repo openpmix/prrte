@@ -231,13 +231,8 @@ ready, with no map to describe. Reaching `INIT` is what says the job is
 going to be launched.
 
 **A job's owner is decided here.** It is the owner of the job that asked
-for it (the `PRTE_JOB_LAUNCH_PROXY`), with one exception: the apps of a
-session the scheduler instantiated arrive already naming their owner, as
-`PRTE_JOB_OWNER_UID`/`_GID` - the user the scheduler named with
-`PMIX_ALLOC_UID`/`_GID` (`build_session_job()` in
-`src/prted/pmix/pmix_server_session.c`). Those are taken only from a job
-the master built itself (`sender` is the master); on a job from any other
-sender they are removed before the owner is decided. Everything after this
+for it (the `PRTE_JOB_LAUNCH_PROXY`). An owner a job arrives with
+(`PRTE_JOB_OWNER_UID`/`_GID`) is removed before that is decided. Everything after this
 point - the user the job runs as, the directives it may carry, the
 reservations it may use - is judged by that owner.
 
@@ -247,7 +242,7 @@ requester's job the master does not hold** (`requester-unknown`,
 answer: `prte_pmix_server_job_owner()` reads an unset owner as the DVM's
 own user, so the job would run as the DVM rather than as whoever asked.
 Only a job the DVM asks for itself (prterun's, whose requester is in our
-own namespace) and a session's apps the master built take an owner without
+own namespace) takes an owner without
 that lookup; a singleton's job, which records no owner, passes its unset
 one on, and that is our user's, as the singleton is. `test_plm`'s
 `test_job_owner` covers each case.

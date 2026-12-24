@@ -11,11 +11,8 @@
 /*
  * Drive PMIx_Session_control against a running DVM.
  *
- * Sessions are the scheduler's business, so a DVM that has a scheduler
- * attached forwards everything this tool asks to that scheduler. Run against
- * a DVM with no scheduler - the ordinary "prte --daemonize" case - the DVM
- * master is its own authority and executes the request itself, which is what
- * makes this usable as a test client.
+ * The DVM master is the authority over its own sessions, so this works
+ * against an ordinary "prte --daemonize".
  *
  *   sessionctrl instantiate <id> [--hosts LIST] [--time SPEC] [--sep]
  *                                [--inherit DISP] [--alloc-id ID]
@@ -30,9 +27,8 @@
  *
  * <id> may be given as "all" to address every session under our control.
  *
- * This tool stands in for a scheduler, and a scheduler names the allocation
- * it instantiates with its own PMIX_ALLOC_ID - the DVM refuses an
- * instantiation without one. --alloc-id gives it; by default the tool uses
+ * An instantiation names the allocation it makes with a PMIX_ALLOC_ID - the
+ * DVM refuses one without it. --alloc-id gives it; by default the tool uses
  * "sessionctrl.<id>".
  */
 

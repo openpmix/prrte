@@ -78,7 +78,7 @@ BEGIN_C_DECLS
 #define PRTE_CLI_NO_READY_MSG           "no-ready-msg"              // none
 #define PRTE_CLI_DAEMONIZE              "daemonize"                 // none
 #define PRTE_CLI_SYSTEM_SERVER          "system-server"             // none
-#define PRTE_CLI_SCHEDULER              "scheduler"                 // required
+
 #define PRTE_CLI_SET_SID                "set-sid"                   // none
 #define PRTE_CLI_REPORT_PID             "report-pid"                // required
 #define PRTE_CLI_REPORT_URI             "report-uri"                // required
@@ -166,13 +166,11 @@ BEGIN_C_DECLS
 #define PRTE_CLI_TREE_SPAWN             "tree-spawn"                // required
 #define PRTE_CLI_PLM                    "plm"                       // required
 
-
 /* define accepted synonyms - these must be defined on the schizo component's
  * command line in order to be accepted, but PRRTE will automatically translate
  * them to their accepted synonym */
 #define PRTE_CLI_MACHINEFILE    "machinefile"       // synonym for "hostfile"
 #define PRTE_CLI_WD             "wd"                // synonym for "wdir
-
 
 /* define the command line directives PRRTE recognizes */
 
@@ -205,7 +203,6 @@ BEGIN_C_DECLS
 #define PRTE_CLI_LOCALITY   "locality"
 #define PRTE_CLI_BANDWIDTH  "bandwidth"
 #define PRTE_CLI_LATENCY    "latency"
-
 
 // Output directives
 #define PRTE_CLI_TAG        "tag"
@@ -254,7 +251,6 @@ BEGIN_C_DECLS
 #define PRTE_CLI_AGG_HELP           "aggregate-help-messages"       // optional arg
 #define PRTE_CLI_NOTIFY_ERRORS      "notifyerrors"                  // optional flag
 #define PRTE_CLI_OUTPUT_PROCTABLE   "output-proctable"              // optional arg
-
 
 /* define the command line qualifiers PRRTE recognizes */
 
