@@ -35,6 +35,12 @@
 #    include <sys/types.h>
 #endif
 #include <ctype.h>
+#if defined(__APPLE__) || defined(__FreeBSD__)
+#    include <sys/sysctl.h>
+#    if defined(__FreeBSD__)
+#        include <sys/user.h>
+#    endif
+#endif
 
 #include "src/mca/base/pmix_base.h"
 #include "src/mca/base/pmix_mca_base_var.h"
@@ -297,4 +303,63 @@ int prte_proc_info_finalize(void)
 
     init = false;
     return PRTE_SUCCESS;
+}
+
+/* The parent of a process on this node, or 0 if it has none or there is no
+ * finding out */
+static pid_t parent_of(pid_t pid)
+{
+#if defined(__APPLE__) || defined(__FreeBSD__)
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, (int) pid};
+    struct kinfo_proc kp;
+    size_t len = sizeof(kp);
+
+    /* for no such process, the call succeeds and returns nothing */
+    if (0 != sysctl(mib, 4, &kp, &len, NULL, 0) || sizeof(kp) != len) {
+        return 0;
+    }
+#    if defined(__APPLE__)
+    return kp.kp_eproc.e_ppid;
+#    else
+    return kp.ki_ppid;
+#    endif
+#else
+    char path[64], line[512], *ptr;
+    FILE *fp;
+    size_t len;
+    long ppid;
+
+    snprintf(path, sizeof(path), "/proc/%ld/stat", (long) pid);
+    fp = fopen(path, "re");
+    if (NULL == fp) {
+        return 0;
+    }
+    len = fread(line, 1, sizeof(line) - 1, fp);
+    fclose(fp);
+    line[len] = '\0';
+    /* "pid (command) state ppid ..." - the command may itself hold spaces
+     * and parentheses, so the fields are counted from the last one */
+    ptr = strrchr(line, ')');
+    if (NULL == ptr || 1 != sscanf(ptr + 1, " %*c %ld", &ppid)) {
+        return 0;
+    }
+    return (pid_t) ppid;
+#endif
+}
+
+bool prte_pid_descends_from(pid_t pid, pid_t ancestor)
+{
+    int depth;
+
+    if (0 >= pid || 0 >= ancestor) {
+        return false;
+    }
+    /* bounded, as pids can be reused while we look */
+    for (depth = 0; 0 < pid && depth < 1024; depth++) {
+        if (pid == ancestor) {
+            return true;
+        }
+        pid = parent_of(pid);
+    }
+    return false;
 }

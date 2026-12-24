@@ -134,6 +134,7 @@ static void prted_abort(int error_code, char *fmt, ...)
     pmix_data_buffer_t *alert;
     pmix_rank_t null = PMIX_RANK_INVALID;
     prte_proc_state_t state = PRTE_PROC_STATE_CALLED_ABORT;
+    prte_conn_type_t conn = PRTE_CONN_NONE;
     prte_timer_t *timer;
     int rc;
 
@@ -203,6 +204,13 @@ static void prted_abort(int error_code, char *fmt, ...)
     }
     /* pack our exit code */
     rc = PMIx_Data_pack(NULL, alert, &error_code, 1, PMIX_INT32);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+        PMIX_DATA_BUFFER_RELEASE(alert);
+        goto cleanup;
+    }
+    /* a daemon connects to no PMIx server as a proc of its job */
+    rc = PMIx_Data_pack(NULL, alert, &conn, 1, PMIX_UINT8);
     if (PMIX_SUCCESS != rc) {
         PMIX_ERROR_LOG(rc);
         PMIX_DATA_BUFFER_RELEASE(alert);

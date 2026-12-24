@@ -4286,18 +4286,52 @@ static pmix_status_t connect_client(const pmix_proc_t *proc, void *object, pid_t
     return (PMIX_SUCCESS != rc) ? rc : (client_answered ? client_status : PMIX_ERR_TIMEOUT);
 }
 
-/* A singleton started itself, so its connection is the only thing that says
- * what its pid is, and it is recorded whether or not pids are to be matched.
- * The pid of a process we started is ours to know: it is compared if asked
- * for, and never replaced. */
+static void tool_answer(pmix_status_t status, pmix_proc_t *proc, void *cbdata)
+{
+    PRTE_HIDE_UNUSED_PARAMS(proc, cbdata);
+    client_status = status;
+    client_answered = true;
+}
+
+/* ...and the tool proc the same way. A pid of 0 is one PMIx could not give */
+static pmix_status_t connect_tool(const pmix_proc_t *proc, pid_t pid)
+{
+    pmix_info_t info[5];
+    uint32_t uid = (uint32_t) prte_process_info.euid;
+    uint32_t gid = (uint32_t) prte_process_info.egid;
+    int spins;
+
+    PMIX_INFO_LOAD(&info[0], PMIX_USERID, &uid, PMIX_UINT32);
+    PMIX_INFO_LOAD(&info[1], PMIX_GRPID, &gid, PMIX_UINT32);
+    PMIX_INFO_LOAD(&info[2], PMIX_NSPACE, proc->nspace, PMIX_STRING);
+    PMIX_INFO_LOAD(&info[3], PMIX_RANK, &proc->rank, PMIX_PROC_RANK);
+    PMIX_INFO_LOAD(&info[4], PMIX_PROC_PID, &pid, PMIX_PID);
+    client_answered = false;
+    pmix_tool_connected_fn(info, (0 == pid) ? 4 : 5, tool_answer, NULL);
+    for (spins = 0; !client_answered && spins < 1000; spins++) {
+        prte_event_loop(prte_event_base, PRTE_EVLOOP_ONCE | PRTE_EVLOOP_NONBLOCK);
+    }
+    PMIX_INFO_DESTRUCT(&info[2]);
+    return client_answered ? client_status : PMIX_ERR_TIMEOUT;
+}
+
+/* A client or tool on a rank comes from the process started for that rank:
+ * the process itself, or a descendant of it, as when a script runs it. A
+ * singleton started itself, so its connection is the only thing that says
+ * what its pid is, and is where it is recorded. And the first of a job's
+ * processes to connect makes it a job of clients or of tools for good. */
 static int test_client_pid(void)
 {
     int failures = 0;
-    bool made_array = false, saved_match = prte_pmix_server_globals.require_pid_match;
+    bool made_array = false;
     char *saved_singleton = prte_pmix_server_globals.singleton;
     prte_state_base_module_t saved_state = prte_state;
     prte_job_t *jdata;
-    prte_proc_t *proc;
+    prte_proc_t *proc, *hdmn;
+    prte_node_t *hnode;
+    pmix_list_t saved_users = prte_pmix_server_globals.users;
+    prte_proc_type_t saved_type = prte_process_info.proc_type;
+    pid_t parent = getppid(), self = getpid();
     int n;
 
     if (NULL == prte_job_data) {
@@ -4322,31 +4356,71 @@ static int test_client_pid(void)
 
     prte_pmix_server_globals.singleton = "unit-test-client-pid.0";
     for (n = 0; n < 2; n++) {
-        prte_pmix_server_globals.require_pid_match = (1 == n);
         proc->pid = 0;
         CHECK("client-pid/singleton-accepted",
               PMIX_SUCCESS == connect_client(&proc->name, NULL, 4321 + n));
         CHECK("client-pid/singleton-recorded", 4321 + n == proc->pid);
     }
 
-    /* one we started, passed back as the object it was registered with */
+    /* one we started, passed back as the object it was registered with. A
+     * refused one is not marked as registered: that would hold it to
+     * finalizing, and count it toward the job's having registered */
     prte_state.activate_proc_state = client_state;
     client_registered = 0;
     prte_pmix_server_globals.singleton = NULL;
-    proc->pid = 1234;
-    prte_pmix_server_globals.require_pid_match = false;
-    CHECK("client-pid/unmatched-accepted",
-          PMIX_SUCCESS == connect_client(&proc->name, proc, 4321));
-    CHECK("client-pid/ours-kept", 1234 == proc->pid);
-    prte_pmix_server_globals.require_pid_match = true;
-    CHECK("client-pid/unmatched-refused",
-          PMIX_ERR_NOT_SUPPORTED == connect_client(&proc->name, proc, 4321));
-    CHECK("client-pid/matched-accepted",
-          PMIX_SUCCESS == connect_client(&proc->name, proc, 1234));
-    CHECK("client-pid/registered", 3 == client_registered);
+    proc->pid = self;
+    CHECK("client-pid/another-refused",
+          PMIX_ERR_NOT_SUPPORTED == connect_client(&proc->name, proc, parent));
+    CHECK("client-pid/not-registered",
+          0 == client_registered && !PRTE_FLAG_TEST(proc, PRTE_PROC_FLAG_REG));
+    CHECK("client-pid/same-accepted", PMIX_SUCCESS == connect_client(&proc->name, proc, self));
+    CHECK("client-pid/registered",
+          1 == client_registered && PRTE_FLAG_TEST(proc, PRTE_PROC_FLAG_REG));
+    proc->pid = parent;
+    CHECK("client-pid/child-accepted", PMIX_SUCCESS == connect_client(&proc->name, proc, self));
+    CHECK("client-pid/ours-kept", parent == proc->pid);
+
+    /* the job is now one of clients */
+    CHECK("conn-type/client", PRTE_CONN_CLIENT == jdata->conn_type &&
+                                  PRTE_CONN_CLIENT == proc->conn_type);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.users, pmix_list_t);
+    prte_process_info.proc_type = PRTE_PROC_MASTER;
+    hnode = PMIX_NEW(prte_node_t);
+    hdmn = PMIX_NEW(prte_proc_t);
+    PMIX_XFER_PROCID(&hdmn->name, PRTE_PROC_MY_NAME);
+    hnode->daemon = hdmn;
+    proc->node = hnode;
+    CHECK("conn-type/tool-refused", PMIX_ERR_EXISTS == connect_tool(&proc->name, self));
+    CHECK("conn-type/tool-refused-by-master",
+          PRTE_EXISTS == prte_pmix_server_tool_may_join(jdata->nspace, jdata, 0,
+                                                        prte_process_info.euid,
+                                                        PRTE_PROC_MY_NAME->rank));
+
+    /* ...and here one of tools */
+    jdata->conn_type = PRTE_CONN_NONE;
+    proc->conn_type = PRTE_CONN_NONE;
+    proc->pid = self;
+    CHECK("tool-pid/another-refused", PMIX_ERR_EXISTS == connect_tool(&proc->name, parent));
+    CHECK("tool-pid/refused-sets-no-type", PRTE_CONN_NONE == jdata->conn_type);
+    CHECK("tool-pid/same-accepted", PMIX_SUCCESS == connect_tool(&proc->name, self));
+    proc->pid = parent;
+    CHECK("tool-pid/child-accepted", PMIX_SUCCESS == connect_tool(&proc->name, self));
+    CHECK("tool-pid/unknown-accepted", PMIX_SUCCESS == connect_tool(&proc->name, 0));
+    CHECK("conn-type/tool", PRTE_CONN_TOOL == jdata->conn_type &&
+                                PRTE_CONN_TOOL == proc->conn_type);
+    client_registered = 0;
+    CHECK("conn-type/client-refused",
+          PMIX_ERR_NOT_SUPPORTED == connect_client(&proc->name, proc, self));
+    CHECK("conn-type/client-not-registered", 0 == client_registered);
+    proc->node = NULL;
+    hnode->daemon = NULL;
+    PMIX_RELEASE(hdmn);
+    PMIX_RELEASE(hnode);
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.users);
+    prte_pmix_server_globals.users = saved_users;
+    prte_process_info.proc_type = saved_type;
 
     prte_state = saved_state;
-    prte_pmix_server_globals.require_pid_match = saved_match;
     prte_pmix_server_globals.singleton = saved_singleton;
     pmix_pointer_array_set_item(prte_job_data, jdata->index, NULL);
     PMIX_RELEASE(jdata);

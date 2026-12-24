@@ -356,8 +356,8 @@ master it also registers the stack-trace recv; the base
 
 `prte_plm_base_pack_state_for_proc()` and
 `prte_plm_base_pack_state_update()` build the body of the report a daemon
-sends the HNP: per job, the nspace, then `{rank, pid, state, exit_code}`
-per proc, then a `PMIX_RANK_INVALID` terminator. They are deliberately in
+sends the HNP: per job, the nspace, then `{rank, pid, state, exit_code,
+conn_type}` per proc, then a `PMIX_RANK_INVALID` terminator. They are deliberately in
 the same file as `prte_plm_base_recv()`, which is the only thing that
 reads them — the wire carries no format version, so the pair has to
 change in one commit, and there used to be three separate copies of the
@@ -419,8 +419,10 @@ thread-safe on the progress thread) and switches on
   pid, state, exit code or count - and is logged at verbosity 1.
 - **`PRTE_PLM_UPDATE_PROC_STATE`** — daemons report per-proc pid/state/
   exit-code; the handler activates the corresponding proc state.
-- **`PRTE_PLM_REGISTERED_CMD`** — procs registered for sync; advances to
-  `REGISTERED` when all report.
+- **`PRTE_PLM_REGISTERED_CMD`** — procs registered for sync, each as
+  `{rank, conn_type}`; advances to `REGISTERED` when all report. The type,
+  here and in `UPDATE_PROC_STATE`, says whether the proc connected as a
+  client or a tool; a job with both is ended (`note_conn()`).
 - **`PRTE_PLM_READY_FOR_DEBUG_CMD`** — debugger-stop bookkeeping.
 - **`PRTE_PLM_LOCAL_LAUNCH_COMP_CMD`** — a daemon reports its local app
   procs launched (pid + state); advances to `STARTED` on the first and

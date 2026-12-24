@@ -524,13 +524,6 @@ void pmix_server_register_params(void)
                                       PMIX_MCA_BASE_VAR_TYPE_BOOL,
                                       &prte_pmix_server_globals.terminate_connected);
 
-    /* whether or not to require client pid to match */
-    prte_pmix_server_globals.require_pid_match = false;
-    (void) pmix_mca_base_var_register("prte", "pmix", NULL, "require_pid_match",
-                                      "Whether or not to require client pid to match",
-                                      PMIX_MCA_BASE_VAR_TYPE_BOOL,
-                                      &prte_pmix_server_globals.require_pid_match);
-
     /* whether or not to drop a session-level tool rendezvous point */
     prte_pmix_server_globals.session_server = false;
     (void) pmix_mca_base_var_register("prte", "pmix", NULL, "session_server",

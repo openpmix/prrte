@@ -104,6 +104,12 @@ int prte_plm_base_pack_state_for_proc(pmix_data_buffer_t *alert, prte_proc_t *ch
         PMIX_ERROR_LOG(rc);
         return rc;
     }
+    /* pack what it connected as */
+    rc = PMIx_Data_pack(NULL, alert, &child->conn_type, 1, PMIX_UINT8);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+        return rc;
+    }
 
     return PRTE_SUCCESS;
 }
@@ -810,7 +816,7 @@ static void report_refused(const pmix_proc_t *sender, const pmix_proc_t *proc, c
                         "%s %s for %s from %s refused: %s",
                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), what, PRTE_NAME_PRINT(proc),
                         PRTE_NAME_PRINT(sender),
-                        "not from its daemon, or a pid or state no proc can have");
+                        "not from its daemon, or a pid, state or type no proc can have");
 }
 
 /* A report for a proc this DVM does not hold is dropped: nothing in the
@@ -821,6 +827,29 @@ static void report_unknown(const pmix_proc_t *sender, const pmix_proc_t *proc, c
                         "%s %s for %s from %s dropped: no such proc",
                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), what, PRTE_NAME_PRINT(proc),
                         PRTE_NAME_PRINT(sender));
+}
+
+/* Take a daemon's word for what a proc connected as. Each daemon holds the
+ * procs on its own node to one type, and refuses the one that breaks it; two
+ * nodes can each have accepted a different one before we heard of either, and
+ * then the job is ended, once, as neither can be turned away any more. */
+static void note_conn(prte_job_t *jdata, prte_proc_t *proc, prte_conn_type_t type)
+{
+    if (PRTE_CONN_NONE == type || PRTE_CONN_MIXED == jdata->conn_type ||
+        PRTE_FLAG_TEST(jdata, PRTE_JOB_FLAG_TOOL) || prte_job_note_conn(jdata, proc, type)) {
+        return;
+    }
+    prte_show_help_job(jdata, "help-plm-base.txt", "job-mixes-types", true, jdata->nspace,
+                       PRTE_CONN_TOOL == type ? "tool" : "client", proc->name.rank,
+                       NULL == proc->node ? "unknown" : proc->node->name,
+                       PRTE_CONN_TOOL == type ? "client" : "tool");
+    jdata->conn_type = PRTE_CONN_MIXED;
+    if (PRTE_JOB_STATE_UNTERMINATED > jdata->state) {
+        if (0 == jdata->exit_code) {
+            jdata->exit_code = PRTE_ERROR_DEFAULT_EXIT_CODE;
+        }
+        PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_ABORTED);
+    }
 }
 
 void prte_plm_base_recv(int status, pmix_proc_t *sender,
@@ -846,6 +875,7 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
     prte_proc_t *proc, *dproc;
     prte_proc_state_t state;
     prte_exit_code_t exit_code;
+    prte_conn_type_t conn;
     int32_t rc = PRTE_SUCCESS, ret;
     uint32_t ui32, *ui32_ptr;
     prte_app_context_t *app, *child_app;
@@ -1634,6 +1664,13 @@ addhosts:
                     PMIX_ERROR_LOG(rc);
                     goto CLEANUP;
                 }
+                /* unpack what it connected as */
+                count = 1;
+                rc = PMIx_Data_unpack(NULL, buffer, &conn, &count, PMIX_UINT8);
+                if (PMIX_SUCCESS != rc) {
+                    PMIX_ERROR_LOG(rc);
+                    goto CLEANUP;
+                }
 
                 PMIX_OUTPUT_VERBOSE((5, prte_plm_base_framework.framework_output,
                                      "%s plm:base:receive got update_proc_state for vpid %u pid %d state %s exit_code %d",
@@ -1646,7 +1683,7 @@ addhosts:
                     if (NULL == proc) {
                         report_unknown(sender, &name, "state update");
                     } else if (!from_host_daemon(sender, proc) || !pid_reportable(pid) ||
-                        !prte_proc_state_reportable(state)) {
+                        !prte_proc_state_reportable(state) || PRTE_CONN_TOOL < conn) {
                         report_refused(sender, &name, "state update");
                     } else {
                         /* NEVER update the proc state before activating the state
@@ -1655,6 +1692,7 @@ addhosts:
                         proc->pid = pid;
                         proc->exit_code = exit_code;
                         note_launch(proc, state, pid);
+                        note_conn(jdata, proc, conn);
                         PRTE_ACTIVATE_PROC_STATE(&name, state);
                     }
                 }
@@ -1780,19 +1818,27 @@ addhosts:
             PMIX_OUTPUT_VERBOSE((5, prte_plm_base_framework.framework_output,
                                  "%s plm:base:receive got registered for vpid %u",
                                  PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), vpid));
+            count = 1;
+            rc = PMIx_Data_unpack(NULL, buffer, &conn, &count, PMIX_UINT8);
+            if (PMIX_SUCCESS != rc) {
+                PMIX_ERROR_LOG(rc);
+                goto CLEANUP;
+            }
             proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, vpid);
             if (NULL == proc) {
                 name.rank = vpid;
                 report_unknown(sender, &name, "registration");
-            } else if (!from_host_daemon(sender, proc)) {
+            } else if (!from_host_daemon(sender, proc) || PRTE_CONN_TOOL < conn) {
                 report_refused(sender, &proc->name, "registration");
             } else {
+                note_conn(jdata, proc, conn);
                 proc->state = PRTE_PROC_STATE_REGISTERED;
                 jdata->num_reported++;
             }
             count = 1;
         }
-        if (jdata->num_reported == jdata->num_procs) {
+        /* a job being ended for mixing types does not move on */
+        if (jdata->num_reported == jdata->num_procs && PRTE_CONN_MIXED != jdata->conn_type) {
             PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_REGISTERED);
         }
         break;
