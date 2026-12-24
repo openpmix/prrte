@@ -34,6 +34,14 @@
  *                    held part-way for as long as the test likes
  *       --churn <n>  construct and destruct n groups, named <groupID>-0 on,
  *                    instead of the one
+ *       --founders <n>
+ *                    only the first n ranks name the members, and they name
+ *                    just themselves, with the other ranks as
+ *                    PMIX_GROUP_ADD_MEMBERS. Those call with no procs at all.
+ *                    With --delay-founders <s> the founders call that much
+ *                    later than the added members
+ *       --bootstrap  with --founders: each founder names only itself, and
+ *                    says how many founders there are
  *       --delay <s>  sleep this long before calling construct (or fence).  Staggering
  *                    the ranks is what makes the collective still be in
  *                    flight when a daemon is killed; without it the
@@ -175,6 +183,9 @@ int main(int argc, char **argv)
     int seconds = 0;
     int delay = 0;
     int holdlast = 0;
+    int founders = 0;
+    int delayfounders = 0;
+    bool bootstrap = false;
     int tmo = 0;
     int delayothers = 0;
     int churn = 0;
@@ -215,6 +226,12 @@ int main(int argc, char **argv)
              * construct is in flight - its other members already in - for
              * that long */
             holdlast = atoi(argv[++i]);
+        } else if (0 == strcmp(argv[i], "--founders") && (i + 1) < argc) {
+            founders = atoi(argv[++i]);
+        } else if (0 == strcmp(argv[i], "--bootstrap")) {
+            bootstrap = true;
+        } else if (0 == strcmp(argv[i], "--delay-founders") && (i + 1) < argc) {
+            delayfounders = atoi(argv[++i]);
         } else if (0 == strcmp(argv[i], "--again") && (i + 1) < argc) {
             again = argv[++i];
         } else if (0 == strcmp(argv[i], "--churn") && (i + 1) < argc) {
@@ -231,6 +248,7 @@ int main(int argc, char **argv)
         fprintf(stderr,
                 "usage: %s [--ft] [--fence] [--reverse] [--delay <s>] [--hold-last <s>] "
                 "[--timeout <s>] [--delay-others <s>] [--again <file>] [--churn <n>] "
+                "[--founders <n> [--bootstrap]] [--delay-founders <s>] "
                 "<groupID> [seconds]\n",
                 argv[0]);
         return 2;
@@ -358,6 +376,27 @@ int main(int argc, char **argv)
             goto done;
         }
     }
+    if (founders >= (int) nprocs) {
+        founders = 0;
+    }
+    if (0 < founders && (int) myproc.rank < founders) {
+        darray.type = PMIX_PROC;
+        darray.size = nprocs - founders;
+        darray.array = &procs[founders];
+        rc = PMIx_Info_list_add(grpinfo, PMIX_GROUP_ADD_MEMBERS, &darray, PMIX_DATA_ARRAY);
+        if (PMIX_SUCCESS != rc) {
+            fprintf(stderr, "ERROR list_add addmembers: %s\n", PMIx_Error_string(rc));
+            goto done;
+        }
+        if (bootstrap) {
+            m = founders;
+            rc = PMIx_Info_list_add(grpinfo, PMIX_GROUP_BOOTSTRAP, &m, PMIX_SIZE);
+            if (PMIX_SUCCESS != rc) {
+                fprintf(stderr, "ERROR list_add bootstrap: %s\n", PMIx_Error_string(rc));
+                goto done;
+            }
+        }
+    }
 #ifdef PMIX_GROUP_FT_COLLECTIVE
     if (ft) {
         rc = PMIx_Info_list_add(grpinfo, PMIX_GROUP_FT_COLLECTIVE, NULL, PMIX_BOOL);
@@ -414,7 +453,20 @@ int main(int argc, char **argv)
         sleep(holdlast);
     }
 
-    rc = PMIx_Group_construct(grpid, procs, nprocs, info, ninfo, &results, &nresults);
+    if (0 < founders && (int) myproc.rank < founders && 0 < delayfounders) {
+        printf("GRP %u DELAYING %d\n", myproc.rank, delayfounders);
+        fflush(stdout);
+        sleep(delayfounders);
+    }
+
+    if (0 == founders) {
+        rc = PMIx_Group_construct(grpid, procs, nprocs, info, ninfo, &results, &nresults);
+    } else if ((int) myproc.rank < founders) {
+        rc = PMIx_Group_construct(grpid, bootstrap ? &myproc : procs, bootstrap ? 1 : founders,
+                                  info, ninfo, &results, &nresults);
+    } else {
+        rc = PMIx_Group_construct(grpid, NULL, 0, info, ninfo, &results, &nresults);
+    }
     PMIX_DATA_ARRAY_DESTRUCT(&darray);
     if (PMIX_SUCCESS != rc) {
         printf("GRP %u CONSTRUCT %s CID 0 ASSIGNED F\n", myproc.rank, PMIx_Error_string(rc));
