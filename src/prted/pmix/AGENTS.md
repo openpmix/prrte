@@ -2092,7 +2092,9 @@ master. A process whose own parent has exited descends from nothing of ours
 and is refused. Where PMIx reports no pid - the kernel gave none - there is
 nothing to compare. A client is marked `PRTE_PROC_FLAG_REG` only once it has
 passed every check: the mark holds a proc to finalizing, so a refused
-connection that set it would fail its job.
+connection that set it would fail its job. The proc is counted toward its
+job's having registered as the mark is set, so once, although a proc that
+finalizes and initializes again connects again.
 
 **A tool joins a namespace we hold only as a user permitted on its job.**
 Whatever later asks who a request came from by namespace - the owner a

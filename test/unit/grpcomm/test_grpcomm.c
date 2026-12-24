@@ -4676,6 +4676,24 @@ static int test_round_matching(void)
           NULL != coll && 9 == coll->generation && 2 == coll->nreported);
     rounds_drop();
 
+    /* a request for a round's expiry can be lost with the daemon that was
+     * carrying it, so the restart that follows lets it be made again */
+    for (g = 0; g < 2; g++) {
+        bool *asked;
+
+        rounds_contribute(1 == g, 3, 4);
+        asked = (1 == g)
+                    ? &((prte_grpcomm_group_t *) pmix_list_get_first(
+                            &prte_grpcomm_globals.group_ops))->expired
+                    : &((prte_grpcomm_fence_t *) pmix_list_get_first(
+                            &prte_grpcomm_globals.fence_ops))->expired;
+        *asked = true;
+        prte_grpcomm_advance_epoch(prte_grpcomm_current_epoch() + 1);
+        CHECK("rounds: a restart lets the expiry be asked for again",
+              1 == rounds_open(1 == g) && !*asked);
+        rounds_drop();
+    }
+
     /* the controller, asked by a daemon that knows no number to expire a
      * fence: it means the one the controller has open */
     grow_view_release();
@@ -4697,6 +4715,9 @@ static int test_round_matching(void)
                                           PRTE_GRPCOMM_FROM_ANY, false);
     CHECK("rounds: a request with no number expires the round that is open",
           1 == rounds_open(false) && NULL != coll && coll->expired);
+    prte_grpcomm_advance_epoch(prte_grpcomm_current_epoch() + 1);
+    CHECK("rounds: which the controller orders once, restart or not",
+          1 == rounds_open(false) && coll->expired);
     rounds_drop();
 
     /* and where it has heard nothing of the operation yet, the round it opens
