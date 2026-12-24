@@ -961,6 +961,9 @@ static void prte_job_construct(prte_job_t *job)
      * map from nothing, so a job with no interested daemon - which is
      * most of them - carries no allocation at all. */
     PMIX_CONSTRUCT(&job->iof_daemons, pmix_bitmap_t);
+    job->stdin_behind = false;
+    job->stdin_paused = false;
+    PMIX_CONSTRUCT(&job->stdin_producers, pmix_list_t);
     job->num_local_procs = 0;
 
     job->flags = 0;
@@ -1001,6 +1004,7 @@ static void prte_job_destruct(prte_job_t *job)
     }
 
     PMIX_DESTRUCT(&job->iof_daemons);
+    PMIX_LIST_DESTRUCT(&job->stdin_producers);
 
     for (n = 0; n < job->apps->size; n++) {
         if (NULL == (app = (prte_app_context_t *) pmix_pointer_array_get_item(job->apps, n))) {

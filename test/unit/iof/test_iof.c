@@ -62,10 +62,10 @@
  *      still, the branch where all three write handlers used to leak the
  *      chunk they had just taken off the backlog.
  *
- *   7. The shape of a flow-control message.  A daemon's XON/XOFF carries
- *      nothing but the stream tag, on the same RML tag as forwarded
- *      output, so the HNP has only the tag value to tell them apart and
- *      has to do so before it unpacks a proc.
+ *   7. Stdin flow control.  A daemon's XON/XOFF names the job it is about,
+ *      and pauses what feeds that job and nothing else.  The test runs the
+ *      whole path in one process: our PMIx server reads a pipe as its
+ *      stdin and feeds two jobs, and is seen to stop and start.
  *
  *   8. The always-readable/always-writable fd predicate
  *      (prte_iof_base_fd_always_ready), which decides timer-vs-fd events
@@ -80,6 +80,7 @@
 #include "src/mca/base/pmix_base.h"
 
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -97,6 +98,8 @@
 #if PRTE_TEST_IOF_COMPONENTS
 #include "src/mca/iof/hnp/iof_hnp.h"
 #include "src/mca/iof/prted/iof_prted.h"
+#include "src/prted/pmix/pmix_server_internal.h"
+#include "src/rml/rml.h"
 #include "src/rml/rml_types.h"
 #include "src/runtime/prte_globals.h"
 #endif
@@ -783,51 +786,20 @@ static int test_proc_read_event_cycle(void)
 /*
  * Flow control on PRTE_RML_TAG_IOF_HNP.
  *
- * A daemon whose stdin sink has backed up sends the HNP a buffer holding
- * *only* the stream tag -- no proc, no count, no payload.  Forwarded output
- * on that same tag leads with the tag as well, so the HNP has nothing but
- * the tag value to tell the two apart, and it has to make that decision
- * before it unpacks anything else: unpacking a proc from a tag-only buffer
- * fails, and the HNP used to report the daemon's XOFF to the user as a
- * corrupted message every time a process read its stdin slowly.
- *
- * So two invariants: the flow-control tags share no bit with any stream tag
- * (the discriminating test is a mask), and a flow-control message really
- * does end after the tag.
+ * A daemon's flow-control message travels on the same tag as the output it
+ * forwards, and both lead with the stream tag and a proc. What tells them
+ * apart is a mask test on that tag, and it has to be made before the HNP
+ * unpacks a byte count, because a flow-control message has none. So the
+ * flow-control tags may share no bit with any stream tag.
  */
 static int test_flow_control_message(void)
 {
     int failures = 0;
-    pmix_data_buffer_t buf;
-    prte_iof_tag_t tag = PRTE_IOF_XOFF;
-    prte_iof_tag_t unpacked = 0;
-    pmix_proc_t proc;
-    int32_t count = 1;
-    pmix_status_t rc;
 
     /* the mask the HNP branches on cannot collide with a stream */
     CHECK("XON is disjoint from every stream", 0 == (PRTE_IOF_XON & PRTE_IOF_STDALL));
     CHECK("XOFF is disjoint from every stream", 0 == (PRTE_IOF_XOFF & PRTE_IOF_STDALL));
     CHECK("XON and XOFF are distinct", PRTE_IOF_XON != PRTE_IOF_XOFF);
-
-    /* build exactly what prte_iof_prted_send_xonxoff puts on the wire */
-    PMIX_DATA_BUFFER_CONSTRUCT(&buf);
-    rc = PMIx_Data_pack(NULL, &buf, &tag, 1, PMIX_UINT16);
-    CHECK("flow-control tag packs", PMIX_SUCCESS == rc);
-
-    count = 1;
-    rc = PMIx_Data_unpack(NULL, &buf, &unpacked, &count, PMIX_UINT16);
-    CHECK("flow-control tag unpacks", PMIX_SUCCESS == rc);
-    CHECK("flow-control tag survives the round trip", PRTE_IOF_XOFF == unpacked);
-    CHECK("the tag identifies itself by mask", 0 != ((PRTE_IOF_XON | PRTE_IOF_XOFF) & unpacked));
-
-    /* ...and nothing follows it, which is why the tag has to be screened
-     * before the receiver reaches for a proc */
-    count = 1;
-    rc = PMIx_Data_unpack(NULL, &buf, &proc, &count, PMIX_PROC);
-    CHECK("nothing follows the flow-control tag", PMIX_SUCCESS != rc);
-
-    PMIX_DATA_BUFFER_DESTRUCT(&buf);
 
     if (0 == failures) {
         fprintf(stdout, "PASSED test_flow_control_message\n");
@@ -1155,12 +1127,312 @@ static int test_hnp_pull_sender(void)
     }
     return failures;
 }
+
+/*
+ * Stdin flow control, end to end in one process. Our PMIx server reads a
+ * pipe as its stdin and pushes it to two jobs through the real up-call; the
+ * daemon and HNP halves are both here, with us as the HNP so that what the
+ * daemon half sends comes back to the HNP half. The iof module under the
+ * up-call is a stub that counts what reached it: whether the pipe is being
+ * read is the whole question.
+ */
+static int nflowmsgs = 0;
+static int npushed = 0;
+static volatile bool pushed = false;
+static pmix_proc_t producer;
+
+/* PMIx's thread - see who it says is pushing, and hand it on */
+static pmix_status_t iof_server_stdin(const pmix_proc_t *source, const pmix_proc_t targets[],
+                                      size_t ntargets, const pmix_info_t directives[],
+                                      size_t ndirs, const pmix_byte_object_t *bo,
+                                      pmix_op_cbfunc_t cbfunc, void *cbdata)
+{
+    if (!pushed) {
+        PMIX_XFER_PROCID(&producer, source);
+        pushed = true;
+        /* the first is only to learn that name */
+        cbfunc(PMIX_SUCCESS, cbdata);
+        return PMIX_SUCCESS;
+    }
+    return pmix_server_stdin_fn(source, targets, ntargets, directives, ndirs, bo, cbfunc, cbdata);
+}
+
+static int iof_count_push(const pmix_proc_t *dst, uint8_t *data, size_t sz)
+{
+    PRTE_HIDE_UNUSED_PARAMS(dst, data);
+    if (0 < sz) {
+        npushed++;
+    }
+    return PRTE_SUCCESS;
+}
+
+static void iof_flow_recv(int status, pmix_proc_t *sender, pmix_data_buffer_t *buffer,
+                          prte_rml_tag_t tag, void *cbdata)
+{
+    nflowmsgs++;
+    prte_iof_hnp_recv(status, sender, buffer, tag, cbdata);
+}
+
+/* what the HNP sends a daemon whose tools feed a job */
+static void iof_flow_msg(const char *nspace, prte_iof_tag_t stream)
+{
+    pmix_data_buffer_t buf;
+    pmix_proc_t job;
+
+    PMIX_LOAD_PROCID(&job, nspace, PMIX_RANK_WILDCARD);
+    PMIX_DATA_BUFFER_CONSTRUCT(&buf);
+    (void) PMIx_Data_pack(NULL, &buf, &stream, 1, PMIX_UINT16);
+    (void) PMIx_Data_pack(NULL, &buf, &job, 1, PMIX_PROC);
+    prte_iof_prted_recv(PRTE_SUCCESS, PRTE_PROC_MY_HNP, &buf, PRTE_RML_TAG_IOF_PROXY, NULL);
+    PMIX_DATA_BUFFER_DESTRUCT(&buf);
+}
+
+/* does a byte given to our stdin get to the two jobs? */
+static bool iof_flows(int wfd)
+{
+    int i, before = -1;
+
+    /* let whatever was already on its way arrive */
+    for (i = 0; i < 20; i++) {
+        if (before != npushed) {
+            before = npushed;
+            i = 0;
+        }
+        prte_event_loop(prte_event_base, PRTE_EVLOOP_NONBLOCK);
+        usleep(1000);
+    }
+    if (1 != write(wfd, "x", 1)) {
+        return false;
+    }
+    for (i = 0; i < 100 && npushed < before + 2; i++) {
+        prte_event_loop(prte_event_base, PRTE_EVLOOP_NONBLOCK);
+        usleep(2000);
+    }
+    return npushed >= before + 2;
+}
+
+static prte_job_t *iof_job(const char *nspace)
+{
+    prte_job_t *jdata = PMIX_NEW(prte_job_t);
+
+    PMIX_LOAD_NSPACE(jdata->nspace, nspace);
+    prte_set_job_data_object(jdata);
+    return jdata;
+}
+
+static int test_stdin_flow_per_job(void)
+{
+    int failures = 0, pfd[2], rfd[2], saved_stdin, i;
+    prte_job_t *a, *b;
+    pmix_proc_t targets[2], proc, saved_name = *PRTE_PROC_MY_NAME, saved_hnp = *PRTE_PROC_MY_HNP;
+    pmix_rank_t saved_ndmns = prte_rml_base.n_dmns;
+    prte_iof_base_module_t saved_iof = prte_iof;
+    pmix_info_t dir;
+    pmix_data_buffer_t buf;
+    char chunk[8001], drain[8192];
+
+    signal(SIGPIPE, SIG_IGN);
+    if (NULL == prte_job_data) {
+        prte_job_data = PMIX_NEW(pmix_pointer_array_t);
+        pmix_pointer_array_init(prte_job_data, 8, INT_MAX, 8);
+    }
+    a = iof_job("iof-job@1");
+    b = iof_job("iof-job@2");
+    PMIX_LOAD_PROCID(&targets[0], a->nspace, 0);
+    PMIX_LOAD_PROCID(&targets[1], b->nspace, 0);
+    PMIX_CONSTRUCT(&prte_mca_iof_prted_component.procs, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_mca_iof_hnp_component.procs, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_rml_base.posted_recvs, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_rml_base.unmatched_msgs, pmix_list_t);
+    prte_rml_base.n_dmns = 1;
+    prte_iof.push_stdin = iof_count_push;
+
+    if (0 != pipe(pfd)) {
+        fprintf(stderr, "FAIL [stdin_flow]: no pipe\n");
+        return 1;
+    }
+    saved_stdin = dup(0);
+    (void) dup2(pfd[0], 0);
+    close(pfd[0]);
+    PMIX_INFO_LOAD(&dir, PMIX_IOF_PUSH_STDIN, NULL, PMIX_BOOL);
+    (void) PMIx_IOF_push(targets, 2, NULL, &dir, 1, NULL, NULL);
+    (void) !write(pfd[1], "x", 1);
+    for (i = 0; i < 1000 && !pushed; i++) {
+        usleep(2000);
+    }
+    CHECK("our stdin is pushed", pushed);
+    /* PMIx's name for this process is the daemon's own, as in a real one */
+    *PRTE_PROC_MY_NAME = producer;
+    *PRTE_PROC_MY_HNP = producer;
+    PRTE_RML_RECV(PRTE_NAME_WILDCARD, PRTE_RML_TAG_IOF_HNP, PRTE_RML_PERSISTENT,
+                  iof_flow_recv, NULL);
+    iof_spin();
+
+    CHECK("and flows", iof_flows(pfd[1]));
+    CHECK("each job knows who feeds it, once",
+          iof_flows(pfd[1]) && 1 == pmix_list_get_size(&a->stdin_producers) &&
+              1 == pmix_list_get_size(&b->stdin_producers));
+
+    /* one job behind: said once, and it is that job that is paused */
+    prte_iof_prted_stdin_behind(a->nspace, true);
+    prte_iof_prted_stdin_behind(a->nspace, true);
+    iof_spin();
+    CHECK("being behind is said once", 1 == nflowmsgs);
+    CHECK("the job that is behind is paused", a->stdin_paused);
+    CHECK("another is not", !b->stdin_paused);
+    CHECK("what feeds it is stopped", !iof_flows(pfd[1]));
+
+    /* it feeds both, so it waits for both */
+    prte_iof_prted_stdin_behind(b->nspace, true);
+    iof_spin();
+    CHECK("both are paused", !iof_flows(pfd[1]) && a->stdin_paused && b->stdin_paused);
+    /* the byte that just failed to arrive is waiting to be read */
+    i = npushed;
+    prte_iof_prted_stdin_behind(a->nspace, false);
+    iof_spin();
+    CHECK("a job that caught up is no longer paused", !a->stdin_paused && b->stdin_paused);
+    CHECK("its producer waits for the other job it feeds",
+          !iof_flows(pfd[1]) && npushed == i);
+    prte_iof_prted_stdin_behind(b->nspace, false);
+    iof_spin();
+    CHECK("and goes on once neither is behind", iof_flows(pfd[1]));
+
+    /* a job ends without its daemon having said it caught up */
+    prte_iof_base_stdin_pause(a);
+    CHECK("paused again", !iof_flows(pfd[1]));
+    prte_iof_hnp_module.complete(a);
+    CHECK("a job's end lets its producer go on",
+          !a->stdin_paused && pmix_list_is_empty(&a->stdin_producers) && iof_flows(pfd[1]));
+
+    /* a job that is paused before anything feeds it: the first push to it is
+     * taken, and its maker told */
+    prte_iof_hnp_module.complete(a);
+    prte_iof_base_stdin_pause(a);
+    CHECK("the first push to a paused job is taken", iof_flows(pfd[1]));
+    CHECK("and is the last", !iof_flows(pfd[1]));
+    prte_iof_base_stdin_resume(a);
+
+    /* the same asked of us as a daemon, for the tools we relay for */
+    CHECK("flows again", iof_flows(pfd[1]));
+    iof_flow_msg(a->nspace, PRTE_IOF_XOFF);
+    CHECK("a daemon pauses its tools when the HNP says", !iof_flows(pfd[1]) && a->stdin_paused);
+    iof_flow_msg(a->nspace, PRTE_IOF_XON);
+    CHECK("and lets them go on", iof_flows(pfd[1]) && !a->stdin_paused);
+
+    /* and as the HNP, stdin relayed by a daemon is from that daemon - which
+     * is not PMIx's to pause, nor a reason to pause anyone else */
+    {
+        pmix_proc_t relay = *PRTE_PROC_MY_NAME;
+        size_t before = pmix_list_get_size(&a->stdin_producers);
+
+        relay.rank = 3;
+        iof_stdin_msg(&buf, a->nspace, 0, "");
+        prte_iof_hnp_recv(PRTE_SUCCESS, &relay, &buf, PRTE_RML_TAG_IOF_HNP, NULL);
+        PMIX_DATA_BUFFER_DESTRUCT(&buf);
+        CHECK("end of input is nothing to pause",
+              before == pmix_list_get_size(&a->stdin_producers));
+        iof_stdin_msg(&buf, a->nspace, 0, "relayed");
+        prte_iof_hnp_recv(PRTE_SUCCESS, &relay, &buf, PRTE_RML_TAG_IOF_HNP, NULL);
+        PMIX_DATA_BUFFER_DESTRUCT(&buf);
+        CHECK("a daemon that relays stdin feeds the job",
+              before + 1 == pmix_list_get_size(&a->stdin_producers) &&
+                  0 == pmix_list_get_size(&b->stdin_producers) - 1);
+    }
+
+    /* the daemon half for real: a proc that does not read, sent more than
+     * the pipe and the queue should hold */
+    PMIX_LOAD_PROCID(&proc, a->nspace, 0);
+    (void) !pipe(rfd);
+    (void) fcntl(rfd[0], F_SETFL, O_NONBLOCK);
+    prte_iof_prted_module.pull(&proc, PRTE_IOF_STDIN, rfd[1]);
+    memset(chunk, 'z', sizeof(chunk) - 1);
+    chunk[sizeof(chunk) - 1] = '\0';
+    for (i = 0; i < 80; i++) {
+        iof_stdin_msg(&buf, a->nspace, 0, chunk);
+        prte_iof_prted_recv(PRTE_SUCCESS, PRTE_PROC_MY_HNP, &buf, PRTE_RML_TAG_IOF_PROXY, NULL);
+        PMIX_DATA_BUFFER_DESTRUCT(&buf);
+    }
+    iof_spin();
+    CHECK("a proc that does not read its stdin has its job paused",
+          a->stdin_behind && a->stdin_paused && !b->stdin_paused);
+    for (i = 0; i < 500 && a->stdin_paused; i++) {
+        while (0 < read(rfd[0], drain, sizeof(drain))) {
+            continue;
+        }
+        prte_event_loop(prte_event_base, PRTE_EVLOOP_NONBLOCK);
+    }
+    CHECK("and is let go when the proc reads it", !a->stdin_behind && !a->stdin_paused);
+    prte_iof_prted_module.close(&proc, PRTE_IOF_STDIN);
+    close(rfd[0]);
+
+    /* each way a sink that is behind can go away without draining */
+    for (i = 0; i < 3; i++) {
+        static const char *how[] = {"its proc's stdin is closed", "its job ends here",
+                                    "end of input is written"};
+
+        (void) !pipe(rfd);
+        prte_iof_prted_module.pull(&proc, PRTE_IOF_STDIN, rfd[1]);
+        prte_iof_prted_stdin_behind(a->nspace, true);
+        iof_spin();
+        CHECK("behind", a->stdin_paused);
+        if (0 == i) {
+            prte_iof_prted_module.close(&proc, PRTE_IOF_STDIN);
+        } else if (1 == i) {
+            prte_iof_prted_module.complete(a);
+        } else {
+            iof_stdin_msg(&buf, a->nspace, 0, "");
+            prte_iof_prted_recv(PRTE_SUCCESS, PRTE_PROC_MY_HNP, &buf, PRTE_RML_TAG_IOF_PROXY,
+                                NULL);
+            PMIX_DATA_BUFFER_DESTRUCT(&buf);
+        }
+        iof_spin();
+        CHECK(how[i], !a->stdin_behind && !a->stdin_paused);
+        prte_iof_prted_module.close(&proc, PRTE_IOF_STDIN);
+        close(rfd[0]);
+    }
+
+    /* and word of a job we do not have is nothing to act on */
+    PMIX_LOAD_NSPACE(a->nspace, "iof-job@3");
+    prte_iof_prted_stdin_behind(proc.nspace, true);
+    iof_spin();
+    CHECK("a job we do not have pauses nobody", !a->stdin_paused && !b->stdin_paused);
+
+    PRTE_RML_CANCEL(PRTE_NAME_WILDCARD, PRTE_RML_TAG_IOF_HNP);
+    iof_spin();
+    (void) dup2(saved_stdin, 0);
+    close(saved_stdin);
+    close(pfd[1]);
+    prte_iof = saved_iof;
+    prte_rml_base.n_dmns = saved_ndmns;
+    *PRTE_PROC_MY_NAME = saved_name;
+    *PRTE_PROC_MY_HNP = saved_hnp;
+    pmix_pointer_array_set_item(prte_job_data, a->index, NULL);
+    pmix_pointer_array_set_item(prte_job_data, b->index, NULL);
+    PMIX_RELEASE(a);
+    PMIX_RELEASE(b);
+    PMIX_LIST_DESTRUCT(&prte_mca_iof_prted_component.procs);
+    PMIX_LIST_DESTRUCT(&prte_mca_iof_hnp_component.procs);
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_stdin_flow_per_job\n");
+    }
+    return failures;
+}
 #endif
 
 int main(void)
 {
     int rc, failures = 0;
     pmix_status_t prc;
+    pmix_server_module_t *module = NULL;
+    pmix_info_t id[2];
+    pmix_rank_t zero = 0;
+#if PRTE_TEST_IOF_COMPONENTS
+    pmix_server_module_t stdin_module = {0};
+
+    stdin_module.push_stdin = iof_server_stdin;
+    module = &stdin_module;
+#endif
 
     rc = prte_init_util(PRTE_PROC_MASTER);
     if (PRTE_SUCCESS != rc) {
@@ -1174,11 +1446,13 @@ int main(void)
         fprintf(stderr, "prte_event_base_open failed: %d\n", rc);
         return 1;
     }
-    /* the flow-control test packs a buffer, and PMIx_Data_pack refuses to
-     * run until PMIx itself is up. A daemon - which is what sends a
-     * flow-control message - reaches that state through PMIx_server_init,
-     * so do the same */
-    prc = PMIx_server_init(NULL, NULL, 0);
+    /* the component tests pack buffers, and PMIx_Data_pack refuses to run
+     * until PMIx itself is up. A daemon reaches that state through
+     * PMIx_server_init, so do the same */
+    PMIX_INFO_LOAD(&id[0], PMIX_SERVER_NSPACE, "iof-test@0", PMIX_STRING);
+    PMIX_INFO_LOAD(&id[1], PMIX_SERVER_RANK, &zero, PMIX_PROC_RANK);
+    prc = PMIx_server_init(module, id, 2);
+    PMIX_INFO_DESTRUCT(&id[0]);
     if (PMIX_SUCCESS != prc) {
         fprintf(stderr, "PMIx_server_init failed: %s\n", PMIx_Error_string(prc));
         prte_finalize();
@@ -1211,6 +1485,7 @@ int main(void)
     failures += test_prted_stdin_sender();
     failures += test_hnp_stdin_target();
     failures += test_hnp_pull_sender();
+    failures += test_stdin_flow_per_job();
 #endif
     /* runs last: it lowers RLIMIT_NOFILE for the duration */
     failures += test_prefork_fd_recovery();

@@ -85,46 +85,11 @@ void prte_iof_hnp_recv(int status, pmix_proc_t *sender, pmix_data_buffer_t *buff
                          "%s received IOF msg from proc %s", PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
                          PRTE_NAME_PRINT(sender)));
 
-    /* unpack the stream first as this may be flow control info */
+    /* unpack the stream first - it says what the rest of this is */
     count = 1;
     rc = PMIx_Data_unpack(NULL, buffer, &stream, &count, PMIX_UINT16);
     if (PMIX_SUCCESS != rc) {
         PMIX_ERROR_LOG(rc);
-        goto CLEAN_RETURN;
-    }
-
-    /* A flow-control message consists solely of the tag - there is no proc
-     * and no payload behind it, so it has to be recognized here, before the
-     * unpack below reads off the end of the buffer and reports the daemon's
-     * XOFF as a corrupted message.
-     *
-     * Acting on it means reaching the producer, and the producer is not ours:
-     * stdin originates in a PMIx server's read of its own stdin, or in a
-     * tool's PMIx_IOF_push. PMIx_server_IOF_flow_control is how we ask PMIx
-     * to stop them - it suspends any stdin the library is reading here and
-     * relays the request to every tool that has pushed stdin to us, leaving
-     * the unread bytes in the producer's own input stream where the OS
-     * applies the back-pressure. Nothing is buffered on behalf of a
-     * suspended stream and nothing is dropped; an XOFF is not permission to
-     * lose data.
-     *
-     * We do not know which producer a given daemon's backlog came from - the
-     * message says only that this daemon is behind - so the request is made
-     * wildcard, against every process feeding us stdin. That is the correct
-     * conservative reading: any of them may be the one filling that sink.
-     */
-    if ((PRTE_IOF_XON | PRTE_IOF_XOFF) & stream) {
-        PMIX_OUTPUT_VERBOSE((1, prte_iof_base_framework.framework_output,
-                             "%s received %s from daemon %s",
-                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
-                             (PRTE_IOF_XON & stream) ? "xon" : "xoff",
-                             PRTE_NAME_PRINT(sender)));
-        prc = PMIx_server_IOF_flow_control(NULL, PMIX_FWD_STDIN_CHANNEL,
-                                           (PRTE_IOF_XOFF & stream) ? true : false,
-                                           NULL, 0, NULL, NULL);
-        if (PMIX_SUCCESS != prc && PMIX_OPERATION_SUCCEEDED != prc) {
-            PMIX_ERROR_LOG(prc);
-        }
         goto CLEAN_RETURN;
     }
 
@@ -139,6 +104,36 @@ void prte_iof_hnp_recv(int status, pmix_proc_t *sender, pmix_data_buffer_t *buff
     PMIX_OUTPUT_VERBOSE((1, prte_iof_base_framework.framework_output,
                          "%s received IOF cmd for source %s", PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
                          PRTE_NAME_PRINT(&origin)));
+
+    /* A daemon whose procs of this job have fallen behind on their stdin, or
+     * have caught up. There is no payload behind the job's name, so this has
+     * to be recognized before the unpack of one below.
+     *
+     * Acting on it means reaching the producers, and they are not ours:
+     * stdin originates in a PMIx server's read of its own stdin, or in a
+     * tool's PMIx_IOF_push. PMIx_server_IOF_flow_control is how we ask PMIx
+     * to stop them, leaving the unread bytes in the producer's own input
+     * stream where the OS applies the back-pressure. Nothing is dropped; an
+     * XOFF is not permission to lose data. Only what feeds this job is
+     * stopped - another job's stdin is no part of this one's backlog. */
+    if ((PRTE_IOF_XON | PRTE_IOF_XOFF) & stream) {
+        PMIX_OUTPUT_VERBOSE((1, prte_iof_base_framework.framework_output,
+                             "%s received %s for job %s from daemon %s",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                             (PRTE_IOF_XON & stream) ? "xon" : "xoff",
+                             origin.nspace, PRTE_NAME_PRINT(sender)));
+        jdata = prte_get_job_data_object(origin.nspace);
+        if (NULL == jdata) {
+            /* already gone, and its producers were let go when it ended */
+            goto CLEAN_RETURN;
+        }
+        if (PRTE_IOF_XOFF & stream) {
+            prte_iof_base_stdin_pause(jdata);
+        } else {
+            prte_iof_base_stdin_resume(jdata);
+        }
+        goto CLEAN_RETURN;
+    }
 
     /* A daemon telling us that somebody attached to IT wants this job's
      * output. That tool's IOF subscription is held by that daemon's PMIx
@@ -210,6 +205,12 @@ void prte_iof_hnp_recv(int status, pmix_proc_t *sender, pmix_data_buffer_t *buff
             }
             /* count holds the number of bytes actually delivered */
             numbytes = count;
+            /* whichever of its tools this is from, it is that daemon we have
+             * to ask to pause it */
+            jdata = prte_get_job_data_object(origin.nspace);
+            if (NULL != jdata) {
+                prte_iof_base_stdin_producer(jdata, sender);
+            }
         }
         PMIX_OUTPUT_VERBOSE((1, prte_iof_base_framework.framework_output,
                              "%s injecting %d relayed stdin bytes for %s",

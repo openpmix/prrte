@@ -15,7 +15,7 @@ wrong here.
 | `base.h` | The framework struct, the six reference-counted structs, the read/write event macros, the size constants, and the `prte_iof_base_fd_always_ready` predicate. |
 | `iof_base_frame.c` | Framework open/close/register, the `iof_base_output_limit` MCA param, `prte_iof_base_output()`, and **every** `PMIX_CLASS_INSTANCE` — the constructors and destructors that define who owns what. |
 | `iof_base_select.c` | Pick-one component selection; copies the winning module into the global `prte_iof` and calls its `init()`. |
-| `iof_base_output.c` | The sink write engine: `prte_iof_base_write_output` (producer), `prte_iof_base_write_handler` (consumer), `prte_iof_base_adjust_short_write` (the shared short-write re-base). |
+| `iof_base_output.c` | The sink write engine: `prte_iof_base_write_output` (producer), `prte_iof_base_write_handler` (consumer), `prte_iof_base_adjust_short_write` (the shared short-write re-base). Also who feeds a job its stdin, and pausing them: `prte_iof_base_stdin_producer`/`_pause`/`_resume` and `prte_iof_base_send_flow_control`. |
 | `iof_base_setup.[ch]` | The fork-time descriptor dance: `setup_prefork`, `setup_child`, `setup_parent`. |
 
 Nothing here decides *policy*. It allocates the objects, arms the events,

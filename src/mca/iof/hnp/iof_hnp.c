@@ -77,7 +77,7 @@ static int finalize(void);
 static int push_stdin(const pmix_proc_t *dst_name, uint8_t *data, size_t sz);
 static void hnp_relay(const pmix_proc_t *source, pmix_iof_channel_t channel,
                       char *data, size_t numbytes);
-static void release_flow_control(void);
+static void release_flow_control(const pmix_nspace_t nspace);
 
 /* The API's in this module are solely used to support LOCAL
  * procs - i.e., procs that are co-located to the HNP. Remote
@@ -202,6 +202,7 @@ static int push_stdin(const pmix_proc_t *dst_name, uint8_t *data, size_t sz)
 {
     pmix_proc_t p;
     prte_iof_proc_t *proct;
+    prte_job_t *jdata;
     int rc;
 
     /* don't do this if the dst vpid is invalid */
@@ -278,13 +279,17 @@ static int push_stdin(const pmix_proc_t *dst_name, uint8_t *data, size_t sz)
                                                                             PRTE_IOF_STDIN, data, sz,
                                                                             proct->stdinev->wev)) {
                     /* getting too backed up - the data is queued, so this is
-                     * "taken, now slow down" rather than a refusal. Latch it
-                     * so stdin_write_handler knows to send the matching XON
-                     * when this sink drains; without that pairing the
-                     * producer would stay suspended forever. */
+                     * "taken, now slow down" rather than a refusal. Note it
+                     * against the job, so that the producers are let go when
+                     * this sink drains; without that pairing they would stay
+                     * paused forever. */
                     PMIX_OUTPUT_VERBOSE((1, prte_iof_base_framework.framework_output,
                                          "buffer backed up - holding"));
-                    prte_mca_iof_hnp_component.xoff = true;
+                    jdata = prte_get_job_data_object(dst_name->nspace);
+                    if (NULL != jdata) {
+                        jdata->stdin_behind = true;
+                        prte_iof_base_stdin_pause(jdata);
+                    }
                     return PRTE_ERR_OUT_OF_RESOURCE;
                 }
             }
@@ -372,7 +377,7 @@ static int hnp_close(const pmix_proc_t *peer, prte_iof_tag_t source_tag)
                      * responsible for. A sink is backed up precisely when
                      * its proc stopped reading, which is precisely the proc
                      * a close is likely to be tearing down */
-                    release_flow_control();
+                    release_flow_control(peer->nspace);
                     PMIX_RELEASE(proct->stdinev);
                 }
                 proct->stdinev = NULL;
@@ -430,6 +435,7 @@ static void hnp_relay(const pmix_proc_t *source, pmix_iof_channel_t channel,
 static void hnp_complete(const prte_job_t *jdata)
 {
     prte_iof_proc_t *proct, *next;
+    prte_job_t *job;
 
     /* cleanout any lingering sinks */
     PMIX_LIST_FOREACH_SAFE(proct, next, &prte_mca_iof_hnp_component.procs, prte_iof_proc_t)
@@ -450,10 +456,6 @@ static void hnp_complete(const prte_job_t *jdata)
              * killed does not, and that is the case this exists for.
              */
             if (NULL != proct->stdinev) {
-                /* as in close(): this sink will never reach the write
-                 * handler, so an XOFF it was responsible for has to be
-                 * released here or it outlives the job that caused it */
-                release_flow_control();
                 PMIX_RELEASE(proct->stdinev);
                 proct->stdinev = NULL;
             }
@@ -468,6 +470,18 @@ static void hnp_complete(const prte_job_t *jdata)
             PMIX_RELEASE(proct);
         }
     }
+
+    /* Nothing of this job reads stdin any more, on any node, so whatever it
+     * had paused can go on - it may be feeding other jobs. A daemon's own
+     * word that its procs are done with it may arrive only after the job
+     * object is gone, so do not wait for that. */
+    release_flow_control(jdata->nspace);
+    job = prte_get_job_data_object(jdata->nspace);
+    if (NULL != job) {
+        prte_iof_base_stdin_resume(job);
+        PMIX_LIST_DESTRUCT(&job->stdin_producers);
+        PMIX_CONSTRUCT(&job->stdin_producers, pmix_list_t);
+    }
 }
 
 static int finalize(void)
@@ -481,29 +495,23 @@ static int finalize(void)
 /* this function is called by the event library and thus
  * can access information global to the state machine
  */
-/* Release an XOFF we asserted because one of our own local procs' stdin
- * sinks was backed up. A no-op unless we actually asserted one, so it is
+/* Let go of the producers we paused because one of this job's procs on our
+ * own node was behind. A no-op unless we actually paused them, so it is
  * safe to call from every path a sink can leave the backed-up state by -
  * including the paths where the sink is torn down rather than drained,
- * which would otherwise leave the producers suspended forever. */
-static void release_flow_control(void)
+ * which would otherwise leave the producers paused forever. */
+static void release_flow_control(const pmix_nspace_t nspace)
 {
-    pmix_status_t prc;
+    prte_job_t *jdata = prte_get_job_data_object(nspace);
 
-    if (!prte_mca_iof_hnp_component.xoff) {
+    if (NULL == jdata || !jdata->stdin_behind) {
         return;
     }
-    /* clear the latch first: the API completes inline, and a re-entrant
-     * assert would otherwise be lost */
-    prte_mca_iof_hnp_component.xoff = false;
+    jdata->stdin_behind = false;
     PMIX_OUTPUT_VERBOSE((1, prte_iof_base_framework.framework_output,
                          "%s iof:hnp releasing stdin flow control",
                          PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
-    prc = PMIx_server_IOF_flow_control(NULL, PMIX_FWD_STDIN_CHANNEL, false,
-                                       NULL, 0, NULL, NULL);
-    if (PMIX_SUCCESS != prc && PMIX_OPERATION_SUCCEEDED != prc) {
-        PMIX_ERROR_LOG(prc);
-    }
+    prte_iof_base_stdin_resume(jdata);
 }
 
 static void stdin_write_handler(int fd, short event, void *cbdata)
@@ -597,8 +605,8 @@ re_enter:
 check:
     if (pmix_list_get_size(&wev->outputs) < PRTE_IOF_MAX_INPUT_BUFFERS) {
         /* this proc has absorbed enough to justify restarting the producers
-         * we suspended */
-        release_flow_control();
+         * we paused */
+        release_flow_control(sink->name.nspace);
     }
     if (sink->closed && 0 == pmix_list_get_size(&wev->outputs)) {
         /* the sink has already been closed and everything was written, time to release it */
@@ -608,9 +616,9 @@ check:
 
 finish:
     /* this sink is going away, so it will never drain - if it is the one
-     * that suspended the producers, they have to be let go here or they
-     * stay suspended for the life of the job */
-    release_flow_control();
+     * that paused the producers, they have to be let go here or they
+     * stay paused for the life of the job */
+    release_flow_control(sink->name.nspace);
     PMIX_RELEASE(wev);
     sink->wev = NULL;
     return;
