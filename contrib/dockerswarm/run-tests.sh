@@ -5393,6 +5393,25 @@ test_tools() {
         && ok "a failed step is the job script's to handle: prterun returns the script's status" \
         || bad "prterun did not return its job script's status: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     cleanup_swarm
+
+    banner "tools: a job is of clients or of tools, and its connections come from its processes"
+    # The daemon hosting a process holds it to both rules: node2's, here, is
+    # not the master.  peerinfo is a PMIx client.
+    out=$(RUN "timeout -k 5 60 prterun --host node2:1 -n 1 sh -c '$PI 2>&1; echo CLIENT RC=\$?' 2>&1; echo OUTER RC=\$?")
+    echo "$out" | grep -q 'SELF' && echo "$out" | grep -q 'CLIENT RC=0' && echo "$out" | grep -q 'OUTER RC=0' \
+        && ok "a client a script runs as its child connects" \
+        || bad "a client run as a script's child did not connect: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    out=$(RUN "timeout -k 5 90 prterun --host node2:1,node3:1 -n 1 sh -c 'timeout -k 5 30 $INNERPRUN --host node3:1 -n 1 echo STEP-OUTPUT; $PI; echo SCRIPT DONE' 2>&1; echo OUTER RC=\$?")
+    echo "$out" | grep -q 'STEP-OUTPUT' && echo "$out" | grep -q 'SCRIPT DONE' && ! echo "$out" | grep -q 'SELF' \
+        && ok "a client is refused in a job a prun has connected in" \
+        || bad "a client joined a job of tools: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    # Two nodes, one of each: neither daemon sees the other's, so each is
+    # accepted, and the master ends the job when it has heard of both.
+    out=$(RUN "timeout -k 5 90 prterun --host node2:1,node3:1 --map-by node -n 2 sh -c 'if [ \$PMIX_RANK = 0 ]; then timeout -k 5 30 $INNERPRUN --host node2:1 -n 1 echo STEP-OUTPUT; else sleep 5; $PI; fi; sleep 40; echo SCRIPT DONE' 2>&1; echo OUTER RC=\$?")
+    echo "$out" | grep -q 'job has both' && ! echo "$out" | grep -q 'SCRIPT DONE' && ! echo "$out" | grep -q 'OUTER RC=0' \
+        && ok "a job with a tool on one node and a client on another is ended, and says why" \
+        || bad "a job mixed across nodes was not ended: $(echo "$out" | tr '\n' ' ' | tail -c 400)"
+    cleanup_swarm
 }
 
 ########################################################################

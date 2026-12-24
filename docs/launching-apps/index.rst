@@ -46,6 +46,19 @@ is identical.
           waits for the step, and the step's output and exit status are
           returned to it, for the script to act on.
 
+.. note:: The processes of a job connect to the DVM either as PMIx clients,
+          as MPI programs do, or as PMIx tools, as ``prun`` does. The first
+          to connect decides which for the whole job, on every node, until
+          the job ends. So once a job script has used ``prun``, start its
+          MPI programs with ``prun`` too: one the script runs directly is
+          refused, and its ``PMIx_Init`` fails. A job found to have both, on
+          different nodes, is ended.
+
+          A connection is also taken only from the process PRRTE started for
+          that rank, or from one descended from it, so a wrapper script may
+          run the program as its child. A program that something else starts,
+          or whose parent has exited, is refused.
+
 
 .. toctree::
    :maxdepth: 1

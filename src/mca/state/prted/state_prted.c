@@ -512,6 +512,13 @@ static void track_procs(int fd, short argc, void *cbdata)
                         PMIX_DATA_BUFFER_RELEASE(alert);
                         goto cleanup;
                     }
+                    /* and what it connected as */
+                    rc = PMIx_Data_pack(NULL, alert, &pptr->conn_type, 1, PMIX_UINT8);
+                    if (PMIX_SUCCESS != rc) {
+                        PMIX_ERROR_LOG(rc);
+                        PMIX_DATA_BUFFER_RELEASE(alert);
+                        goto cleanup;
+                    }
                 }
             }
             /* send it */

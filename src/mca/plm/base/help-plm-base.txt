@@ -215,3 +215,15 @@ A daemon reported a name for its node that PRRTE cannot use:
 A node's name, and each of its aliases, may not be empty, longer than %d
 bytes, hold a space or control character, or begin with "-". The daemon
 was treated as having failed to start.
+#
+[job-mixes-types]
+
+A job's processes must all be PMIx clients or all be PMIx tools, and this
+job has both, so it is being ended:
+
+   Job:   %s
+
+A %s connected as rank %u on node %s, and a %s had connected in the job
+before it. This happens when a script run as several processes starts a
+tool such as prun in one and a PMIx client, such as an MPI program, in
+another. Start the client with prun, or run the two as separate jobs.

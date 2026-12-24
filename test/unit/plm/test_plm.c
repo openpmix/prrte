@@ -877,6 +877,7 @@ static int unpack_and_check(pmix_data_buffer_t *bkt, const char *expect_nspace,
     uint32_t state;
     int32_t exit_code;
     int32_t count;
+    prte_conn_type_t conn;
     pmix_status_t rc;
 
     count = 1;
@@ -910,6 +911,9 @@ static int unpack_and_check(pmix_data_buffer_t *bkt, const char *expect_nspace,
         count = 1;
         rc = PMIx_Data_unpack(NULL, bkt, &exit_code, &count, PMIX_INT32);
         CHECK("wire: exit code unpacks", PMIX_SUCCESS == rc);
+        count = 1;
+        rc = PMIx_Data_unpack(NULL, bkt, &conn, &count, PMIX_UINT8);
+        CHECK("wire: connection type unpacks", PMIX_SUCCESS == rc);
         if (PMIX_SUCCESS != rc) {
             break;
         }
@@ -918,6 +922,7 @@ static int unpack_and_check(pmix_data_buffer_t *bkt, const char *expect_nspace,
             CHECK("wire: pid round-trips", expect[n]->pid == pid);
             CHECK("wire: state round-trips", (uint32_t) expect[n]->state == state);
             CHECK("wire: exit code round-trips", expect[n]->exit_code == exit_code);
+            CHECK("wire: connection type round-trips", expect[n]->conn_type == conn);
         }
         ++n;
     }
@@ -942,6 +947,7 @@ static int test_state_update_wire(void)
     expect[1] = add_child("jobA", 1, false);
     expect[1]->state = PRTE_PROC_STATE_TERM_NON_ZERO;
     expect[1]->exit_code = 42;
+    expect[1]->conn_type = PRTE_CONN_TOOL;
 
     jdata = PMIX_NEW(prte_job_t);
     PMIX_LOAD_NSPACE(jdata->nspace, "jobA");
@@ -1716,6 +1722,9 @@ static pmix_data_buffer_t *plm_cmd(prte_plm_cmd_flag_t cmd)
     return buf;
 }
 
+/* what the reports below say their proc connected as */
+static prte_conn_type_t report_conn = PRTE_CONN_NONE;
+
 /* one proc's state update, as a daemon's errmgr packs it */
 static pmix_data_buffer_t *state_update(const char *job, pmix_rank_t rank, pid_t pid,
                                         prte_proc_state_t state)
@@ -1731,6 +1740,7 @@ static pmix_data_buffer_t *state_update(const char *job, pmix_rank_t rank, pid_t
     (void) PMIx_Data_pack(NULL, buf, &pid, 1, PMIX_PID);
     (void) PMIx_Data_pack(NULL, buf, &state, 1, PMIX_UINT32);
     (void) PMIx_Data_pack(NULL, buf, &ec, 1, PMIX_INT32);
+    (void) PMIx_Data_pack(NULL, buf, &report_conn, 1, PMIX_UINT8);
     (void) PMIx_Data_pack(NULL, buf, &end, 1, PMIX_PROC_RANK);
     return buf;
 }
@@ -1763,6 +1773,7 @@ static pmix_data_buffer_t *registration(const char *job, pmix_rank_t rank)
     PMIX_LOAD_NSPACE(ns, job);
     (void) PMIx_Data_pack(NULL, buf, &ns, 1, PMIX_PROC_NSPACE);
     (void) PMIx_Data_pack(NULL, buf, &rank, 1, PMIX_PROC_RANK);
+    (void) PMIx_Data_pack(NULL, buf, &report_conn, 1, PMIX_UINT8);
     return buf;
 }
 
@@ -1877,6 +1888,33 @@ static int test_reports_from_host_daemon(void)
     CHECK("and a daemon's own", PRTE_PROC_STATE_CALLED_ABORT == recorded_proc_state &&
                                     5555 == dmn[2]->pid);
 
+    /* A job's procs are all clients or all tools. The first report that says
+     * which settles it; one that disagrees ends the job, once. */
+    CHECK("a report that names no type leaves the job's open",
+          PRTE_CONN_NONE == app->conn_type);
+    app->state = PRTE_JOB_STATE_RUNNING;
+    recorded_job_state = -1;
+    report_conn = PRTE_CONN_MIXED;
+    deliver(&d1, state_update("plm-test-app", 0, 4242, PRTE_PROC_STATE_RUNNING));
+    CHECK("a type no proc can have is refused", PRTE_CONN_NONE == app->conn_type);
+    report_conn = PRTE_CONN_TOOL;
+    deliver(&d1, state_update("plm-test-app", 0, 4242, PRTE_PROC_STATE_RUNNING));
+    CHECK("the first type reported is the job's",
+          PRTE_CONN_TOOL == app->conn_type && PRTE_CONN_TOOL == p->conn_type);
+    deliver(&d1, state_update("plm-test-app", 0, 4242, PRTE_PROC_STATE_RUNNING));
+    CHECK("...and the same again changes nothing", -1 == recorded_job_state);
+    report_conn = PRTE_CONN_CLIENT;
+    deliver(&d1, registration("plm-test-app", 0));
+    CHECK("a report of the other type ends the job",
+          PRTE_JOB_STATE_ABORTED == recorded_job_state && 0 != app->exit_code &&
+          PRTE_CONN_MIXED == app->conn_type);
+    recorded_job_state = -1;
+    deliver(&d1, state_update("plm-test-app", 0, 4242, PRTE_PROC_STATE_RUNNING));
+    CHECK("...once", -1 == recorded_job_state);
+    report_conn = PRTE_CONN_NONE;
+    app->conn_type = PRTE_CONN_NONE;
+    app->num_reported = 1;
+
     /* a command that names no proc of a job is still taken only from a
      * daemon of this DVM */
     {
@@ -1925,11 +1963,13 @@ static int test_reports_from_host_daemon(void)
         (void) PMIx_Data_pack(NULL, buf, &pid, 1, PMIX_PID);
         (void) PMIx_Data_pack(NULL, buf, &st, 1, PMIX_UINT32);
         (void) PMIx_Data_pack(NULL, buf, &ec, 1, PMIX_INT32);
+        (void) PMIx_Data_pack(NULL, buf, &report_conn, 1, PMIX_UINT8);
         r = 0;
         (void) PMIx_Data_pack(NULL, buf, &r, 1, PMIX_PROC_RANK);
         (void) PMIx_Data_pack(NULL, buf, &pid, 1, PMIX_PID);
         (void) PMIx_Data_pack(NULL, buf, &st, 1, PMIX_UINT32);
         (void) PMIx_Data_pack(NULL, buf, &ec, 1, PMIX_INT32);
+        (void) PMIx_Data_pack(NULL, buf, &report_conn, 1, PMIX_UINT8);
         (void) PMIx_Data_pack(NULL, buf, &end, 1, PMIX_PROC_RANK);
         deliver(&d1, buf);
         CHECK("a state update for a rank the job does not have does not end the DVM",

@@ -106,7 +106,8 @@ PRTE_EXPORT void prte_plm_base_release_cached_jobs(void);
  * meant grepping for the pattern and hoping.
  *
  * The message is: the command (PMIX_UINT8), then for each job its nspace
- * (PMIX_PROC_NSPACE), then {rank, pid, state, exit_code} per proc, then a
+ * (PMIX_PROC_NSPACE), then {rank, pid, state, exit_code, conn_type} per proc,
+ * then a
  * PMIX_RANK_INVALID rank saying that job is complete.
  *
  * pack_state_update() packs one job's nspace, its local children, and the
