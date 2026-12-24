@@ -150,6 +150,17 @@ that user. With the requester's job no longer known - a tool that left
 before its request was served, for example - there is no user to run the
 job as.
 #
+[target-unknown]
+A job was refused because it asked to be placed with the processes of a
+job this DVM does not hold:
+
+  Job:         %s
+  Target job:  %s
+
+A job placed with another job's processes - colocated with them, or as
+debugger daemons beside them - goes on the nodes those processes run on,
+so the job they belong to must already be running. Name a job that is.
+#
 [foreign-directive]
 A job was refused because it asked for something PRRTE would have to do
 with the DVM's own privileges:
