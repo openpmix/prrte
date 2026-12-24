@@ -1168,10 +1168,15 @@ errout:
  * own tool registration and its relay for a tool attached to another daemon
  * ask this, so both refuse the same attaches.
  *
- * A tool may take a rank a job already has - one started from a job script
- * inherits it - but may add one only to a tool's namespace: a tool's
- * departure retires its rank only there, so a rank added to an application
- * job would keep the job from ever completing.
+ * A job is made of tools or of clients, never both. The one rank of an
+ * application job a tool may take is that of the job script that started it:
+ * the script is no PMIx client, and the tool inherits its rank from its
+ * environment. So the rank must be one the job has, daemon - the one the tool
+ * connected to - must be the one hosting that process, and uid must be the
+ * user that process runs as (prte_pmix_server_job_run_as). Root and our own
+ * user are not excepted. A tool may add a rank only to a tool's namespace: its
+ * departure retires the rank only there, so one added to an application job
+ * would keep the job from ever completing.
  * PRTE_EXISTS reaches the tool as PMIX_ERR_EXISTS, and its PMIx_tool_init
  * fails - unless the refused name came from its environment, when PMIx
  * connects it again under a namespace of its own.
@@ -1187,10 +1192,11 @@ errout:
  * A namespace we hold is also the job's owner's: whatever later asks who a
  * request came from by its namespace - the job a spawn belongs to, the
  * process a data-server request names - takes the joining tool for that
- * job, and what it does is done as that job's owner. So uid, the user the
- * tool's PMIx server established for its connection, must be one that may
- * act as the job's owner (prte_pmix_server_job_owner_permitted) - being on
- * the job's access list is not enough. A tool refused for that is told the
+ * job, and what it does is done as that job's owner. So for a tool's
+ * namespace uid, the user the tool's PMIx server established for its
+ * connection, must be one that may act as the job's owner
+ * (prte_pmix_server_job_owner_permitted) - being on the job's access list is
+ * not enough. A tool refused for its user or its daemon is told the
  * name exists, as for a rank it may not add, so one that took the name
  * from its environment is connected again under a namespace of its own.
  *
@@ -1198,24 +1204,35 @@ errout:
  * job object here, so no tool may join it under any rank: a request in that
  * namespace is taken for the scheduler's (prte_pmix_server_is_scheduler). */
 int prte_pmix_server_tool_may_join(const char *nspace, prte_job_t *jdata, pmix_rank_t rank,
-                                   uid_t uid)
+                                   uid_t uid, pmix_rank_t daemon)
 {
+    prte_proc_t *proc;
+    uid_t runas;
+    gid_t gid;
+    bool change;
+
     if (PMIX_RANK_VALID <= rank || (pmix_rank_t) INT_MAX < rank) {
         return PRTE_ERR_BAD_PARAM;
     }
     if (prte_pmix_server_scheduler_nspace(nspace)) {
         return PRTE_EXISTS;
     }
-    if (NULL != jdata && !prte_pmix_server_job_owner_permitted(uid, jdata)) {
-        return PRTE_EXISTS;
-    }
     if (NULL == jdata || PRTE_FLAG_TEST(jdata, PRTE_JOB_FLAG_TOOL)) {
+        if (NULL != jdata && !prte_pmix_server_job_owner_permitted(uid, jdata)) {
+            return PRTE_EXISTS;
+        }
         if (prte_pmix_server_globals.tool_rank_limit <= rank) {
             return PRTE_ERR_BAD_PARAM;
         }
         return PRTE_SUCCESS;
     }
-    if (NULL == pmix_pointer_array_get_item(jdata->procs, rank)) {
+    proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, rank);
+    if (NULL == proc || NULL == proc->node || NULL == proc->node->daemon ||
+        daemon != proc->node->daemon->name.rank) {
+        return PRTE_EXISTS;
+    }
+    if (PRTE_SUCCESS != prte_pmix_server_job_run_as(jdata, &runas, &gid, &change) ||
+        uid != runas) {
         return PRTE_EXISTS;
     }
     return PRTE_SUCCESS;
@@ -1318,7 +1335,8 @@ int prte_pmix_server_register_tool(prte_pmix_server_req_t *cd)
 
     // see if we already did this
     jdata = prte_get_job_data_object(cd->target.nspace);
-    rc = prte_pmix_server_tool_may_join(cd->target.nspace, jdata, cd->target.rank, cd->uid);
+    rc = prte_pmix_server_tool_may_join(cd->target.nspace, jdata, cd->target.rank, cd->uid,
+                                        PRTE_PROC_MY_NAME->rank);
     if (PRTE_SUCCESS != rc) {
         return rc;
     }

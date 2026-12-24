@@ -294,6 +294,9 @@ relative to `prte_init()`.
   `prte_job_t`/`prte_app_context_t`/`prte_proc_t` and registers the
   nspace, so a singleton can `PMIx_Init` against this DVM. It is the only
   place outside the mappers that constructs a job map.
+  The process started itself, so its pid is not known here: `_client_conn()`
+  records the one PMIx reports when it connects, whether or not
+  `prte_pmix_require_pid_match` is set.
 
 ---
 
