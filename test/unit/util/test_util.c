@@ -2619,6 +2619,67 @@ static int test_node_names_and_xml(void)
     return failures;
 }
 
+/* Which processes descend from which: a client's or tool's pid is accepted
+ * only from the process started for its rank or a descendant of it. */
+static int test_pid_descends(void)
+{
+    int failures = 0, p[2], hold[2];
+    pid_t child, grandchild = 0, orphan = 0;
+    char c;
+
+    CHECK("descends: a process from itself", prte_pid_descends_from(getpid(), getpid()));
+    CHECK("descends: from its parent", prte_pid_descends_from(getpid(), getppid()));
+    CHECK("descends: a parent not from its child", !prte_pid_descends_from(getppid(), getpid()));
+    CHECK("descends: nothing from no pid", !prte_pid_descends_from(getpid(), 0) &&
+                                               !prte_pid_descends_from(0, getpid()) &&
+                                               !prte_pid_descends_from(-1, -1));
+
+    if (0 != pipe(p) || 0 != pipe(hold)) {
+        fprintf(stderr, "FAIL [test_pid_descends]: no pipe\n");
+        return failures + 1;
+    }
+    /* a child whose own child outlives it: both wait on "hold", the child
+     * for one byte and the grandchild for the end of the pipe */
+    child = fork();
+    if (0 == child) {
+        close(hold[1]);
+        grandchild = fork();
+        if (0 == grandchild) {
+            grandchild = getpid();
+            (void) !write(p[1], &grandchild, sizeof(grandchild));
+            /* the parent has gone when we are no longer its child */
+            child = getppid();
+            while (child == getppid()) {
+                usleep(1000);
+            }
+            (void) !write(p[1], &grandchild, sizeof(grandchild));
+            while (0 < read(hold[0], &c, 1)) {
+                continue;
+            }
+            _exit(0);
+        }
+        (void) !read(hold[0], &c, 1);
+        _exit(0);
+    }
+    close(hold[0]);
+    CHECK("descends: a grandchild reported", sizeof(grandchild) == read(p[0], &grandchild, sizeof(grandchild)));
+    CHECK("descends: a child", prte_pid_descends_from(child, getpid()));
+    CHECK("descends: a grandchild", prte_pid_descends_from(grandchild, getpid()));
+    CHECK("descends: a grandchild from the child", prte_pid_descends_from(grandchild, child));
+    (void) !write(hold[1], "x", 1);
+    waitpid(child, NULL, 0);
+    CHECK("descends: the orphan reported", sizeof(orphan) == read(p[0], &orphan, sizeof(orphan)));
+    CHECK("descends: an orphan no longer does", !prte_pid_descends_from(orphan, child));
+    close(hold[1]);
+    close(p[0]);
+    close(p[1]);
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_pid_descends\n");
+    }
+    return failures;
+}
+
 int main(void)
 {
     int rc, failures = 0;
@@ -2666,6 +2727,7 @@ int main(void)
     failures += test_output_file();
     failures += test_config_file();
     failures += test_child();
+    failures += test_pid_descends();
 
     prte_finalize();
 

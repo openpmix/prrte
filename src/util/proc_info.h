@@ -148,6 +148,15 @@ PRTE_EXPORT bool prte_check_host_is_local(const char *name);
  */
 PRTE_EXPORT bool prte_hostname_strip_domain(char *name);
 
+/*
+ * Is the process pid the process ancestor, or a descendant of it?  Found by
+ * asking the kernel for each parent in turn, so both must be on this node,
+ * and a process whose own parent has exited descends only from whatever
+ * adopted it.  Where the platform offers no way to ask for a parent, only
+ * the process itself is recognized.
+ */
+PRTE_EXPORT bool prte_pid_descends_from(pid_t pid, pid_t ancestor);
+
 END_C_DECLS
 
 #endif

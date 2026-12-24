@@ -49,7 +49,7 @@ the HNP. The wire format built by the packing helpers is, in order:
 
 1. `PRTE_PLM_UPDATE_PROC_STATE` command (`PMIX_UINT8`).
 2. the job nspace (`PMIX_PROC_NSPACE`).
-3. for each relevant proc: **rank, pid, state, exit_code**
+3. for each relevant proc: **rank, pid, state, exit_code, conn_type**
    (`prte_plm_base_pack_state_for_proc`).
 4. a terminator rank `PMIX_RANK_INVALID` marking the end / job complete.
 
