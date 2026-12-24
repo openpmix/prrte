@@ -3791,6 +3791,49 @@ static bool solo_counts(prte_grpcomm_group_t *coll, const pmix_proc_t *procs, si
     return isnew;
 }
 
+#if PRTE_TEST_GRPCOMM_INTERNALS
+/* as solo_counts(), for daemon `from`'s only proc of a job, which its PMIx
+ * server gives as PMIX_RANK_LOCAL_PEERS */
+static bool solo_peer_counts(prte_grpcomm_group_t *coll, const char *nspace, pmix_rank_t from)
+{
+    pmix_rank_t me = PRTE_PROC_MY_NAME->rank;
+    pmix_proc_t p;
+    pmix_byte_object_t bo;
+    bool isnew;
+
+    PMIX_LOAD_PROCID(&p, nspace, PMIX_RANK_LOCAL_PEERS);
+    PRTE_PROC_MY_NAME->rank = from;
+    isnew = solo_blob(&p, 1, &bo);
+    PRTE_PROC_MY_NAME->rank = me;
+    if (!isnew) {
+        return false;
+    }
+    isnew = prte_grpcomm_solo_is_new(coll, &bo);
+    PMIX_BYTE_OBJECT_DESTRUCT(&bo);
+    return isnew;
+}
+
+/* the DVM's daemons, each on the node of the proc of nspace of its rank */
+static void solo_daemons(const char *dvm, const char *nspace, pmix_rank_t n)
+{
+    prte_job_t *daemons = add_job(dvm, PRTE_JOB_STATE_RUNNING), *jdata;
+    prte_proc_t *dmn, *proc;
+    pmix_nspace_t ns;
+    pmix_rank_t r;
+
+    PMIX_LOAD_NSPACE(ns, nspace);
+    jdata = prte_get_job_data_object(ns);
+    for (r = 0; r < n; r++) {
+        proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, r);
+        dmn = PMIX_NEW(prte_proc_t);
+        PMIX_LOAD_PROCID(&dmn->name, dvm, r);
+        dmn->node = proc->node;
+        pmix_pointer_array_add(proc->node->procs, proc);
+        pmix_pointer_array_set_item(daemons->procs, r, dmn);
+    }
+}
+#endif
+
 static int test_solo_counted_once(void)
 {
     int failures = 0;
@@ -3831,6 +3874,32 @@ static int test_solo_counted_once(void)
               solo_counts(coll, &q, 1));
     }
     PMIX_RELEASE(coll);
+
+#if PRTE_TEST_GRPCOMM_INTERNALS
+    /* one proc a node: every server gives its caller the same rank */
+    {
+        pmix_proc_t save_name = *PRTE_PROC_MY_NAME, q;
+
+        if (NULL == prte_job_data) {
+            prte_job_data = PMIX_NEW(pmix_pointer_array_t);
+            pmix_pointer_array_init(prte_job_data, 8, INT_MAX, 8);
+        }
+        PMIX_LOAD_PROCID(PRTE_PROC_MY_NAME, "solo-dvm", 0);
+        build_job("solo-peers", 3);
+        solo_daemons("solo-dvm", "solo-peers", 3);
+        coll = PMIX_NEW(prte_grpcomm_group_t);
+        CHECK("solo: a node's only proc counts", solo_peer_counts(coll, "solo-peers", 0));
+        CHECK("solo: ...and so does another node's", solo_peer_counts(coll, "solo-peers", 2));
+        CHECK("solo: ...but neither twice", !solo_peer_counts(coll, "solo-peers", 0) &&
+                                                !solo_peer_counts(coll, "solo-peers", 2));
+        PMIX_LOAD_PROCID(&q, "solo-peers", 2);
+        CHECK("solo: ...by its own rank", !solo_counts(coll, &q, 1));
+        PMIX_LOAD_PROCID(&q, "solo-peers", 1);
+        CHECK("solo: ...which is no other's", solo_counts(coll, &q, 1));
+        PMIX_RELEASE(coll);
+        *PRTE_PROC_MY_NAME = save_name;
+    }
+#endif
     if (0 == failures) {
         fprintf(stdout, "PASSED test_solo_counted_once\n");
     }
