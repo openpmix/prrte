@@ -95,17 +95,14 @@ list on every stdin fragment and every close. Do not put it back to "keep
 track of" a remote proc; nothing here can use the entry.
 
 **Two message kinds on this tag are not output, and both must be screened
-before the proc unpack.** The order in the handler is deliberate:
+before the payload unpack.** The order in the handler is deliberate:
 
 1. **Flow control.** `PRTE_IOF_XON` / `PRTE_IOF_XOFF` from a daemon whose
-   stdin sink has backed up. Such a buffer holds *nothing but the tag* —
-   no proc, no count, no payload — so falling through to
-   `PMIx_Data_unpack(…PMIX_PROC)` fails and reports the daemon's XOFF to
-   the user as a corrupted message, which is what happened every time a
-   process read its stdin slowly. We recognize it by mask (the control
-   bits are disjoint from every stream bit), trace it, and hand it to
-   `PMIx_server_IOF_flow_control` — wildcard, because the message says
-   only *that* this daemon is behind and never which producer filled it.
+   stdin sink has backed up. The proc that follows the tag names the *job*
+   (wildcard rank), and there is no count or payload behind it, so falling
+   through to the output unpack would report the daemon's XOFF to the user
+   as a corrupted message. We recognize it by mask (the control bits are
+   disjoint from every stream bit) and pause or resume what feeds that job.
    See the framework guide's *Flow control* section, and note the pairing
    obligation it describes: an XOFF we never release hangs the producer.
 2. **Relayed stdin.** A leading `PRTE_IOF_STDIN` is stdin a daemon is

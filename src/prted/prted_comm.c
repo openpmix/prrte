@@ -1018,6 +1018,9 @@ void prte_daemon_recv(int status, pmix_proc_t *sender,
          * short of this daemon exiting. */
         prte_state_base_purge_nspace(job);
 
+        /* nor does it need the stdin of our tools paused any more */
+        prte_iof_base_stdin_resume(jdata);
+
         /* Deregister the nspace and, once that completes, clear any pending
          * server ops that still reference it.  Deliberately not waited on
          * here - see the note above prte_daemon_caddy_t.  This one matters

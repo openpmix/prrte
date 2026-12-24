@@ -590,6 +590,9 @@ static void proc_errors(int fd, short args, void *cbdata)
                             }
                             PRTE_ACTIVATE_PROC_STATE(&p->name,
                                                      PRTE_PROC_STATE_TERM_WO_SYNC);
+                            /* if it was this daemon that had the job's stdin
+                             * paused, it cannot tell us when to go on */
+                            prte_iof_base_stdin_resume(j);
                         }
                     }
                     goto cleanup;
