@@ -41,6 +41,7 @@
 
 #include "src/mca/errmgr/errmgr.h"
 #include "src/mca/state/state.h"
+#include "src/rml/rml.h"
 #include "src/runtime/prte_globals.h"
 #include "src/threads/pmix_threads.h"
 #include "src/util/name_fns.h"
@@ -214,4 +215,142 @@ ABORT:
     return;
 NEXT_CALL:
     PRTE_IOF_SINK_ACTIVATE(wev);
+}
+
+void prte_iof_base_send_flow_control(pmix_rank_t daemon, prte_rml_tag_t tag,
+                                     const pmix_nspace_t nspace, bool xoff)
+{
+    prte_iof_tag_t stream = xoff ? PRTE_IOF_XOFF : PRTE_IOF_XON;
+    pmix_data_buffer_t *buf;
+    pmix_proc_t job;
+    int rc;
+
+    PMIX_OUTPUT_VERBOSE((1, prte_iof_base_framework.framework_output,
+                         "%s sending %s for job %s to daemon %s",
+                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), xoff ? "xoff" : "xon", nspace,
+                         PRTE_VPID_PRINT(daemon)));
+
+    PMIX_DATA_BUFFER_CREATE(buf);
+    /* the tag leads, as in everything the iof sends, and the job it is
+     * about is all that follows */
+    rc = PMIx_Data_pack(NULL, buf, &stream, 1, PMIX_UINT16);
+    if (PMIX_SUCCESS == rc) {
+        PMIX_LOAD_PROCID(&job, nspace, PMIX_RANK_WILDCARD);
+        rc = PMIx_Data_pack(NULL, buf, &job, 1, PMIX_PROC);
+    }
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+        PMIX_DATA_BUFFER_RELEASE(buf);
+        return;
+    }
+    PRTE_RML_RELIABLE_SEND(rc, daemon, buf, tag);
+    if (PRTE_SUCCESS != rc) {
+        PRTE_ERROR_LOG(rc);
+        PMIX_DATA_BUFFER_RELEASE(buf);
+    }
+}
+
+static bool feeds(prte_job_t *jdata, const pmix_proc_t *producer)
+{
+    pmix_proclist_t *p;
+
+    PMIX_LIST_FOREACH(p, &jdata->stdin_producers, pmix_proclist_t)
+    {
+        if (PMIX_CHECK_PROCID_STRICT(&p->proc, producer)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* another daemon, relaying what is pushed to it */
+static bool is_relay(const pmix_proc_t *producer)
+{
+    return PMIX_CHECK_NSPACE_STRICT(producer->nspace, PRTE_PROC_MY_NAME->nspace) &&
+           producer->rank != PRTE_PROC_MY_NAME->rank;
+}
+
+/* PMIx names a producer the same way in its push and here: a tool or client
+ * by its own name, and the stdin our own library reads by ours. It reaches
+ * only those connected to us, so a daemon relaying for one of its own is
+ * asked to do the same there */
+static void flow_control(prte_job_t *jdata, const pmix_proc_t *producer, bool xoff)
+{
+    pmix_status_t rc;
+
+    if (is_relay(producer)) {
+        /* one we have lost took its tools with it */
+        if (prte_rml_is_node_up(producer->rank)) {
+            prte_iof_base_send_flow_control(producer->rank, PRTE_RML_TAG_IOF_PROXY,
+                                            jdata->nspace, xoff);
+        }
+        return;
+    }
+
+    PMIX_OUTPUT_VERBOSE((1, prte_iof_base_framework.framework_output,
+                         "%s iof: %s stdin from %s",
+                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                         xoff ? "pausing" : "resuming", PRTE_NAME_PRINT(producer)));
+    rc = PMIx_server_IOF_flow_control(producer, PMIX_FWD_STDIN_CHANNEL, xoff,
+                                      NULL, 0, NULL, NULL);
+    if (PMIX_SUCCESS != rc && PMIX_OPERATION_SUCCEEDED != rc) {
+        PMIX_ERROR_LOG(rc);
+    }
+}
+
+void prte_iof_base_stdin_producer(prte_job_t *jdata, const pmix_proc_t *producer)
+{
+    pmix_proclist_t *p;
+
+    if (feeds(jdata, producer)) {
+        return;
+    }
+    p = PMIX_NEW(pmix_proclist_t);
+    PMIX_XFER_PROCID(&p->proc, producer);
+    pmix_list_append(&jdata->stdin_producers, &p->super);
+    if (jdata->stdin_paused) {
+        /* the others were told before this one was known */
+        flow_control(jdata, producer, true);
+    }
+}
+
+void prte_iof_base_stdin_pause(prte_job_t *jdata)
+{
+    pmix_proclist_t *p;
+
+    if (jdata->stdin_paused) {
+        return;
+    }
+    jdata->stdin_paused = true;
+    PMIX_LIST_FOREACH(p, &jdata->stdin_producers, pmix_proclist_t)
+    {
+        flow_control(jdata, &p->proc, true);
+    }
+}
+
+void prte_iof_base_stdin_resume(prte_job_t *jdata)
+{
+    pmix_proclist_t *p;
+    prte_job_t *other;
+    bool wanted;
+    int n;
+
+    if (!jdata->stdin_paused) {
+        return;
+    }
+    jdata->stdin_paused = false;
+    PMIX_LIST_FOREACH(p, &jdata->stdin_producers, pmix_proclist_t)
+    {
+        /* it reads one stdin whichever job it is for, so it cannot go on
+         * while another job it feeds is still behind. A daemon is told of
+         * each job, and works that out for the tools it relays for */
+        wanted = false;
+        for (n = 0; n < prte_job_data->size && !wanted && !is_relay(&p->proc); n++) {
+            other = (prte_job_t *) pmix_pointer_array_get_item(prte_job_data, n);
+            wanted = (NULL != other && other->stdin_paused && feeds(other, &p->proc));
+        }
+        if (!wanted) {
+            flow_control(jdata, &p->proc, false);
+        }
+    }
 }

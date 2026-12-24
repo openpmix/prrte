@@ -564,6 +564,19 @@ typedef struct prte_job_t {
      * HNP-local; never packed. Nothing below the HNP relays, so no other
      * daemon has any use for it. */
     pmix_bitmap_t iof_daemons;
+    /* Stdin flow control - see src/mca/iof/AGENTS.md. None of it is packed.
+     *
+     * stdin_behind: one of this job's procs on THIS node is not keeping up
+     * with its stdin, and we have asked for it to be paused.
+     *
+     * stdin_producers: the processes that have pushed stdin to this job
+     * through us (pmix_proclist_t) - on the master, the daemons that relay
+     * it for their own tools among them.
+     *
+     * stdin_paused: they have been told to pause on this job's account. */
+    bool stdin_behind;
+    bool stdin_paused;
+    pmix_list_t stdin_producers;
     /* number of local procs */
     pmix_rank_t num_local_procs;
     /* flags */

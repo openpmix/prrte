@@ -45,33 +45,15 @@
 
 #include "iof_prted.h"
 
-void prte_iof_prted_send_xonxoff(prte_iof_tag_t tag)
+void prte_iof_prted_stdin_behind(const pmix_nspace_t nspace, bool behind)
 {
-    pmix_data_buffer_t *buf;
-    int rc;
+    prte_job_t *jdata = prte_get_job_data_object(nspace);
 
-    PMIX_DATA_BUFFER_CREATE(buf);
-
-    /* pack the tag - we do this first so that flow control messages can
-     * consist solely of the tag
-     */
-    rc = PMIx_Data_pack(NULL, buf, &tag, 1, PMIX_UINT16);
-    if (PMIX_SUCCESS != rc) {
-        PMIX_ERROR_LOG(rc);
-        PMIX_DATA_BUFFER_RELEASE(buf);
+    if (NULL == jdata || behind == jdata->stdin_behind) {
         return;
     }
-
-    PMIX_OUTPUT_VERBOSE((1, prte_iof_base_framework.framework_output, "%s sending %s",
-                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
-                         (PRTE_IOF_XON == tag) ? "xon" : "xoff"));
-
-    /* send the buffer to the HNP */
-    PRTE_RML_RELIABLE_SEND(rc, PRTE_PROC_MY_HNP->rank, buf, PRTE_RML_TAG_IOF_HNP);
-    if (PRTE_SUCCESS != rc) {
-        PRTE_ERROR_LOG(rc);
-        PMIX_DATA_BUFFER_RELEASE(buf);
-    }
+    jdata->stdin_behind = behind;
+    prte_iof_base_send_flow_control(PRTE_PROC_MY_HNP->rank, PRTE_RML_TAG_IOF_HNP, nspace, behind);
 }
 
 #if PRTE_PMIX_IOF_DELIVER_LOCAL
@@ -213,7 +195,8 @@ static void deliver_relayed_output(prte_iof_tag_t stream,
  *     to us because a tool attached to us asked for it - see
  *     deliver_relayed_output() below
  *
- * (c) flow control messages
+ * (c) word that a job our tools feed stdin to is behind on it, or has
+ *     caught up
  *
  * The leading stream tag says which.
  */
@@ -225,13 +208,15 @@ void prte_iof_prted_recv(int status, pmix_proc_t *sender, pmix_data_buffer_t *bu
     int32_t count, numbytes;
     pmix_proc_t target;
     prte_iof_proc_t *proct;
+    prte_job_t *jdata;
     int rc;
     PRTE_HIDE_UNUSED_PARAMS(status, tag, cbdata);
 
     /* Only the HNP sends on this tag: stdin to one proc directly, or to a
      * whole job by broadcast, which grpcomm hands to this tag as a message
-     * from this daemon itself; and a job's output for a tool attached to
-     * us, which the HNP relays (prte_iof_hnp_relay_to_tool). A tool's
+     * from this daemon itself; a job's output for a tool attached to
+     * us, which the HNP relays (prte_iof_hnp_relay_to_tool); and flow
+     * control for the stdin our tools push. A tool's
      * stdin pushed to some other daemon is relayed through the HNP, never
      * sent here. */
     if (!PMIX_CHECK_PROCID_STRICT(sender, PRTE_PROC_MY_HNP) &&
@@ -256,8 +241,8 @@ void prte_iof_prted_recv(int status, pmix_proc_t *sender, pmix_data_buffer_t *bu
         return;
     }
 
-    /* anything else on this tag has to be stdin */
-    if (PRTE_IOF_STDIN != stream) {
+    /* anything else on this tag has to be stdin, or to be about it */
+    if (PRTE_IOF_STDIN != stream && PRTE_IOF_XOFF != stream && PRTE_IOF_XON != stream) {
         PRTE_ERROR_LOG(PRTE_ERR_COMM_FAILURE);
         return;
     }
@@ -267,6 +252,20 @@ void prte_iof_prted_recv(int status, pmix_proc_t *sender, pmix_data_buffer_t *bu
     rc = PMIx_Data_unpack(NULL, buffer, &target, &count, PMIX_PROC);
     if (PMIX_SUCCESS != rc) {
         PMIX_ERROR_LOG(rc);
+        return;
+    }
+
+    /* tools of ours feed this job, and it is behind or has caught up. That
+     * is all there is to such a message */
+    if (PRTE_IOF_STDIN != stream) {
+        jdata = prte_get_job_data_object(target.nspace);
+        if (NULL != jdata) {
+            if (PRTE_IOF_XOFF == stream) {
+                prte_iof_base_stdin_pause(jdata);
+            } else {
+                prte_iof_base_stdin_resume(jdata);
+            }
+        }
         return;
     }
 
@@ -335,10 +334,7 @@ void prte_iof_prted_recv(int status, pmix_proc_t *sender, pmix_data_buffer_t *bu
                     /* getting too backed up - tell the HNP to hold off any more input if we
                      * haven't already told it
                      */
-                    if (!prte_mca_iof_prted_component.xoff) {
-                        prte_mca_iof_prted_component.xoff = true;
-                        prte_iof_prted_send_xonxoff(PRTE_IOF_XOFF);
-                    }
+                    prte_iof_prted_stdin_behind(target.nspace, true);
                 }
             }
         }

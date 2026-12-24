@@ -102,7 +102,6 @@ static int init(void)
 
     /* setup the local global variables */
     PMIX_CONSTRUCT(&prte_mca_iof_prted_component.procs, pmix_list_t);
-    prte_mca_iof_prted_component.xoff = false;
 
     return PRTE_SUCCESS;
 }
@@ -258,6 +257,10 @@ static int prted_close(const pmix_proc_t *peer, prte_iof_tag_t source_tag)
         if (PMIX_CHECK_PROCID(&proct->name, peer)) {
             if (PRTE_IOF_STDIN & source_tag) {
                 if (NULL != proct->stdinev) {
+                    /* a sink released here never reaches the write handler,
+                     * and it may be the one that is behind - a proc that
+                     * stopped reading is just what gets torn down */
+                    prte_iof_prted_stdin_behind(peer->nspace, false);
                     PMIX_RELEASE(proct->stdinev);
                 }
                 proct->stdinev = NULL;
@@ -323,6 +326,10 @@ static void prted_complete(const prte_job_t *jdata)
             PMIX_RELEASE(proct);
         }
     }
+
+    /* none of our procs of this job reads stdin any more, but those on other
+     * nodes may */
+    prte_iof_prted_stdin_behind(jdata->nspace, false);
 }
 
 /**
@@ -454,6 +461,8 @@ static void stdin_write_handler(int _fd, short event, void *cbdata)
             PMIX_RELEASE(output);
             PMIX_RELEASE(wev);
             sink->wev = NULL;
+            /* everything queued ahead of it went out */
+            prte_iof_prted_stdin_behind(sink->name.nspace, false);
             return;
         }
         num_written = write(wev->fd, output->data, output->numbytes);
@@ -481,10 +490,7 @@ static void stdin_write_handler(int _fd, short event, void *cbdata)
             PMIX_RELEASE(wev);
             sink->wev = NULL;
             /* tell the HNP to stop sending us stuff */
-            if (!prte_mca_iof_prted_component.xoff) {
-                prte_mca_iof_prted_component.xoff = true;
-                prte_iof_prted_send_xonxoff(PRTE_IOF_XOFF);
-            }
+            prte_iof_prted_stdin_behind(sink->name.nspace, true);
             return;
         } else if (num_written < output->numbytes) {
             PMIX_OUTPUT_VERBOSE(
@@ -507,20 +513,16 @@ static void stdin_write_handler(int _fd, short event, void *cbdata)
     }
 
 CHECK:
-    if (prte_mca_iof_prted_component.xoff) {
-        /* if we have told the HNP to stop reading stdin, see if
-         * the proc has absorbed enough to justify restart
-         *
-         * RHC: Note that when multiple procs want stdin, we
-         * can get into a fight between a proc turnin stdin
-         * back "on" and other procs turning it "off". There
-         * is no clear way to resolve this as different procs
-         * may take input at different rates.
-         */
-        if (pmix_list_get_size(&wev->outputs) < PRTE_IOF_MAX_INPUT_BUFFERS) {
-            /* restart the read */
-            prte_mca_iof_prted_component.xoff = false;
-            prte_iof_prted_send_xonxoff(PRTE_IOF_XON);
-        }
+    /* if we have told the HNP to stop this job's stdin, see if
+     * the proc has absorbed enough to justify restart
+     *
+     * RHC: Note that when multiple procs of a job want stdin, we
+     * can get into a fight between a proc turning stdin
+     * back "on" and other procs turning it "off". There
+     * is no clear way to resolve this as different procs
+     * may take input at different rates.
+     */
+    if (pmix_list_get_size(&wev->outputs) < PRTE_IOF_MAX_INPUT_BUFFERS) {
+        prte_iof_prted_stdin_behind(sink->name.nspace, false);
     }
 }

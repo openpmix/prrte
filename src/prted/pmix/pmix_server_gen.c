@@ -1327,6 +1327,7 @@ static void pmix_server_stdin_push(int sd, short args, void *cbdata)
     pmix_byte_object_t *bo = (pmix_byte_object_t *) cd->server_object;
     uint8_t *bytes;
     size_t nbytes, n;
+    prte_job_t *jdata;
     bool backed_up = false;
     PRTE_HIDE_UNUSED_PARAMS(sd, args);
 
@@ -1375,6 +1376,14 @@ static void pmix_server_stdin_push(int sd, short args, void *cbdata)
                              PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
                              PRTE_NAME_PRINT(&cd->procs[n]),
                              nbytes));
+        /* whoever feeds a job is who has to be paused when it falls behind.
+         * End-of-input needs no pausing */
+        if (0 < nbytes) {
+            jdata = prte_get_job_data_object(cd->procs[n].nspace);
+            if (NULL != jdata) {
+                prte_iof_base_stdin_producer(jdata, &cd->proc);
+            }
+        }
         if (PRTE_ERR_OUT_OF_RESOURCE == prte_iof.push_stdin(&cd->procs[n], bytes, nbytes)) {
             /* a sink here has passed PRTE_IOF_MAX_INPUT_BUFFERS. The data
              * was still queued - the module refuses nothing - so this is
@@ -1393,9 +1402,8 @@ static void pmix_server_stdin_push(int sd, short args, void *cbdata)
     } else if (backed_up) {
         /* PMIx reads this as "I have the data, suspend the stream" and
          * stops the producer at its source. It is not reported to the
-         * tool as an error, and nothing has been dropped. The XON that
-         * releases it comes from the hnp module's write handler when the
-         * sink drains - see release_flow_control() there */
+         * tool as an error, and nothing has been dropped. What releases it
+         * is prte_iof_base_stdin_resume(), when the job catches up */
         cd->cbfunc(PMIX_ERR_IOF_XOFF, cd->cbdata);
     } else {
         cd->cbfunc(PMIX_SUCCESS, cd->cbdata);
