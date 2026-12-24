@@ -172,14 +172,16 @@ option to the help request as "--help <option>".
 Pass a PRRTE MCA parameter.
 
 Syntax: "--prtemca <key> <value>", where "key" is the parameter name and
-"value" is the parameter value.
+"value" is the parameter value. A value that the
+parameter cannot have is reported, and the tool does not run.
 #
 [pmixmca]
 
 Pass a PMIx MCA parameter
 
 Syntax: "--pmixmca <key> <value>", where "key" is the parameter name and
-"value" is the parameter value.
+"value" is the parameter value. A value that the
+parameter cannot have is reported, and the tool does not run.
 #
 [tune]
 

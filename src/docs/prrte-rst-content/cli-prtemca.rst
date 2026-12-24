@@ -15,4 +15,5 @@
 Pass a PRRTE MCA parameter.
 
 Syntax: ``--prtemca <key> <value>``, where ``key`` is the parameter
-name and ``value`` is the parameter value.
+name and ``value`` is the parameter value. A value that the parameter
+cannot have is reported, and the tool does not run.

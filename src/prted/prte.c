@@ -457,7 +457,10 @@ PRTE_EXPORT int prte(int argc, char *argv[])
     }
 
     /* init the tiny part of PRTE we initially need */
-    prte_init_util(PRTE_PROC_MASTER);
+    rc = prte_init_util(PRTE_PROC_MASTER);
+    if (PRTE_SUCCESS != rc) {
+        return 1;
+    }
 
     /** setup callbacks for abort signals - from this point
      * forward, we need to abort in a manner that allows us

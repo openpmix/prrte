@@ -406,6 +406,15 @@ int prte_ess_base_prted_setup(void)
         goto error;
     }
 
+    /* every framework is open and has registered its parameters: go no
+     * further if one of ours was given a value it cannot have. It was
+     * reported when it was found */
+    if (PMIX_SUCCESS != pmix_mca_base_var_check_settings("prte")) {
+        ret = PRTE_ERR_SILENT;
+        error = "MCA parameter settings";
+        goto error;
+    }
+
     return PRTE_SUCCESS;
 
 error:
