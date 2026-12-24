@@ -114,6 +114,8 @@ The keys that govern DVM formation are:
        to set the ``prte_keep_fqdn_hostnames`` MCA parameter in a separate
        file — so that all bootstrap behavior lives in the single
        ``prte.conf``.  It simply seeds that same MCA variable.
+       Any spelling of a truth value will do (``ON``, ``yes``, ``0``, ...);
+       anything else is refused.
    * - ``DVMNetworks``
      - no (default: all)
      - A comma-delimited list of networks or interfaces the runtime is to use

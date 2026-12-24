@@ -404,6 +404,26 @@ int test_policy_parse(void)
           !PRTE_ATTR_IS_TRUE(&app->attributes, PRTE_APP_MAP_SHARED));
     PMIX_RELEASE(app);
 
+    /* the words are those of every other boolean */
+    app = PMIX_NEW(prte_app_context_t);
+    rc = prte_rmaps_base_set_app_mapping_policy(app, "device=gpu:shared=on");
+    CHECK("mapby shared=on: recorded",
+          PRTE_SUCCESS == rc
+          && PRTE_ATTR_IS_TRUE(&app->attributes, PRTE_APP_MAP_SHARED));
+    PMIX_RELEASE(app);
+
+    app = PMIX_NEW(prte_app_context_t);
+    rc = prte_rmaps_base_set_app_mapping_policy(app, "device=gpu:shared=disable");
+    CHECK("mapby shared=disable: accepted, not recorded",
+          PRTE_SUCCESS == rc
+          && !PRTE_ATTR_IS_TRUE(&app->attributes, PRTE_APP_MAP_SHARED));
+    PMIX_RELEASE(app);
+
+    app = PMIX_NEW(prte_app_context_t);
+    rc = prte_rmaps_base_set_app_mapping_policy(app, "device=gpu:shared=");
+    CHECK("mapby shared=: refused", PRTE_SUCCESS != rc);
+    PMIX_RELEASE(app);
+
     app = PMIX_NEW(prte_app_context_t);
     rc = prte_rmaps_base_set_app_mapping_policy(app, "device=gpu:shared=maybe");
     CHECK("mapby shared=maybe: refused", PRTE_SUCCESS != rc);
