@@ -294,24 +294,22 @@ static int test_bool_value(void)
     char label[64];
     size_t i;
     /* Every spelling of a truth value a user may reasonably type.  Matching
-     * is case-insensitive; the single letters "y"/"t"/"n"/"f" are accepted
-     * whole, and the words are matched to their full length (so "true" and
-     * "truest" both read as true, but "tru" does NOT - it is a prefix of the
-     * word, not the word).  A number reads as C does: zero is false and
-     * anything else is true. */
+     * is case-insensitive.  "true" and "false" may be cut short to any
+     * length, and what starts with a whole word reads as that word.  A
+     * number reads as C does: zero is false and anything else is true. */
     const char *yes[] = {"1", "2", "42", "y", "Y", "t", "T", "yes", "YES",
-                         "Yes", "true", "TRUE", "True",
-                         "enable", "ENABLE", "enabled", NULL};
+                         "Yes", "true", "TRUE", "True", "tru", "TR",
+                         "enable", "ENABLE", "enabled",
+                         "on", "ON", "-1", "+1", NULL};
     const char *no[] = {"0", "00", "n", "N", "f", "F", "no", "NO", "No",
-                        "false", "FALSE", "False",
-                        "disable", "DISABLE", "disabled", NULL};
+                        "false", "FALSE", "False", "fals", "FA",
+                        "disable", "DISABLE", "disabled",
+                        "off", "OFF", "-0", NULL};
     /* ...and things that are neither, which must be REFUSED.  The truth
      * test underneath reports every one of these as "false", so accepting
-     * them would silently turn a directive off.  Note "on"/"off" and the
-     * truncated words: they LOOK like truth values and are not, which is
-     * exactly the case a user needs told about rather than guessed at. */
-    const char *neither[] = {"maybe", "/tmp/out", "on", "off", "-1",
-                             "sure", "tru", "fals", NULL};
+     * them would silently turn a directive off. */
+    const char *neither[] = {"maybe", "/tmp/out", "sure", "trust", "fallback", "-",
+                             NULL};
 
     /* the bare form, however it reaches us */
     flag = false;

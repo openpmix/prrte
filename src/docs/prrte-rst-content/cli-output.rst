@@ -111,8 +111,9 @@ write |mdash| may also be given an explicit truth value:
    --output tag=1      the same, said explicitly
    --output tag=0      the directive is NOT requested
 
-True may also be written ``T``, ``Y``, ``TRUE``, ``YES`` or ``ENABLE``,
-and false ``F``, ``N``, ``FALSE``, ``NO`` or ``DISABLE`` |mdash|
+True may also be written ``T``, ``Y``, ``TRUE``, ``YES``, ``ON`` or
+``ENABLE``, and false ``F``, ``N``, ``FALSE``, ``NO``, ``OFF`` or
+``DISABLE`` |mdash|
 case-insensitively, and as whole words (``TR`` is not an abbreviation of
 ``TRUE``).
 

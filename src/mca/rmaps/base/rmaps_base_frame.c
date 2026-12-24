@@ -682,13 +682,7 @@ static int check_modifiers(char *ck, prte_job_t *jdata,
             if (NULL == val) {
                 /* the bare qualifier asks for it */
                 shared = true;
-            } else if (0 == strcasecmp(val, "true") || 0 == strcasecmp(val, "1")
-                       || 0 == strcasecmp(val, "yes")) {
-                shared = true;
-            } else if (0 == strcasecmp(val, "false") || 0 == strcasecmp(val, "0")
-                       || 0 == strcasecmp(val, "no")) {
-                shared = false;
-            } else {
+            } else if (PRTE_SUCCESS != prte_cli_bool_value(val, &shared)) {
                 prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "invalid-value", true,
                                    "mapping policy", "SHARED", ck2[i]);
                 PMIx_Argv_free(ck2);
