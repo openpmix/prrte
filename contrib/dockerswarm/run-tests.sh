@@ -2052,6 +2052,93 @@ DS=/opt/prte/prte/bin/dataserver
 # ...and the same for the slow stdin reader, for the same reason.
 SC=/opt/prte/prte/bin/slowcat
 
+# One job reading its stdin slowly pauses only what feeds that job.
+#
+# The master used to act on any daemon's flow-control message by pausing
+# every process feeding it stdin, whichever job it was for.
+#
+# Job A is held on node2 without reading; job B, on node3, is in the middle of
+# its own input when that happens and must get the rest of it while A is still
+# held. A is then let go, and must get all of its input too: pausing it was
+# the point, losing any of it is not.
+#
+# And the same for a tool that is not attached to the master: job C's prun is
+# on node2, whose daemon relays its stdin. The master can only have PMIx pause
+# what is connected to the master, so that daemon has to be asked to.
+#
+# Its own function so it can be run alone; test_linux calls it.
+stdin_flow_per_job_case() {
+    local bsz out i
+
+    banner "iof: a job that is slow to read stdin pauses only its own"
+    cleanup_swarm
+    RUN 'nohup prte --daemonize --host node1:4,node2:4,node3:4 >/tmp/prte.out 2>&1 & sleep 8' >/dev/null
+    if ! RUN 'pgrep -x prte >/dev/null'; then
+        bad "no DVM for the per-job flow control case"
+        return
+    fi
+    ON 2 'rm -f /tmp/flow.go /tmp/flow_a.out' >/dev/null 2>&1
+    ON 3 'rm -f /tmp/flow_b.out' >/dev/null 2>&1
+    # well past the 50 queued chunks that make a daemon speak up, plus what
+    # the pipes on the way hold
+    RUN 'rm -f /tmp/flow_a.* /tmp/flow_b.*
+         head -c 1048576 /dev/urandom | base64 > /tmp/flow.in' >/dev/null 2>&1
+    bsz=$(RUN 'wc -c < /tmp/flow.in' | tr -d ' ')
+
+    RUN 'cd /tmp
+         (cat flow.in; sleep 9; cat flow.in) | \
+             timeout 60 prun --host node3:1 -n 1 sh -c "cat > /tmp/flow_b.out" >flow_b.log 2>&1 &
+         sleep 3
+         (cat flow.in; touch /tmp/flow_a.fed) | \
+             timeout 90 prun --host node2:1 -n 1 \
+                 sh -c "while [ ! -e /tmp/flow.go ]; do sleep 1; done; cat > /tmp/flow_a.out" >flow_a.log 2>&1 &
+         sleep 16' >/dev/null 2>&1
+
+    # A has to be paused for the rest to mean anything: its input cannot all
+    # have been taken while nothing is reading it
+    RUN 'test ! -e /tmp/flow_a.fed' \
+        && ok "the job that is not reading had its stdin paused" \
+        || bad "flow control never engaged for the job that is not reading"
+    out=$(ON 3 'wc -c < /tmp/flow_b.out 2>/dev/null' | tr -d ' ')
+    [ -n "$bsz" ] && [ "$out" = "$((2 * bsz))" ] \
+        && ok "...while another job got all of its own ($out bytes)" \
+        || bad "another job's stdin was held up with it: got ${out:-none} of $((2 * bsz)) bytes"
+
+    ON 2 'touch /tmp/flow.go' >/dev/null 2>&1
+    for i in $(seq 1 30); do
+        RUN 'pgrep -x prun >/dev/null' || break
+        sleep 1
+    done
+    out=$(ON 2 'md5sum < /tmp/flow_a.out 2>/dev/null' | awk '{print $1}')
+    [ -n "$out" ] && [ "$out" = "$(RUN 'md5sum < /tmp/flow.in' | awk '{print $1}')" ] \
+        && ok "...and the paused job got all of its own once it read" \
+        || bad "the paused job did not get its stdin back intact: $(RUN 'tail -c 200 /tmp/flow_a.log' | tr '\n' ' ')"
+
+    # the bulk input again, for a prun on node2 and a reader on node3
+    ON 3 'rm -f /tmp/flow.go /tmp/flow_c.out' >/dev/null 2>&1
+    ONT 2 'cd /tmp; rm -f flow_c.*
+           head -c 1048576 /dev/urandom | base64 > flow_c.in
+           (cat flow_c.in; touch /tmp/flow_c.fed) | \
+               timeout 60 prun --host node3:1 -n 1 \
+                   sh -c "while [ ! -e /tmp/flow.go ]; do sleep 1; done; cat > /tmp/flow_c.out" >flow_c.log 2>&1 &
+           sleep 7; test -e /tmp/flow_c.fed && touch /tmp/flow_c.early; wait' >/dev/null 2>&1 &
+    sleep 10
+    ON 3 'touch /tmp/flow.go' >/dev/null 2>&1
+    wait $!
+    ON 2 'test -e /tmp/flow_c.fed && test ! -e /tmp/flow_c.early' \
+        && ok "a tool attached to another daemon is paused too, and let go" \
+        || bad "a tool attached to another daemon was not paused, or never let go"
+    out=$(ON 3 'md5sum < /tmp/flow_c.out 2>/dev/null' | awk '{print $1}')
+    [ -n "$out" ] && [ "$out" = "$(ON 2 'md5sum < /tmp/flow_c.in' | awk '{print $1}')" ] \
+        && ok "...and its job got all of its stdin" \
+        || bad "its job's stdin did not arrive intact: $(ON 2 'tail -c 200 /tmp/flow_c.log' | tr '\n' ' ')"
+    ON 2 'rm -f /tmp/flow_c.*' >/dev/null 2>&1
+    ON 3 'rm -f /tmp/flow.go /tmp/flow_c.out' >/dev/null 2>&1
+    RUN 'timeout 20 pterm >/dev/null 2>&1; rm -f /tmp/flow.in /tmp/flow_a.* /tmp/flow_b.*' >/dev/null 2>&1
+    ON 2 'rm -f /tmp/flow.go /tmp/flow_a.out' >/dev/null 2>&1
+    ON 3 'rm -f /tmp/flow_b.out' >/dev/null 2>&1
+}
+
 # A CHAINED relay: DVM A points at DVM B, and B is A's data server while
 # itself pointing at DVM C, which holds the store.  Three DVMs, and no fewer:
 # the claim that goes wrong is the one A's master attaches to what it sends B,
@@ -13281,6 +13368,9 @@ gcc -o /root/staged_marker /root/staged_marker.c' >/dev/null 2>&1
     cleanup_swarm
 
 
+    stdin_flow_per_job_case
+    cleanup_swarm
+
     banner "iof: stdin forwarded to a REMOTE proc (HNP -> prted -> proc)"
     # Rank 0 is mapped onto node2, not the head node, so every stdin byte must
     # travel HNP -> RML(PRTE_RML_TAG_IOF_PROXY) -> prted -> the proc's stdin
@@ -13378,10 +13468,9 @@ gcc -o /root/staged_marker /root/staged_marker.c' >/dev/null 2>&1
         # PRTE_IOF_MAX_INPUT_BUFFERS (50 queued chunks), which is what makes
         # the daemon send the HNP a flow-control message.
         #
-        # That message consists of NOTHING but the stream tag -- no proc, no
-        # count, no payload -- and it travels on PRTE_RML_TAG_IOF_HNP, the same
-        # tag forwarded output uses.  The HNP used to unpack the tag and then
-        # reach straight for a proc, which on a tag-only buffer fails, so a
+        # That message names a job and nothing more -- no count, no payload --
+        # and it travels on PRTE_RML_TAG_IOF_HNP, the same tag forwarded
+        # output uses.  The HNP used to read it as output, which fails, so a
         # perfectly ordinary slow reader produced a PMIx unpack error on the
         # user's terminal.  The HNP now screens the XON/XOFF mask first.
         #

@@ -65,7 +65,6 @@ BEGIN_C_DECLS
 struct prte_mca_iof_prted_component_t {
     prte_iof_base_component_t super;
     pmix_list_t procs;
-    bool xoff;
 };
 typedef struct prte_mca_iof_prted_component_t prte_mca_iof_prted_component_t;
 
@@ -77,7 +76,9 @@ PRTE_EXPORT void prte_iof_prted_recv(int status, pmix_proc_t *sender,
                                      void *cbdata);
 
 void prte_iof_prted_read_handler(int fd, short event, void *data);
-void prte_iof_prted_send_xonxoff(prte_iof_tag_t tag);
+/* note that our procs of this job are behind on their stdin, or no longer
+ * are, and tell the HNP if that is a change */
+void prte_iof_prted_stdin_behind(const pmix_nspace_t nspace, bool behind);
 
 END_C_DECLS
 

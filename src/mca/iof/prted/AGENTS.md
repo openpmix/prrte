@@ -28,8 +28,8 @@ with `-1`/`PRTE_ERROR`.
 
 Component state (in [`iof_prted.h`](iof_prted.h)'s
 `prte_mca_iof_prted_component_t`): a `pmix_list_t procs` of endpoint
-bundles and a single `bool xoff` latch for stdin flow control toward the
-HNP.
+bundles. Whether we have asked for a job's stdin to be paused is recorded in
+the job itself, `prte_job_t.stdin_behind`.
 
 ---
 
@@ -40,7 +40,7 @@ HNP.
 | `iof_prted_component.c` | Registration + `query` (gate on `PRTE_PROC_IS_DAEMON`, priority 80). |
 | `iof_prted.c` | The module vtable: `init`, `prted_push`, `prted_pull`, `prted_close`, `prted_complete`, `finalize`, `prted_push_stdin`, and the local `stdin_write_handler`. |
 | `iof_prted_read.c` | `prte_iof_prted_read_handler` — reads a local proc's stdout/stderr, echoes locally via the PMIx server, and forwards to the HNP. |
-| `iof_prted_receive.c` | `prte_iof_prted_recv` (the `PRTE_RML_TAG_IOF_PROXY` handler — incoming stdin, and output relayed for a tool of ours) + `deliver_relayed_output` + `prte_iof_prted_send_xonxoff` (flow control back to the HNP). |
+| `iof_prted_receive.c` | `prte_iof_prted_recv` (the `PRTE_RML_TAG_IOF_PROXY` handler — incoming stdin, and output relayed for a tool of ours) + `deliver_relayed_output` + `prte_iof_prted_stdin_behind` (flow control back to the HNP). |
 | `iof_prted.h` | Component struct + prototypes. |
 
 A daemon receives stdin passively over the RML — but it can also be *asked*
@@ -72,8 +72,8 @@ On each fire, `prte_iof_prted_read_handler`:
 4. **Forward to HNP:** pack `{ tag (uint16), proc name, numbytes (int32),
    bytes }` into a `pmix_data_buffer_t` and
    `PRTE_RML_RELIABLE_SEND(..., PRTE_PROC_MY_HNP->rank, buf,
-   PRTE_RML_TAG_IOF_HNP)`. The tag is packed first so a pure flow-control
-   message can be just the tag.
+   PRTE_RML_TAG_IOF_HNP)`. The tag is packed first because it is what tells
+   the HNP how to read the rest.
 5. Re-arm the read event.
 
 At `CLEAN_RETURN` (EOF/error) it releases the finished read event and,
@@ -114,10 +114,10 @@ forwarding output HNP-ward:
    `PMIx_server_IOF_flow_control`, so the HNP does stop its producers.
 2. Unpack the stream. An output stream (`PRTE_IOF_STDOUTALL`) is relayed
    output for a tool of ours — see [Relayed
-   output](#relayed-output-deliver_relayed_output). Anything that is not
-   that and not `PRTE_IOF_STDIN` is a protocol error
-   (`PRTE_ERR_COMM_FAILURE`). (Flow-control tags are handled by the HNP,
-   not here.)
+   output](#relayed-output-deliver_relayed_output). `PRTE_IOF_XOFF`/`XON`
+   names a job that tools of ours feed, and pauses or resumes them. Anything
+   else but `PRTE_IOF_STDIN` is a protocol error
+   (`PRTE_ERR_COMM_FAILURE`).
 3. Unpack the target proc, then the byte count, then `malloc` storage of
    exactly that size and unpack the data into it. A count of zero means
    "close this proc's stdin" and carries no payload.
@@ -127,10 +127,9 @@ forwarding output HNP-ward:
    broadcast reaches every local proc of the job that pulled stdin). For each match with a live `stdinev`, call
    `prte_iof_base_write_output(&target, stream, data, numbytes,
    proct->stdinev->wev)`.
-5. If that write backs up past `PRTE_IOF_MAX_INPUT_BUFFERS` (50) and we
-   haven't already, latch `xoff = true` and
-   `prte_iof_prted_send_xonxoff(PRTE_IOF_XOFF)` to tell the HNP to stop
-   sending stdin.
+5. If that write backs up past `PRTE_IOF_MAX_INPUT_BUFFERS` (50), call
+   `prte_iof_prted_stdin_behind(nspace, true)`, which tells the HNP to stop
+   this job's stdin if it has not already.
 
 A zero-byte payload is forwarded through `write_output` too, so it flushes
 preceding data and then closes the proc's stdin fd.
@@ -144,15 +143,14 @@ re-arm; `numbytes == 0` → release the sentinel chunk, release the write
 event, and null `sink->wev` to close — the chunk in hand came off the list,
 so releasing the write event does *not* free it, and it leaked here for
 years). Its distinctive
-behavior is **flow-control recovery**: on a fatal write error it sends
-`PRTE_IOF_XOFF`, and at the `CHECK` label, whenever `xoff` is latched and
-the backlog has fallen below `PRTE_IOF_MAX_INPUT_BUFFERS`, it clears the
-latch and sends `PRTE_IOF_XON` to resume stdin from the HNP. The inline
-`RHC:` comment flags the unsolved case of several procs fighting over
-XON/XOFF at different consumption rates.
+behavior is **flow-control recovery**: on a fatal write error it says the
+job is behind, and at the `CHECK` label, once the backlog has fallen below
+`PRTE_IOF_MAX_INPUT_BUFFERS`, or once end-of-input has been written, it
+says the job no longer is. The inline `RHC:` comment flags the unsolved
+case of several procs of a job fighting over XON/XOFF at different
+consumption rates.
 
-The HNP acts on both: it hands them to `PMIx_server_IOF_flow_control`,
-wildcard, which suspends and resumes the producers of stdin at their source
+The HNP acts on both, pausing and resuming what feeds this job at its source
 — see the framework guide's *Flow control* section. Every PMIx PRRTE accepts
 has that call. A sink here therefore stops growing once what was in transit
 when the XOFF went out has arrived.
@@ -173,7 +171,9 @@ hosts the target proc, and only the master can xcast a wildcard target. So
 the HNP on `PRTE_RML_TAG_IOF_HNP`. `prte_iof_hnp_recv` recognizes the leading
 stdin tag, treats the proc that follows as the *recipient* rather than the
 source, and hands it to the HNP's own `push_stdin`. From there it is
-indistinguishable from stdin pushed by a tool attached to the master.
+indistinguishable from stdin pushed by a tool attached to the master, but for
+one thing: to have the tool pause, the HNP has to ask us, since the tool is a
+peer of our PMIx server and not of its own.
 
 This slot used to be `NULL`, which made that push a NULL call: the daemon
 segfaulted, and the tool — whose PMIx server had just died — hung forever
@@ -207,11 +207,12 @@ The whole path is compiled out when `PRTE_PMIX_IOF_DELIVER_LOCAL` is 0 — the
 master does not relay against such a PMIx, so nothing should arrive, and if
 something does it is logged rather than emitted.
 
-### `prte_iof_prted_send_xonxoff` (`iof_prted_receive.c`)
+### `prte_iof_prted_stdin_behind` (`iof_prted_receive.c`)
 
-Builds a tag-only `pmix_data_buffer_t` (just the `PRTE_IOF_XON`/`XOFF`
-tag) and reliable-sends it to the HNP on `PRTE_RML_TAG_IOF_HNP` — the same
-tag used for forwarded output, distinguished by the leading tag value.
+Records in the job whether our procs of it are behind on their stdin and, if
+that is a change, reliable-sends the HNP the `PRTE_IOF_XOFF`/`XON` tag and
+the job's name on `PRTE_RML_TAG_IOF_HNP` — the same tag used for forwarded
+output, distinguished by the leading tag value.
 
 ---
 
@@ -219,10 +220,11 @@ tag used for forwarded output, distinguished by the leading tag value.
 
 - `prted_close(peer, source_tag)` releases the sink and/or read events for
   the tag bits and drops the proc from `procs` once all three streams are
-  gone. For a daemon this "just" closes local fds — there is no remote
-  state to unwind.
+  gone. Closing stdin also tells the HNP the job is no longer behind: the
+  sink released here never reaches the write handler, which is where that
+  is otherwise said.
 - `prted_complete(jdata)` sweeps `procs` and releases any endpoint whose
-  nspace matches the finished job.
+  nspace matches the finished job, and says the same.
 - `finalize()` `PMIX_LIST_DESTRUCT`s `procs` **and**
   `PRTE_RML_CANCEL`s the `PRTE_RML_TAG_IOF_PROXY` receive — unlike the HNP
   module, the daemon explicitly cancels its RML receive on shutdown.
@@ -240,9 +242,9 @@ tag used for forwarded output, distinguished by the leading tag value.
 - **Forwarded output is never acked/buffered here.** The daemon fires and
   forgets over the RML; backpressure only exists on the *stdin* side via
   XON/XOFF. Don't assume symmetric flow control.
-- **Guard the `xoff` latch.** It's a single component-wide bool, so only
-  toggle it through the send-XOFF (on backup) / send-XON (on drain) pair.
-  Spurious toggles cause stdin stalls or floods.
+- **Leave `stdin_behind` to `prte_iof_prted_stdin_behind`.** It is what
+  keeps the HNP told once per change; setting it anywhere else causes stdin
+  stalls or floods.
 - **`prte_get_job_data_object` must succeed in `prted_push`.** A proc
   whose job data isn't present locally is an error (`PRTE_ERR_NOT_FOUND`);
   don't relax that — it means the daemon was asked to forward for a proc

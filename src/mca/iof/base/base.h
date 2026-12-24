@@ -261,6 +261,24 @@ PRTE_EXPORT void prte_iof_base_write_handler(int fd, short event, void *cbdata);
 PRTE_EXPORT void prte_iof_base_adjust_short_write(prte_iof_write_output_t *output,
                                                   int num_written);
 
+/* Which processes feed a job its stdin, and pausing them. A process feeding
+ * several jobs stays paused until none of them needs it to be. The master
+ * decides, and a daemon that relays stdin to it for its own tools is one of
+ * the job's producers there, and does the same for those tools.
+ *
+ * producer: record that "producer" pushes stdin to this job, through us
+ * pause:    tell the job's producers to stop
+ * resume:   let them go on. Does nothing if they were not paused, so it can
+ *           be called from every path that ends the need for it */
+PRTE_EXPORT void prte_iof_base_stdin_producer(prte_job_t *jdata, const pmix_proc_t *producer);
+PRTE_EXPORT void prte_iof_base_stdin_pause(prte_job_t *jdata);
+PRTE_EXPORT void prte_iof_base_stdin_resume(prte_job_t *jdata);
+
+/* Tell a daemon that this job's stdin is to stop, or may go on: a daemon
+ * asking it of the master, or the master of a daemon that relays stdin */
+PRTE_EXPORT void prte_iof_base_send_flow_control(pmix_rank_t daemon, prte_rml_tag_t tag,
+                                                 const pmix_nspace_t nspace, bool xoff);
+
 /* Emit "string" as though it were output from "source" on the given channel.
  * NOTE: this takes ownership of "string" - it must be a heap allocation, and
  * it is free'd once the output has been delivered. Callers must not free it

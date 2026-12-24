@@ -197,7 +197,7 @@ structs and arms these events.
 |--------|----------------|
 | `prte_iof_proc_t` | Per-proc **endpoint bundle**: the proc `name`, its `stdinev` sink, and its `revstdout` / `revstderr` read events. Each component keeps a `pmix_list_t procs` of these. |
 | `prte_iof_read_event_t` | One **read side**: an fd, its libevent `ev`, the `tag` (stdout/stderr), `active`/`activated` flags, `always_readable`, a back-pointer to the owning `proc`, and an optional `sink`. Destructor closes the fd. |
-| `prte_iof_sink_t` | One **output endpoint**: proc `name`, owning `daemon`, `tag`, a `prte_iof_write_event_t *wev`, and `xoff`/`exclusive`/`closed` flags. |
+| `prte_iof_sink_t` | One **output endpoint**: proc `name`, owning `daemon`, `tag`, a `prte_iof_write_event_t *wev`, and a `closed` flag. |
 | `prte_iof_write_event_t` | One **write side**: an fd, its libevent `ev`, `pending` (is the write event armed?), `always_writable`, and a `pmix_list_t outputs` of queued chunks. |
 | `prte_iof_write_output_t` | One **queued write chunk**: a fixed `data[PRTE_IOF_BASE_TAGGED_OUT_MAX]` (8192) buffer and `numbytes`. A `numbytes == 0` chunk is the sentinel meaning "flush then close this fd." |
 | `prte_iof_deliver_t` | Carrier for handing bytes to the PMIx server: a `source` proc and a `pmix_byte_object_t bo`. Freed by the `PMIx_server_IOF_deliver` completion callback. |
@@ -356,10 +356,12 @@ Called by `odls` around the `fork()` of each app proc:
 - `PRTE_RML_TAG_IOF_HNP` — daemons → HNP (forwarded output, XON/XOFF, and
   stdin a daemon is relaying on behalf of a tool attached to it; the leading
   stream tag is what tells the three apart, and it is the **only** thing
-  that can — an XON/XOFF message is nothing *but* that tag, so it has to be
-  screened before the receiver reaches for a proc).
-- `PRTE_RML_TAG_IOF_PROXY` — HNP → daemons (stdin, xcast stdin to all, and
-  output relayed to the daemon hosting a launching tool; again the leading
+  that can — each goes on to name a proc, but an XON/XOFF message ends
+  there, so it has to be screened before the receiver reaches for a byte
+  count).
+- `PRTE_RML_TAG_IOF_PROXY` — HNP → daemons (stdin, xcast stdin to all,
+  output relayed to the daemon hosting a launching tool, and XON/XOFF for the
+  stdin a daemon relays for its tools; again the leading
   stream tag distinguishes them).
 
 ---
@@ -453,55 +455,66 @@ The two halves, which are separate mechanisms that happen to share a
 vocabulary:
 
 - **A daemon** whose stdin sink crosses 50 (or whose write errors out)
-  calls `prte_iof_prted_send_xonxoff(PRTE_IOF_XOFF)`, latched by
-  `prte_mca_iof_prted_component.xoff`, and sends `PRTE_IOF_XON` when the
-  backlog drains. `prte_iof_hnp_recv` screens the
-  `PRTE_IOF_XON | PRTE_IOF_XOFF` mask ahead of everything else and turns
-  it into a wildcard `PMIx_server_IOF_flow_control` call. Wildcard because
-  the message says only *that* this daemon is behind, never which producer
-  filled it — so every process feeding us stdin is suspended, which is the
-  conservative reading.
+  calls `prte_iof_prted_stdin_behind(nspace, true)`, and with `false` when
+  the backlog drains. That records it in the job's `stdin_behind` and, if it
+  is a change, sends the HNP `{ PRTE_IOF_XOFF or PRTE_IOF_XON, job }`.
+  `prte_iof_hnp_recv` turns it into `prte_iof_base_stdin_pause()` or
+  `prte_iof_base_stdin_resume()` for that job.
 - **The HNP's own local procs** never involve the RML at all.
   `push_stdin` returns `PRTE_ERR_OUT_OF_RESOURCE` when a local sink passes
-  the same threshold, latched by `prte_mca_iof_hnp_component.xoff`, and
-  the glue in
+  the same threshold, having recorded it in the same `stdin_behind` and
+  paused the job, and the glue in
   [`src/prted/pmix/pmix_server_gen.c`](../../prted/pmix/pmix_server_gen.c)
   turns that into `PMIX_ERR_IOF_XOFF` on the `push_stdin` completion —
   which PMIx reads as "I have the data, suspend the stream". The matching
   release is `release_flow_control()` in
   [`hnp/iof_hnp.c`](hnp/iof_hnp.c).
 
+**It is per job.** A job that is slow to read its stdin pauses the processes
+feeding *it*, and no other job's. Which those are is something only the HNP
+sees, as each push names who made it: `pmix_server_stdin_push` records the
+pusher in the job's `stdin_producers`, and pausing or resuming the job is a
+`PMIx_server_IOF_flow_control` call for each. A process reads one stdin
+whoever it is for, so one that feeds several jobs stays paused until none of
+them is (`stdin_paused`) — `prte_iof_base_stdin_resume()` looks before it
+lets one go. One that starts feeding a job already paused is told as soon as
+its first push makes it known.
+
+**A tool attached to another daemon is that daemon's to pause.**
+`PMIx_server_IOF_flow_control` reaches only the peers of the server that
+calls it. So a daemon records who pushes to a job through *it*, exactly as
+the HNP does, and the HNP records the daemon that relayed the push
+(`prted_push_stdin`) as one of the job's producers. To pause or resume one of
+those it sends the same `{ XOFF or XON, job }` on `PRTE_RML_TAG_IOF_PROXY`,
+and `prte_iof_prted_recv` calls the same pause or resume for that job. It is
+sent for every job, whatever else the daemon feeds, because only the daemon
+knows which tool feeds which.
+
 **Every XOFF must be paired with an XON, and that is on us.** PMIx has no
 status meaning "resume": a suspension persists until somebody calls the
 API with `xoff` false. So a release has to run on *every* path a
 backed-up sink can leave that state by — not just the one where it
-drains, but the ones where it is torn down. `release_flow_control()` is
-called from the `check:` and `finish:` arms of `stdin_write_handler`
-**and** from `hnp_close`/`hnp_complete`, which release a stdin sink
+drains, but the ones where it is torn down. Both modules release from their
+write handler **and** from `close`/`complete`, which release a stdin sink
 directly and never reach the write handler at all — which is exactly the
 case that matters, since a sink is backed up precisely when its proc
 stopped reading, and that is the proc a teardown is likely to be
-retiring. It is a no-op when no XOFF is outstanding, so it is safe to
+retiring. Two cases are the HNP's alone, because the daemon that asked for
+the pause cannot end it: `hnp_complete` resumes a job that has ended
+whatever its daemons last said (their word may arrive after the job object
+is gone), and `errmgr/dvm` resumes the jobs that had procs on a daemon it
+has lost. A daemon likewise resumes its own tools when the HNP says the job is
+over everywhere (`PRTE_DAEMON_DVM_CLEANUP_JOB_CMD`). Releasing is a no-op when nothing is paused, so it is safe to
 call from anywhere, which is what lets it be called from everywhere it
 must be.
 
-**The blast radius is the job, not the DVM** — know why, because it is
-not obvious and it is what makes the failure tolerable. PMIx keeps no
-sticky suspension state: `pmix_iof_flow_control` walks the peers that
-exist *at the moment of the call* and pushes the request to them, and
-the only durable state is the `xoff` flag on the read event inside the
-producer itself. The producer is `prun`, which is per-job, so a
-suspension it is still carrying dies when it does. A `prun` that
-connects afterwards has never been told anything and starts reading
-normally. So the worst an unreleased XOFF can do is hang **that** job;
-the next one is unaffected, and the first sink to drain clears the stale
-latch. Do not read that as license to skip a release — a hung job is
-still a bug, and the reasoning above is a property of PMIx's current
-design rather than a guarantee it owes us. The dockerswarm suite counts
-the two and fails on a mismatch rather than merely checking that flow
-control happened.
+PMIx itself keeps no record of a suspension: `pmix_iof_flow_control` walks
+the peers that exist *at the moment of the call*, and the only durable
+state is the `xoff` flag on the read event inside the producer. The
+dockerswarm suite counts suspensions and releases and fails on a mismatch
+rather than merely checking that flow control happened.
 
-The oscillation is expected. Several procs take stdin at different rates,
+The oscillation is expected. Several procs of a job take stdin at different rates,
 so one draining proc can turn the producers back on while another is
 still behind; the one still behind asserts XOFF again on its next write.
 That is the intended failure mode — the alternative to oscillating is
@@ -519,8 +532,8 @@ None of this is conditional: every PMIx PRRTE accepts has
 `PMIx_server_IOF_flow_control`, so there is no build in which the HNP
 consumes the message without acting on it. Keep it so — do not reintroduce
 a capability guard and a queue-only fallback. Equally unconditional is
-that the HNP screen the tag first — a flow-control message
-carries no proc and no payload, so falling through to the output unpack
+that the HNP screen the tag — a flow-control message names its job and
+carries no payload, so falling through to the output unpack
 reports the daemon's XOFF to the user as a corrupted message, which is
 what used to happen every time a process read its stdin slowly.
 
@@ -623,9 +636,13 @@ what *is* exercisable without them:
 - the proc/read-event reference cycle: dropping the list's reference frees
   nothing while a stream is open, and the stream-first teardown order is
   what makes the proc's own release safe;
-- the flow-control message's shape: the `XON`/`XOFF` tags share no bit with
-  any stream tag, and a flow-control buffer really does end after the tag —
-  which is why the HNP must branch on the mask before unpacking a proc;
+- the `XON`/`XOFF` tags share no bit with any stream tag, which is what lets
+  the HNP branch on the mask before unpacking a byte count;
+- stdin flow control end to end in one process: PMIx reads a pipe as its
+  stdin and pushes it to two jobs through the real up-call, the daemon
+  half's messages come back to the HNP half, and what is asserted is
+  whether the pipe is being read — one job behind, both, a job ending while
+  paused, a daemon asked to pause its own tools, and each way a sink that is behind can go away;
 - the `prte_iof_base_fd_always_ready` predicate (pipe vs. regular file vs.
   `/dev/null`);
 - `prte_iof_base_setup_prefork`'s descriptor bookkeeping, driven by burning
