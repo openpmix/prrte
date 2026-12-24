@@ -207,6 +207,11 @@ static void gccon(prte_grpcomm_group_t *p)
     p->punknown = false;
     p->expired = false;
     p->solo_seen = NULL;
+    p->rollup = false;
+    p->added_due = NULL;
+    p->nunnamed = 0;
+    p->added_grpinfo = PMIx_Info_list_start();
+    p->added_endpts = PMIx_Info_list_start();
     p->members_idx = NULL;
     p->addmembers_idx = NULL;
     p->timeout = 0;
@@ -242,6 +247,11 @@ static void gcdes(prte_grpcomm_group_t *p)
     if (NULL != p->solo_seen) {
         PMIX_RELEASE(p->solo_seen);
     }
+    if (NULL != p->added_due) {
+        PMIX_RELEASE(p->added_due);
+    }
+    PMIx_Info_list_release(p->added_grpinfo);
+    PMIx_Info_list_release(p->added_endpts);
     if (NULL != p->members_idx) {
         PMIX_RELEASE(p->members_idx);
     }

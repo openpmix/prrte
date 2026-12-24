@@ -1566,7 +1566,7 @@ The probe is `groupcon`, compiled by `build.sh` the same way as
 `elastic`/`dataserver`/`proctable`:
 
 ```sh
-groupcon [--ft] [--delay <s>] [--again <file>] [--churn <n>] <groupID> [secs]
+groupcon [--ft] [--delay <s>] [--again <file>] [--churn <n>] [--founders <n> [--bootstrap]] <groupID> [secs]
 ```
 
 Every rank contributes `PMIX_GROUP_LOCAL_CID` = 1234 + rank as
@@ -1574,7 +1574,9 @@ Every rank contributes `PMIX_GROUP_LOCAL_CID` = 1234 + rank as
 reads **every** rank's local cid back, and destructs. Output is one
 grep-friendly `GRP <rank> <what> …` line per step. `--again` then repeats
 the construct and destruct with the last rank held until a file appears, and
-`--churn` makes and ends many groups instead of the one.
+`--churn` makes and ends many groups instead of the one. With
+`--founders <n>` only the first n ranks name the members - themselves - and
+add the rest, which call with no procs (`test_grpcomm_added_members`).
 
 **One thing this phase deliberately does not claim.** The read-back runs
 with no fence after the construct returns, which looks like an assertion

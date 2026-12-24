@@ -50,6 +50,21 @@ static void group_timeout(int sd, short args, void *cbdata);
 static void collect_departed(prte_grpcomm_group_t *coll);
 #endif
 
+/* the key a counted proc is kept under: its namespace, zero-padded, and
+ * its rank - so two names that compare equal have equal keys whatever
+ * followed the namespace's terminator in the array it was unpacked to */
+typedef struct {
+    char nspace[PMIX_MAX_NSLEN + 1];
+    pmix_rank_t rank;
+} solo_key_t;
+
+static void solo_key(const pmix_proc_t *p, solo_key_t *key)
+{
+    memset(key, 0, sizeof(*key));
+    pmix_strncpy(key->nspace, p->nspace, PMIX_MAX_NSLEN);
+    key->rank = p->rank;
+}
+
 /* The recovery epoch lives on the component and is shared with fence: one
  * failure means one restart of every collective in flight, so there is one
  * counter. See the commentary on recovery_epoch in grpcomm_internal.h for why a
@@ -233,6 +248,16 @@ static prte_grpcomm_group_t *new_tracker(prte_grpcomm_group_signature_t *sig);
 static bool from_reported(prte_grpcomm_group_t *coll, int from);
 static bool group_job_ended(const prte_grpcomm_group_signature_t *sig, bool *all);
 static void group_ended_request(prte_grpcomm_group_signature_t *sig);
+static void find_added_due(prte_grpcomm_group_t *coll);
+
+/* Is this one proc's call, that its daemon passes straight to the
+ * controller: a bootstrap leader's, or an added member's? The rest go up the
+ * routing tree. It is a matter of the call and not of its tracker, since a
+ * construct that is not a bootstrap can have added members as well. */
+static bool solo_call(const prte_grpcomm_group_signature_t *sig)
+{
+    return 0 < sig->bootstrap || sig->follower;
+}
 
 static int create_dmns(prte_grpcomm_group_signature_t *sig,
                        pmix_rank_t **dmns, size_t *ndmns);
@@ -426,11 +451,62 @@ static pmix_status_t pack_nonparticipants(pmix_data_buffer_t *buf, const pmix_pr
     return rc;
 }
 
+static int proc_cmp(const void *a, const void *b)
+{
+    const pmix_proc_t *p = (const pmix_proc_t *) a, *q = (const pmix_proc_t *) b;
+    int c = strncmp(p->nspace, q->nspace, PMIX_MAX_NSLEN);
+
+    if (0 != c) {
+        return c;
+    }
+    return (p->rank < q->rank) ? -1 : (p->rank > q->rank);
+}
+
+/* put the added members that have yet to call on the end of the list, but
+ * not one that has exited: not taking part is something only the living can
+ * do */
+static pmix_status_t add_added_due(prte_grpcomm_group_t *coll, pmix_proc_t **procs,
+                                   size_t *nprocs)
+{
+    const solo_key_t *key;
+    pmix_proc_t *all, p;
+    prte_proc_t *proc;
+    void *k, *val, *node = NULL, *next = NULL;
+    size_t n = *nprocs, ks;
+    int rc;
+
+    if (NULL == coll->added_due || 0 == pmix_hash_table_get_size(coll->added_due)) {
+        return PMIX_SUCCESS;
+    }
+    all = (pmix_proc_t *) realloc(*procs, (n + pmix_hash_table_get_size(coll->added_due)) *
+                                              sizeof(pmix_proc_t));
+    if (NULL == all) {
+        return PMIX_ERR_NOMEM;
+    }
+    *procs = all;
+    rc = pmix_hash_table_get_first_key_ptr(coll->added_due, &k, &ks, &val, &node);
+    while (PMIX_SUCCESS == rc) {
+        key = (const solo_key_t *) k;
+        PMIX_LOAD_PROCID(&p, key->nspace, key->rank);
+        proc = prte_get_proc_object(&p);
+        if (NULL != proc && PRTE_PROC_STATE_UNTERMINATED >= proc->state) {
+            all[n++] = p;
+        }
+        rc = pmix_hash_table_get_next_key_ptr(coll->added_due, &k, &ks, &val, node, &next);
+        node = next;
+    }
+    qsort(&all[*nprocs], n - *nprocs, sizeof(pmix_proc_t), proc_cmp);
+    *nprocs = n;
+    return PMIX_SUCCESS;
+}
+
 /* On the controller, for an operation that ran out of time: the members
  * that never took part - alive, and named by no daemon's participant list -
  * said in a show_help and the verbose output, and returned for the release.
  * Only when every daemon sent its list: without one, who took part on that
- * node is not known, and a guess would name members that did. */
+ * node is not known, and a guess would name members that did. An added
+ * member is on no daemon's list: it calls for itself, and the controller
+ * holds those that have not (find_added_due()). */
 static void report_nonparticipants(prte_grpcomm_group_t *coll, pmix_proc_t **nonpart,
                                    size_t *nnonpart)
 {
@@ -439,7 +515,11 @@ static void report_nonparticipants(prte_grpcomm_group_t *coll, pmix_proc_t **non
 
     *nonpart = NULL;
     *nnonpart = 0;
-    if (coll->punknown) {
+    if (coll->bootstrap) {
+        /* it completes only when all of them have called */
+        return;
+    }
+    if (coll->punknown || 0 < coll->nunnamed) {
         pmix_output_verbose(1, prte_grpcomm_globals.output,
                             "%s grpcomm:group \"%s\" timed out - which members took part "
                             "is not known",
@@ -447,8 +527,10 @@ static void report_nonparticipants(prte_grpcomm_group_t *coll, pmix_proc_t **non
         return;
     }
     rc = prte_grpcomm_nonparticipants(coll->sig->members, coll->sig->nmembers,
-                                      coll->sig->addmembers, coll->sig->naddmembers,
-                                      coll->pblobs, coll->npblobs, nonpart, nnonpart);
+                                      NULL, 0, coll->pblobs, coll->npblobs, nonpart, nnonpart);
+    if (PMIX_SUCCESS == rc) {
+        rc = add_added_due(coll, nonpart, nnonpart);
+    }
     if (PMIX_SUCCESS != rc) {
         PMIX_ERROR_LOG(rc);
         return;
@@ -591,7 +673,8 @@ static void expire_group_op(prte_grpcomm_group_t *coll)
 {
     pmix_status_t rc;
 
-    if (coll->expired || coll->converged || coll->aborting || coll->bootstrap) {
+    if (coll->expired || coll->converged || coll->aborting || coll->bootstrap ||
+        !coll->rollup) {
         return;
     }
     coll->expired = true;
@@ -626,7 +709,7 @@ static void note_timed_out(prte_grpcomm_group_t *coll)
 {
     pmix_status_t rc;
 
-    if (coll->bootstrap) {
+    if (coll->bootstrap || !coll->rollup) {
         return;
     }
     if (PRTE_PROC_IS_MASTER) {
@@ -824,7 +907,7 @@ void prte_grpcomm_grp_expire(int status, pmix_proc_t *sender, pmix_data_buffer_t
         PMIX_RELEASE(sig);
         return;
     }
-    if (0 < sig->bootstrap || sig->follower) {
+    if (solo_call(sig)) {
         PMIX_RELEASE(sig);
         return;
     }
@@ -849,6 +932,8 @@ void prte_grpcomm_grp_expire(int status, pmix_proc_t *sender, pmix_data_buffer_t
         }
         /* which arms the backstop, from now */
         expire_group_op(coll);
+        /* it may be only added members that have not called */
+        check_complete(coll);
         PMIX_RELEASE(sig);
         return;
     }
@@ -893,9 +978,12 @@ static void group_timeout(int sd, short args, void *cbdata)
      * completes and says who took part - and keep the timer as a backstop,
      * in case it cannot (a daemon lost meanwhile, or a bootstrap, whose
      * calls go up one at a time and have nothing collecting to expire) */
-    if (!coll->bootstrap && !coll->expired) {
+    if (!coll->bootstrap && coll->rollup && !coll->expired) {
         /* arms the backstop too */
         expire_group_op(coll);
+        /* if it is only added members that have not called, the rollup is in
+         * and there is nothing more to come */
+        check_complete(coll);
         return;
     }
     coll->status = PMIX_ERR_TIMEOUT;
@@ -1006,7 +1094,7 @@ static bool group_job_ended(const prte_grpcomm_group_signature_t *sig, bool *all
  * and followers, and cannot tell which are missing. */
 static bool survives_job_end(const prte_grpcomm_group_signature_t *sig)
 {
-    if (0 < sig->bootstrap || sig->follower) {
+    if (solo_call(sig)) {
         return false;
     }
 #if PRTE_PMIX_HAVE_GROUP_FT
@@ -1108,6 +1196,7 @@ void prte_grpcomm_group_job_done(const pmix_nspace_t nspace)
         if (!coll->bootstrap && survives_job_end(coll->sig)) {
             /* as every daemon does, on this same notice */
             drop_ended_daemons(coll);
+            find_added_due(coll);
             check_complete(coll);
             continue;
         }
@@ -1195,9 +1284,10 @@ void prte_grpcomm_group_restart(void)
 
     PMIX_LIST_FOREACH_SAFE(coll, nxt, &prte_grpcomm_globals.group_ops,
                            prte_grpcomm_group_t) {
-        /* a bootstrap has no rollup to restart, and an operation already being
+        /* a bootstrap has no rollup to restart, nor has a construct only
+         * added members have called for, and an operation already being
          * torn down by an abort is not going to converge either way */
-        if (coll->bootstrap || coll->aborting) {
+        if (coll->bootstrap || !coll->rollup || coll->aborting) {
             continue;
         }
         /* A collective the controller has already answered is finished:
@@ -1215,7 +1305,9 @@ void prte_grpcomm_group_restart(void)
             continue;
         }
 
-        /* discard everything gathered under the old tree */
+        /* discard everything gathered under the old tree - which is not
+         * what the added members' calls carried: those did not come up it,
+         * and nobody sends them again */
         pmix_bitmap_clear_all_bits(&coll->reported_slots);
         coll->self_reported = false;
         coll->nreported = 0;
@@ -1246,6 +1338,9 @@ void prte_grpcomm_group_restart(void)
                 break;
             }
         }
+
+        /* and which added members are left to wait for */
+        find_added_due(coll);
 
         pmix_output_verbose(1, prte_grpcomm_globals.output,
                             "%s grpcomm:group restarting \"%s\" at epoch %u, "
@@ -1334,10 +1429,11 @@ void prte_grpcomm_group_fault_handler(const prte_rml_recovery_status_t* status)
             if (coll->aborting || coll->converged) {
                 continue;
             }
-            if (coll->bootstrap) {
+            if (coll->bootstrap || !coll->rollup) {
                 /* A bootstrap has no resolved daemon set to test, and its
                  * leader count is a number with no identities attached, so
-                 * there is no way to work out how much of it died. */
+                 * there is no way to work out how much of it died. A
+                 * construct only added members have called for may be one. */
                 abort_group_op(coll,
                                (PMIX_GROUP_CONSTRUCT == coll->sig->op)
                                    ? PMIX_GROUP_CONSTRUCT_ABORT : PMIX_SUCCESS);
@@ -1470,21 +1566,6 @@ static pmix_status_t pack_own_participants(pmix_data_buffer_t *buf, bool known,
     return rc;
 }
 
-/* the key a counted proc is kept under: its namespace, zero-padded, and
- * its rank - so two names that compare equal have equal keys whatever
- * followed the namespace's terminator in the array it was unpacked to */
-typedef struct {
-    char nspace[PMIX_MAX_NSLEN + 1];
-    pmix_rank_t rank;
-} solo_key_t;
-
-static void solo_key(const pmix_proc_t *p, solo_key_t *key)
-{
-    memset(key, 0, sizeof(*key));
-    pmix_strncpy(key->nspace, p->nspace, PMIX_MAX_NSLEN);
-    key->rank = p->rank;
-}
-
 /* Is the proc this bootstrap leader's or follower's blob names one not yet
  * counted? Then note it, and count the contribution. A blob that names
  * nobody, or cannot be read, is counted as before: a server that sent no
@@ -1527,17 +1608,150 @@ bool prte_grpcomm_solo_is_new(prte_grpcomm_group_t *coll, pmix_byte_object_t *bo
     return isnew;
 }
 
+/* the added member this blob names has called: stop waiting for it */
+static void added_called(prte_grpcomm_group_t *coll, pmix_byte_object_t *bo)
+{
+    pmix_proc_t *procs = NULL;
+    size_t n = 0;
+    solo_key_t key;
+
+    if (NULL == coll->added_due ||
+        PMIX_SUCCESS != prte_grpcomm_blob_procs(bo, &procs, &n) || 0 == n) {
+        return;
+    }
+    if (1 == n) {
+        solo_key(&procs[0], &key);
+        (void) pmix_hash_table_remove_value_ptr(coll->added_due, &key, sizeof(key));
+    }
+    PMIX_PROC_FREE(procs, n);
+}
+
+/* Which added members has the controller yet to hear from? Worked out again
+ * whenever the answer may have changed: a call named the members or added
+ * some, or a daemon or a job was lost. One that is also listed as a member
+ * takes part as such, with its daemon's contribution, and one that is gone
+ * will not call. Not for a bootstrap, which counts its followers. */
+static void find_added_due(prte_grpcomm_group_t *coll)
+{
+    prte_grpcomm_procidx_t *idx;
+    pmix_hash_table_t *due;
+    const pmix_proc_t *add;
+    pmix_proc_t p;
+    prte_job_t *jdata;
+    prte_proc_t *proc;
+    solo_key_t key;
+    void *val;
+    size_t n;
+    int i;
+
+    if (!PRTE_PROC_IS_MASTER || coll->bootstrap || !coll->rollup) {
+        return;
+    }
+    if (NULL != coll->added_due) {
+        PMIX_RELEASE(coll->added_due);
+        coll->added_due = NULL;
+    }
+    if (0 == coll->sig->naddmembers) {
+        return;
+    }
+    due = PMIX_NEW(pmix_hash_table_t);
+    pmix_hash_table_init(due, 64);
+    /* the procs accounted for */
+    idx = PMIX_NEW(prte_grpcomm_procidx_t);
+    for (n = 0; n < coll->sig->nmembers; n++) {
+        (void) prte_grpcomm_procidx_add(idx, &coll->sig->members[n]);
+    }
+
+    for (n = 0; n < coll->sig->naddmembers; n++) {
+        add = &coll->sig->addmembers[n];
+        if (prte_grpcomm_job_ended(add->nspace)) {
+            continue;
+        }
+        if (PMIX_RANK_WILDCARD != add->rank) {
+            if (0 < prte_grpcomm_procidx_find(idx, add)) {
+                continue;
+            }
+            (void) prte_grpcomm_procidx_add(idx, add);
+            solo_key(add, &key);
+            if (!prte_grpcomm_proc_departed(add) &&
+                (NULL == coll->solo_seen ||
+                 PMIX_SUCCESS != pmix_hash_table_get_value_ptr(coll->solo_seen, &key,
+                                                               sizeof(key), &val))) {
+                (void) pmix_hash_table_set_value_ptr(due, &key, sizeof(key), coll);
+            }
+            continue;
+        }
+        /* every proc of the job calls, but those accounted for: a WILDCARD
+         * matches an entry for any one of them, so look for each */
+        jdata = prte_get_job_data_object(add->nspace);
+        for (i = 0; NULL != jdata && i < jdata->procs->size; i++) {
+            proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, i);
+            if (NULL == proc) {
+                continue;
+            }
+            PMIX_LOAD_PROCID(&p, add->nspace, proc->name.rank);
+            if (0 < prte_grpcomm_procidx_find(idx, &p) || prte_grpcomm_proc_departed(&p)) {
+                continue;
+            }
+            solo_key(&p, &key);
+            if (NULL == coll->solo_seen ||
+                PMIX_SUCCESS != pmix_hash_table_get_value_ptr(coll->solo_seen, &key,
+                                                              sizeof(key), &val)) {
+                (void) pmix_hash_table_set_value_ptr(due, &key, sizeof(key), coll);
+            }
+        }
+        (void) prte_grpcomm_procidx_add(idx, add);
+    }
+    PMIX_RELEASE(idx);
+    coll->added_due = due;
+}
+
+/* have the added members the controller waits for all called? */
+static bool added_reported(const prte_grpcomm_group_t *coll)
+{
+    return NULL == coll->added_due ||
+           pmix_hash_table_get_size(coll->added_due) <= coll->nunnamed;
+}
+
+/* the operation is complete: put what the added members sent with the rest */
+static void fold_added(prte_grpcomm_group_t *coll)
+{
+    void *from[2] = {coll->added_grpinfo, coll->added_endpts};
+    void *to[2] = {coll->grpinfo, coll->endpts};
+    pmix_data_array_t darray;
+    pmix_info_t *info;
+    size_t ninfo, n;
+    pmix_status_t rc;
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        convert_info_list(from[i], &darray, &info, &ninfo);
+        for (n = 0; n < ninfo; n++) {
+            rc = PMIx_Info_list_xfer(to[i], &info[n]);
+            if (PMIX_SUCCESS != rc) {
+                PMIX_ERROR_LOG(rc);
+            }
+        }
+        PMIX_DATA_ARRAY_DESTRUCT(&darray);
+    }
+}
+
 /* add a contribution's blobs to the tracker's. A contribution without them
  * - or one they cannot be read from - leaves who took part unknown, and
- * the operation goes on without the list. For a bootstrap leader's or a
- * follower's contribution, *counts says whether it names a proc not yet
- * counted (prte_grpcomm_solo_is_new()). */
+ * the operation goes on without the list. For a bootstrap leader's or an
+ * added member's contribution (solo), *counts says whether it names a proc
+ * not yet counted (prte_grpcomm_solo_is_new()).
+ *
+ * An added member's is counted and not kept. The rest say which of a
+ * daemon's members took part, so a list naming just the one that made this
+ * call would say that the others there did not. */
 static void unpack_participants(pmix_data_buffer_t *buf, prte_grpcomm_group_t *coll,
-                                bool solo, bool *counts)
+                                const prte_grpcomm_group_signature_t *sig, bool *counts)
 {
     pmix_byte_object_t bo;
-    bool known = false, any = false, isnew = false;
+    bool known = false, any = false, isnew = false, solo = solo_call(sig);
     size_t n = 0, i;
+    size_t nseen = (NULL == coll->solo_seen) ? 0 : pmix_hash_table_get_size(coll->solo_seen);
     int32_t cnt;
     pmix_status_t rc;
 
@@ -1562,6 +1776,11 @@ static void unpack_participants(pmix_data_buffer_t *buf, prte_grpcomm_group_t *c
                 isnew = true;
             }
         }
+        if (sig->follower) {
+            added_called(coll, &bo);
+            PMIX_BYTE_OBJECT_DESTRUCT(&bo);
+            continue;
+        }
         rc = PMIx_Data_pack(NULL, coll->pblobs, &bo, 1, PMIX_BYTE_OBJECT);
         PMIX_BYTE_OBJECT_DESTRUCT(&bo);
         if (PMIX_SUCCESS == rc) {
@@ -1572,12 +1791,18 @@ static void unpack_participants(pmix_data_buffer_t *buf, prte_grpcomm_group_t *c
         PMIX_ERROR_LOG(rc);
         known = false;
     }
-    if (!known) {
-        coll->punknown = true;
+    /* nothing to tell calls apart by - count it, as before */
+    *counts = (!any || isnew);
+    if (!sig->follower) {
+        if (!known) {
+            coll->punknown = true;
+        }
+        return;
     }
-    if (NULL != counts) {
-        /* nothing to tell calls apart by - count it, as before */
-        *counts = (!any || isnew);
+    if (*counts &&
+        nseen == ((NULL == coll->solo_seen) ? 0 : pmix_hash_table_get_size(coll->solo_seen))) {
+        /* counted, without a name */
+        coll->nunnamed++;
     }
 }
 
@@ -1594,6 +1819,7 @@ static void group(int sd, short args, void *cbdata)
     pmix_data_array_t darray;
     pmix_info_t *info;
     size_t ninfo;
+    bool solo;
     PRTE_HIDE_UNUSED_PARAMS(sd, args);
 
 #if PRTE_PMIX_HAVE_GROUP_FT
@@ -1614,7 +1840,7 @@ static void group(int sd, short args, void *cbdata)
         PMIX_PROC_CREATE(sig.members, sig.nmembers);
         memcpy(sig.members, cd->procs, sig.nmembers * sizeof(pmix_proc_t));
     } else {
-        // if no procs were given, then this must be a follower
+        // if no procs were given, then this must be an added member
         sig.follower = true;
     }
     sig.op = cd->op;
@@ -1645,7 +1871,9 @@ static void group(int sd, short args, void *cbdata)
      * point already returned PRTE_SUCCESS to the PMIx server, so a silent
      * return leaves the client blocked in PMIx_Group_construct with no
      * collective in flight to ever release it. */
-    if (NULL == (coll = get_tracker(&sig, PRTE_GRPCOMM_FROM_SELF, true))) {
+    solo = solo_call(&sig);
+    if (NULL == (coll = get_tracker(&sig, solo ? PRTE_GRPCOMM_FROM_ANY : PRTE_GRPCOMM_FROM_SELF,
+                                    true))) {
         PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
         PMIX_DESTRUCT(&sig);
         rc = PMIX_ERR_NOT_FOUND;
@@ -1773,22 +2001,25 @@ static void group(int sd, short args, void *cbdata)
     /* Keep our own contribution so a fault can replay it. Recovery resets
      * every tracker and has each daemon re-inject what it originally
      * contributed; without a copy here there would be nothing to re-inject,
-     * since PRTE_RML_SEND takes ownership of the buffer we hand it. */
-    /* a daemon can enter here more than once for the same tracker - several
-     * bootstrap leaders, or a leader and a follower - so let go of any
-     * earlier copy rather than stranding it */
-    if (NULL != coll->my_contribution) {
-        PMIX_DATA_BUFFER_RELEASE(coll->my_contribution);
-    }
-    PMIX_DATA_BUFFER_CREATE(coll->my_contribution);
-    rc = PMIx_Data_copy_payload(coll->my_contribution, relay);
-    if (PMIX_SUCCESS != rc) {
-        PMIX_ERROR_LOG(rc);
-        PMIX_DATA_BUFFER_RELEASE(coll->my_contribution);
-        coll->my_contribution = NULL;
-        PMIX_DATA_BUFFER_RELEASE(relay);
-        PMIX_DESTRUCT(&sig);
-        goto error;
+     * since PRTE_RML_SEND takes ownership of the buffer we hand it.
+     *
+     * Not a call that goes straight to the controller: the controller keeps
+     * what that carried, and an added member's is not this daemon's
+     * contribution - its members here may have yet to call. */
+    if (!solo) {
+        if (NULL != coll->my_contribution) {
+            PMIX_DATA_BUFFER_RELEASE(coll->my_contribution);
+        }
+        PMIX_DATA_BUFFER_CREATE(coll->my_contribution);
+        rc = PMIx_Data_copy_payload(coll->my_contribution, relay);
+        if (PMIX_SUCCESS != rc) {
+            PMIX_ERROR_LOG(rc);
+            PMIX_DATA_BUFFER_RELEASE(coll->my_contribution);
+            coll->my_contribution = NULL;
+            PMIX_DATA_BUFFER_RELEASE(relay);
+            PMIX_DESTRUCT(&sig);
+            goto error;
+        }
     }
 
     /* stamp it with the current epoch and send that */
@@ -1803,10 +2034,10 @@ static void group(int sd, short args, void *cbdata)
     }
     relay = framed;
 
-    /* if this is a bootstrap operation, send it directly to the HNP */
-    if (coll->bootstrap) {
+    /* a bootstrap leader's or an added member's goes directly to the HNP */
+    if (solo) {
         PMIX_OUTPUT_VERBOSE((1, prte_grpcomm_globals.output,
-                             "%s grpcomm:grp bootstrap sending %lu bytes to HNP",
+                             "%s grpcomm:grp solo call sending %lu bytes to HNP",
                              PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), relay->bytes_used));
 
         /* Hold it back, so that an operation ended without it - by a
@@ -1958,7 +2189,7 @@ void prte_grpcomm_grp_recv(int status, pmix_proc_t *sender,
     /* Reconcile the sender's recovery epoch with ours. Bootstrap operations
      * are exempt: they bypass the rollup tree entirely, so a tree repair does
      * not invalidate them and there is nothing to restart. */
-    if (0 == sig->bootstrap && !sig->follower) {
+    if (!solo_call(sig)) {
         if (stamp < prte_grpcomm_globals.recovery_epoch) {
             /* sent before the failure this daemon has already recovered from,
              * so it belongs to a round that no longer exists */
@@ -2043,7 +2274,7 @@ void prte_grpcomm_grp_recv(int status, pmix_proc_t *sender,
      * nothing else will ever report to. Bootstrap contributions do not follow
      * the tree - see below. */
     slot = PRTE_GRPCOMM_FROM_SELF;
-    if (0 < sig->bootstrap || sig->follower) {
+    if (solo_call(sig)) {
         slot = PRTE_GRPCOMM_FROM_ANY;
     } else if (sender->rank != PRTE_PROC_MY_NAME->rank) {
         slot = prte_rml_get_subtree_index(sender->rank);
@@ -2178,7 +2409,8 @@ void prte_grpcomm_grp_recv(int status, pmix_proc_t *sender,
                 return;
             }
             for (n=0; n < ngrpinfo; n++) {
-                rc = PMIx_Info_list_xfer(coll->grpinfo, &grpinfo[n]);
+                rc = PMIx_Info_list_xfer(sig->follower ? coll->added_grpinfo : coll->grpinfo,
+                                         &grpinfo[n]);
                 if (PMIX_SUCCESS != rc) {
                     PMIX_ERROR_LOG(rc);
                 }
@@ -2220,7 +2452,8 @@ void prte_grpcomm_grp_recv(int status, pmix_proc_t *sender,
                 return;
             }
             for (n=0; n < nendpts; n++) {
-                rc = PMIx_Info_list_xfer(coll->endpts, &endpts[n]);
+                rc = PMIx_Info_list_xfer(sig->follower ? coll->added_endpts : coll->endpts,
+                                         &endpts[n]);
                 if (PMIX_SUCCESS != rc) {
                     PMIX_ERROR_LOG(rc);
                 }
@@ -2230,10 +2463,10 @@ void prte_grpcomm_grp_recv(int status, pmix_proc_t *sender,
     }
 
     /* who took part below - see pack_participants() */
-    unpack_participants(buffer, coll, (0 < sig->bootstrap || sig->follower), &counts);
+    unpack_participants(buffer, coll, sig, &counts);
 
     /* track procs reported for collective */
-    if ((0 < sig->bootstrap || sig->follower) && !counts) {
+    if (solo_call(sig) && !counts) {
         /* a leader or follower already counted, calling again: it must not
          * stand in for one that has not called */
         pmix_output_verbose(1, prte_grpcomm_globals.output,
@@ -2247,7 +2480,8 @@ void prte_grpcomm_grp_recv(int status, pmix_proc_t *sender,
                              PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), (int) coll->nleaders_reported,
                              (int) coll->nleaders);
     } else if (sig->follower) {
-        // came from a bootstrap follower
+        // came from an added member - a bootstrap counts them, and is not
+        // known to be one until a leader has called
         coll->nfollowers_reported++;
         pmix_output_verbose(1, prte_grpcomm_globals.output,
                              "%s grpcomm group recv follower nrep %d of %d",
@@ -2297,7 +2531,28 @@ void prte_grpcomm_grp_recv(int status, pmix_proc_t *sender,
  * and answer with the empty membership it has assembled so far. nleaders is
  * the discriminator because a bootstrap always has at least one leader by
  * definition, whereas nfollowers is legitimately zero for a bootstrap with no
- * add-members. */
+ * add-members.
+ *
+ * A construct that is not a bootstrap can have added members too. Its
+ * contributions come up the tree and the added members' calls straight here,
+ * in any order, so the controller needs both: the rollup, and a call from
+ * every added member it is waiting for (find_added_due()). Until a call has
+ * named the members, all there is to go on is that some added member called,
+ * for a construct of either kind. Once it has run out of time it waits for
+ * the rollup alone, and it is the added members it says did not call. */
+static bool all_reported(prte_grpcomm_group_t *coll)
+{
+    if (coll->bootstrap) {
+        return 0 < coll->nleaders && coll->nleaders_reported >= coll->nleaders &&
+               coll->nfollowers_reported >= coll->nfollowers;
+    }
+    if (!coll->rollup ||
+        !(coll->job_ended ? survivors_reported(coll) : coll->nreported >= coll->nexpected)) {
+        return false;
+    }
+    return coll->expired || added_reported(coll);
+}
+
 static void check_complete(prte_grpcomm_group_t *coll)
 {
     int rc;
@@ -2315,14 +2570,17 @@ static void check_complete(prte_grpcomm_group_t *coll)
     }
 
     /* see if everyone has reported */
-    if (!((coll->bootstrap && 0 < coll->nleaders &&
-           (coll->nleaders_reported >= coll->nleaders &&
-            coll->nfollowers_reported >= coll->nfollowers)) ||
-          (!coll->bootstrap && (coll->job_ended ? survivors_reported(coll)
-                                                : coll->nreported >= coll->nexpected)))) {
+    if (!all_reported(coll)) {
         return;
     }
     coll->converged = true;
+    if (PRTE_PROC_IS_MASTER) {
+        fold_added(coll);
+        if (!coll->bootstrap && !added_reported(coll) && PMIX_SUCCESS == coll->status) {
+            /* the time ran out on them */
+            coll->status = PMIX_ERR_TIMEOUT;
+        }
+    }
     /* contributions that named different members fail it - set again here,
      * since a recovery restart clears the status the conflict set */
     if (coll->conflict && PMIX_SUCCESS == coll->status) {
@@ -3804,20 +4062,63 @@ static prte_grpcomm_group_t *new_tracker(prte_grpcomm_group_signature_t *sig)
     coll->sig->ft_collective = sig->ft_collective;
     // need to know the bootstrap in case one is ongoing
     coll->nleaders = coll->sig->bootstrap;
-    if (0 < sig->bootstrap || sig->follower) {
-        coll->bootstrap = true;
-    }
+    coll->bootstrap = (0 < sig->bootstrap);
     pmix_list_append(&prte_grpcomm_globals.group_ops, &coll->super);
     return coll;
+}
+
+/* A call that names the members: which daemons are to contribute, and how
+ * many contributions we should get */
+static int start_rollup(prte_grpcomm_group_t *coll)
+{
+    size_t n;
+    int rc;
+
+    rc = create_dmns(coll->sig, &coll->dmns, &coll->ndmns);
+    if (PRTE_SUCCESS != rc) {
+        return rc;
+    }
+
+    /* count the number of contributions we should get */
+    coll->nexpected = prte_rml_get_num_contributors(coll->dmns, coll->ndmns);
+
+    /* see if I am in the array of participants - note that I may
+     * be in the rollup tree even though I'm not participating
+     * in the collective itself */
+    for (n = 0; n < coll->ndmns; n++) {
+        if (coll->dmns[n] == PRTE_PROC_MY_NAME->rank) {
+            coll->nexpected++;
+            break;
+        }
+    }
+    coll->rollup = true;
+    return PRTE_SUCCESS;
+}
+
+/* Can an operation of this signature start? Not if a job in it has ended and
+ * it cannot go on without that job: it could not complete, and the word that
+ * the job ended, which ends the operations waiting for it, has been. *any
+ * says whether a job in it has ended at all. */
+static bool can_start(const prte_grpcomm_group_signature_t *sig, bool *any)
+{
+    bool all;
+
+    *any = group_job_ended(sig, &all);
+    if (all || (*any && !survives_job_end(sig))) {
+        pmix_output_verbose(1, prte_grpcomm_globals.output,
+                            "%s grpcomm:group \"%s\" refused - a job taking part has ended",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), sig->groupID);
+        return false;
+    }
+    return true;
 }
 
 static prte_grpcomm_group_t *get_tracker(prte_grpcomm_group_signature_t *sig, int from,
                                          bool create)
 {
     prte_grpcomm_group_t *coll;
-    bool any, all;
+    bool any;
     int rc;
-    size_t n;
 
     if (NULL == sig->groupID) {
         return NULL;
@@ -3854,9 +4155,28 @@ static prte_grpcomm_group_t *get_tracker(prte_grpcomm_group_signature_t *sig, in
                 return NULL;
             }
 
-        } else if (sig->follower) {
-            // just ensure the bootstrap flag is set
-            coll->bootstrap = true;
+        } else if (!sig->follower && !coll->rollup && !coll->bootstrap && !coll->aborting) {
+            /* the first call to name the members, of a construct that only
+             * added members had called for until now */
+            if (!can_start(sig, &any)) {
+                return NULL;
+            }
+            if (0 < sig->nmembers) {
+                PMIX_PROC_CREATE(coll->sig->members, sig->nmembers);
+                memcpy(coll->sig->members, sig->members, sig->nmembers * sizeof(pmix_proc_t));
+                coll->sig->nmembers = sig->nmembers;
+            }
+            rc = start_rollup(coll);
+            if (PRTE_SUCCESS != rc) {
+                PRTE_ERROR_LOG(rc);
+                PMIX_PROC_FREE(coll->sig->members, coll->sig->nmembers);
+                coll->sig->members = NULL;
+                coll->sig->nmembers = 0;
+                return NULL;
+            }
+            /* what we pass up the tree is no added member's call */
+            coll->sig->follower = false;
+            coll->job_ended = any;
         }
 
         // if we are adding members, aggregate them
@@ -3874,6 +4194,7 @@ static prte_grpcomm_group_t *get_tracker(prte_grpcomm_group_signature_t *sig, in
             if (before != coll->sig->naddmembers) {
                 coll->nfollowers = coll->sig->naddmembers;
             }
+            find_added_due(coll);
         }
         if (!coll->sig->assignID && sig->assignID) {
             coll->sig->assignID = true;
@@ -3900,45 +4221,28 @@ static prte_grpcomm_group_t *get_tracker(prte_grpcomm_group_signature_t *sig, in
         return NULL;
     }
 
-    /* Not if a job in it has ended and it cannot go on without that job: it
-     * could not complete, and the word that the job ended, which ends the
-     * operations waiting for it, has been. */
-    any = group_job_ended(sig, &all);
-    if (all || (any && !survives_job_end(sig))) {
-        pmix_output_verbose(1, prte_grpcomm_globals.output,
-                            "%s grpcomm:group \"%s\" refused - a job taking part has ended",
-                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), sig->groupID);
+    if (!can_start(sig, &any)) {
         return NULL;
     }
     coll = new_tracker(sig);
     coll->job_ended = any;
 
     /* if this is a bootstrap operation, then there is no "rollup"
-     * collective - each daemon reports directly to the DVM controller */
-    if (coll->bootstrap) {
+     * collective - each daemon reports directly to the DVM controller. An
+     * added member's call does too, and does not say who the members are:
+     * the rollup, if there is one, starts with the first call that does */
+    if (solo_call(sig)) {
         return coll;
     }
 
     /* now get the daemons involved */
-    if (PRTE_SUCCESS != (rc = create_dmns(sig, &coll->dmns, &coll->ndmns))) {
+    if (PRTE_SUCCESS != (rc = start_rollup(coll))) {
         PRTE_ERROR_LOG(rc);
         pmix_list_remove_item(&prte_grpcomm_globals.group_ops, &coll->super);
         PMIX_RELEASE(coll);
         return NULL;
     }
-
-    /* count the number of contributions we should get */
-    coll->nexpected = prte_rml_get_num_contributors(coll->dmns, coll->ndmns);
-
-    /* see if I am in the array of participants - note that I may
-     * be in the rollup tree even though I'm not participating
-     * in the collective itself */
-    for (n = 0; n < coll->ndmns; n++) {
-        if (coll->dmns[n] == PRTE_PROC_MY_NAME->rank) {
-            coll->nexpected++;
-            break;
-        }
-    }
+    find_added_due(coll);
 
     return coll;
 }
