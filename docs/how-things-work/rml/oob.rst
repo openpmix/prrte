@@ -195,6 +195,13 @@ daemon starts inherits it.  The check is always made; nothing turns it off.
 For the same reason ``plm/ssh`` refuses ``rsh`` and ``remsh`` as launch
 agents: they would carry the key across the network as plain text.
 
+The key shows that a peer belongs to this DVM, not which of its daemons it is.
+Every daemon holds the same key, so a proof is as good for one rank as for
+another, the master's included, and a daemon takes the rank a peer proved the
+key for as that peer's own.  Daemons are not given keys of their own because
+most launchers could not deliver them: ``srun``, LSF, PALS and Flux hand the
+same environment to every daemon they start.
+
 Authentication establishes who is at the other end of a connection.  On its
 own it says nothing about the messages that follow; that is what message
 tagging adds (see `Message tagging`_).
