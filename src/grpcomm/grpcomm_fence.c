@@ -1066,6 +1066,11 @@ void prte_grpcomm_fence_restart(void)
         }
         coll->npblobs = 0;
         coll->punknown = false;
+        if (!PRTE_PROC_IS_MASTER) {
+            /* the failure may have been what swallowed our request for its
+             * expiry, so let the contributions offered again repeat it */
+            coll->expired = false;
+        }
 
         /* recompute what the repaired tree owes us - dmns stays the full
          * pre-fault set, and get_num_contributors() already skips the daemons
