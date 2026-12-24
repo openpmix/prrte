@@ -194,8 +194,9 @@ static void _client_conn(int sd, short args, void *cbdata)
     }
 
     /* Only now is it one of ours: a proc marked as registered is expected
-     * to finalize, and is counted toward its job's having registered */
-    if (NULL != cd->server_object) {
+     * to finalize, and is counted toward its job's having registered -
+     * once, though it may finalize and then initialize again */
+    if (NULL != cd->server_object && !PRTE_FLAG_TEST(p, PRTE_PROC_FLAG_REG)) {
         PRTE_FLAG_SET(p, PRTE_PROC_FLAG_REG);
         PRTE_ACTIVATE_PROC_STATE(&p->name, PRTE_PROC_STATE_REGISTERED);
     }

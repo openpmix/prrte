@@ -1397,7 +1397,12 @@ controller sets the deadline, once (`expire_group_op()`): on its own timer
 contribution carrying `PMIX_ERR_TIMEOUT`, which every daemon reports to the
 controller as soon as it sees one (`note_timed_out()`), on
 `PRTE_RML_TAG_GROUP_EXPIRE`, because its parent may hold that contribution
-back. The controller then broadcasts the expiry order on the same tag.
+back. Each daemon asks once, and once more after each restart, since the
+daemon that was lost may have been carrying the request. It is not sent
+reliably: that is a queue of its own, and the request must not fall behind the
+contribution it is about - one that names no round, arriving after that round
+was released, would expire the next. The controller then broadcasts the expiry
+order on the same tag.
 Each daemon hosting a member whose own contribution is not yet in calls
 `PMIx_server_collective_expire()`; if its server held nothing - no member
 there called - it contributes an empty list with the timeout status itself

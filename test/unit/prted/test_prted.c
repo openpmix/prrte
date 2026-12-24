@@ -4322,6 +4322,9 @@ static int test_client_pid(void)
     proc->pid = parent;
     CHECK("client-pid/child-accepted", PMIX_SUCCESS == connect_client(&proc->name, proc, self));
     CHECK("client-pid/ours-kept", parent == proc->pid);
+    /* that was a second connection, as from a proc that finalized and then
+     * initialized again */
+    CHECK("client-pid/registered-once", 1 == client_registered);
 
     /* the job is now one of clients */
     CHECK("conn-type/client", PRTE_CONN_CLIENT == jdata->conn_type &&

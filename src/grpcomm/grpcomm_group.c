@@ -1229,6 +1229,11 @@ void prte_grpcomm_group_restart(void)
         PMIX_DATA_BUFFER_CREATE(coll->pblobs);
         coll->npblobs = 0;
         coll->punknown = false;
+        if (!PRTE_PROC_IS_MASTER) {
+            /* the failure may have been what swallowed our request for its
+             * expiry, so let the contributions offered again repeat it */
+            coll->expired = false;
+        }
 
         /* recompute what the repaired tree owes us. dmns deliberately stays
          * the full pre-fault set - it is the record of who was supposed to
@@ -2113,11 +2118,6 @@ void prte_grpcomm_grp_recv(int status, pmix_proc_t *sender,
         PMIX_SUCCESS == coll->status) {
         coll->status = st;
     }
-    /* a server ran out of time: the controller sets one deadline for all
-     * of them - see "One deadline" */
-    if (PMIX_ERR_TIMEOUT == st) {
-        note_timed_out(coll);
-    }
 
     // unpack any timeout directive
     cnt = 1;
@@ -2145,6 +2145,12 @@ void prte_grpcomm_grp_recv(int status, pmix_proc_t *sender,
         prte_event_evtimer_add(&coll->tev, &tv);
     }
 
+    /* a server ran out of time: the controller sets one deadline for all
+     * of them - see "One deadline". Only once the timeout has been read, as
+     * the request for it carries that to the controller */
+    if (PMIX_ERR_TIMEOUT == st) {
+        note_timed_out(coll);
+    }
 
     if (PMIX_GROUP_CONSTRUCT == sig->op) {
         /* unpack the number of group infos */
