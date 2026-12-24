@@ -2067,6 +2067,12 @@ with the sentinel-rank screen, and both the master's own registration
 (`prte_pmix_server_register_tool()`) and its relay for a tool attached
 elsewhere call it, so both refuse the same attaches.
 
+**The rank it takes must be its job script's.** A job is made of tools or of
+clients, never both. A script that starts a `prun` is no PMIx client, so the
+`prun` may stand in for it, and that is what keeps its step in the job's
+allocation. `prte_pmix_server_tool_may_join()` therefore takes a tool on a
+rank of an application job only through the daemon hosting that process.
+
 **A tool joins a namespace we hold only as a user permitted on its job.**
 Whatever later asks who a request came from by namespace - the owner a
 spawn inherits from its requester's job, the process a data-server request

@@ -3934,6 +3934,8 @@ static int test_tool_registration(void)
     prte_pmix_server_req_t *req;
     prte_job_t *jdata;
     prte_proc_t *proc;
+    prte_proc_t *hdmn;
+    prte_node_t *hnode;
     bool made_array = false;
     unsigned int saved_limit = prte_pmix_server_globals.tool_rank_limit;
     int rc;
@@ -3953,12 +3955,12 @@ static int test_tool_registration(void)
      * so it is held below prte_pmix_tool_rank_limit. */
     CHECK("a rank above INT_MAX is refused",
           PRTE_ERR_BAD_PARAM == prte_pmix_server_tool_may_join(NULL, (pmix_rank_t) INT_MAX + 1,
-                                                                 prte_process_info.euid));
+                                                                 prte_process_info.euid, 0));
     prte_pmix_server_globals.tool_rank_limit = 16;
     CHECK("a tool rank at the limit is refused",
-          PRTE_ERR_BAD_PARAM == prte_pmix_server_tool_may_join(NULL, 16, prte_process_info.euid));
+          PRTE_ERR_BAD_PARAM == prte_pmix_server_tool_may_join(NULL, 16, prte_process_info.euid, 0));
     CHECK("...and one below it accepted",
-          PRTE_SUCCESS == prte_pmix_server_tool_may_join(NULL, 15, prte_process_info.euid));
+          PRTE_SUCCESS == prte_pmix_server_tool_may_join(NULL, 15, prte_process_info.euid, 0));
     req = PMIX_NEW(prte_pmix_server_req_t);
     PMIX_LOAD_PROCID(&req->target, "unit-test-tool@9", (pmix_rank_t) INT_MAX - 1);
     rc = prte_pmix_server_register_tool(req);
@@ -4028,7 +4030,7 @@ static int test_tool_registration(void)
     CHECK("a tool of a user the job does not admit may not join it",
           PRTE_EXISTS == prte_pmix_server_register_tool(req));
     CHECK("...and the relay on the master asks the same question",
-          PRTE_EXISTS == prte_pmix_server_tool_may_join(jdata, 0, (uid_t) 4343));
+          PRTE_EXISTS == prte_pmix_server_tool_may_join(jdata, 0, (uid_t) 4343, 0));
     jdata->uid = (uid_t) 4343;
     CHECK("a tool of the job's own user may join it",
           PRTE_SUCCESS == prte_pmix_server_register_tool(req));
@@ -4058,16 +4060,33 @@ static int test_tool_registration(void)
     proc = PMIX_NEW(prte_proc_t);
     PMIX_LOAD_PROCID(&proc->name, "unit-test-tool@2", 0);
     pmix_pointer_array_set_item(jdata->procs, 0, proc);
+    /* ...but may take the rank of the job script that started it: one hosted
+     * by the daemon it connected to */
+    CHECK("...nor take one that is not on a node yet",
+          PRTE_EXISTS == prte_pmix_server_register_tool(req));
+    hnode = PMIX_NEW(prte_node_t);
+    hdmn = PMIX_NEW(prte_proc_t);
+    PMIX_LOAD_PROCID(&hdmn->name, PRTE_PROC_MY_NAME->nspace, PRTE_PROC_MY_NAME->rank);
+    hnode->daemon = hdmn;
+    proc->node = hnode;
     CHECK("...but may take one it already has",
           PRTE_SUCCESS == prte_pmix_server_register_tool(req));
     CHECK("...which does not add to the job", 0 == jdata->num_procs);
+    CHECK("...only through the daemon that hosts it",
+          PRTE_EXISTS == prte_pmix_server_tool_may_join(jdata, 0,
+                                                        prte_process_info.euid,
+                                                        PRTE_PROC_MY_NAME->rank + 1));
     req->target.rank = PMIX_RANK_UNDEF;
     CHECK("...and a sentinel rank is refused for a known namespace too",
           PRTE_ERR_BAD_PARAM == prte_pmix_server_register_tool(req));
     CHECK("the may-join check refuses the same sentinel on the relay's behalf",
           PRTE_ERR_BAD_PARAM == prte_pmix_server_tool_may_join(NULL, PMIX_RANK_WILDCARD,
-                                                                 prte_process_info.euid));
+                                                                 prte_process_info.euid, 0));
     PMIX_RELEASE(req);
+    proc->node = NULL;
+    hnode->daemon = NULL;
+    PMIX_RELEASE(hdmn);
+    PMIX_RELEASE(hnode);
 
     pmix_pointer_array_set_item(prte_job_data, jdata->index, NULL);
     PMIX_RELEASE(jdata);
@@ -4165,6 +4184,121 @@ static int test_tool_registration(void)
 
     if (0 == failures) {
         fprintf(stdout, "PASSED test_tool_registration\n");
+    }
+    return failures;
+}
+
+static bool client_answered;
+static pmix_status_t client_status;
+static int client_registered;
+
+/* stands in for the state machine, which is not running here */
+static void client_state(pmix_proc_t *proc, prte_proc_state_t state)
+{
+    PRTE_HIDE_UNUSED_PARAMS(proc);
+    if (PRTE_PROC_STATE_REGISTERED == state) {
+        client_registered++;
+    }
+}
+
+static void client_answer(pmix_status_t status, void *cbdata)
+{
+    PRTE_HIDE_UNUSED_PARAMS(cbdata);
+    client_status = status;
+    client_answered = true;
+}
+
+/* Announce the client proc, connected from pid, as the PMIx server does, and
+ * return what it is told */
+static pmix_status_t connect_client(const pmix_proc_t *proc, void *object, pid_t pid)
+{
+    pmix_info_t info[3];
+    uint32_t uid = (uint32_t) prte_process_info.euid;
+    uint32_t gid = (uint32_t) prte_process_info.egid;
+    pmix_status_t rc;
+    int spins;
+
+    PMIX_INFO_LOAD(&info[0], PMIX_USERID, &uid, PMIX_UINT32);
+    PMIX_INFO_LOAD(&info[1], PMIX_GRPID, &gid, PMIX_UINT32);
+    PMIX_INFO_LOAD(&info[2], PMIX_PROC_PID, &pid, PMIX_PID);
+    client_answered = false;
+    rc = pmix_server_client_connected2_fn(proc, object, info, 3, client_answer, NULL);
+    for (spins = 0; PMIX_SUCCESS == rc && !client_answered && spins < 1000; spins++) {
+        prte_event_loop(prte_event_base, PRTE_EVLOOP_ONCE | PRTE_EVLOOP_NONBLOCK);
+    }
+    return (PMIX_SUCCESS != rc) ? rc : (client_answered ? client_status : PMIX_ERR_TIMEOUT);
+}
+
+/* A singleton started itself, so its connection is the only thing that says
+ * what its pid is, and it is recorded whether or not pids are to be matched.
+ * The pid of a process we started is ours to know: it is compared if asked
+ * for, and never replaced. */
+static int test_client_pid(void)
+{
+    int failures = 0;
+    bool made_array = false, saved_match = prte_pmix_server_globals.require_pid_match;
+    char *saved_singleton = prte_pmix_server_globals.singleton;
+    prte_state_base_module_t saved_state = prte_state;
+    prte_job_t *jdata;
+    prte_proc_t *proc;
+    int n;
+
+    if (NULL == prte_job_data) {
+        prte_job_data = PMIX_NEW(pmix_pointer_array_t);
+        pmix_pointer_array_init(prte_job_data, 8, INT32_MAX, 8);
+        made_array = true;
+    }
+    jdata = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(jdata->nspace, "unit-test-client-pid");
+    if (PRTE_SUCCESS != prte_set_job_data_object(jdata)) {
+        fprintf(stderr, "FAIL [test_client_pid]: could not file the job\n");
+        PMIX_RELEASE(jdata);
+        if (made_array) {
+            PMIX_RELEASE(prte_job_data);
+            prte_job_data = NULL;
+        }
+        return 1;
+    }
+    proc = PMIX_NEW(prte_proc_t);
+    PMIX_LOAD_PROCID(&proc->name, jdata->nspace, 0);
+    pmix_pointer_array_set_item(jdata->procs, 0, proc);
+
+    prte_pmix_server_globals.singleton = "unit-test-client-pid.0";
+    for (n = 0; n < 2; n++) {
+        prte_pmix_server_globals.require_pid_match = (1 == n);
+        proc->pid = 0;
+        CHECK("client-pid/singleton-accepted",
+              PMIX_SUCCESS == connect_client(&proc->name, NULL, 4321 + n));
+        CHECK("client-pid/singleton-recorded", 4321 + n == proc->pid);
+    }
+
+    /* one we started, passed back as the object it was registered with */
+    prte_state.activate_proc_state = client_state;
+    client_registered = 0;
+    prte_pmix_server_globals.singleton = NULL;
+    proc->pid = 1234;
+    prte_pmix_server_globals.require_pid_match = false;
+    CHECK("client-pid/unmatched-accepted",
+          PMIX_SUCCESS == connect_client(&proc->name, proc, 4321));
+    CHECK("client-pid/ours-kept", 1234 == proc->pid);
+    prte_pmix_server_globals.require_pid_match = true;
+    CHECK("client-pid/unmatched-refused",
+          PMIX_ERR_NOT_SUPPORTED == connect_client(&proc->name, proc, 4321));
+    CHECK("client-pid/matched-accepted",
+          PMIX_SUCCESS == connect_client(&proc->name, proc, 1234));
+    CHECK("client-pid/registered", 3 == client_registered);
+
+    prte_state = saved_state;
+    prte_pmix_server_globals.require_pid_match = saved_match;
+    prte_pmix_server_globals.singleton = saved_singleton;
+    pmix_pointer_array_set_item(prte_job_data, jdata->index, NULL);
+    PMIX_RELEASE(jdata);
+    if (made_array) {
+        PMIX_RELEASE(prte_job_data);
+        prte_job_data = NULL;
+    }
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_client_pid\n");
     }
     return failures;
 }
@@ -6580,6 +6714,7 @@ int main(void)
     failures += test_connection_fate_sharing();
     failures += test_tool_spawn_parent();
     failures += test_tool_registration();
+    failures += test_client_pid();
     failures += test_query_qualifiers();
     failures += test_query_visible_nodes();
     failures += test_query_held_until_ready();
