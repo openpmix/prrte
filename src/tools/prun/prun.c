@@ -331,6 +331,12 @@ int prun(int argc, char *argv[])
         goto DONE;
     }
 
+    /* that was the last framework we open. Go no further if one of our
+     * parameters was given a value it cannot have - it has been reported */
+    if (PMIX_SUCCESS != pmix_mca_base_var_check_settings("prte")) {
+        PRTE_UPDATE_EXIT_STATUS(1);
+        goto DONE;
+    }
 
     rc = prun_common(&results, schizo, pargc, pargv);
     /* reflect the job's outcome in our exit status */
@@ -339,7 +345,7 @@ int prun(int argc, char *argv[])
 DONE:
     // cleanup and leave.  The ess framework is NOT closed here: a path that
     // reached prun_common() has had it closed there, and every other path to
-    // this label either never opened it or is the open's own failure.
+    // this label either never opened it or never got as far as PMIx.
     if (NULL != mypidfile) {
         /* only if it is still the file we wrote */
         prte_output_file_remove(mypidfile, &mypidstat);

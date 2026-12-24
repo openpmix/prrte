@@ -271,6 +271,12 @@ int main(int argc, char *argv[])
         return 1;
     }
 
+    /* we open no more frameworks. Go no further if one of our parameters
+     * was given a value it cannot have - it has been reported */
+    if (PMIX_SUCCESS != pmix_mca_base_var_check_settings("prte")) {
+        return 1;
+    }
+
     rc = schizo->parse_cli(argv, &results, PMIX_CLI_WARN);
     if (PRTE_SUCCESS != rc) {
         PMIX_DESTRUCT(&results);
