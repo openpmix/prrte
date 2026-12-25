@@ -239,6 +239,13 @@ while ``--mapby device=gpu,ndev=2`` names a device called
   Debugger daemons take no slot. A job asking for more fails to map; a
   value of 0 removes either limit.
 
+  The defaults are not meant to protect a node from being overloaded, as
+  how much a node can take depends on what the processes do. The limits of
+  the operating system or the resource manager on processes and memory are
+  the place for that. A site that lowers
+  ``prte_rmaps_base_max_procs_per_node`` should leave room in it for
+  debugger daemons, or none can be started on a node that jobs have filled.
+
 * ``NOOVERSUBSCRIBE`` means ``!OVERSUBSCRIBE``. Note that this describes
   the whole job (see above).
 
