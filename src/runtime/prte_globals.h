@@ -443,8 +443,9 @@ typedef struct {
     prte_node_rank_t num_procs;
     /** number of tool procs on this node - debugger daemons, and the procs
      * of a job spawned as a tool's.  They take no slot, so they are kept
-     * out of num_procs and slots_inuse, but they count toward
-     * prte_rmaps_base_max_procs_per_node with everything else */
+     * out of num_procs and slots_inuse, and out of what
+     * prte_rmaps_base_max_procs_per_node limits: the two counts together
+     * are held only to what a node rank can name */
     prte_node_rank_t num_tool_procs;
     /* array of pointers to procs on this node */
     pmix_pointer_array_t *procs;

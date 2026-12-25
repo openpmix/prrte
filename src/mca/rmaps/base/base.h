@@ -78,7 +78,7 @@ typedef struct {
     char *file;
     // default number of pe's per proc
     uint16_t default_pes;
-    /* the most procs a node may hold, from every job, a tool's included -
+    /* the most procs a node may hold, from every job, a tool's not counted -
      * and the most slots one may have in use where nothing set a maximum
      * (slots_max 0). Zero means no limit beyond what a node rank can name */
     unsigned int max_procs_per_node;

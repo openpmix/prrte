@@ -139,9 +139,10 @@ static int prte_rmaps_base_register(pmix_mca_base_register_flag_t flags)
      * bounds how many procs a mapping places on a node */
     prte_rmaps_base.max_procs_per_node = PRTE_NODE_RANK_MAX;
     (void) pmix_mca_base_var_register("prte", "rmaps", "base", "max_procs_per_node",
-                                      "The most processes a node may hold, from every job, "
-                                      "debugger daemons included. 0 means no limit beyond "
-                                      "what a node rank can name (default 65534)",
+                                      "The most processes a node may hold, from every job. "
+                                      "Debugger daemons and the processes of other tools "
+                                      "are not counted, and are not held to it. 0 means no "
+                                      "limit beyond what a node rank can name (default 65534)",
                                       PMIX_MCA_BASE_VAR_TYPE_UNSIGNED_INT,
                                       &prte_rmaps_base.max_procs_per_node);
     prte_rmaps_base.max_slots_per_node = PRTE_NODE_RANK_MAX;

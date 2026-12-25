@@ -51,6 +51,7 @@ PRTE_EXPORT int prte_rmaps_base_get_target_nodes(pmix_list_t *node_list, int32_t
                                                  prte_mapping_policy_t policy, bool initial_map,
                                                  bool silent, bool keepall);
 
+/* The most procs this node may hold, a tool's not counted */
 PRTE_EXPORT int prte_rmaps_base_node_proc_limit(const prte_node_t *node);
 /* The most slots this node may have in use: its slots_max where something
  * set one, else prte_rmaps_base_max_slots_per_node. 0 is no limit */

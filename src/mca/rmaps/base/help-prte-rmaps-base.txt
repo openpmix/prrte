@@ -414,9 +414,11 @@ A job asked for more processes than a node may hold:
   Node:   %s
   Limit:  %d
 
-The limit counts the processes of every job on the node, debugger
-daemons included. Ask for fewer processes, add nodes, or raise the
-prte_rmaps_base_max_procs_per_node MCA parameter.
+A node holds at most as many processes, from every job, as the
+prte_rmaps_base_max_procs_per_node MCA parameter allows. Debugger daemons
+and the processes of other tools do not count toward that. With them, a
+node never holds more than 65534. Ask for fewer processes, add nodes, or
+raise the parameter if it is set to less.
 #
 [job-procs-overflow]
 A job asked for more processes in total than one job can hold:

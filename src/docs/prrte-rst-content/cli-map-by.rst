@@ -235,9 +235,10 @@ while ``--mapby device=gpu,ndev=2`` names a device called
   has at most its ``max_slots`` in use, where a hostfile gives one, and
   otherwise at most ``prte_rmaps_base_max_slots_per_node`` (default
   65534); and it holds at most ``prte_rmaps_base_max_procs_per_node``
-  processes from every job, debugger daemons included (default 65534).
-  Debugger daemons take no slot. A job asking for more fails to map; a
-  value of 0 removes either limit.
+  processes from every job (default 65534). A job asking for more fails to
+  map; a value of 0 removes either limit. Debugger daemons take no slot,
+  and neither limit counts them or applies to them. A node never holds more
+  than 65534 processes in all.
 
 * ``NOOVERSUBSCRIBE`` means ``!OVERSUBSCRIBE``. Note that this describes
   the whole job (see above).

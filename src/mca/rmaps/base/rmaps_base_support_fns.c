@@ -717,13 +717,14 @@ int prte_rmaps_base_get_target_nodes(pmix_list_t *allocated_nodes,
     return PRTE_SUCCESS;
 }
 
-/* The most procs this node may hold.  An oversubscribed mapping has nothing
- * else to stop it: with slots_max unlimited, which is the default, a mapper
- * places one proc per requested process however many were asked for, and
- * every daemon builds the same proc objects again when it unpacks the job.
- * So a node holds at most prte_rmaps_base_max_procs_per_node, from every job
- * - a tool's procs too, though they take no slot - and never more than a
- * node rank can name. */
+/* The most procs this node may hold, a tool's not counted.  An
+ * oversubscribed mapping has nothing else to stop it: with slots_max
+ * unlimited, which is the default, a mapper places one proc per requested
+ * process however many were asked for, and every daemon builds the same proc
+ * objects again when it unpacks the job.  So a node holds at most
+ * prte_rmaps_base_max_procs_per_node, from every job, and never more than a
+ * node rank can name.  What a node holds with its tool procs is bounded in
+ * prte_rmaps_base_setup_proc(). */
 int prte_rmaps_base_node_proc_limit(const prte_node_t *node)
 {
     PRTE_HIDE_UNUSED_PARAMS(node);
@@ -754,7 +755,8 @@ prte_proc_t *prte_rmaps_base_setup_proc(prte_job_t *jdata,
                                         prte_rmaps_options_t *options)
 {
     prte_proc_t *proc;
-    int rc;
+    int rc, limit;
+    bool tool, full;
     prte_app_context_t *app;
 
     proc = PMIX_NEW(prte_proc_t);
@@ -771,19 +773,27 @@ prte_proc_t *prte_rmaps_base_setup_proc(prte_job_t *jdata,
     }
     /* a full node is refused like any other: every mapper takes a NULL
      * here as "this node can take no more" and moves on or fails the map.
-     * A tool's procs count too: they take no slot, so nothing else on the
-     * mapping path bounds how many of them a node is given, and a spawn
-     * says for itself that it is a tool's. */
-    if (prte_rmaps_base_node_proc_limit(node) <=
-        (int) node->num_procs + (int) node->num_tool_procs) {
+     *
+     * The limit a site may set is for the procs of jobs. A tool's procs
+     * neither count toward it nor are held to it, or a debugger could not
+     * be started on just the node that is full. They take no slot either,
+     * so the number a node rank can name bounds all of its procs together,
+     * whatever they are. */
+    tool = prte_app_is_tool(jdata, app);
+    limit = PRTE_NODE_RANK_MAX;
+    full = (limit <= (int) node->num_procs + (int) node->num_tool_procs);
+    if (!full && !tool) {
+        limit = prte_rmaps_base_node_proc_limit(node);
+        full = (limit <= (int) node->num_procs);
+    }
+    if (full) {
         static pmix_nspace_t reported = {0};
 
         /* once per job - the mapper will try every node */
         if (0 != strncmp(reported, jdata->nspace, PMIX_MAX_NSLEN)) {
             PMIX_LOAD_NSPACE(reported, jdata->nspace);
             prte_show_help_job(jdata, "help-prte-rmaps-base.txt",
-                               "node-proc-limit", true, node->name,
-                               prte_rmaps_base_node_proc_limit(node));
+                               "node-proc-limit", true, node->name, limit);
         }
         PMIX_RELEASE(proc);
         return NULL;
@@ -836,9 +846,9 @@ prte_proc_t *prte_rmaps_base_setup_proc(prte_job_t *jdata,
         return NULL;
     }
 
-    /* a tool's proc takes no slot and is counted apart, toward the procs
-     * limit only - otherwise it takes a slot */
-    if (prte_app_is_tool(jdata, app)) {
+    /* a tool's proc takes no slot and is counted apart, toward no limit
+     * but that on all of the node's procs - otherwise it takes a slot */
+    if (tool) {
         proc->local_rank = 0;
         proc->node_rank = PRTE_NODE_RANK_INVALID;
         node->num_tool_procs++;
