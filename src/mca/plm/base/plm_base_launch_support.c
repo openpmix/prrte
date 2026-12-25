@@ -86,6 +86,12 @@ void prte_plm_base_set_slots(prte_node_t *node)
         if (NULL != node->topology && NULL != node->topology->topo) {
             node->slots = prte_hwloc_base_get_nbobjs_by_type(node->topology->topo,
                                                              HWLOC_OBJ_CORE, 0);
+            if (0 == node->slots) {
+                /* some systems do not report cores - in this case,
+                 * use hwthreads */
+                node->slots = prte_hwloc_base_get_nbobjs_by_type(node->topology->topo,
+                                                                 HWLOC_OBJ_PU, 0);
+            }
         }
     } else if (0 == strncmp(prte_set_slots, "sockets", strlen(prte_set_slots))) {
         if (NULL != node->topology && NULL != node->topology->topo) {
