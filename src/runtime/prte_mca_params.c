@@ -97,9 +97,7 @@ bool prte_suppress_override_warning = false;
 int prte_register_paramfile_params(void)
 {
     char *string = NULL;
-#if PRTE_WANT_HOME_CONFIG_FILES
-    char *home;
-#endif
+    const char *home = NULL;
 
     /* as with prte_register_params below, only go thru this once */
     if (paramfiles_passed_thru) {
@@ -108,16 +106,19 @@ int prte_register_paramfile_params(void)
     paramfiles_passed_thru = true;
 
 #if PRTE_WANT_HOME_CONFIG_FILES
-    home = (char *) pmix_home_directory(geteuid());
-    pmix_asprintf(&prte_param_files,
-                   "%s" PMIX_PATH_SEP ".prte" PMIX_PATH_SEP "mca-params.conf%c%s" PMIX_PATH_SEP
-                   "prte-mca-params.conf",
-                   home, ',', prte_install_dirs.sysconfdir);
-#else
-    /* --disable-per-user-config-files: only the system file is consulted */
-    pmix_asprintf(&prte_param_files, "%s" PMIX_PATH_SEP "prte-mca-params.conf",
-                  prte_install_dirs.sysconfdir);
+    home = pmix_home_directory(geteuid());
 #endif
+    if (NULL != home) {
+        pmix_asprintf(&prte_param_files,
+                      "%s" PMIX_PATH_SEP ".prte" PMIX_PATH_SEP "mca-params.conf%c%s" PMIX_PATH_SEP
+                      "prte-mca-params.conf",
+                      home, ',', prte_install_dirs.sysconfdir);
+    } else {
+        /* --disable-per-user-config-files, or there is no home directory:
+         * only the system file is consulted */
+        pmix_asprintf(&prte_param_files, "%s" PMIX_PATH_SEP "prte-mca-params.conf",
+                      prte_install_dirs.sysconfdir);
+    }
     /* the var system takes the current value as the default and then hands
      * back a string of its own, so keep a handle on ours to release - the
      * same pattern used for every other computed string param here */
