@@ -4320,9 +4320,8 @@ test_session() {
     elif ! prted_dvm_start 'node1:2,node2:2,node3:2,node4:2'; then
         bad "could not start a DVM for the session-control tests"
     else
-        # name the slot counts explicitly: a node list is parsed by the
-        # dash-host rules, so a bare name means ONE slot -- and it overwrites
-        # the count the pool already had for that node.
+        # a node list is parsed by the dash-host rules; the counts are those
+        # the DVM already has for these nodes, which keep them either way
         out=$(RUN "timeout 60 $SESSCTL instantiate 4242 --hosts node3:2,node4:2 \
                        --np 2 --mapby node -- /bin/sleep 240" 2>&1)
         ns=$(echo "$out" | grep -m1 'pmix.nspace' | awk -F'= ' '{print $2}' | tr -d '\r')
@@ -4532,6 +4531,23 @@ test_session() {
             [ "$(echo "$out" | grep -c '^node2$')" = 2 ] \
                 && ok "...and the node is back in the general pool" \
                 || bad "the node a session gave back is not usable: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+        fi
+
+        banner "session: a session leaves the head node's slots as they were"
+        # A bare name in a node list reads as one slot. Every other node kept
+        # the count the DVM had for it, and the master's own took the one.
+        out=$(RUN "timeout 60 $SESSCTL instantiate 4291 --hosts node1" 2>&1)
+        if ! echo "$out" | grep -q PMIX_SUCCESS; then
+            bad "could not instantiate session 4291: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+        else
+            out=$(RUN "timeout 60 $SESSCTL terminate 4291" 2>&1)
+            echo "$out" | grep -q PMIX_SUCCESS \
+                || bad "could not terminate session 4291: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+            sleep 3
+            out=$(PRUN '--host node1:2 -n 2 hostname' 2>&1)
+            [ "$(echo "$out" | grep -c '^node1$')" = 2 ] \
+                && ok "the head node still has both its slots" \
+                || bad "the head node lost slots to a session: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
         fi
 
         banner "session: an unknown session and a conflicting request are refused"

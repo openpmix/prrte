@@ -858,7 +858,8 @@ static int test_hnp_dedup(void)
 {
     int failures = 0;
     pmix_list_t nodes;
-    prte_node_t *hnp;
+    prte_node_t *hnp, *nd;
+    bool established;
     int before, rc;
 
     hnp = (prte_node_t *) pmix_pointer_array_get_item(prte_node_pool, 0);
@@ -879,6 +880,50 @@ static int test_hnp_dedup(void)
     CHECK("hnp: counted once", 12 == prte_ras_base.total_slots_alloc);
     CHECK("hnp: marked allocated", prte_hnp_is_allocated);
 
+    /* Once the DVM's first allocation is made, the count stands. A session
+     * naming this node without one ("localhost", which reads as one slot)
+     * left it at a single slot for every job after. */
+    established = prte_ras_base.allocation_established;
+    prte_ras_base.allocation_established = true;
+    PRTE_FLAG_UNSET(hnp, PRTE_NODE_FLAG_SLOTS_GIVEN);
+    hnp->slots_max = 14;
+    PMIX_CONSTRUCT(&nodes, pmix_list_t);
+    nd = mknode(&nodes, prte_process_info.nodename, 1);
+    PRTE_FLAG_SET(nd, PRTE_NODE_FLAG_SLOTS_GIVEN);
+    rc = prte_ras_base_node_insert(&nodes, NULL);
+    PMIX_DESTRUCT(&nodes);
+    CHECK("hnp: named again rc", PRTE_SUCCESS == rc);
+    CHECK("hnp: named again, no duplicate", pool_count() == before);
+    CHECK("hnp: named again, slots kept", 12 == hnp->slots);
+    CHECK("hnp: named again, limit kept", 14 == hnp->slots_max);
+    CHECK("hnp: named again, whose count it is kept",
+          !PRTE_FLAG_TEST(hnp, PRTE_NODE_FLAG_SLOTS_GIVEN));
+    CHECK("hnp: named again, not counted again", 12 == prte_ras_base.total_slots_alloc);
+
+    /* ...except to a request that adjusts it, within its limit */
+    PMIX_CONSTRUCT(&nodes, pmix_list_t);
+    nd = mknode(&nodes, prte_process_info.nodename, 1);
+    prte_set_bool_attribute(&nd->attributes, PRTE_NODE_ADD_SLOTS, PRTE_ATTR_LOCAL, true);
+    rc = prte_ras_base_node_insert(&nodes, NULL);
+    PMIX_DESTRUCT(&nodes);
+    CHECK("hnp: adjusted rc", PRTE_SUCCESS == rc);
+    CHECK("hnp: adjusted by the request", 13 == hnp->slots);
+    CHECK("hnp: adjustment counted", 13 == prte_ras_base.total_slots_alloc);
+    prte_remove_attribute(&hnp->attributes, PRTE_NODE_ADD_SLOTS);
+
+    /* a DVM whose first allocation left this node out has given it no
+     * count, so the first request to name it does */
+    prte_hnp_is_allocated = false;
+    hnp->slots = 0;
+    PMIX_CONSTRUCT(&nodes, pmix_list_t);
+    mknode(&nodes, prte_process_info.nodename, 5);
+    rc = prte_ras_base_node_insert(&nodes, NULL);
+    PMIX_DESTRUCT(&nodes);
+    CHECK("hnp: first named later rc", PRTE_SUCCESS == rc);
+    CHECK("hnp: first named later, slots adopted", 5 == hnp->slots);
+    CHECK("hnp: first named later, marked allocated", prte_hnp_is_allocated);
+
+    prte_ras_base.allocation_established = established;
     return failures;
 }
 
