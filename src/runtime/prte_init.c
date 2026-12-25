@@ -676,13 +676,14 @@ static bool check_pmix_overlap(char *var, char *value, bool overwrite)
 
 int prte_preload_default_mca_params(void)
 {
-    char *file, *home, *tmp, **paths = NULL;
+    char *file, *tmp, **paths = NULL;
+    const char *home;
     pmix_list_t params, params2, pfinal;
     pmix_mca_base_var_file_value_t *fv, *fv2, *fvnext, *fvnext2;
     bool match;
     int i, rc;
 
-    home = (char*)pmix_home_directory(-1);
+    home = pmix_home_directory(geteuid());
     PMIX_CONSTRUCT(&params, pmix_list_t);
     PMIX_CONSTRUCT(&params2, pmix_list_t);
     PMIX_CONSTRUCT(&pfinal, pmix_list_t);
@@ -697,12 +698,14 @@ int prte_preload_default_mca_params(void)
             goto failed;
         }
         /* now get the user-level defaults */
-        file = pmix_os_path(false, home, ".prte", "mca-params.conf", NULL);
-        rc = pmix_mca_base_parse_paramfile(file, &params2);
-        free(file);
-        if (PMIX_SUCCESS != rc && PMIX_ERR_NOT_FOUND != rc) {
-            // it is okay if the file isn't found
-            goto failed;
+        if (NULL != home) {
+            file = pmix_os_path(false, home, ".prte", "mca-params.conf", NULL);
+            rc = pmix_mca_base_parse_paramfile(file, &params2);
+            free(file);
+            if (PMIX_SUCCESS != rc && PMIX_ERR_NOT_FOUND != rc) {
+                // it is okay if the file isn't found
+                goto failed;
+            }
         }
     } else {
         // split the string on commas
