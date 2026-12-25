@@ -368,6 +368,11 @@ void prte_rmaps_base_map_job(int fd, short args, void *cbdata)
     if (prte_get_attribute(&jdata->attributes, PRTE_JOB_HWT_CPUS, NULL, PMIX_BOOL)) {
         options.use_hwthreads = true;
     }
+    /* some systems do not report cores - in this case, the hwthreads
+     * are the cpus */
+    if (0 == prte_hwloc_base_get_nbobjs_by_type(prte_hwloc_topology, HWLOC_OBJ_CORE, 0)) {
+        options.use_hwthreads = true;
+    }
 
     if (prte_get_attribute(&jdata->attributes, PRTE_JOB_DISPLAY_PROCESSORS, (void*)&tmp, PMIX_STRING)) {
         prte_ras_base_display_cpus(jdata, tmp);
