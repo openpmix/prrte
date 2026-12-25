@@ -477,12 +477,13 @@ static bool check_pmix_overlap(char *var, char *value)
 
 void prte_preload_default_mca_params(void)
 {
-    char *file, *home, *tmp;
+    char *file, *tmp;
+    const char *home;
     pmix_list_t params, params2, pfinal;
     pmix_mca_base_var_file_value_t *fv, *fv2, *fvnext, *fvnext2;
     bool match;
 
-    home = (char*)pmix_home_directory(-1);
+    home = pmix_home_directory(geteuid());
     PMIX_CONSTRUCT(&params, pmix_list_t);
     PMIX_CONSTRUCT(&params2, pmix_list_t);
     PMIX_CONSTRUCT(&pfinal, pmix_list_t);
@@ -493,9 +494,11 @@ void prte_preload_default_mca_params(void)
     free(file);
 
     /* now get the user-level defaults */
-    file = pmix_os_path(false, home, ".prte", "mca-params.conf", NULL);
-    pmix_mca_base_parse_paramfile(file, &params2);
-    free(file);
+    if (NULL != home) {
+        file = pmix_os_path(false, home, ".prte", "mca-params.conf", NULL);
+        pmix_mca_base_parse_paramfile(file, &params2);
+        free(file);
+    }
 
     /* cross-check the lists, keeping the params2 entries over any
      * matching params entries as they overwrite the system ones */
