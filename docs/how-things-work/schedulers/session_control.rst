@@ -95,7 +95,8 @@ the session is named by in allocation requests from then on. An
 instantiation without one is refused with ``PMIX_ERR_BAD_PARAM``, and one
 whose id already names a session with ``PMIX_ERR_EXISTS``. Those nodes join the DVM's
 node pool and are then withheld from general use: a job may map onto them only
-if it is running in this session.
+if it is running in this session. A node the DVM already holds keeps the
+number of slots it has, whatever number the node list gives.
 
 ``PMIX_SESSION_APP`` supplies the applications to start once the session
 exists, and ``PMIX_SESSION_JOB`` the job-level directives that go with them
