@@ -90,8 +90,9 @@ static void normalize_node(prte_node_t *node)
     PMIx_Argv_append_unique_nosize(&node->aliases, node->rawname);
 }
 
+/* hnp_counted: the HNP's node was given its slots by an earlier allocation */
 static int insert_list(pmix_list_t *nodes, prte_job_t *djob, prte_node_t *hnp_node,
-                       bool skiphnp, prte_node_index_t *pidx)
+                       bool skiphnp, bool hnp_counted, prte_node_index_t *pidx)
 {
     pmix_list_item_t *item;
     int rc, i;
@@ -100,6 +101,7 @@ static int insert_list(pmix_list_t *nodes, prte_job_t *djob, prte_node_t *hnp_no
     prte_attribute_t *kv, *kv2;
     prte_proc_t *daemon;
     pmix_status_t prc;
+    bool add_slots;
 
     /* cycle through the list */
     while (NULL != (item = pmix_list_remove_first(nodes))) {
@@ -117,16 +119,25 @@ static int insert_list(pmix_list_t *nodes, prte_job_t *djob, prte_node_t *hnp_no
 
             /* flag that hnp has been allocated */
             prte_hnp_is_allocated = true;
-            /* update the total slots in the job */
-            prte_ras_base.total_slots_alloc += node->slots;
+            /* The slots of this node are set by the first allocation that
+             * holds it, as those of any other node are: naming it again, in
+             * a session or an add-host, does not replace them. Only a
+             * request to adjust the count does that. */
+            add_slots = PRTE_ATTR_IS_TRUE(&node->attributes, PRTE_NODE_ADD_SLOTS);
+            if (!hnp_counted || add_slots) {
+                /* update the total slots in the job */
+                prte_ras_base.total_slots_alloc += node->slots;
+            }
             /* copy the allocation data to that node's info */
-            hnp_node->slots_max = node->slots_max;
-            if (PRTE_ATTR_IS_TRUE(&node->attributes, PRTE_NODE_ADD_SLOTS)) {
+            if (!hnp_counted) {
+                hnp_node->slots_max = node->slots_max;
+            }
+            if (add_slots) {
                 hnp_node->slots = adjust_slots(hnp_node->slots, node->slots);
                 if (hnp_node->slots > hnp_node->slots_max && hnp_node->slots_max > 0) {
                     hnp_node->slots = hnp_node->slots_max;
                 }
-            } else {
+            } else if (!hnp_counted) {
                 hnp_node->slots = node->slots;
             }
             /* copy across any attributes. Note that prte_set_attribute()
@@ -155,8 +166,11 @@ static int insert_list(pmix_list_t *nodes, prte_job_t *djob, prte_node_t *hnp_no
             /* the incoming node carries the authority for its own slot count:
              * whoever supplied it says whether the number is a given (an RM
              * allocation, an explicit "slots=" in a hostfile) or a placeholder
-             * to be computed from the node's topology later */
-            if (PRTE_FLAG_TEST(node, PRTE_NODE_FLAG_SLOTS_GIVEN)) {
+             * to be computed from the node's topology later. It goes with
+             * the count, so it stays when the count does */
+            if (hnp_counted && !add_slots) {
+                /* nothing was taken from the incoming node */
+            } else if (PRTE_FLAG_TEST(node, PRTE_NODE_FLAG_SLOTS_GIVEN)) {
                 PRTE_FLAG_SET(hnp_node, PRTE_NODE_FLAG_SLOTS_GIVEN);
             } else {
                 PRTE_FLAG_UNSET(hnp_node, PRTE_NODE_FLAG_SLOTS_GIVEN);
@@ -181,6 +195,10 @@ static int insert_list(pmix_list_t *nodes, prte_job_t *djob, prte_node_t *hnp_no
             }
             /* don't keep duplicate copy */
             PMIX_RELEASE(node);
+            /* its copies were made when it was first allocated */
+            if (hnp_counted) {
+                continue;
+            }
             /* create copies, if required */
             for (i = 1; i < prte_ras_base.multiplier; i++) {
                 rc = prte_node_copy(&node, hnp_node);
@@ -318,6 +336,7 @@ int prte_ras_base_node_insert(pmix_list_t *nodes, prte_job_t *jdata)
     int rc;
     prte_node_t *node, *hnp_node;
     bool skiphnp = false;
+    bool hnp_counted;
     prte_job_t *djob;
     prte_node_index_t pidx;
 
@@ -375,6 +394,11 @@ int prte_ras_base_node_insert(pmix_list_t *nodes, prte_job_t *jdata)
     /* get the hnp node's info */
     hnp_node = (prte_node_t *) pmix_pointer_array_get_item(prte_node_pool, 0);
 
+    /* Did an earlier allocation already give it its slots? Asked before the
+     * flag is set below, and of both: the allocation that is being made now
+     * may have flagged the node before handing it to us. */
+    hnp_counted = prte_ras_base.allocation_established && prte_hnp_is_allocated;
+
     if (prte_ras_base.launch_orted_on_hn) {
         if (NULL != hnp_node) {
             PMIX_LIST_FOREACH(node, nodes, prte_node_t)
@@ -405,7 +429,7 @@ int prte_ras_base_node_insert(pmix_list_t *nodes, prte_job_t *jdata)
     prte_node_index_construct(&pidx);
     rc = prte_node_index_add_pool(&pidx);
     if (PRTE_SUCCESS == rc) {
-        rc = insert_list(nodes, djob, hnp_node, skiphnp, &pidx);
+        rc = insert_list(nodes, djob, hnp_node, skiphnp, hnp_counted, &pidx);
     }
     prte_node_index_destruct(&pidx);
     return rc;

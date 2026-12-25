@@ -520,7 +520,12 @@ input list.** Walk it carefully before touching allocation code:
 - **HNP dedup.** The HNP's own node is already at pool index 0. Any
   incoming node that `prte_check_host_is_local()` matches updates that
   entry in place (slots, `slots_max`, aliases, `rawname`, attributes)
-  instead of adding a duplicate, and sets `prte_hnp_is_allocated`.
+  instead of adding a duplicate, and sets `prte_hnp_is_allocated`. The
+  slots, `slots_max` and `PRTE_NODE_FLAG_SLOTS_GIVEN` are taken only from
+  the first allocation that holds the node: once `allocation_established`
+  and `prte_hnp_is_allocated` are both set, naming it again (a session, an
+  add-host) leaves them as they are, as for any other pool node, and only
+  `PRTE_NODE_ADD_SLOTS` changes the count.
   `launch_orted_on_hn` + `NO_USE_LOCAL` handling can instead rename the
   HNP node to `"prte"`, flag it `PRTE_NODE_NON_USABLE`, and skip the
   dedup so the head node is left out of mapping.
