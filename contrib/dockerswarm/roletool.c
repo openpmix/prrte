@@ -617,7 +617,6 @@ int main(int argc, char **argv)
         rc = lock.status;
         printf("ROLE TERMINATE %s\n", PMIx_Error_string(rc));
         PMIX_INFO_DESTRUCT(&dirs[0]);
-        PMIX_INFO_DESTRUCT(&dirs[1]);
 
     } else if (0 == strcmp(op, "extend")) {
         size_t ndirs = 0;
@@ -718,7 +717,6 @@ int main(int argc, char **argv)
             PMIX_INFO_CREATE(query.qualifiers, 1);
             query.nqual = 1;
             PMIX_INFO_LOAD(&query.qualifiers[0], PMIX_ALLOC_ID, argv[3], PMIX_STRING);
-        PMIX_INFO_LOAD(&dirs[1], PMIX_ALLOC_NUM_CPUS, &ncpus, PMIX_UINT64);
         }
         rc = PMIx_Query_info(&query, 1, &results, &nresults);
         for (n = 0; PMIX_SUCCESS == rc && n < nresults; n++) {
@@ -847,12 +845,14 @@ int main(int argc, char **argv)
         size_t nresults = 0;
 
         PMIX_INFO_LOAD(&dirs[0], PMIX_ALLOC_ID, argv[3], PMIX_STRING);
+        PMIX_INFO_LOAD(&dirs[1], PMIX_ALLOC_NUM_CPUS, &ncpus, PMIX_UINT64);
         rc = PMIx_Allocation_request(PMIX_ALLOC_NEW, dirs, 2, &results, &nresults);
         printf("ROLE ALLOC %s\n", PMIx_Error_string(rc));
         if (NULL != results) {
             PMIX_INFO_FREE(results, nresults);
         }
         PMIX_INFO_DESTRUCT(&dirs[0]);
+        PMIX_INFO_DESTRUCT(&dirs[1]);
 
     } else if (0 == strcmp(op, "alloc-release")) {
         pmix_info_t *results = NULL;
