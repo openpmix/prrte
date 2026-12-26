@@ -901,6 +901,15 @@ build_linux() {
                 /prrte-src/contrib/dockerswarm/slotinfo.c \
                 -I"$PMIX_PREFIX/include" -L"$PMIX_PREFIX/lib" -Wl,-rpath,"$PMIX_PREFIX/lib" -lpmix
 
+            # usage: one rank asks for the resource usage of nodes or
+            # processes, most of them on other nodes, and prints whose
+            # numbers came back.  Every daemon can sample itself, so an
+            # answer from the wrong one looks like any other.
+            echo ">>>> usage (resource usage on other nodes) test client"
+            gcc ${asan_cflags:-} -O0 -g -o /opt/prte/prte/bin/usage \
+                /prrte-src/contrib/dockerswarm/usage.c \
+                -I"$PMIX_PREFIX/include" -L"$PMIX_PREFIX/lib" -Wl,-rpath,"$PMIX_PREFIX/lib" -lpmix
+
             # Open MPI, if a checkout was bind-mounted.  This is the only
             # thing in the harness that produces a modex an application
             # actually reads back: every other client here puts data because

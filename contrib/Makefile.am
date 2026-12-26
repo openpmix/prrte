@@ -80,6 +80,7 @@ MULTINODE_HARNESS = \
 	dockerswarm/slowcat.c \
 	dockerswarm/spawnloop.c \
 	dockerswarm/spawnrepro.c \
+	dockerswarm/usage.c \
 	scaling/README.md \
 	scaling/cluster-sweep.sh \
 	scaling/scaletest.c
