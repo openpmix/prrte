@@ -259,8 +259,8 @@ A scheduler may impose a time limit on a session with ``PMIX_ALLOC_TIME`` (in
 ``months:days:hours:minutes:seconds``, scanned from the right, so a bare
 ``"2"`` is two seconds) or ``PMIX_TIMEOUT`` (in seconds) on the instantiation.
 When the limit expires PRRTE terminates the session exactly as an explicit
-``PMIX_SESSION_TERMINATE`` would. ``PMIX_SESSION_EXTEND`` re-arms the limit.
-No limit is in force unless one was asked for.
+``PMIX_SESSION_TERMINATE`` would. ``PMIX_SESSION_EXTEND`` adds to what is
+left of the limit. No limit is in force unless one was asked for.
 
 With no scheduler attached, an allocation request (``PMIx_Allocation_request``)
 may ask for a time limit with ``PMIX_ALLOC_TIME`` as well, on
