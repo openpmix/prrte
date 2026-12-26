@@ -1142,7 +1142,7 @@ void prte_plm_base_send_launch_msg(int fd, short args, void *cbdata)
  * this code before it ever called PMIx_Spawn (see prun_common.c).  Aim the
  * event at that one tool with a custom range, so no other tool attached to
  * the DVM sees it. */
-static void notify_launch_failure(pmix_proc_t *proxy, prte_proc_t *pptr,
+static void notify_launch_failure(prte_job_t *jdata, pmix_proc_t *proxy, prte_proc_t *pptr,
                                   const char *app, const char *cwd, const char *nodename)
 {
     pmix_proc_t affected;
@@ -1177,9 +1177,9 @@ static void notify_launch_failure(pmix_proc_t *proxy, prte_proc_t *pptr,
      * collide, now that PRRTE's are based at PMIX_EXTERNAL_ERR_BASE. */
     code = pptr->exit_code;
     PMIX_INFO_LIST_ADD(rc, tinfo, "prte.launch.failed.code", &code, PMIX_INT32);
-    /* we are on the progress thread and about to make the blocking call, so
-     * the loop-breaking marker is mandatory here - see the golden rule in
-     * the top-level AGENTS.md */
+    /* we are on the progress thread and may be about to make a blocking
+     * call, so the loop-breaking marker is mandatory here - see the golden
+     * rule in the top-level AGENTS.md */
     PMIX_INFO_LIST_ADD(rc, tinfo, "prte.notify.donotloop", NULL, PMIX_BOOL);
 
     PMIX_INFO_LIST_CONVERT(rc, tinfo, &darray);
@@ -1191,11 +1191,9 @@ static void notify_launch_failure(pmix_proc_t *proxy, prte_proc_t *pptr,
     iptr = (pmix_info_t *) darray.array;
     ninfo = darray.size;
 
-    /* Blocking form: the write to the tool must be queued before the spawn
-     * response that follows it, or the tool is released and gone before the
-     * message arrives.  Waiting is what orders the two. */
-    PMIx_Notify_event(PMIX_ERR_JOB_FAILED_TO_LAUNCH, &prte_process_info.myproc,
-                      PMIX_RANGE_CUSTOM, iptr, ninfo, NULL, NULL);
+    /* This has to reach the tool before the spawn response that follows it,
+     * or the tool is released and gone before the message arrives */
+    prte_pmix_server_notify_requester(jdata, PMIX_ERR_JOB_FAILED_TO_LAUNCH, iptr, ninfo);
     PMIX_INFO_FREE(iptr, ninfo);
 }
 
@@ -1296,7 +1294,7 @@ static void report_launch_failure(prte_job_t *jdata)
 
     if (prte_get_attribute(&jdata->attributes, PRTE_JOB_LAUNCH_PROXY, (void **) &proxy, PMIX_PROC)
         && NULL != proxy && !PMIX_CHECK_PROCID(proxy, PRTE_PROC_MY_NAME)) {
-        notify_launch_failure(proxy, pptr, appname, wdir, nodename);
+        notify_launch_failure(jdata, proxy, pptr, appname, wdir, nodename);
     } else {
         deliver_launch_failure(pptr, appname, wdir, nodename);
     }
@@ -1449,8 +1447,7 @@ int prte_plm_base_spawn_response(int32_t status, prte_job_t *jdata)
             ninfo = darray.size;
         }
         PMIX_INFO_LIST_RELEASE(tinfo);
-        PMIx_Notify_event(PMIX_LAUNCH_COMPLETE, &prte_process_info.myproc, PMIX_RANGE_CUSTOM,
-                          iptr, ninfo, NULL, NULL);
+        prte_pmix_server_notify_requester(jdata, PMIX_LAUNCH_COMPLETE, iptr, ninfo);
         PMIX_INFO_FREE(iptr, ninfo);
     }
 

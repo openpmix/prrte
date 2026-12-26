@@ -594,6 +594,70 @@ static int narrow_event(prte_pmix_server_op_caddy_t *cd, bool *relay,
     return PRTE_SUCCESS;
 }
 
+/* An event on its way to other daemons, as pmix_server_notify() reads it */
+static pmix_status_t pack_event(pmix_data_buffer_t *bkt, pmix_status_t code,
+                                const pmix_proc_t *source, pmix_data_range_t range,
+                                pmix_info_t *info, size_t ninfo)
+{
+    pmix_status_t rc;
+
+    /* say that it came from us: a broadcast comes back to its sender */
+    rc = PMIx_Data_pack(NULL, bkt, &PRTE_PROC_MY_NAME->rank, 1, PMIX_PROC_RANK);
+    if (PMIX_SUCCESS == rc) {
+        rc = PMIx_Data_pack(NULL, bkt, &code, 1, PMIX_STATUS);
+    }
+    if (PMIX_SUCCESS == rc) {
+        rc = PMIx_Data_pack(NULL, bkt, (void *) source, 1, PMIX_PROC);
+    }
+    if (PMIX_SUCCESS == rc) {
+        rc = PMIx_Data_pack(NULL, bkt, &range, 1, PMIX_DATA_RANGE);
+    }
+    if (PMIX_SUCCESS == rc) {
+        rc = PMIx_Data_pack(NULL, bkt, &ninfo, 1, PMIX_SIZE);
+    }
+    if (PMIX_SUCCESS == rc && 0 < ninfo) {
+        rc = PMIx_Data_pack(NULL, bkt, info, ninfo, PMIX_INFO);
+    }
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+    }
+    return rc;
+}
+
+/* see pmix_server_internal.h */
+void prte_pmix_server_notify_requester(prte_job_t *jdata, pmix_status_t code,
+                                       pmix_info_t *info, size_t ninfo)
+{
+    pmix_data_buffer_t *bkt;
+    int rc;
+
+    /* STRICT: an originator that is unset, or is not a daemon, names no
+     * daemon to send to */
+    if (!PMIX_CHECK_NSPACE_STRICT(jdata->originator.nspace, PRTE_PROC_MY_NAME->nspace) ||
+        jdata->originator.rank == PRTE_PROC_MY_NAME->rank) {
+        /* Blocking: the write to the requester is queued when this returns,
+         * so it goes ahead of anything the caller sends it next. The marker
+         * the caller put in info is what lets us wait here - see the golden
+         * rule in the top-level AGENTS.md */
+        PMIx_Notify_event(code, PRTE_PROC_MY_NAME, PMIX_RANGE_CUSTOM, info, ninfo, NULL, NULL);
+        return;
+    }
+
+    /* The requester is a client of another daemon's PMIx server, and only
+     * that server can reach it. An answer to its spawn sent after this takes
+     * the same route to the same daemon, and so arrives after it */
+    PMIX_DATA_BUFFER_CREATE(bkt);
+    if (PMIX_SUCCESS != pack_event(bkt, code, PRTE_PROC_MY_NAME, PMIX_RANGE_CUSTOM, info, ninfo)) {
+        PMIX_DATA_BUFFER_RELEASE(bkt);
+        return;
+    }
+    PRTE_RML_SEND(rc, jdata->originator.rank, bkt, PRTE_RML_TAG_NOTIFICATION);
+    if (PRTE_SUCCESS != rc) {
+        PRTE_ERROR_LOG(rc);
+        PMIX_DATA_BUFFER_RELEASE(bkt);
+    }
+}
+
 static void _notify_event(int sd, short args, void *cbdata)
 {
     prte_pmix_server_op_caddy_t *cd = (prte_pmix_server_op_caddy_t *) cbdata;
@@ -648,45 +712,10 @@ static void _notify_event(int sd, short args, void *cbdata)
     }
     PMIX_DATA_BUFFER_CONSTRUCT(&pbkt);
 
-    /* we need to add a flag indicating this came from us as we are going to get it echoed
-     * back to us by the broadcast */
-    if (PMIX_SUCCESS
-        != (ret = PMIx_Data_pack(NULL, &pbkt, &PRTE_PROC_MY_NAME->rank, 1, PMIX_PROC_RANK))) {
-        PMIX_ERROR_LOG(ret);
+    ret = pack_event(&pbkt, cd->status, &cd->proc, range, rinfo, nrinfo);
+    if (PMIX_SUCCESS != ret) {
         PMIX_DATA_BUFFER_DESTRUCT(&pbkt);
         goto done;
-    }
-
-    /* pack the status code */
-    if (PMIX_SUCCESS != (ret = PMIx_Data_pack(NULL, &pbkt, &cd->status, 1, PMIX_STATUS))) {
-        PMIX_ERROR_LOG(ret);
-        PMIX_DATA_BUFFER_DESTRUCT(&pbkt);
-        goto done;
-    }
-    /* pack the source */
-    if (PMIX_SUCCESS != (ret = PMIx_Data_pack(NULL, &pbkt, &cd->proc, 1, PMIX_PROC))) {
-        PMIX_ERROR_LOG(ret);
-        PMIX_DATA_BUFFER_DESTRUCT(&pbkt);
-        goto done;
-    }
-    /* pack the range */
-    if (PMIX_SUCCESS != (ret = PMIx_Data_pack(NULL, &pbkt, &range, 1, PMIX_DATA_RANGE))) {
-        PMIX_ERROR_LOG(ret);
-        PMIX_DATA_BUFFER_DESTRUCT(&pbkt);
-        goto done;
-    }
-    /* pack the number of infos */
-    if (PMIX_SUCCESS != (ret = PMIx_Data_pack(NULL, &pbkt, &nrinfo, 1, PMIX_SIZE))) {
-        PMIX_ERROR_LOG(ret);
-        PMIX_DATA_BUFFER_DESTRUCT(&pbkt);
-        goto done;
-    }
-    if (0 < nrinfo) {
-        if (PMIX_SUCCESS != (ret = PMIx_Data_pack(NULL, &pbkt, rinfo, nrinfo, PMIX_INFO))) {
-            PMIX_ERROR_LOG(ret);
-            PMIX_DATA_BUFFER_DESTRUCT(&pbkt);
-            goto done;
-        }
     }
 
     if (PRTE_SUCCESS != (rc = prte_grpcomm_xcast(PRTE_RML_TAG_NOTIFICATION, &pbkt))) {
