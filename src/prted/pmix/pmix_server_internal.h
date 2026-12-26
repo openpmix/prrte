@@ -164,6 +164,9 @@ typedef struct {
      * LOCAL scope and again at GLOBAL. */
     pmix_bitmap_t expected_dmns;
     pmix_bitmap_t reported_dmns;
+    /* the fan-out goes to every daemon rather than to those expected_dmns
+     * names - used only by the monitor collective */
+    bool everyone;
     pmix_data_range_t range;
     pmix_proc_t proxy;
     pmix_proc_t target;
@@ -194,6 +197,37 @@ typedef struct {
     size_t nkeys;
 } prte_pmix_server_req_t;
 PMIX_CLASS_DECLARATION(prte_pmix_server_req_t);
+
+/* A repeating resource-usage monitor that one of our clients or tools has
+ * running on other daemons.  PMIx ends a monitor only on the node it is told
+ * to, so this is what says where a cancel has to go - and where the monitor
+ * has to be ended for a requester that left without canceling it. */
+typedef struct {
+    pmix_list_item_t super;
+    pmix_proc_t requestor;
+    char *id;               // PMIX_MONITOR_ID, NULL if none was given
+    bool everyone;          // it was broadcast
+    pmix_bitmap_t dmns;     // who has it otherwise
+    pmix_info_t *ident;     // the requester's uid and gid, as PMIx gave them
+    size_t nident;
+    prte_pmix_server_req_t *req;  // the request starting it, until answered
+} prte_pmix_server_monitor_t;
+PRTE_EXPORT PMIX_CLASS_DECLARATION(prte_pmix_server_monitor_t);
+
+/* Work out which daemons a monitor request concerns: sets req->expected_dmns
+ * and req->everyone.  Our own daemon is among them only if PMIx did not
+ * already sample this node before passing the request up.  Returns
+ * PMIX_SUCCESS, or why some of what it names cannot be asked about. */
+PRTE_EXPORT pmix_status_t prte_pmix_server_monitor_targets(prte_pmix_server_req_t *req);
+
+/* Remember a repeating monitor, and find what a cancel is to reach: sets
+ * req->expected_dmns and req->everyone from the monitors it ends, and
+ * forgets them. */
+PRTE_EXPORT void prte_pmix_server_monitor_record(prte_pmix_server_req_t *req);
+PRTE_EXPORT void prte_pmix_server_monitor_forget(prte_pmix_server_req_t *req);
+
+/* A client or tool of ours has left: end what it has running elsewhere */
+PRTE_EXPORT void prte_pmix_server_monitor_departed(const pmix_proc_t *proc);
 
 /* File a request in local_reqs under its kind; sets and returns its room
  * number, -1 if it could not be filed. */
@@ -863,6 +897,9 @@ typedef struct {
     /* assemblages formed by PMIx_Connect - see prte_pmix_server_connection_t.
      * Populated on the DVM master only. */
     pmix_list_t connections;
+    /* repeating monitors running on other daemons for our clients and
+     * tools - prte_pmix_server_monitor_t */
+    pmix_list_t monitors;
     /* departures waiting to be announced - prte_pmix_server_departure_t */
     pmix_list_t departures;
     /* the jobs the master has ordered down whose departures are held */

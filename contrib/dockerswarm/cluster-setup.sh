@@ -134,6 +134,7 @@ childout   contrib/dockerswarm/childout.c
 roletool   contrib/dockerswarm/roletool.c
 peerinfo   contrib/dockerswarm/peerinfo.c
 slotinfo   contrib/dockerswarm/slotinfo.c
+usage      contrib/dockerswarm/usage.c
 scaletest  contrib/scaling/scaletest.c
 dynamic    examples/dynamic.c
 sessionctrl examples/sessionctrl.c

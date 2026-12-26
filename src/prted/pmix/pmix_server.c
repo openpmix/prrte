@@ -732,6 +732,9 @@ static void _lost_conn(int sd, short args, void *cbdata)
     prte_job_t *jdata;
     PRTE_HIDE_UNUSED_PARAMS(sd, args);
 
+    // whichever it is, end the monitors it has running on other nodes
+    prte_pmix_server_monitor_departed(&cd->proc);
+
     // check the source to see if it is a client or tool
     jdata = prte_get_job_data_object(cd->proc.nspace);
     if (NULL != jdata && !PRTE_FLAG_TEST(jdata, PRTE_JOB_FLAG_TOOL)) {
@@ -888,6 +891,7 @@ int pmix_server_init(void)
     PMIX_CONSTRUCT(&prte_pmix_server_globals.departed_jobs, pmix_list_t);
     PMIX_CONSTRUCT(&prte_pmix_server_globals.users, pmix_list_t);
     PMIX_CONSTRUCT(&prte_pmix_server_globals.groups, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.monitors, pmix_list_t);
     prte_pmix_server_connection_init();
     PMIX_CONSTRUCT(&prte_pmix_server_globals.local_reqs, pmix_pointer_array_t);
     pmix_pointer_array_init(&prte_pmix_server_globals.local_reqs, 128, INT_MAX, 2);
@@ -1498,6 +1502,7 @@ void pmix_server_finalize(void)
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.psets);
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.departed_jobs);
     PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.groups);
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.monitors);
     prte_pmix_server_connection_finalize();
 
     /* shutdown the local server */
@@ -3499,6 +3504,7 @@ static void rqcon(prte_pmix_server_req_t *p)
      * pays nothing for carrying these */
     PMIX_CONSTRUCT(&p->expected_dmns, pmix_bitmap_t);
     PMIX_CONSTRUCT(&p->reported_dmns, pmix_bitmap_t);
+    p->everyone = false;
     p->range = PMIX_RANGE_SESSION;
     p->proxy = *PRTE_NAME_INVALID;
     p->target = *PRTE_NAME_INVALID;
