@@ -658,6 +658,33 @@ void prte_pmix_server_notify_requester(prte_job_t *jdata, pmix_status_t code,
     }
 }
 
+/* see pmix_server_internal.h */
+void prte_pmix_server_notify_any_node(pmix_status_t code, pmix_info_t *info, size_t ninfo)
+{
+    pmix_data_buffer_t bkt;
+    pmix_status_t rc;
+    int ret;
+
+    /* our own clients first, and whatever becomes of the broadcast. Blocking,
+     * as in prte_pmix_server_notify_requester() */
+    rc = PMIx_Notify_event(code, PRTE_PROC_MY_NAME, PMIX_RANGE_CUSTOM, info, ninfo, NULL, NULL);
+    if (PMIX_SUCCESS != rc && PMIX_OPERATION_SUCCEEDED != rc) {
+        PMIX_ERROR_LOG(rc);
+    }
+
+    /* pack_event() names us as the sender, so the copy that comes back to us
+     * is not delivered again */
+    PMIX_DATA_BUFFER_CONSTRUCT(&bkt);
+    if (PMIX_SUCCESS == pack_event(&bkt, code, PRTE_PROC_MY_NAME, PMIX_RANGE_CUSTOM, info,
+                                   ninfo)) {
+        ret = prte_grpcomm_xcast(PRTE_RML_TAG_NOTIFICATION, &bkt);
+        if (PRTE_SUCCESS != ret) {
+            PRTE_ERROR_LOG(ret);
+        }
+    }
+    PMIX_DATA_BUFFER_DESTRUCT(&bkt);
+}
+
 static void _notify_event(int sd, short args, void *cbdata)
 {
     prte_pmix_server_op_caddy_t *cd = (prte_pmix_server_op_caddy_t *) cbdata;

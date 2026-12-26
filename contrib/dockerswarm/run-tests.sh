@@ -5624,6 +5624,29 @@ test_requesters() {
     fi
     RUN 'pkill -f "roletool.* alloc-watch"; rm -f /tmp/rqwatch.out; true'
     sleep 2
+    # The requester may be attached to any daemon, while the warning comes to
+    # the master: here it is node2's.
+    ONT 2 "timeout 60 $ROLETOOL - alloc-watch 25 >/tmp/rqwatch.out 2>&1 &"
+    aid=""
+    for _ in $(seq 1 20); do
+        aid=$(ON 2 'sed -n "s/^ROLE ALLOCATED //p" /tmp/rqwatch.out 2>/dev/null' | tr -d '\r' | head -1)
+        [ -n "$aid" ] && break
+        sleep 0.5
+    done
+    if [ -z "$aid" ]; then
+        bad "the watching tool on node2 got no allocation: $(ON 2 'cat /tmp/rqwatch.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
+    else
+        out=$(RUN "timeout 30 $ROLETOOL '$uri' sched-warn '$aid'" 2>&1)
+        for _ in $(seq 1 10); do
+            ON 2 'grep -q "^ROLE WARNED" /tmp/rqwatch.out' && break
+            sleep 0.5
+        done
+        ON 2 "grep -q '^ROLE WARNED $aid' /tmp/rqwatch.out" \
+            && ok "...and one attached to another node's daemon" \
+            || bad "the scheduler's warning did not reach a requester on node2: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+    fi
+    ON 2 'pkill -f "roletool.* alloc-watch"; rm -f /tmp/rqwatch.out; true'
+    sleep 2
 
     banner "requesters: no requester may name a job's parent"
     # A job's parent is the process that asked for it, and the DVM records
@@ -10571,6 +10594,26 @@ test_errmgr() {
         echo "$out" | grep -q 'SPWN EVENT PMIX_READY_FOR_DEBUG' \
             && ok "...and that it is stopped for a debugger" \
             || bad "a tool on node$n was not told its job is stopped: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    done
+    RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+    cleanup_swarm
+
+    banner "errmgr: whoever asked for a grow or shrink hears that it is done, from any node"
+    # The request is answered when it is accepted, and an event says when the
+    # DVM has changed size.  It was raised at the master alone too, so a tool
+    # on another node waited for it until it gave up.
+    if ! prted_dvm_start_mca 'node1:2,node2:2' '--prtemca prte_elastic_mode 1'; then
+        bad "could not start a DVM for the resize event tests"
+        cleanup_swarm
+        return
+    fi
+    for n in 1 2; do
+        for c in "grow node3:2" "shrink node3"; do
+            out=$(ONT $n "timeout -k 5 60 elastic $c --wait --wait-secs 30" 2>&1)
+            echo "$out" | grep -q 'PMIX_DVM_IS_READY' \
+                && ok "a tool on node$n is told that its \"$c\" is done" \
+                || bad "a tool on node$n was not told that its \"$c\" is done: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        done
     done
     RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
     cleanup_swarm

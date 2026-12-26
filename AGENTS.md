@@ -954,7 +954,9 @@ re-injected and re-broadcast when it arrives).
 An event raised this way reaches only the clients of **this** daemon's PMIx
 server. The process that asked for a job may be a client of any other, so an
 event for it goes through `prte_pmix_server_notify_requester()`, which passes
-it to the daemon that relayed the request; the marker is needed there too.
+it to the daemon that relayed the request. One for a process known only by
+name goes through `prte_pmix_server_notify_any_node()`, which sends it to every
+daemon. The marker is needed in both.
 Omit the marker only when the event must be broadcast to every daemon — and
 in that case never originate it with a blocking `PMIx_Notify_event` on the
 progress thread (use the non-blocking form with a real completion callback
