@@ -2661,6 +2661,32 @@ static bool mt_cancel(pmix_rank_t asker, char *id, uint32_t mask, size_t left)
     return ok;
 }
 
+/* user 4242 asks for these daemons' nodes: is it let, and for which? */
+static bool mt_screen(uint32_t mask, bool all, pmix_status_t expect, uint32_t left)
+{
+    prte_pmix_server_req_t *req = mt_req(NULL, NULL, 0, 0);
+    pmix_info_t info;
+    uint32_t uid = 4242;
+    pmix_status_t rc;
+    bool ok;
+    int r;
+
+    for (r = 0; r < 32; r++) {
+        if (0 != (mask & (1u << r))) {
+            pmix_bitmap_set_bit(&req->expected_dmns, r);
+        }
+    }
+    req->everyone = all;
+    PMIX_INFO_LOAD(&info, PMIX_USERID, &uid, PMIX_UINT32);
+    rc = prte_pmix_server_monitor_screen(&req->expected_dmns, &req->everyone, &req->target,
+                                         &info, 1);
+    /* a request that lost any must no longer go to everyone */
+    ok = expect == rc && mt_only(req, left) && req->everyone == (all && mask == left);
+    PMIX_INFO_DESTRUCT(&info);
+    PMIX_RELEASE(req);
+    return ok;
+}
+
 static int test_monitor_targets(void)
 {
     static char *names[MT_NNODES] = {"mt-ours", "mt-one", "mt-two", "mt-failed", "mt-none"};
@@ -2672,7 +2698,8 @@ static int test_monitor_targets(void)
     pmix_proc_t saved_me = *PRTE_PROC_MY_NAME;
     prte_proc_type_t saved_type = prte_process_info.proc_type;
     prte_node_t *nodes[MT_NNODES];
-    prte_job_t *jdata;
+    prte_session_t *sessions[2];
+    prte_job_t *jdata, *daemons;
     prte_proc_t *proc;
     pmix_proc_t procs[2];
     pmix_node_pid_t pids[2];
@@ -2693,6 +2720,9 @@ static int test_monitor_targets(void)
     jdata = PMIX_NEW(prte_job_t);
     PMIX_LOAD_NSPACE(jdata->nspace, MT_JOB);
     prte_set_job_data_object(jdata);
+    daemons = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(daemons->nspace, PRTE_PROC_MY_NAME->nspace);
+    prte_set_job_data_object(daemons);
     for (i = 0; i < MT_NNODES; i++) {
         nodes[i] = PMIX_NEW(prte_node_t);
         nodes[i]->name = strdup(names[i]);
@@ -2700,6 +2730,9 @@ static int test_monitor_targets(void)
         if (i < MT_NNODES - 1) {
             nodes[i]->daemon = PMIX_NEW(prte_proc_t);
             PMIX_LOAD_PROCID(&nodes[i]->daemon->name, PRTE_PROC_MY_NAME->nspace, i);
+            nodes[i]->daemon->node = nodes[i];
+            PMIX_RETAIN(nodes[i]->daemon);
+            pmix_pointer_array_set_item(daemons->procs, i, nodes[i]->daemon);
         }
         if (i < 3) {
             proc = PMIX_NEW(prte_proc_t);
@@ -2769,6 +2802,25 @@ static int test_monitor_targets(void)
     CHECK("targets: pids by either name or nodeid of their node",
           mt_ask(PMIX_MONITOR_TARGET_PIDS, PMIX_NODE_PID, pids, 2, PMIX_SUCCESS, false, 0x6));
 
+    /* whose nodes the master lets a request cover: one is reserved for a
+     * user, another for somebody else, and ours is anybody's */
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.users, pmix_list_t);
+    for (i = 0; i < 2; i++) {
+        sessions[i] = PMIX_NEW(prte_session_t);
+        sessions[i]->owner_uid = (0 == i) ? 4242 : 7777;
+        nodes[i + 1]->session = sessions[i];
+    }
+    CHECK("screen: a node reserved for the asker", mt_screen(0x3, false, PMIX_SUCCESS, 0x3));
+    CHECK("screen: naming one reserved for another is refused",
+          mt_screen(0x7, false, PMIX_ERR_NO_PERMISSIONS, 0x7));
+    CHECK("screen: asking for all leaves that one out", mt_screen(0x7, true, PMIX_SUCCESS, 0x3));
+    CHECK("screen: and only that", mt_screen(0x3, true, PMIX_SUCCESS, 0x3));
+    for (i = 0; i < 2; i++) {
+        nodes[i + 1]->session = NULL;
+        PMIX_RELEASE(sessions[i]);
+    }
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.users);
+
     /* what a cancel is to reach. Rank 0 has three monitors, one of them
      * without an ID, and rank 1 has one of the same ID */
     mt_start(0, "a", 0x2);
@@ -2792,6 +2844,11 @@ static int test_monitor_targets(void)
         proc->node = NULL;
     }
     PMIX_RELEASE(jdata);
+    for (i = 0; i < MT_NNODES - 1; i++) {
+        nodes[i]->daemon->node = NULL;
+    }
+    pmix_pointer_array_set_item(prte_job_data, daemons->index, NULL);
+    PMIX_RELEASE(daemons);
     for (i = 0; i < MT_NNODES; i++) {
         pmix_pointer_array_set_item(prte_node_pool, nodes[i]->index, NULL);
         PMIX_RELEASE(nodes[i]);
@@ -3600,6 +3657,12 @@ static int test_query_visible_nodes(void)
           PMIX_ERR_NO_PERMISSIONS == vq_run(PMIX_NUM_SLOTS, me, "unit-test-vq-theirs", NULL));
     CHECK("visible: slots of a node in it are refused",
           PMIX_ERR_NO_PERMISSIONS == vq_run(PMIX_NUM_SLOTS, me, NULL, "unit-test-vq-theirs"));
+    CHECK("visible: the usage of a node in it is refused",
+          PMIX_ERR_NO_PERMISSIONS == vq_run(PMIX_QUERY_NODE_RESOURCE_USAGE, me, NULL,
+                                            "unit-test-vq-theirs"));
+    CHECK("visible: the usage of a node nobody has is not found",
+          PMIX_ERR_NOT_FOUND == vq_run(PMIX_QUERY_NODE_RESOURCE_USAGE, me, NULL,
+                                       "unit-test-vq-nobodys"));
     CHECK("visible: slots of a general node are told",
           PMIX_SUCCESS == vq_run(PMIX_NUM_SLOTS, me, NULL, "unit-test-vq-general") &&
               2 == vq_count);

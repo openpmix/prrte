@@ -340,7 +340,11 @@ static char *prte_attrs_query[] = {"PMIX_QUERY_NAMESPACES",
                                    "PMIX_HWLOC_XML_V2",
                                    "PMIX_PROC_URI",
                                    "PMIX_SERVER_URI",
+                                   "PMIX_QUERY_PROC_RESOURCE_USAGE",
+                                   "PMIX_QUERY_NODE_RESOURCE_USAGE",
                                    /* qualifiers */
+                                   "PMIX_PROCID",
+                                   "PMIX_RANK",
                                    "PMIX_NSPACE",
                                    "PMIX_GROUP_ID",
                                    "PMIX_HOSTNAME",
@@ -1629,6 +1633,10 @@ void pmix_server_start(void)
     PRTE_RML_RECV(PRTE_NAME_WILDCARD, PRTE_RML_TAG_MONITOR_RESP,
                   PRTE_RML_PERSISTENT, pmix_server_monitor_resp, NULL);
 
+    /* setup recv for the master's word on which nodes one may ask about */
+    PRTE_RML_RECV(PRTE_NAME_WILDCARD, PRTE_RML_TAG_MONITOR_CHECK_RESP,
+                  PRTE_RML_PERSISTENT, pmix_server_monitor_check_resp, NULL);
+
     // setup recv for logging responses
     PRTE_RML_RECV(PRTE_NAME_WILDCARD, PRTE_RML_TAG_LOGGING_RESP,
                   PRTE_RML_PERSISTENT, pmix_server_logging_resp, NULL);
@@ -1648,6 +1656,9 @@ void pmix_server_start(void)
          * state and the session table live only here */
         PRTE_RML_RECV(PRTE_NAME_WILDCARD, PRTE_RML_TAG_QUERY,
                       PRTE_RML_PERSISTENT, pmix_server_query_request, NULL);
+        /* setup recv for daemons asking which nodes a monitor may cover */
+        PRTE_RML_RECV(PRTE_NAME_WILDCARD, PRTE_RML_TAG_MONITOR_CHECK,
+                      PRTE_RML_PERSISTENT, pmix_server_monitor_check, NULL);
     }
 }
 
@@ -1675,11 +1686,13 @@ void pmix_server_finalize(void)
     PRTE_RML_CANCEL(PRTE_NAME_WILDCARD, PRTE_RML_TAG_QUERY_RESP);
     PRTE_RML_CANCEL(PRTE_NAME_WILDCARD, PRTE_RML_TAG_MONITOR_REQUEST);
     PRTE_RML_CANCEL(PRTE_NAME_WILDCARD, PRTE_RML_TAG_MONITOR_RESP);
+    PRTE_RML_CANCEL(PRTE_NAME_WILDCARD, PRTE_RML_TAG_MONITOR_CHECK_RESP);
     PRTE_RML_CANCEL(PRTE_NAME_WILDCARD, PRTE_RML_TAG_LOGGING_RESP);
     if (PRTE_PROC_IS_MASTER) {
         PRTE_RML_CANCEL(PRTE_NAME_WILDCARD, PRTE_RML_TAG_LOGGING);
         PRTE_RML_CANCEL(PRTE_NAME_WILDCARD, PRTE_RML_TAG_SCHED);
         PRTE_RML_CANCEL(PRTE_NAME_WILDCARD, PRTE_RML_TAG_QUERY);
+        PRTE_RML_CANCEL(PRTE_NAME_WILDCARD, PRTE_RML_TAG_MONITOR_CHECK);
     }
 
     /* finalize our local data server */
@@ -3890,6 +3903,7 @@ static void rqcon(prte_pmix_server_req_t *p)
     PMIX_CONSTRUCT(&p->expected_dmns, pmix_bitmap_t);
     PMIX_CONSTRUCT(&p->reported_dmns, pmix_bitmap_t);
     p->everyone = false;
+    p->lacking = PMIX_SUCCESS;
     p->range = PMIX_RANGE_SESSION;
     p->proxy = *PRTE_NAME_INVALID;
     p->target = *PRTE_NAME_INVALID;

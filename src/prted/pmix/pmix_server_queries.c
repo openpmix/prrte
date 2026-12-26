@@ -308,6 +308,232 @@ static size_t count_visible(prte_pmix_server_op_caddy_t *cd, pmix_query_t *q, pm
     return num;
 }
 
+/* ==================================================================== *
+ * Resource usage
+ *
+ * PMIx samples it, on the node in question, and there is a way there
+ * already: a monitor request goes to the daemons that own what it names,
+ * and collects what they answer (pmix_server_monitor.c).  So these two
+ * keys are answered by the master making such a request in the name of
+ * whoever asked.  It is the master that does, whichever daemon the query
+ * came to, as only it knows who may be told about a node.
+ *
+ * The answer takes messages to other daemons, so unlike every other key
+ * these are not done when _query() is: it leaves the query with the
+ * requests it has made, and the last of them to be answered completes it.
+ * ==================================================================== */
+typedef struct {
+    pmix_object_t super;
+    /* all of these are set as _query() ends, and cd stays NULL if it has
+     * completed the query itself */
+    prte_pmix_server_op_caddy_t *cd;
+    void *results;
+    size_t nkeys;
+    pmix_status_t ret;
+    bool partial;
+    size_t npending;
+} prte_usage_query_t;
+static void uqcon(prte_usage_query_t *p)
+{
+    p->cd = NULL;
+    p->results = NULL;
+    p->nkeys = 0;
+    p->ret = PMIX_SUCCESS;
+    p->partial = false;
+    p->npending = 0;
+}
+static PMIX_CLASS_INSTANCE(prte_usage_query_t, pmix_object_t, uqcon, NULL);
+
+/* One key's monitor request, and its answer */
+typedef struct {
+    pmix_object_t super;
+    prte_event_t ev;
+    prte_usage_query_t *query;
+    const char *key;
+    bool one;    // it names one node or process
+    pmix_info_t monitor;
+    pmix_info_t *dirs;
+    size_t ndirs;
+    pmix_status_t status;
+    pmix_info_t *info;
+    size_t ninfo;
+    pmix_release_cbfunc_t relfn;
+    void *relcbdata;
+} prte_usage_ask_t;
+static void uacon(prte_usage_ask_t *p)
+{
+    p->query = NULL;
+    p->key = NULL;
+    p->one = false;
+    PMIX_INFO_CONSTRUCT(&p->monitor);
+    p->dirs = NULL;
+    p->ndirs = 0;
+    p->status = PMIX_SUCCESS;
+    p->info = NULL;
+    p->ninfo = 0;
+    p->relfn = NULL;
+    p->relcbdata = NULL;
+}
+static void uades(prte_usage_ask_t *p)
+{
+    PMIX_INFO_DESTRUCT(&p->monitor);
+    if (NULL != p->dirs) {
+        PMIX_INFO_FREE(p->dirs, p->ndirs);
+    }
+    if (NULL != p->query) {
+        PMIX_RELEASE(p->query);
+    }
+}
+static PMIX_CLASS_INSTANCE(prte_usage_ask_t, pmix_object_t, uacon, uades);
+
+/* Give the answer to a key: the statistics themselves if it named one node or
+ * process, and otherwise an array with an entry for each */
+static pmix_status_t add_usage(prte_usage_ask_t *ask)
+{
+    pmix_data_array_t da = {.type = PMIX_INFO, .size = ask->ninfo, .array = ask->info};
+    pmix_data_array_t *answer = &da;
+    pmix_status_t rc;
+    size_t n;
+
+    if (ask->one) {
+        answer = NULL;
+        for (n = 0; NULL == answer && n < ask->ninfo; n++) {
+            if ((PMIx_Check_key(ask->info[n].key, PMIX_NODE_RESOURCE_USAGE) ||
+                 PMIx_Check_key(ask->info[n].key, PMIX_PROC_RESOURCE_USAGE)) &&
+                PMIX_DATA_ARRAY == ask->info[n].value.type) {
+                answer = ask->info[n].value.data.darray;
+            }
+        }
+        if (NULL == answer) {
+            return PMIX_ERR_NOT_FOUND;
+        }
+    }
+    PMIX_INFO_LIST_ADD(rc, ask->query->results, ask->key, answer, PMIX_DATA_ARRAY);
+    return rc;
+}
+
+static void usage_answered(int sd, short args, void *cbdata)
+{
+    prte_usage_ask_t *ask = (prte_usage_ask_t *) cbdata;
+    prte_usage_query_t *uq;
+    pmix_status_t rc;
+    PRTE_HIDE_UNUSED_PARAMS(sd, args);
+
+    PMIX_ACQUIRE_OBJECT(ask);
+    uq = ask->query;
+    --uq->npending;
+
+    if (NULL != uq->cd) {
+        rc = ask->status;
+        if ((PMIX_SUCCESS == rc || PMIX_ERR_PARTIAL_SUCCESS == rc) && 0 < ask->ninfo) {
+            uq->partial = uq->partial || PMIX_ERR_PARTIAL_SUCCESS == rc;
+            rc = add_usage(ask);
+        }
+        if (PMIX_SUCCESS != rc && PMIX_OPERATION_SUCCEEDED != rc && PMIX_SUCCESS == uq->ret) {
+            uq->ret = rc;
+        }
+        if (0 == uq->npending) {
+            if (PMIX_SUCCESS == uq->ret && uq->partial) {
+                uq->ret = PMIX_QUERY_PARTIAL_SUCCESS;
+            }
+            query_complete(uq->cd, uq->results, uq->nkeys, uq->ret);
+            uq->cd = NULL;
+            uq->results = NULL;
+        }
+    }
+    if (NULL != ask->relfn) {
+        ask->relfn(ask->relcbdata);
+    }
+    PMIX_RELEASE(ask);
+}
+
+/* called by PMIx, so only take down what it says and shift */
+static void usage_cbfunc(pmix_status_t status, pmix_info_t *info, size_t ninfo, void *cbdata,
+                         pmix_release_cbfunc_t release_fn, void *release_cbdata)
+{
+    prte_usage_ask_t *ask = (prte_usage_ask_t *) cbdata;
+
+    ask->status = status;
+    ask->info = info;
+    ask->ninfo = ninfo;
+    ask->relfn = release_fn;
+    ask->relcbdata = release_cbdata;
+    prte_event_set(prte_event_base, &ask->ev, -1, PRTE_EV_WRITE, usage_answered, ask);
+    PMIX_POST_OBJECT(ask);
+    prte_event_active(&ask->ev, PRTE_EV_WRITE, 1);
+}
+
+/* Ask for the usage of these targets, for whoever is asking us. "one" if the
+ * query named a single node or process */
+static pmix_status_t usage_request(prte_usage_query_t **query, prte_pmix_server_op_caddy_t *cd,
+                                   pmix_query_t *q, const char *key, const char *monitor,
+                                   const char *target, pmix_data_array_t *targets, bool one)
+{
+    prte_usage_ask_t *ask;
+    pmix_data_array_t all = {.type = PMIX_INFO, .size = 0, .array = NULL};
+    pmix_status_t rc;
+    size_t n, nident = 0;
+
+    for (n = 0; n < q->nqual; n++) {
+        if (PMIx_Check_key(q->qualifiers[n].key, PMIX_USERID) ||
+            PMIx_Check_key(q->qualifiers[n].key, PMIX_GRPID)) {
+            ++nident;
+        }
+    }
+    if (NULL == *query) {
+        *query = PMIX_NEW(prte_usage_query_t);
+        if (NULL == *query) {
+            return PMIX_ERR_NOMEM;
+        }
+    }
+    ask = PMIX_NEW(prte_usage_ask_t);
+    if (NULL == ask) {
+        return PMIX_ERR_NOMEM;
+    }
+    PMIX_INFO_CREATE(ask->dirs, nident + 2);
+    if (NULL == ask->dirs) {
+        PMIX_RELEASE(ask);
+        return PMIX_ERR_NOMEM;
+    }
+    ask->ndirs = nident + 2;
+    ask->key = key;
+    ask->one = one;
+    PMIX_RETAIN(*query);
+    ask->query = *query;
+    /* every statistic there is */
+    PMIX_INFO_LOAD(&ask->monitor, monitor, &all, PMIX_DATA_ARRAY);
+    PMIX_INFO_LOAD(&ask->dirs[0], target, targets, PMIX_DATA_ARRAY);
+    PMIX_INFO_LOAD(&ask->dirs[1], PMIX_MONITOR_PROXY, &cd->proct, PMIX_PROC);
+    nident = 2;
+    for (n = 0; n < q->nqual; n++) {
+        if (PMIx_Check_key(q->qualifiers[n].key, PMIX_USERID) ||
+            PMIx_Check_key(q->qualifiers[n].key, PMIX_GRPID)) {
+            PMIX_INFO_XFER(&ask->dirs[nident], &q->qualifiers[n]);
+            ++nident;
+        }
+    }
+    rc = PMIx_Process_monitor_nb(&ask->monitor, PMIX_SUCCESS, ask->dirs, ask->ndirs, usage_cbfunc,
+                                 ask);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_RELEASE(ask);
+        return rc;
+    }
+    ++(*query)->npending;
+    return PMIX_SUCCESS;
+}
+
+/* The node a query names, NULL if there is none */
+static prte_node_t *named_node(const char *hostname, uint32_t nodeid)
+{
+    if (NULL != hostname) {
+        return prte_node_match(NULL, hostname);
+    }
+    if ((uint32_t) INT_MAX < nodeid) {
+        return NULL;
+    }
+    return (prte_node_t *) pmix_pointer_array_get_item(prte_node_pool, (int) nodeid);
+}
+
 /* Do the qualifiers of a query leave it asking about our own node?  They do
  * if they name none.  The topology keys are defined as the local topology,
  * and this daemon holds no other. */
@@ -315,16 +541,13 @@ static bool names_this_node(const char *hostname, uint32_t nodeid)
 {
     prte_node_t *node;
 
-    if (NULL != hostname) {
-        if (prte_check_host_is_local(hostname)) {
-            return true;
-        }
-        node = prte_node_match(NULL, hostname);
-    } else if (UINT32_MAX != nodeid) {
-        node = (prte_node_t *) pmix_pointer_array_get_item(prte_node_pool, nodeid);
-    } else {
+    if (NULL == hostname && UINT32_MAX == nodeid) {
         return true;
     }
+    if (NULL != hostname && prte_check_host_is_local(hostname)) {
+        return true;
+    }
+    node = named_node(hostname, nodeid);
     return (NULL != node && NULL != node->daemon &&
             node->daemon->name.rank == PRTE_PROC_MY_NAME->rank);
 }
@@ -522,6 +745,116 @@ static int visible_alloc_nodes(prte_pmix_server_op_caddy_t *cd, pmix_query_t *q,
     return prc;
 }
 
+/* The usage of a process, or of all those of a job - on one node, if one is
+ * named. On the master */
+static pmix_status_t proc_usage(prte_usage_query_t **query, prte_pmix_server_op_caddy_t *cd,
+                                pmix_query_t *q, const pmix_proc_t *target, const char *hostname,
+                                uint32_t nodeid)
+{
+    prte_job_t *jdata;
+    prte_node_t *node = NULL;
+    prte_proc_t *p;
+    pmix_proc_t *procs;
+    pmix_data_array_t da;
+    pmix_status_t rc;
+    size_t nprocs = 0;
+    int k;
+
+    jdata = prte_get_job_data_object(target->nspace);
+    if (NULL == jdata) {
+        return PMIX_ERR_NOT_FOUND;
+    }
+    if (!query_permitted(cd, q, jdata)) {
+        return PMIX_ERR_NO_PERMISSIONS;
+    }
+    if (NULL != hostname || UINT32_MAX != nodeid) {
+        node = named_node(hostname, nodeid);
+        if (NULL == node) {
+            return PMIX_ERR_NOT_FOUND;
+        }
+    }
+
+    PMIX_PROC_CREATE(procs, (0 < jdata->procs->size) ? jdata->procs->size : 1);
+    if (NULL == procs) {
+        return PMIX_ERR_NOMEM;
+    }
+    if (PMIX_RANK_WILDCARD == target->rank && NULL == node) {
+        PMIX_LOAD_PROCID(&procs[0], jdata->nspace, PMIX_RANK_WILDCARD);
+        nprocs = 1;
+    } else {
+        for (k = 0; k < jdata->procs->size; k++) {
+            p = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, k);
+            if (NULL == p || (NULL != node && p->node != node) ||
+                (PMIX_RANK_WILDCARD != target->rank && p->name.rank != target->rank)) {
+                continue;
+            }
+            PMIX_LOAD_PROCID(&procs[nprocs], jdata->nspace, p->name.rank);
+            ++nprocs;
+        }
+    }
+    rc = PMIX_ERR_NOT_FOUND;
+    if (0 < nprocs) {
+        da.type = PMIX_PROC;
+        da.size = nprocs;
+        da.array = procs;
+        rc = usage_request(query, cd, q, PMIX_QUERY_PROC_RESOURCE_USAGE,
+                           PMIX_MONITOR_PROC_RESOURCE_USAGE, PMIX_MONITOR_TARGET_PROCS, &da,
+                           PMIX_RANK_WILDCARD != target->rank);
+    }
+    PMIX_PROC_FREE(procs, (0 < jdata->procs->size) ? jdata->procs->size : 1);
+    return rc;
+}
+
+/* The usage of a node, or if none is named of those that nspace has processes
+ * on. On the master, with what the caller may be told about in visible */
+static pmix_status_t node_usage(prte_usage_query_t **query, prte_pmix_server_op_caddy_t *cd,
+                                pmix_query_t *q, const char *nspace, const char *hostname,
+                                uint32_t nodeid, const prte_query_visible_t *visible)
+{
+    prte_job_t *jdata;
+    prte_node_t *node;
+    char **names = NULL;
+    pmix_data_array_t da;
+    pmix_status_t rc;
+    int k;
+
+    if (NULL != hostname || UINT32_MAX != nodeid) {
+        node = named_node(hostname, nodeid);
+        if (NULL == node) {
+            return PMIX_ERR_NOT_FOUND;
+        }
+        if (!visible_node(visible, node)) {
+            return PMIX_ERR_NO_PERMISSIONS;
+        }
+        PMIx_Argv_append_nosize(&names, node->name);
+    } else {
+        jdata = prte_get_job_data_object(nspace);
+        if (NULL == jdata) {
+            return PMIX_ERR_NOT_FOUND;
+        }
+        if (!query_permitted(cd, q, jdata)) {
+            return PMIX_ERR_NO_PERMISSIONS;
+        }
+        for (k = 0; NULL != jdata->map && k < jdata->map->nodes->size; k++) {
+            node = (prte_node_t *) pmix_pointer_array_get_item(jdata->map->nodes, k);
+            if (NULL != node && visible_node(visible, node)) {
+                PMIx_Argv_append_nosize(&names, node->name);
+            }
+        }
+    }
+    if (NULL == names) {
+        return PMIX_ERR_NOT_FOUND;
+    }
+    da.type = PMIX_STRING;
+    da.size = PMIx_Argv_count(names);
+    da.array = names;
+    rc = usage_request(query, cd, q, PMIX_QUERY_NODE_RESOURCE_USAGE,
+                       PMIX_MONITOR_NODE_RESOURCE_USAGE, PMIX_MONITOR_TARGET_NODES, &da,
+                       NULL != hostname || UINT32_MAX != nodeid);
+    PMIx_Argv_free(names);
+    return rc;
+}
+
 /* Queries for the allocation that reach the master before the DVM has
  * first started. Until then its nodes are not all known - the system
  * controller attaches to its scheduler while its PMIx server starts,
@@ -630,6 +963,11 @@ static void _query(int sd, short args, void *cbdata)
     prte_proc_t *proct;
     pmix_proc_t *proc;
     size_t sz;
+    /* the process whose usage is wanted, and what has been asked for it */
+    pmix_proc_t uproc;
+    const pmix_proc_t *procq;
+    pmix_rank_t rankq;
+    prte_usage_query_t *usage = NULL;
     PRTE_HIDE_UNUSED_PARAMS(sd, args);
 
     PMIX_ACQUIRE_OBJECT(cd);
@@ -685,6 +1023,8 @@ static void _query(int sd, short args, void *cbdata)
         sessionid = UINT32_MAX;
         psetname = NULL;
         allocid = NULL;
+        procq = NULL;
+        rankq = PMIX_RANK_WILDCARD;
 #ifdef PMIX_ALLOC_PROPERTY
         allocprop = NULL;
 #endif
@@ -820,6 +1160,21 @@ static void _query(int sd, short args, void *cbdata)
                         ret = PMIX_ERR_BAD_PARAM;
                         goto done;
                     }
+
+                } else if (PMIX_CHECK_KEY(&q->qualifiers[n], PMIX_PROCID)) {
+                    if (PMIX_PROC != q->qualifiers[n].value.type ||
+                        NULL == q->qualifiers[n].value.data.proc) {
+                        ret = PMIX_ERR_BAD_PARAM;
+                        goto done;
+                    }
+                    procq = q->qualifiers[n].value.data.proc;
+
+                } else if (PMIX_CHECK_KEY(&q->qualifiers[n], PMIX_RANK)) {
+                    if (PMIX_PROC_RANK != q->qualifiers[n].value.type) {
+                        ret = PMIX_ERR_BAD_PARAM;
+                        goto done;
+                    }
+                    rankq = q->qualifiers[n].value.data.rank;
 
                 } else if (PMIX_CHECK_KEY(&q->qualifiers[n], PMIX_PSET_NAME)) {
                     if (!qual_string(&q->qualifiers[n], &psetname, false)) {
@@ -2093,9 +2448,33 @@ static void _query(int sd, short args, void *cbdata)
                     goto done;
                 }
 
-            } else if (PMIx_Check_key(q->keys[n], PMIX_QUERY_PROC_RESOURCE_USAGE)) {
-
-            } else if (PMIx_Check_key(q->keys[n], PMIX_QUERY_NODE_RESOURCE_USAGE)) {
+            } else if (PMIx_Check_key(q->keys[n], PMIX_QUERY_PROC_RESOURCE_USAGE) ||
+                       PMIx_Check_key(q->keys[n], PMIX_QUERY_NODE_RESOURCE_USAGE)) {
+                /* which nodes the caller may be told about is the master's
+                 * to say, so that settles who answers this */
+                prc = visible_alloc_nodes(cd, q, NULL, &alloc_nodes, &visible, &ret);
+                if (PRTE_ERR_NOT_AUTHORITATIVE == prc) {
+                    goto defer;
+                }
+                if (PRTE_SUCCESS != prc) {
+                    goto done;
+                }
+                if (PMIx_Check_key(q->keys[n], PMIX_QUERY_NODE_RESOURCE_USAGE)) {
+                    ret = node_usage(&usage, cd, q, jobid, hostname, nodeid, &visible);
+                } else {
+                    if (NULL != procq) {
+                        PMIX_XFER_PROCID(&uproc, procq);
+                        if (PMIX_NSPACE_INVALID(uproc.nspace)) {
+                            PMIX_LOAD_NSPACE(uproc.nspace, jobid);
+                        }
+                    } else {
+                        PMIX_LOAD_PROCID(&uproc, jobid, rankq);
+                    }
+                    ret = proc_usage(&usage, cd, q, &uproc, hostname, nodeid);
+                }
+                if (PMIX_SUCCESS != ret) {
+                    goto done;
+                }
 
             } else {
                 pmix_output_verbose(2, prte_pmix_server_globals.output,
@@ -2138,6 +2517,17 @@ done:
     }
     if (NULL != dq) {
         PMIX_QUERY_FREE(dq, nq_alloc);
+    }
+    if (NULL != usage) {
+        if (PMIX_SUCCESS == ret && 0 < usage->npending) {
+            /* the last of these to be answered completes the query */
+            usage->cd = cd;
+            usage->results = results;
+            usage->nkeys = nkeys;
+            PMIX_RELEASE(usage);
+            return;
+        }
+        PMIX_RELEASE(usage);
     }
     query_complete(cd, results, nkeys, ret);
 }
@@ -2442,12 +2832,15 @@ void pmix_server_query_resp(int status, pmix_proc_t *sender,
 complete:
     /* query_complete() owns the list and the caddy from here.  "Nothing to
      * report" from the master is not the answer to the client's whole
-     * request - keys this daemon answered are in the list - so hand those
-     * two statuses back to the accounting there, which weighs the merged
-     * result against every key that was asked for and lands on partial
-     * success or, if the list really is empty, not-found.  Any other error
-     * says something specific went wrong and is reported as it stands. */
-    if (PMIX_QUERY_PARTIAL_SUCCESS == ret || PMIX_ERR_NOT_FOUND == ret) {
+     * request - keys this daemon answered are in the list - so hand that
+     * status back to the accounting there, which weighs the merged result
+     * against every key that was asked for and lands on partial success or,
+     * if the list really is empty, not-found.  Partial success stands: what
+     * the master could not find, this daemon did not either, and it may be
+     * that a key was answered for only some of the nodes it asks about,
+     * which counting keys does not show.  Any other error says something
+     * specific went wrong and is reported as it stands. */
+    if (PMIX_ERR_NOT_FOUND == ret) {
         ret = PMIX_SUCCESS;
     }
     query_complete(cd, req->qresults, req->nkeys, ret);

@@ -19,10 +19,13 @@
  * Rank <asker> does the asking, and every other rank is there to be asked
  * about. It prints:
  *
- *   USED <host> NODE <node>     the numbers of a node came back
- *   USED <host> PROC <rank>     the numbers of a process came back
+ *   USED <host> NODE <node> [<form>]   the numbers of a node came back
+ *   USED <host> PROC <rank> [<form>]   the numbers of a process came back
  *   TOPO <host> <bytes>         a topology came back
  *   STATUS <host> <status>      how the request ended
+ *
+ * <form> is how a query's answer gave them: "flat" as the value of the key, or
+ * "list" as an entry of an array that is.
  *
  * "repeat" samples a rank every second. The asker then cancels, or leaves
  * without canceling, and the other ranks stay for a while. They print QUIET
@@ -63,13 +66,24 @@ static void update(size_t id, pmix_status_t status, const pmix_proc_t *source, p
     }
 }
 
-/* Say whose numbers these are. A query's answer holds one entry for each
- * node or process, which a monitor returns without the array around them */
-static void print_usage(const pmix_info_t *info, size_t ninfo)
+/* Say whose numbers these are, which the first of them tells, given how a
+ * query returned them */
+static void print_one(const pmix_info_t *stats, size_t nstats, const char *form)
+{
+    if (0 == nstats) {
+        return;
+    }
+    if (PMIX_CHECK_KEY(&stats[0], PMIX_HOSTNAME) && PMIX_STRING == stats[0].value.type) {
+        printf("USED %s NODE %s%s\n", host, stats[0].value.data.string, form);
+    } else if (PMIX_CHECK_KEY(&stats[0], PMIX_PROCID) && PMIX_PROC == stats[0].value.type) {
+        printf("USED %s PROC %u%s\n", host, stats[0].value.data.proc->rank, form);
+    }
+}
+
+static void print_usage(const pmix_info_t *info, size_t ninfo, const char *form)
 {
     const pmix_info_t *iptr;
-    size_t n, k, sz;
-    bool node;
+    size_t n, sz;
 
     for (n = 0; n < ninfo; n++) {
         if (PMIX_CHECK_KEY(&info[n], PMIX_HWLOC_XML_V2)) {
@@ -86,21 +100,15 @@ static void print_usage(const pmix_info_t *info, size_t ninfo)
         sz = info[n].value.data.darray->size;
         if (PMIX_CHECK_KEY(&info[n], PMIX_QUERY_NODE_RESOURCE_USAGE) ||
             PMIX_CHECK_KEY(&info[n], PMIX_QUERY_PROC_RESOURCE_USAGE)) {
-            print_usage(iptr, sz);
-            continue;
-        }
-        node = PMIX_CHECK_KEY(&info[n], PMIX_NODE_RESOURCE_USAGE);
-        if (!node && !PMIX_CHECK_KEY(&info[n], PMIX_PROC_RESOURCE_USAGE)) {
-            continue;
-        }
-        for (k = 0; k < sz; k++) {
-            if (node && PMIX_CHECK_KEY(&iptr[k], PMIX_HOSTNAME) &&
-                PMIX_STRING == iptr[k].value.type) {
-                printf("USED %s NODE %s\n", host, iptr[k].value.data.string);
-            } else if (!node && PMIX_CHECK_KEY(&iptr[k], PMIX_PROCID) &&
-                       PMIX_PROC == iptr[k].value.type) {
-                printf("USED %s PROC %u\n", host, iptr[k].value.data.proc->rank);
+            if (0 < sz && (PMIX_CHECK_KEY(&iptr[0], PMIX_NODE_RESOURCE_USAGE) ||
+                           PMIX_CHECK_KEY(&iptr[0], PMIX_PROC_RESOURCE_USAGE))) {
+                print_usage(iptr, sz, " list");
+            } else {
+                print_one(iptr, sz, " flat");
             }
+        } else if (PMIX_CHECK_KEY(&info[n], PMIX_NODE_RESOURCE_USAGE) ||
+                   PMIX_CHECK_KEY(&info[n], PMIX_PROC_RESOURCE_USAGE)) {
+            print_one(iptr, sz, form);
         }
     }
 }
@@ -148,7 +156,7 @@ static pmix_status_t monitor(const char *what, const char *arg, bool repeat)
     }
     rc = PMIx_Process_monitor(&mon, PMIX_MONITOR_RESUSAGE_UPDATE, dirs, ndirs, &results,
                               &nresults);
-    print_usage(results, nresults);
+    print_usage(results, nresults, "");
     if (NULL != results) {
         PMIX_INFO_FREE(results, nresults);
     }
@@ -201,7 +209,7 @@ static pmix_status_t query(int argc, char **argv)
         }
     }
     rc = PMIx_Query_info(q, 1, &results, &nresults);
-    print_usage(results, nresults);
+    print_usage(results, nresults, "");
     if (NULL != results) {
         PMIX_INFO_FREE(results, nresults);
     }

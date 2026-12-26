@@ -3416,15 +3416,15 @@ usage_case() {
     # what is being checked, the client's arguments, and what it must print
     local out got
     out=$(PRUN "--host node1:1,node2:1,node3:1,node4:1 -n 4 --map-by node $US $2" 2>&1)
-    got=$(echo "$out" | tr -d '\r' | awk '$1=="USED" {print $3 $4} $1=="STATUS" {print $3}' |
-          sort | tr '\n' ' ')
+    got=$(echo "$out" | tr -d '\r' | awk '$1=="USED" {print $3 $4 $5} $1=="STATUS" {print $3}' |
+          LC_ALL=C sort | tr '\n' ' ')
     [ "$got" = "$3 " ] \
         && ok "$1" \
         || bad "$1: wanted '$3', got '$got': $(echo "$out" | tr '\n' ' ' | tail -c 300)"
 }
 
 test_usage() {
-    local out m n
+    local out m n u uri duri as got
 
     banner "prted: resource usage comes from the nodes asked about, and no others"
     if ! RUN "test -x $US"; then
@@ -3450,7 +3450,70 @@ test_usage() {
                    "1 monitor nodes nosuchnode" "PMIX_ERR_NOT_FOUND"
         usage_case "another node's topology is refused" \
                    "1 query topo host node4" "PMIX_ERR_NOT_SUPPORTED"
+
+        # ...and the same by query, which the master answers whoever is asked.
+        # One node or process is the value of the key itself; only a query that
+        # names none gets a list.
+        usage_case "a query on the master, for another node" \
+                   "0 query node host node3" "NODEnode3flat PMIX_SUCCESS"
+        usage_case "...on a daemon, for another daemon's node" \
+                   "1 query node host node4" "NODEnode4flat PMIX_SUCCESS"
+        usage_case "...for its own node" \
+                   "1 query node host node2" "NODEnode2flat PMIX_SUCCESS"
+        usage_case "...for the master's node, by nodeid" \
+                   "1 query node id 0" "NODEnode1flat PMIX_SUCCESS"
+        usage_case "...for the nodes of the asker's job" \
+                   "1 query node" \
+                   "NODEnode1list NODEnode2list NODEnode3list NODEnode4list PMIX_SUCCESS"
+        usage_case "...for a node nobody has" \
+                   "1 query node host nosuchnode" "PMIX_ERR_NOT_FOUND"
+        usage_case "...for a process on another node" \
+                   "1 query procs 3" "PMIX_SUCCESS PROC3flat"
+        usage_case "...for every process of the job, once each" \
+                   "1 query procs all" \
+                   "PMIX_SUCCESS PROC0list PROC1list PROC2list PROC3list"
+        usage_case "...for those on one node" \
+                   "1 query procs all host node3" "PMIX_SUCCESS PROC2list"
+        usage_case "...for a rank the job does not have" \
+                   "1 query procs 9" "PMIX_ERR_NOT_FOUND"
         RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
+    fi
+
+    # A node reserved for one user is not another's to be told about.  Only
+    # the master knows of the reservation, so ask of a daemon as well.
+    cleanup_swarm
+    if ! RUN 'test "$(id -u)" = 0 && command -v setpriv >/dev/null'; then
+        skp "asking as a second user needs root and setpriv on the head node"
+    elif ! RUN "test -x $ROLETOOL"; then
+        skp "roletool not installed -- re-run ./build.sh"
+    elif ! prted_dvm_start_mca 'node1:2,node2:2,node3:2' \
+            '--prtemca prte_pmix_no_foreign_tools 0'; then
+        bad "could not start a DVM for the reserved-node usage test"
+    else
+        uri=$(RUN "head -1 $PRTED_URI" 2>/dev/null | tr -d '\r\n')
+        duri=$(ON 2 'f=$(ls -t /tmp/pmix-user.$(id -u)/*/pid/* 2>/dev/null | head -1); [ -n "$f" ] && head -1 "$f"' 2>/dev/null | tr -d '\r\n')
+        as="setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp PMIX_MCA_ptl_base_server_access=users=root"
+        out=$(RUN "timeout 60 $ROLETOOL '$uri' instantiate 4275 node3:2" 2>&1)
+        if [ -z "$uri" ] || [ -z "$duri" ]; then
+            bad "could not find the contact of the master and of node2's daemon"
+        elif ! echo "$out" | grep -q "ROLE SESSION PMIX_SUCCESS"; then
+            bad "root could not reserve node3: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        else
+            for m in 1 2; do
+                [ "$m" = 1 ] && u=$uri || u=$duri
+                out=$(ONT "$m" "timeout 60 $as $ROLETOOL '$u' nodeusage node3" 2>&1 | tr -d '\r')
+                got=$(echo "$out" | awk '$2=="USED" || $2=="USAGE" {print $3 ":" $4}' | LC_ALL=C sort | tr '\n' ' ')
+                [ "$got" = "ALL:PMIX_SUCCESS ALL:node1 ALL:node2 MONITOR:PMIX_ERR_NO_PERMISSIONS QUERY:PMIX_ERR_NO_PERMISSIONS " ] \
+                    && ok "a node reserved for root is not told to another user (node$m)" \
+                    || bad "another user asking node$m about root's node: '$got': $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+                out=$(ONT "$m" "timeout 60 $ROLETOOL '$u' nodeusage node3" 2>&1 | tr -d '\r')
+                got=$(echo "$out" | awk '$2=="USED" || $2=="USAGE" {print $3 ":" $4}' | LC_ALL=C sort | tr '\n' ' ')
+                [ "$got" = "ALL:PMIX_SUCCESS ALL:node1 ALL:node2 ALL:node3 MONITOR:PMIX_SUCCESS MONITOR:node3 QUERY:PMIX_SUCCESS QUERY:node3 " ] \
+                    && ok "...and is to root" \
+                    || bad "root asking node$m about its own node: '$got': $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            done
+        fi
+        RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
     fi
 
     # A monitor that repeats has to end on the other node when the asker
