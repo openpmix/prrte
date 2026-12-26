@@ -10,17 +10,22 @@ series, in reverse chronological order.
                series closed out support for the PMIx Group family of
                APIs, the work in this series has gone into making the
                DVM *elastic*, *survivable*, and *testable*: a running DVM
-               can grow and shrink under a scheduler's direction, daemon
-               failures no longer take it down, and PRRTE now ships
-               automated test harnesses from unit tests up to a
-               multi-node suite that runs on real clusters. A DVM run
-               as root can also be shared between users, each job
-               running as the user it belongs to. A systematic review
-               of the tree corrected several hundred defects along the
-               way.
+               can grow and shrink on request, daemon failures no longer
+               take it down, and PRRTE now ships automated test harnesses
+               from unit tests up to a multi-node suite that runs on real
+               clusters. A systematic review of the tree corrected several
+               hundred defects along the way.
 
                The release requires PMIx v7.0.0 or later for both build
                and execution.
+
+.. note:: A v5.0 DVM is a **single-user** DVM: it serves the user it runs
+          as and no other, root included. This differs from the PRRTE
+          ``master`` branch, where a DVM run as root can be shared between
+          users and can be attached to a PMIx-based scheduler. Neither is
+          available in v5.0, so documentation or examples written for
+          ``master`` that describe them do not apply to this release. See
+          :doc:`/launching-apps/multi-user`.
 
 Highlights
 ^^^^^^^^^^
@@ -28,12 +33,14 @@ Highlights
 .. rst-class:: open
 
 * **Elastic DVM.** A running DVM can add and release nodes through
-  allocation requests passed via RAS to a scheduler. A grow that fails
-  is rolled back, jobs are held until their nodes have daemons, and the
-  requester is told when the change completes. A shrink is reported
-  complete only once its daemons have exited -- waiting at most
-  ``ras_base_departure_timeout`` seconds (default 5) for one it is not
-  told of -- so a node can be grown back onto at once.
+  allocation requests passed via RAS to the resource manager. A grow that
+  fails is rolled back, jobs are held until their nodes have daemons, and
+  the requester is told when the change completes, whichever node's daemon
+  it is attached to. A request is checked before anything acts on it, and
+  the answer to one that is refused names the directive that was wrong. A
+  shrink is reported complete only once its daemons have exited -- waiting
+  at most ``ras_base_departure_timeout`` seconds (default 5) for one it is
+  not told of -- so a node can be grown back onto at once.
 
 * **Slurm elastic support.** Expander jobs via ``salloc --no-shell``,
   release by node list or allocation id, and cancellation by request id.
@@ -49,11 +56,12 @@ Highlights
   (``PMIX_ALLOC_GRANT_TIME``), and a cancel that arrives after the grant
   is answered with the allocation id to release. ``srun`` reads its
   node list from a file, so a launch is no longer bounded by the 128 KiB
-  argument limit, and grows work under Slurm step management.
+  argument limit, and grows work under Slurm step management. The DVM
+  goes on working while it waits for a Slurm command.
 
 * **Node reservation and session targeting.** A job may name the
-  allocation it is to be mapped onto. Each allocation has one owner,
-  access is decided by permissions, and its properties can be queried.
+  allocation it is to be mapped onto. Each allocation has one owner, and
+  its properties can be queried.
   An allocation's id is the one its grantor gives it, and a request id
   names an allocation only to the job that made it. ``PMIX_ALLOC_TIME``
   sets a new allocation's time limit, adds to it on an extend, and takes
@@ -62,36 +70,9 @@ Highlights
   only those nodes. An allocation requested with
   ``PMIX_ALLOC_CHILD_SEP`` outlives its requester, and one obtained with
   a spawn (``PMIX_SPAWN_ALLOC``) belongs to the spawned job and ends
-  with it.
-
-* **PMIx scheduler support.** ``prte --scheduler`` attaches a DVM to a
-  PMIx scheduler named by ``pid:``, ``uri:``, or ``ns:``, or to the
-  ``system`` scheduler, and either may be started first. The scheduler
-  grants, extends, and reduces (``PMIX_SESSION_REDUCE``) allocations by
-  session control before it answers the request; an allocation it
-  grants through the DVM outlives the tool that asked for it unless the
-  request says otherwise, and a grant of part of a node is refused. The
-  scheduler is told what has come back only once the DVM's daemons have
-  left those nodes: ``PMIX_SESSION_RETURNED`` for nodes leaving a
-  session that goes on, ``PMIX_SESSION_COMPLETE`` for a session that
-  ends. The answer to ``PMIX_QUERY_ALLOCATION`` waits until the DVM has
-  started and gives each node's usable cpus and how it differs from the
-  topology it shares. Resource-block definitions
-  (``PMIx_Resource_block()``) are passed on to the scheduler, and each
-  request passed on names the requester's session. The DVM's general
-  pool is session 0. For testing, ``ras_pmix_seed_pool`` starts the DVM
-  on its ``--host`` or ``--hostfile`` nodes for the scheduler to
-  allocate. See :doc:`/how-things-work/schedulers/index`.
-
-* **Sharing a DVM between users.** A DVM run as root with
-  ``prte_pmix_no_foreign_tools 0`` accepts other users' tools at every
-  daemon, starts each job's processes as the user the job belongs to,
-  and opens the files a job names as that user. Who may act on a job,
-  session, reservation, process set, or allocation, and who may grow
-  the DVM, is decided by user and group through PMIx's access rule.
-  Members of a group named for an allocation (``PMIX_ALLOC_GID``) may
-  run jobs in it and see it in a query, but may not extend, release, or
-  end it. See :doc:`/launching-apps/multi-user`.
+  with it. A tool can also create, extend, reduce, and end a session with
+  ``PMIx_Session_control``. See
+  :doc:`/how-things-work/schedulers/index`.
 
 * **Authenticated daemon connections.** Each daemon proves it holds the
   DVM key when it connects, and every message on the connection carries
@@ -106,7 +87,10 @@ Highlights
   returns is re-inserted and caught up. Group constructs complete on the
   survivors. A lost daemon's node is marked down and leaves the
   allocation, fences complete once every process on a daemon has
-  departed, and a restarted process takes part in them again.
+  departed, and a restarted process takes part in them again. A daemon
+  that cannot connect directly to another reaches it through the routing
+  tree. Only a daemon's message that cannot be read at all still ends the
+  DVM, and a DVM that ends on an error exits with a failure status.
 
 * **Mapping by device.** ``--map-by device=<class|name>`` places
   processes against GPUs, NICs, or fabric devices, with ``ppr:N:device=``,
@@ -114,8 +98,9 @@ Highlights
   vendor's visibility environment variable is set. An ``ndev`` group
   stays under one PCI root complex, and ``--map-by device=gpu:nic``
   gives each process the RDMA NICs under its GPU's root complex, ranked
-  by PCIe link speed. NVIDIA GPUs are identified from the driver when
-  hwloc was built without NVML.
+  by PCIe link speed. The device a process is told of is the one on its
+  own node. NVIDIA GPUs are identified from the driver when hwloc was
+  built without NVML.
 
 * **Memory binding.** ``--membind`` binds each process's memory to the
   local NUMA node(s) that are best by ``CAPACITY``, ``LOCALITY``,
@@ -138,7 +123,18 @@ Highlights
   gather laterally, and releases travel a separate low-radix tree. A
   group ID already in use is refused, contributions that name different
   members fail the operation, and a fence or group operation that times
-  out names the members it was waiting for.
+  out names the members it was waiting for. Members added to a group with
+  ``PMIX_GROUP_ADD_MEMBERS`` call ``PMIx_Group_construct`` themselves, and
+  the construct waits for them. An operation that names a job that has
+  ended is ended too, and a group is forgotten once the jobs of all its
+  members have ended.
+
+* **Process sets.** A process set's name is unique in the DVM: a job or a
+  request that gives one in use is refused with ``PMIX_ERR_EXISTS``. A
+  set can be defined while the DVM runs (``PMIX_JOB_CTRL_DEFINE_PSET``)
+  and any set can be deleted (``PMIX_JOB_CTRL_DELETE_PSET``). Every daemon
+  knows it, queries report it, and it lasts until the jobs of all its
+  members have ended. See :doc:`/how-things-work/process-groups`.
 
 * **Connected jobs.** Departures from a connected set of jobs are
   announced as sets rather than with one broadcast per process. A
@@ -151,16 +147,31 @@ Highlights
 * **Messaging reworked.** Per-peer progress threads and shared payloads
   in the RML/OOB. ``prte_if_include`` and ``prte_if_exclude`` now decide
   what is listened on, so a loopback-only DVM works (and avoids the
-  macOS firewall prompt). A silent peer can no longer stall a daemon.
+  macOS firewall prompt). A silent peer can no longer stall a daemon. A
+  long message is sent as fragments, so its size is not limited unless a
+  site sets PMIx's ``bfrops_base_max_unpack_size``, which PRRTE now
+  follows. See :doc:`/how-things-work/rml/oob`.
 
-* **I/O forwarding.** XON/XOFF actually stops the producer, large stdin
-  writes are split rather than truncated, output file names can be
-  composed by the user, and tools connected to a non-master daemon get
-  working I/O.
+* **I/O forwarding.** XON/XOFF actually stops the producer, and only the
+  one feeding the job that is slow to read. Large stdin writes are split
+  rather than truncated, output file names can be composed by the user,
+  and tools connected to a non-master daemon get working I/O. The files
+  of ``--output file=`` and ``dir=`` are written once, where ``prun`` or
+  ``prterun`` runs, and the output of a job spawned by another job's
+  process reaches the tool that launched the first.
+
+* **Preloading files.** The files of ``--preload-binary`` and
+  ``--preload-files`` are staged for each job by itself, so two jobs may
+  use one name for different files, and a file that has changed is sent
+  again. A relative name is taken from the directory the command was run
+  in. See :doc:`/how-things-work/preloading-files`.
 
 * **Data server.** Published data honors its requested lifetime and
-  persistence, access is by permission and then range, per-user holdings
-  are bounded, and an external data server is reached as a PMIx tool.
+  persistence, who may read it follows from the ranges the publisher and
+  the reader give, how much is held is bounded, and an external data
+  server is reached as a PMIx tool. A process may have at most
+  ``prte_data_server_max_waiting`` (default 64) lookups waiting for data.
+  See :doc:`/how-things-work/publish-lookup`.
 
 * **Command-line parsing and mapper options.** Numerous fixes to how
   the values of ``--map-by``, ``--rank-by``, ``--bind-to``, ``--output``,
@@ -172,7 +183,8 @@ Highlights
 * **Hostfile and rankfile parsing.** Both are now read by one line
   reader, with numerous fixes and error messages that name the line at
   fault. Node lookups are indexed, so reading a large hostfile no longer
-  takes time quadratic in its length. Unless
+  takes time quadratic in its length; a file may hold at most 1,000,000
+  entries. Unless
   ``prte_keep_fqdn_hostnames`` is set, a host's domain is removed
   wherever its name enters PRRTE, so a fully qualified name in a
   resource manager's node list, a hostfile, ``--host``, ``--add-host``,
@@ -184,13 +196,17 @@ Highlights
   launch fence, DVM shutdown while a spawned child was still dying, a
   ``pterm`` whose halt was refused, and an ssh launch under
   ``--debug-daemons`` or ``--debug-daemons-file`` of more daemons than
-  ``plm_ssh_num_concurrent`` have all been closed.
+  ``plm_ssh_num_concurrent`` have all been closed. A request for the data
+  of a process that has finalized or gone is answered rather than held,
+  and a job that failed to start no longer keeps its slots.
 
 * **Hardening.** Several hundred leaks, use-after-free errors, unchecked
   unpacks, and crashes on malformed input were fixed; command lines that
-  used to crash a tool are now refused with a message. Session
-  directories, logs, and staged files resist planted links and foreign
-  ownership.
+  used to crash a tool are now refused with a message. What a daemon is
+  sent is checked, and so is who sent it, before it is acted on. External
+  commands are run without a shell and without holding up the DVM.
+  Session directories, logs, and staged files resist planted links and
+  foreign ownership.
 
 * **PMIx server surface.** Every PMIx callback and upcall is
   thread-shifted onto PRRTE's progress thread. Queries a daemon cannot
@@ -203,7 +219,10 @@ Highlights
   with legacy peers. Every job is registered with PMIx under its
   session, the default session included;
   :doc:`/how-things-work/pmix-registration` describes what PRRTE
-  registers with its PMIx server, and when.
+  registers with its PMIx server, and when. ``PMIx_Spawn`` succeeds if
+  every process of the job was started, however soon the job ends, and
+  the events that say how a launch went reach whoever asked for it on any
+  node.
 
 * **prun matches prterun.** ``prun`` keeps quotes in application
   arguments, forwards exported ``PMIX_MCA_*`` / ``OMPI_MCA_*`` settings
@@ -225,12 +244,16 @@ Highlights
   gives its reason without the checklist for daemons that fail to
   start, and a daemon's message from before it holds the DVM key is
   printed on its own stderr rather than lost. The report of a process
-  that called abort gives its pid rather than 0. A message about a
+  that called abort gives its pid rather than 0. A DVM started with
+  ``--daemonize`` that fails to come up says why. A message about a
   tool's request goes only to that tool, and the build checks every
   ``show_help`` call against its topic and argument count.
 
 * **Also new:** resource usage monitoring, ``ras/flux``, ``rmaps/lsf``,
-  and ``--activate`` to start a daemon on an allocated node.
+  and ``--activate`` to start a daemon on an allocated node. A node on
+  which hwloc finds no cores, as on OpenBSD, has its hardware threads
+  used in their place, and PRRTE runs for a user who has no home
+  directory.
 
 * **Documentation.** Full man pages for ``prte``, ``prterun``, ``prun``,
   ``pterm``, and ``prted``, built from the same source as ``--help``; a
@@ -241,8 +264,7 @@ Highlights
 * **Testing.** Six harnesses, where v4.0.0 had none: ``make check``
   unit tests; ``make -C test/offline check-offline`` for over a thousand
   mapping, ranking, and binding cases; ``contrib/dockerswarm``, a
-  ten-node multi-node suite that also runs on a real cluster over ssh
-  and, given a DynaSched checkout, under a PMIx scheduler;
+  ten-node multi-node suite that also runs on a real cluster over ssh;
   ``contrib/slurmswarm`` and ``contrib/pbsswarm``, the same suite under
   a real Slurm and a real OpenPBS; and ``contrib/scaling`` for
   collective performance.
@@ -256,13 +278,31 @@ Compatibility notes
   stops against a PMIx that lacks any of the capabilities PRRTE uses:
   ``pmix_cli_match()`` (``CLI_MATCH``),
   ``pmix_cmd_line_apply_shortcuts()`` (``CLI_SHORTCUTS``),
-  ``PMIx_server_init2()`` (``SERVER_MODULE_SIZE``), and the attributes
-  that describe a node's resources (``NODE_RESOURCES``). Building from a
+  ``PMIx_server_init2()`` (``SERVER_MODULE_SIZE``), the attributes that
+  describe a node's resources (``NODE_RESOURCES``), and keeping the
+  identity a relayed request carries (``RELAYED_ID``). Building from a
   Git clone needs Python v3.6 or later and no longer needs flex.
 
 * **Every process in a DVM must come from the same PRRTE build.** There
   is no compatibility between versions of ``prte``, ``prted``, and
   ``prun``.
+
+* **A DVM serves only the user it runs as.** Tools of any other user,
+  root's included, are refused at every daemon, and ``prun`` and
+  ``pterm`` connect only to a DVM run by their own user. A job, session,
+  or allocation for another user is refused, and so is a spawn or a
+  ``PMIx_Publish`` that gives an access list. A DVM cannot be attached to
+  a PMIx-based scheduler. See :doc:`/launching-apps/multi-user`.
+
+* **A parameter given a value it cannot have stops the tool.** ``prte``,
+  ``prted``, ``prterun``, ``prun``, ``pterm``, and ``prte_info`` used to
+  report a bad value and go on with the default.
+
+* **A job's processes connect as PMIx clients or as PMIx tools, never
+  both.** The first to connect decides for the whole job, and a
+  connection that claims a process's rank must come from that process or
+  one it started. A ``prun`` in a job script may still take the script's
+  rank.
 
 * **Out-of-tree MCA components must be rebuilt**; framework interface
   versions are now checked at load time.
@@ -276,22 +316,29 @@ Compatibility notes
   ``--output ta`` -- now produce an error naming the candidates.
 
 * ``--system-server`` is a command-line setting of
-  ``pmix_system_server``, as each form of ``--scheduler`` is of a
-  ``ras_pmix_*`` parameter. Giving the same parameter a different value
-  with ``--prtemca`` is refused, where ``--system-server`` used to
-  override it without a word.
+  ``pmix_system_server``. Giving that parameter a different value with
+  ``--prtemca`` is refused, where ``--system-server`` used to override it
+  without a word.
+
+* **Output files are written where the launcher runs.** The files of
+  ``--output file=`` and ``dir=`` are on the node ``prun`` or ``prterun``
+  runs on, and no longer on the nodes of the processes as well. ``prun``
+  has to stay attached to its job for them to be written.
 
 * **Daemon authentication cannot be turned off.**
   ``prte_oob_authenticate`` and ``prte_oob_authenticate_messages`` are
   gone. The DVM key is handed to each daemon through the launch agent,
   so ``rsh`` and ``remsh`` agents are refused and the default agent list
-  is ``ssh``; under Grid Engine, ``qrsh`` now forwards the key.
+  is ``ssh``; under Grid Engine, ``qrsh`` now forwards the key, and
+  PRRTE warns if the cell is set up to carry it unencrypted.
 
-* **PBS support requires TM.** ``--with-pbs`` now stops ``configure``
-  if PBS's TM library is not found; name it with ``--with-tm=DIR``, or
-  give ``--without-tm`` to build PBS support that launches with ssh.
-  ``--with-tm`` implies ``--with-pbs``. ``plm/ssh`` no longer launches
-  through ``pbs_tmrsh``, and ``plm_ssh_disable_tmrsh`` is gone.
+* **PBS support is one option.** ``--with-pbs[=DIR]`` builds all of it
+  and stops ``configure`` if ``tm.h`` and ``libpbs`` are not found;
+  ``--with-pbs-libdir`` says where ``libpbs`` is if it is not in
+  ``DIR/lib`` or ``DIR/lib64``. ``--with-tm`` and ``--with-tm-libdir`` are
+  gone; to launch with ssh inside PBS, give ``--prtemca plm ssh``.
+  ``plm/ssh`` no longer launches through ``pbs_tmrsh``, and
+  ``plm_ssh_disable_tmrsh`` is gone.
 
 * A launch agent named in ``plm_ssh_agent`` that cannot be found now
   stops the DVM, rather than letting another launcher be selected.
@@ -308,14 +355,11 @@ Compatibility notes
   file are read only when their ownership and permissions meet the rule
   in :doc:`/configuration`.
 
-* On a DVM not run as root, a job belonging to another user is refused.
-  A scheduler that instantiates a session must name its owner with
-  ``PMIX_ALLOC_UID`` and ``PMIX_ALLOC_GID``.
-
-* The processes a node may hold, even when oversubscribed, are capped
-  at ``prte_rmaps_base_max_procs_per_slot`` (default 64) times its
-  slots, but never below ``prte_rmaps_base_max_procs_per_node_floor``
-  (default 1024). Set the first to 0 to remove the cap.
+* The processes a node may hold, debugger daemons included, are limited
+  to ``prte_rmaps_base_max_procs_per_node``, and the slots it may have in
+  use, where nothing else sets a maximum, to
+  ``prte_rmaps_base_max_slots_per_node``. Both default to 65534, the most
+  PRRTE can number, which does not keep a node from being overloaded.
 
 * ``configure`` now refuses hwloc older than v2.1.0, which it had
   accepted.
