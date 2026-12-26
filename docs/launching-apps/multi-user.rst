@@ -163,8 +163,10 @@ and the user the DVM runs as.
 
 With no scheduler attached, the DVM applies the time an allocation request
 asks for (``PMIX_ALLOC_TIME``): the allocation ends that long after the
-request is granted. A later ``PMIX_ALLOC_EXTEND`` naming a time sets a new
-limit, that long from then. The user an allocation is for may change a limit
+request is granted. A later ``PMIX_ALLOC_EXTEND`` naming a time adds it to
+what is left of the limit, and leaves an allocation with no limit without
+one. To set a new limit, counted from then, name it with
+``PMIX_ALLOC_TIME_LIMIT`` instead. The user an allocation is for may change a limit
 it set itself; a limit set by root, the DVM's own user, a user named by
 ``prte --rtos users=...,groups=...``, or a scheduler may be changed only by
 one of them, and an attempt by the allocation's user is refused with
