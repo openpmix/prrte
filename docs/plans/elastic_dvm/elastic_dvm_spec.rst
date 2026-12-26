@@ -372,9 +372,10 @@ state (for a failed grow, its pre-grow membership).  The payload carries:
   error), conveyed in the event's info array so the requester can
   distinguish what went wrong rather than only that *something* did.
 
-Both events are **directed to the requesting process only** — they are not
-broadcast — mirroring the delivery of ``PMIX_ALLOC_TIMEOUT_WARNING``
-specified in ``node-reservation-spec.rst``.
+Both events are **directed to the requesting process only**, whichever
+daemon it is attached to — no other process receives them — mirroring the
+delivery of ``PMIX_ALLOC_TIMEOUT_WARNING`` specified in
+``node-reservation-spec.rst``.
 
 Delivery guarantees
 ~~~~~~~~~~~~~~~~~~~

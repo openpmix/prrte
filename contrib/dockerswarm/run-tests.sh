@@ -9051,6 +9051,26 @@ test_errmgr() {
     done
     RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
     cleanup_swarm
+
+    banner "errmgr: whoever asked for a grow or shrink hears that it is done, from any node"
+    # The request is answered when it is accepted, and an event says when the
+    # DVM has changed size.  It was raised at the master alone too, so a tool
+    # on another node waited for it until it gave up.
+    if ! prted_dvm_start_mca 'node1:2,node2:2' '--prtemca prte_elastic_mode 1'; then
+        bad "could not start a DVM for the resize event tests"
+        cleanup_swarm
+        return
+    fi
+    for n in 1 2; do
+        for c in "grow node3:2" "shrink node3"; do
+            out=$(ONT $n "timeout -k 5 60 elastic $c --wait --wait-secs 30" 2>&1)
+            echo "$out" | grep -q 'PMIX_DVM_IS_READY' \
+                && ok "a tool on node$n is told that its \"$c\" is done" \
+                || bad "a tool on node$n was not told that its \"$c\" is done: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        done
+    done
+    RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+    cleanup_swarm
 }
 
 ########################################################################
