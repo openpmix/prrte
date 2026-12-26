@@ -12,7 +12,7 @@ Release Notes
   - slurm: compiled, no testing
   - lsf: compiled using a shim header, no testing
   - pals: compiled, no testing
-  - tm (Torque): compiled using a shim header, no testing
+  - tm (PBS): tested with OpenPBS
 
 - PRRTE has taken some steps towards Reproducible Builds
   (https://reproducible-builds.org/).  Specifically, PRRTE's

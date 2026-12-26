@@ -27,11 +27,11 @@ library (`plm_tm_helper_RPATH`, libtool `-R`) because OpenPBS keeps it in
 Nothing else may reach the helper's link. Configure's `LIBS` carries PMIx,
 libevent and hwloc, and automake appends it to every link in a Makefile,
 so this directory's `Makefile.am` empties it (the component gets what it
-needs from `libprrte.la`). And `PRTE_CHECK_TM` tries a bare `-lpbs` before
-`-lpbs -lcrypto -lz`: a shared libpbs brings its own, and PBS Pro's
-`libpbs` links its system's `libcrypto`, so naming `-lcrypto` would add
-whichever one the build's search path finds first (a Spack OpenSSL 3, at
-one site) beside it. A linker that drops unused libraries by default
+needs from `libprrte.la`). And the configure check names
+`-lpbs` alone: a shared libpbs brings its own dependencies, and PBS Pro's
+links its system's `libcrypto`, so naming `-lcrypto` would add whichever
+one the build's search path finds first (a Spack OpenSSL 3, at one site)
+beside it. A linker that drops unused libraries by default
 (Ubuntu's) hides both mistakes; RHEL's does not. What libtool adds by
 itself is libpbs's own: given `-lpbs`, it reads `libpbs.la` where there is
 one and links the `dependency_libs` it names.
@@ -132,23 +132,20 @@ the node named for it.
 
 ## Configure
 
-`--with-pbs` builds PBS support (`ras/pbs`), and so does `--with-tm`,
-which implies it: this component is built only together with `ras/pbs`,
-since it can start daemons only on the nodes of the PBS job and only
-`ras/pbs` reads those. `--with-tm` with `--without-pbs` is an error. The
-decision is `PRTE_SETUP_PBS` (`config/prte_check_pbs.m4`), made once
-however many components ask through `PRTE_CHECK_PBS`, which
-`AC_REQUIRE`s it - so `plm` and `ras` may be configured in either order.
+`--with-pbs[=DIR]` is the one option. It builds both halves of PBS support:
+`ras/pbs`, and this component, which can start daemons only on the nodes of
+the PBS job, and only `ras/pbs` reads those. `PRTE_SETUP_PBS`
+(`config/prte_check_pbs.m4`) decides it once, however many components ask
+through `PRTE_CHECK_PBS`, which `AC_REQUIRE`s it - so `plm` and `ras` may be
+configured in either order.
 
-The component needs TM too, found by `PRTE_CHECK_TM`
-(`config/prte_check_tm.m4`), which runs only when PBS support is on:
-`--with-tm=DIR`,
-else the directory given to `--with-pbs`, else `pbs-config` and the default
-paths. Not finding it is a configure **error** in two cases: an explicit
-`--with-tm`, and `--with-pbs` with nothing said about TM - that user asked
-for a PRRTE that works in a PBS job, and without this component it would
-launch with ssh, which PBS does not account for, and nothing would say so.
-`--without-tm` is how to build PBS support that way on purpose.
+The same check finds `tm.h` and `libpbs` for the helper, under `DIR`
+(`--with-pbs-libdir` where the library is not in its `lib` or `lib64`), or
+in the default paths when no directory is given. Not finding them is a
+configure **error**: that user asked for a PRRTE that works in a PBS job,
+and without this component it would launch with ssh, which PBS does not
+account for, and nothing would say so. To launch with ssh inside a PBS job
+on purpose, use `--prtemca plm ssh`.
 
 `--enable-testbuild-launchers` builds the component without TM: it links
 nothing of TM's anyway, and the helper is compiled against
