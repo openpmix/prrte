@@ -579,10 +579,10 @@ The split is deliberate and narrow:
 | Runs on `prte_event_base`, always | Runs on `peer->evbase` |
 |---|---|
 | the connection state machine (`try_connect`, `complete_connect`, the IDENT handshake, `accept`) | the send handler and the recv handler, once **CONNECTED** |
-| routing (`prte_rml_get_route`), the peer table, `prte_oob_base_send_nb` | `MCA_OOB_TCP_QUEUE_MSG` and the send queue |
+| routing (`prte_rml_get_route`), the peer table, `prte_oob_base_send_nb` | `MCA_OOB_TCP_QUEUE_MSG`: queueing onto a **CONNECTED** peer |
 | every send **completion** callback, and the `lost_connection` notice | the `writev`/`read` themselves |
 
-Four rules keep that safe, and all four are load-bearing:
+Five rules keep that safe, and all five are load-bearing:
 
 - **Events start on the main base and move at CONNECTED.** `tcp_peer_event_init`
   binds to `prte_event_base`; `tcp_peer_connected` calls `tcp_peer_rebind_events`,
@@ -607,17 +607,22 @@ Four rules keep that safe, and all four are load-bearing:
 - **Whoever observes CONNECTED last arms the send event.** Both
   `prte_oob_tcp_queue_msg` and `tcp_peer_connected` end by checking "peer is
   CONNECTED and has a message on deck with no send event running — arm it",
-  and *both* checks are required because they now race. `MCA_OOB_TCP_QUEUE_PENDING`
-  passes `activate = false`, which used to mean "the connection machinery will
-  start this send" — true only while the queueing ran on the same thread. If
-  `tcp_peer_connected` wins the race it finds an empty queue and arms nothing;
-  the pending `queue_msg` then arrives, parks the message on deck, and, seeing
-  `activate` false, arms nothing either. The message sits on a live connection
-  behind a dead event forever. That is not a slow path — it wedged an 8-node
-  radix-2 launch roughly one run in three, with every thread idle in
-  `epoll_wait` and a single peer showing `send_msg != NULL, send_ev_active ==
-  false`. If you add a third place that queues onto a peer, it needs the same
-  tail.
+  and *both* checks are required because they race: a message sent while the
+  peer was connected is queued on the peer's base, by which time the connection
+  may have dropped and come up again. If `tcp_peer_connected` got there first it
+  found an empty queue and armed nothing, and if `queue_msg` then arms nothing
+  either, the message sits on a live connection behind a dead event forever.
+  That wedged an 8-node radix-2 launch roughly one run in three, with every
+  thread idle in `epoll_wait` and a single peer showing `send_msg != NULL,
+  send_ev_active == false`. If you add a third place that queues onto a peer, it
+  needs the same tail.
+- **A message for a peer that is not connected is queued on the main base, at
+  once** (`MCA_OOB_TCP_QUEUE_PENDING`), not posted to `peer->evbase`. The
+  attempt to connect is made on the main base, and `tcp_peer_give_up()` takes
+  back what is queued. A connection refused at once, as when there is no route,
+  is given up before a worker has run: the message then arrived on a peer
+  already given up on, with nothing left to send it or fail it. A fence release
+  lost that way left the ranks behind it waiting for good.
 
 Three more rules came out of races between a worker closing a peer and the
 main thread reconnecting it:

@@ -105,19 +105,12 @@ void prte_oob_tcp_queue_msg(int sd, short args, void *cbdata)
      * have its send event running - the last of us to observe the connection
      * is the one that has to start it.
      *
-     * This is not the same test as `snd->activate`, and the difference is a
-     * hang.  A message queued as *pending* (activate false) is one the send
-     * path found unconnected, and the connection is being driven for it
-     * already.  That used to mean "somebody else will start the send", which
-     * was true while this ran on the same thread as the connection state
-     * machine: tcp_peer_connected() pulled the pending message off the queue
-     * and armed the event.  Now that we run on the peer's own base the two
-     * interleave, and if tcp_peer_connected() gets there FIRST it finds an
-     * empty queue, arms nothing, and publishes CONNECTED - after which we
-     * arrive, park the message on deck, and, seeing activate false, arm
-     * nothing either.  The message then sits on a connected peer with a dead
-     * send event forever, which is exactly how an 8-node radix-2 launch was
-     * observed to wedge with every thread idle in epoll_wait.
+     * This is not the same test as `snd->activate`.  A message sent while the
+     * peer was connected is queued here on the peer's own base, and by the time
+     * we run the connection may have dropped and come up again: if
+     * tcp_peer_connected() got there first it found an empty queue and armed
+     * nothing.  Were we to arm nothing either, the message would sit on a
+     * connected peer with a dead send event forever.
      */
     if (MCA_OOB_TCP_CONNECTED == peer->state) {
         if (NULL != peer->send_msg && !peer->send_ev_active) {
