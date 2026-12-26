@@ -93,11 +93,7 @@ Keyed on `caddy->name` / `caddy->proc_state`. Per incoming proc state:
   node/proc resources (`release_map()`: decrement counters, drop procs/nodes,
   free the map), and optionally run the fd-leak check. The job object, and
   the namespace in our PMIx server, stay until the HNP says the job is over
-  everywhere (`DVM_CLEANUP_JOB`, in `prted_comm.c`). If the job is
-  grown before that, the launch message has us take it up again: the odls
-  gives it a map, clears `PRTE_JOB_TERM_NOTIFIED`, and this branch runs again
-  when the new local procs have gone (see `merge_grow()` in the
-  [odls guide](../../odls/AGENTS.md)).
+  everywhere (`DVM_CLEANUP_JOB`, in `prted_comm.c`).
 
   **The batch is the point — do not report each proc as it exits.** One
   message per node per job, sent once every one of that job's local procs

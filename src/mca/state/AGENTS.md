@@ -388,10 +388,9 @@ a second activation of the same state cannot interleave *inside* either
 half; it queues behind them. But a continuation must not assume the world
 is unchanged since the first half ran. Re-check anything you cached, and
 keep the re-entry guards ahead of the hand-off. State another event may need
-whole belongs in the first half. The job
-object itself is safe — the caddy holds a reference, and
-the only other remover of a `prte_job_data` slot is the `prte_job_t`
-destructor.
+whole belongs in the first half. The job object itself is safe — the caddy
+holds a reference, and the only other remover of a `prte_job_data` slot is
+the `prte_job_t` destructor.
 
 For the record, the deregistration path in PMIx makes **no host-module
 upcall** today — `_deregister_nspace`, `remove_client` and `_iofdeliver`

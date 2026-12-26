@@ -195,7 +195,6 @@ examples/dynamic-dep
 examples/abort
 examples/elastic
 examples/sessionctrl
-examples/spawn_grow
 examples/slurm/elastic-coordination
 
 src/sys/powerpc/atomic-32.s

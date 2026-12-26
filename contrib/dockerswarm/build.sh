@@ -866,25 +866,6 @@ build_linux() {
                 /prrte-src/examples/dynamic.c -I/prrte-src/examples \
                 -I"$PMIX_PREFIX/include" -L"$PMIX_PREFIX/lib" -Wl,-rpath,"$PMIX_PREFIX/lib" -lpmix
 
-            # spawn_grow: the PMIx_Spawn example that adds processes to the
-            # running job of the process asking (PMIX_SPAWN_ADD_TO_NSPACE).
-            # The added processes have to be able to land on nodes the job
-            # did not use before, and the answer has to reach a requester on
-            # a node other than the master -- neither exists on one host.
-            echo ">>>> spawn_grow (grow a running job) test client"
-            gcc ${asan_cflags:-} -O0 -g -o /opt/prte/prte/bin/spawn_grow \
-                /prrte-src/examples/spawn_grow.c -I/prrte-src/examples \
-                -I"$PMIX_PREFIX/include" -L"$PMIX_PREFIX/lib" -Wl,-rpath,"$PMIX_PREFIX/lib" -lpmix
-
-            # regrow: grows a job after every process it had on some node has
-            # finished, so that the daemon there has let go of the job.  It
-            # takes a daemon other than the master to do that while the job
-            # is still running, so one host never shows it.
-            echo ">>>> regrow (grow onto a node the job had left) test client"
-            gcc ${asan_cflags:-} -O0 -g -o /opt/prte/prte/bin/regrow \
-                /prrte-src/contrib/dockerswarm/regrow.c \
-                -I"$PMIX_PREFIX/include" -L"$PMIX_PREFIX/lib" -Wl,-rpath,"$PMIX_PREFIX/lib" -lpmix
-
             # sessionctrl: the PMIx_Session_control example shipped in this
             # tree.  Session control is a DVM-master operation whose whole
             # point is a set of nodes, so the parts that matter -- carving a

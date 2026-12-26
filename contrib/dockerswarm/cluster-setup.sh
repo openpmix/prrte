@@ -133,7 +133,6 @@ envspawn   contrib/dockerswarm/envspawn.c
 roletool   contrib/dockerswarm/roletool.c
 peerinfo   contrib/dockerswarm/peerinfo.c
 slotinfo   contrib/dockerswarm/slotinfo.c
-regrow     contrib/dockerswarm/regrow.c
 scaletest  contrib/scaling/scaletest.c
 dynamic    examples/dynamic.c
 sessionctrl examples/sessionctrl.c

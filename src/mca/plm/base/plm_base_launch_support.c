@@ -357,10 +357,8 @@ void prte_plm_base_mapping_complete(int fd, short args, void *cbdata)
 
     PMIX_ACQUIRE_OBJECT(caddy);
 
-    /* move the state machine along - a job being grown stays running */
-    if (!prte_plm_base_job_growing(caddy->jdata)) {
-        caddy->jdata->state = PRTE_JOB_STATE_MAP_COMPLETE;
-    }
+    /* move the state machine along */
+    caddy->jdata->state = PRTE_JOB_STATE_MAP_COMPLETE;
     PRTE_ACTIVATE_JOB_STATE(caddy->jdata, PRTE_JOB_STATE_SYSTEM_PREP);
 
     /* cleanup */
@@ -844,14 +842,6 @@ void prte_plm_base_setup_job(int fd, short args, void *cbdata)
     /* update job state */
     caddy->jdata->state = caddy->job_state;
 
-    /* A request to add procs to a running job is not a job: this is where
-     * it leaves the launch path, to be served by the job it names. */
-    if (prte_get_attribute(&caddy->jdata->attributes, PRTE_JOB_ADD_TO_NSPACE, NULL, PMIX_STRING)) {
-        prte_plm_base_job_grow_start(caddy->jdata);
-        PMIX_RELEASE(caddy);
-        return;
-    }
-
     /* Start by ensuring the job has a name.  A job that entered the DVM
      * through the PLM command processor was named the moment it was
      * unpacked, so this is a no-op for it; a job that reached INIT by some
@@ -960,10 +950,8 @@ void prte_plm_base_complete_setup(int fd, short args, void *cbdata)
         PMIX_RELEASE(caddy);
         return;
     }
-    /* update job state - a job being grown stays running */
-    if (!prte_plm_base_job_growing(caddy->jdata)) {
-        caddy->jdata->state = caddy->job_state;
-    }
+    /* update job state */
+    caddy->jdata->state = caddy->job_state;
 
     /* convenience */
     jdata = caddy->jdata;
@@ -994,18 +982,8 @@ void prte_plm_base_launch_apps(int fd, short args, void *cbdata)
         PMIX_RELEASE(caddy);
         return;
     }
-    if (prte_plm_base_job_growing(jdata)) {
-        /* a job that began to end while it was being grown is not grown -
-         * the errmgr hands the failure back to the grow */
-        if (prte_plm_base_job_grow_abandoned(jdata)) {
-            PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_NEVER_LAUNCHED);
-            PMIX_RELEASE(caddy);
-            return;
-        }
-    } else {
-        /* update job state - a job being grown stays running */
-        caddy->jdata->state = caddy->job_state;
-    }
+    /* update job state */
+    caddy->jdata->state = caddy->job_state;
 
     /* if a shrink campaign is active, hold this job until all targeted
      * daemons have departed the DVM to avoid sending launch data to a dying
@@ -1597,14 +1575,6 @@ void prte_plm_base_post_launch(int fd, short args, void *cbdata)
      * that ended quickly. */
     if (PRTE_JOB_STATE_UNTERMINATED > caddy->jdata->state) {
         caddy->jdata->state = caddy->job_state;
-    }
-
-    /* the job went RUNNING again because procs were added to it: answer
-     * whoever asked for them, and nothing else here applies - the job's own
-     * launch was dealt with when it first got here */
-    if (prte_plm_base_job_grow_launched(jdata)) {
-        PMIX_RELEASE(caddy);
-        return;
     }
 
     /* complete wiring up the iof */
