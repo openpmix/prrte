@@ -2719,6 +2719,56 @@ static int test_stale_attempt_does_not_dial(void)
     return failures;
 }
 
+/* A message for a peer that is not connected is on the peer when the call that
+ * queued it returns.
+ *
+ * It was posted to the peer's own base, and the attempt to connect runs on the
+ * main one.  One that failed at once took back what was queued before the
+ * message was there, and the message was neither sent nor failed.
+ */
+static int test_pending_send_queued_at_once(void)
+{
+    int failures = 0;
+    prte_oob_tcp_peer_t *peer;
+    prte_oob_tcp_send_t *snd;
+    prte_rml_send_t *msg;
+    prte_event_base_t *worker = prte_event_base_create();
+
+    peer = PMIX_NEW(prte_oob_tcp_peer_t);
+    PMIX_LOAD_PROCID(&peer->name, PRTE_PROC_MY_NAME->nspace, 6);
+    peer->sd = -1;
+    peer->state = MCA_OOB_TCP_UNCONNECTED;
+    /* a base of its own that has not run yet */
+    peer->evbase = worker;
+
+    snd = queued_send(peer);
+    msg = snd->msg;
+    snd->msg = NULL;
+    PMIX_RELEASE(snd);
+
+    completed_sends = 0;
+    last_send_status = PRTE_SUCCESS;
+    MCA_OOB_TCP_QUEUE_PENDING(msg, peer);
+    CHECK("the message is on the peer at once", NULL != peer->send_msg);
+
+    /* so giving up on the peer finds it. There is no main base here for a
+     * completion to be posted to, so have it run in place */
+    peer->evbase = prte_event_base;
+    prte_oob_tcp_peer_close(peer);
+    CHECK("and is failed when the peer is given up on",
+          1 == completed_sends && PRTE_SUCCESS != last_send_status);
+    prte_event_loop(worker, PRTE_EVLOOP_NONBLOCK);
+    CHECK("with nothing left behind", NULL == peer->send_msg);
+
+    PMIX_RELEASE(peer);
+    prte_event_base_free(worker);
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_pending_send_queued_at_once\n");
+    }
+    return failures;
+}
+
 /* A connection we open has a deadline for its handshake too.
  *
  * Only inbound connections had one.  Whatever accepted a dial we made - at
@@ -3919,6 +3969,7 @@ int main(void)
     failures += test_closed_connection_raises_no_signal();
     prte_event_base_close();
     failures += test_stale_attempt_does_not_dial();
+    failures += test_pending_send_queued_at_once();
     failures += test_outbound_handshake_deadline();
     failures += test_nacked_dial_deadline();
 

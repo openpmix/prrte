@@ -194,7 +194,11 @@ PMIX_CLASS_DECLARATION(prte_oob_tcp_recv_t);
     } while (0)
 
 /* queue a message to be sent to a peer once its connection has finished
- * being established - must provide the following params:
+ * being established. On prte_event_base only, and queued before this returns:
+ * the connection is made there too, and if it fails that very thread takes back
+ * what is queued. Posted to the peer's own base instead, the message could
+ * arrive after that, and stay on a peer nothing would service again. Must
+ * provide the following params:
  *
  * m - the RML message to be sent
  * p - the peer (next hop) to send it to
@@ -223,7 +227,9 @@ PMIX_CLASS_DECLARATION(prte_oob_tcp_recv_t);
         /* prep header for xmission */                                                            \
         MCA_OOB_TCP_HDR_HTON(&_s->hdr);                                                           \
         /* add to the msg queue for this peer */                                                  \
-        MCA_OOB_TCP_QUEUE_MSG((p), _s, false);                                                    \
+        _s->peer = (struct prte_oob_tcp_peer_t *) (p);                                            \
+        _s->activate = false;                                                                     \
+        prte_oob_tcp_queue_msg(-1, 0, _s);                                                        \
     } while (0)
 
 #endif /* _MCA_OOB_TCP_SENDRECV_H_ */
