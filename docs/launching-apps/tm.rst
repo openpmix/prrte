@@ -1,26 +1,21 @@
-Launching with PBS / Torque
-===========================
+Launching with PBS
+==================
 
-PRRTE supports PBS, PBS Pro, Torque, and other related resource
-managers.
+PRRTE supports OpenPBS, PBS Pro, and compatible resource managers.
 
-Verify PBS/Torque support
--------------------------
+Verify PBS support
+------------------
 
-PBS support is built when PRRTE is configured ``--with-pbs`` or
-``--with-tm``. Starting the daemons as tasks of the PBS job also needs
-PBS's TM library, which configure looks for under the directory given
-to ``--with-pbs``, with ``pbs-config``, and in the default search paths;
-``--with-tm=DIR`` names its location explicitly, and implies
-``--with-pbs`` (``--with-tm`` together with ``--without-pbs`` is an
-error).
+PBS support is built when PRRTE is configured ``--with-pbs=DIR``, where
+``DIR`` is the directory PBS is installed in. ``DIR`` can be left out if
+PBS's ``tm.h`` and ``libpbs`` are in the default search paths. If
+``libpbs`` is not in the ``lib`` or ``lib64`` directory under ``DIR``,
+use ``--with-pbs-libdir=DIR`` to say where it is.
 
-If ``--with-pbs`` is given and the TM library cannot be found, configure
-stops with an error rather than build a PRRTE that would quietly launch
-its daemons with ``ssh`` inside a PBS job. Either say where TM is with
-``--with-tm=DIR``, or configure ``--without-tm`` to build PBS support
-without it - PRRTE then reads the allocation from PBS but launches the
-daemons with ``ssh``, and PBS does not account for them (see below).
+PRRTE needs those two files to start its daemons as tasks of the PBS
+job. If they cannot be found, configure stops with an error rather than
+build a PRRTE that would quietly launch its daemons with ``ssh`` inside
+a PBS job.
 
 The ``prte_info`` command can be used to determine whether or not an
 installed PRRTE includes PBS support:
@@ -41,10 +36,10 @@ Launching
 ---------
 
 When properly configured, PRRTE obtains both the list of hosts and
-how many processes to start on each host from Torque / PBS Pro
+how many processes to start on each host from PBS
 directly.  Hence, it is unnecessary to specify the ``--hostfile``,
 ``--host``, or ``-n`` options to ``prterun``.  PRRTE will use
-PBS/Torque-native mechanisms to launch and kill processes (``ssh`` is
+PBS-native mechanisms to launch and kill processes (``ssh`` is
 not required).
 
 For example:
@@ -54,11 +49,11 @@ For example:
    # Allocate a PBS job with 4 nodes
    shell$ qsub -I -lnodes=4
 
-   # Now run a job on all the nodes allocated by PBS/Torque
+   # Now run a job on all the nodes allocated by PBS
    shell$ prterun mpi-hello-world
 
 This will run the application processes on the nodes that were allocated by
-PBS/Torque.  Or, if submitting a script:
+PBS.  Or, if submitting a script:
 
 .. code-block:: sh
 

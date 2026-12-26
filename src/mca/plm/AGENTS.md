@@ -153,7 +153,7 @@ environment and either offers itself or bows out:
 | `pals` | 100 (MCA `plm_pals_priority`) | Always offers itself — **but only built where Cray PALS is detected** (`PRTE_CHECK_PALS`), so it is simply absent elsewhere. |
 | `slurm` | 75 | a Slurm job id is in the environment and Slurm answers `--version` — both via [`common/slurm`](../common/slurm/AGENTS.md), which probes once for every Slurm component. |
 | `lsf` | 75 | `LSB_JOBID` set, IBM CSM **not** enabled (`CSM_ALLOCATION_ID` unset), and `lsb_init()` succeeds. Only built when LSF headers/libs are found. |
-| `tm` | 75 | `PBS_ENVIRONMENT` and `PBS_JOBID` set, and the TM helper `prte_tm_spawn` is installed in `<libexecdir>/prte` (without it: a `no-helper` warning, and `ssh` launches). Built when configure finds the TM library (`--with-tm`, or under `--with-pbs`); only the helper links it. |
+| `tm` | 75 | `PBS_ENVIRONMENT` and `PBS_JOBID` set, and the TM helper `prte_tm_spawn` is installed in `<libexecdir>/prte` (without it: a `no-helper` warning, and `ssh` launches). Built `--with-pbs`, which needs PBS's TM library; only the helper links it. |
 | `ssh` | 10 (MCA `plm_ssh_priority`) | Always available once a launch agent (`ssh`/`rsh`, or `qrsh`/`llspawn`) is found in PATH. The **default/fallback**. |
 
 Because it is pick-one, in a SLURM allocation `slurm` (75) beats `ssh`

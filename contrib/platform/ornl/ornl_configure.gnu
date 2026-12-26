@@ -31,7 +31,6 @@ fi
  --host=x86_64-cray-linux-gnu \
  --disable-mpi-f77\
  --disable-mpi-f90\
- --without-tm \
  --with-platform=./contrib/platform/${PLATFORM} \
   --with-io-romio-flags="build_alias=x86_64-unknown-linux-gnu \
   host_alias=x86_64-cray-linux-gnu \
