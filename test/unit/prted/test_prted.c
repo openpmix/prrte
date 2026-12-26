@@ -80,6 +80,7 @@
 #include "src/event/event-internal.h"
 #include "src/mca/base/pmix_base.h"
 #include "src/pmix/pmix-internal.h"
+#include "src/rml/rml.h"
 #include "src/runtime/prte_globals.h"
 #include "src/runtime/runtime.h"
 #include "src/util/proc_info.h"
@@ -2472,6 +2473,7 @@ static int test_monitor_accounting(void)
 
     PMIX_CONSTRUCT(&prte_pmix_server_globals.local_reqs, pmix_pointer_array_t);
     pmix_pointer_array_init(&prte_pmix_server_globals.local_reqs, 8, INT32_MAX, 8);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.monitors, pmix_list_t);
     PMIX_INFO_LOAD(&monitor, PMIX_MONITOR_HEARTBEAT, NULL, PMIX_BOOL);
 
     memset(&st, 0, sizeof(st));
@@ -2537,12 +2539,275 @@ static int test_monitor_accounting(void)
     prte_pmix_server_fault_handler(&st);
     CHECK("a request that never fanned out is left alone", 0 == mon_calls);
     mon_drop(req);
+    PMIX_INFO_DESTRUCT(&monitor);
+
+    /* what a cancel was to end on a daemon ended with the daemon */
+    PMIX_INFO_LOAD(&monitor, PMIX_MONITOR_CANCEL, "unit-test-mon", PMIX_STRING);
+    req = mon_req(&monitor, 1);
+    mon_calls = 0;
+    mon_status = PMIX_ERROR;
+    failed[0] = 1;
+    st.failed_ranks.size = 1;
+    prte_pmix_server_fault_handler(&st);
+    CHECK("a cancel succeeds on a daemon that dies", 1 == mon_calls && PMIX_SUCCESS == mon_status);
+    mon_drop(req);
 
     PMIX_INFO_DESTRUCT(&monitor);
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.monitors);
     PMIX_DESTRUCT(&prte_pmix_server_globals.local_reqs);
 
     if (0 == failures) {
         fprintf(stdout, "PASSED test_monitor_accounting\n");
+    }
+    return failures;
+}
+
+/* Which daemons a monitor request goes to, and which of them a cancel does.
+ *
+ * Five nodes, each with the daemon of its own index but the last, which has
+ * none: ours is the first and daemon 3 has failed. A job has a proc on each
+ * of the first three. */
+#define MT_NNODES 5
+#define MT_JOB    "unit-test-mon@1"
+
+/* do the daemons in expected_dmns come to these? */
+static bool mt_only(prte_pmix_server_req_t *req, uint32_t mask)
+{
+    int r;
+
+    for (r = 0; r < 32; r++) {
+        if (pmix_bitmap_is_set_bit(&req->expected_dmns, r) != (0 != (mask & (1u << r)))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static prte_pmix_server_req_t *mt_req(pmix_info_t *monitor, pmix_info_t *dirs, size_t ndirs,
+                                      pmix_rank_t asker)
+{
+    prte_pmix_server_req_t *req = PMIX_NEW(prte_pmix_server_req_t);
+
+    PMIX_LOAD_PROCID(&req->target, MT_JOB, asker);
+    req->monitor = monitor;
+    req->directives = dirs;
+    req->ndirs = ndirs;
+    return req;
+}
+
+/* the answer to a request with this one target directive */
+static bool mt_ask(const char *key, pmix_data_type_t type, void *array, size_t n,
+                   pmix_status_t expect, bool everyone, uint32_t mask)
+{
+    prte_pmix_server_req_t *req;
+    pmix_data_array_t da = {.type = type, .size = n, .array = array};
+    pmix_info_t dir;
+    pmix_status_t rc;
+    bool ok;
+
+    PMIX_INFO_CONSTRUCT(&dir);
+    PMIX_LOAD_KEY(dir.key, key);
+    dir.value.type = PMIX_DATA_ARRAY;
+    dir.value.data.darray = (NULL == array) ? NULL : &da;
+    req = mt_req(NULL, &dir, 1, 0);
+    rc = prte_pmix_server_monitor_targets(req);
+    ok = expect == rc && everyone == req->everyone && mt_only(req, mask);
+    if (!ok) {
+        fprintf(stderr, "    %s: %s, %s\n", key, PMIx_Error_string(rc),
+                req->everyone ? "everyone" : "some");
+    }
+    PMIX_RELEASE(req);
+    return ok;
+}
+
+/* start a repeating monitor on daemons 1 and up, one for each bit of mask */
+static void mt_start(pmix_rank_t asker, char *id, uint32_t mask)
+{
+    prte_pmix_server_req_t *req;
+    pmix_info_t dirs[3];
+    uint32_t rate = 5, uid = 1234;
+    int r;
+
+    PMIX_INFO_LOAD(&dirs[0], PMIX_MONITOR_RESOURCE_RATE, &rate, PMIX_UINT32);
+    PMIX_INFO_LOAD(&dirs[1], PMIX_USERID, &uid, PMIX_UINT32);
+    PMIX_INFO_LOAD(&dirs[2], PMIX_MONITOR_ID, id, PMIX_STRING);
+    req = mt_req(NULL, dirs, (NULL == id) ? 2 : 3, asker);
+    for (r = 0; r < 32; r++) {
+        if (0 != (mask & (1u << r))) {
+            pmix_bitmap_set_bit(&req->expected_dmns, r);
+        }
+    }
+    prte_pmix_server_monitor_record(req);
+    PMIX_RELEASE(req);
+    PMIX_INFO_DESTRUCT(&dirs[0]);
+    PMIX_INFO_DESTRUCT(&dirs[1]);
+    PMIX_INFO_DESTRUCT(&dirs[2]);
+}
+
+/* cancel, and see that it goes to these daemons and leaves so many */
+static bool mt_cancel(pmix_rank_t asker, char *id, uint32_t mask, size_t left)
+{
+    prte_pmix_server_req_t *req;
+    pmix_info_t monitor;
+    bool ok;
+
+    PMIX_INFO_LOAD(&monitor, PMIX_MONITOR_CANCEL, id, PMIX_STRING);
+    req = mt_req(&monitor, NULL, 0, asker);
+    prte_pmix_server_monitor_forget(req);
+    ok = !req->everyone && mt_only(req, mask) &&
+         left == pmix_list_get_size(&prte_pmix_server_globals.monitors);
+    PMIX_RELEASE(req);
+    PMIX_INFO_DESTRUCT(&monitor);
+    return ok;
+}
+
+static int test_monitor_targets(void)
+{
+    static char *names[MT_NNODES] = {"mt-ours", "mt-one", "mt-two", "mt-failed", "mt-none"};
+    int failures = 0, i;
+    pmix_pointer_array_t *saved_pool = prte_node_pool, *saved_jobs = prte_job_data;
+    pmix_rank_t saved_ndmns = prte_rml_base.n_dmns;
+    pmix_bitmap_t saved_failed = prte_rml_base.failed_dmns;
+    char *saved_name = prte_process_info.nodename;
+    pmix_proc_t saved_me = *PRTE_PROC_MY_NAME;
+    prte_proc_type_t saved_type = prte_process_info.proc_type;
+    prte_node_t *nodes[MT_NNODES];
+    prte_job_t *jdata;
+    prte_proc_t *proc;
+    pmix_proc_t procs[2];
+    pmix_node_pid_t pids[2];
+    uint32_t ids[2];
+    char *hosts[3];
+
+    prte_node_pool = PMIX_NEW(pmix_pointer_array_t);
+    pmix_pointer_array_init(prte_node_pool, 8, INT32_MAX, 8);
+    prte_job_data = PMIX_NEW(pmix_pointer_array_t);
+    pmix_pointer_array_init(prte_job_data, 8, INT32_MAX, 8);
+    PMIX_CONSTRUCT(&prte_rml_base.failed_dmns, pmix_bitmap_t);
+    pmix_bitmap_set_bit(&prte_rml_base.failed_dmns, 3);
+    prte_rml_base.n_dmns = 4;
+    prte_process_info.nodename = names[0];
+    PMIX_LOAD_PROCID(PRTE_PROC_MY_NAME, "unit-test-mon@0", 0);
+    PMIX_CONSTRUCT(&prte_pmix_server_globals.monitors, pmix_list_t);
+
+    jdata = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(jdata->nspace, MT_JOB);
+    prte_set_job_data_object(jdata);
+    for (i = 0; i < MT_NNODES; i++) {
+        nodes[i] = PMIX_NEW(prte_node_t);
+        nodes[i]->name = strdup(names[i]);
+        nodes[i]->index = pmix_pointer_array_add(prte_node_pool, nodes[i]);
+        if (i < MT_NNODES - 1) {
+            nodes[i]->daemon = PMIX_NEW(prte_proc_t);
+            PMIX_LOAD_PROCID(&nodes[i]->daemon->name, PRTE_PROC_MY_NAME->nspace, i);
+        }
+        if (i < 3) {
+            proc = PMIX_NEW(prte_proc_t);
+            PMIX_LOAD_PROCID(&proc->name, MT_JOB, i);
+            proc->node = nodes[i];
+            pmix_pointer_array_set_item(jdata->procs, i, proc);
+        }
+    }
+    PMIx_Argv_append_nosize(&nodes[0]->aliases, "mt-alias");
+
+    /* by node */
+    hosts[0] = names[1];
+    CHECK("targets: a named node's daemon, and no other",
+          mt_ask(PMIX_MONITOR_TARGET_NODES, PMIX_STRING, hosts, 1, PMIX_SUCCESS, false, 0x2));
+    hosts[1] = names[0];
+    CHECK("targets: PMIx has sampled our own node",
+          mt_ask(PMIX_MONITOR_TARGET_NODES, PMIX_STRING, hosts, 2, PMIX_SUCCESS, false, 0x2));
+    hosts[0] = "mt-alias";
+    CHECK("targets: unless it was named in a way PMIx does not know",
+          mt_ask(PMIX_MONITOR_TARGET_NODES, PMIX_STRING, hosts, 1, PMIX_SUCCESS, false, 0x1));
+    CHECK("targets: named both ways, it is not sampled twice",
+          mt_ask(PMIX_MONITOR_TARGET_NODES, PMIX_STRING, hosts, 2, PMIX_SUCCESS, false, 0));
+    hosts[0] = "mt-unknown";
+    hosts[1] = names[2];
+    CHECK("targets: an unknown node is reported, and the others asked",
+          mt_ask(PMIX_MONITOR_TARGET_NODES, PMIX_STRING, hosts, 2, PMIX_ERR_NOT_FOUND, false, 0x4));
+    hosts[0] = names[3];
+    CHECK("targets: so is one whose daemon has failed",
+          mt_ask(PMIX_MONITOR_TARGET_NODES, PMIX_STRING, hosts, 1, PMIX_ERR_UNREACH, false, 0));
+    hosts[0] = names[4];
+    CHECK("targets: or that has none",
+          mt_ask(PMIX_MONITOR_TARGET_NODES, PMIX_STRING, hosts, 1, PMIX_ERR_UNREACH, false, 0));
+    CHECK("targets: naming none is every live daemon",
+          mt_ask(PMIX_MONITOR_TARGET_NODES, PMIX_STRING, NULL, 0, PMIX_SUCCESS, true, 0x6));
+    ids[0] = 2;
+    ids[1] = 0;
+    CHECK("targets: nodeids, which PMIx does not know ours by",
+          mt_ask(PMIX_MONITOR_TARGET_NODEIDS, PMIX_UINT32, ids, 2, PMIX_SUCCESS, false, 0x5));
+
+    /* by process */
+    PMIX_LOAD_PROCID(&procs[0], MT_JOB, 2);
+    PMIX_LOAD_PROCID(&procs[1], MT_JOB, 0);
+    CHECK("targets: a named process's daemon, and no other",
+          mt_ask(PMIX_MONITOR_TARGET_PROCS, PMIX_PROC, procs, 1, PMIX_SUCCESS, false, 0x4));
+    CHECK("targets: PMIx has sampled those of our own node",
+          mt_ask(PMIX_MONITOR_TARGET_PROCS, PMIX_PROC, procs, 2, PMIX_SUCCESS, false, 0x4));
+    procs[0].rank = PMIX_RANK_WILDCARD;
+    CHECK("targets: every daemon with a process of the job",
+          mt_ask(PMIX_MONITOR_TARGET_PROCS, PMIX_PROC, procs, 1, PMIX_SUCCESS, false, 0x6));
+    procs[0].rank = 7;
+    CHECK("targets: a rank the job does not have is not found",
+          mt_ask(PMIX_MONITOR_TARGET_PROCS, PMIX_PROC, procs, 1, PMIX_ERR_NOT_FOUND, false, 0));
+    PMIX_LOAD_PROCID(&procs[0], "unit-test-mon@9", 0);
+    prte_process_info.proc_type = PRTE_PROC_DAEMON;
+    CHECK("targets: a job a daemon has not heard of is asked of everyone",
+          mt_ask(PMIX_MONITOR_TARGET_PROCS, PMIX_PROC, procs, 1, PMIX_SUCCESS, true, 0x6));
+    prte_process_info.proc_type = PRTE_PROC_MASTER;
+    CHECK("targets: the master, which has them all, does not find it",
+          mt_ask(PMIX_MONITOR_TARGET_PROCS, PMIX_PROC, procs, 1, PMIX_ERR_NOT_FOUND, false, 0));
+    prte_process_info.proc_type = saved_type;
+
+    /* by pid */
+    memset(pids, 0, sizeof(pids));
+    pids[0].hostname = names[1];
+    pids[0].nodeid = UINT32_MAX;
+    pids[1].nodeid = 2;
+    CHECK("targets: pids by either name or nodeid of their node",
+          mt_ask(PMIX_MONITOR_TARGET_PIDS, PMIX_NODE_PID, pids, 2, PMIX_SUCCESS, false, 0x6));
+
+    /* what a cancel is to reach. Rank 0 has three monitors, one of them
+     * without an ID, and rank 1 has one of the same ID */
+    mt_start(0, "a", 0x2);
+    mt_start(0, "b", 0x4);
+    mt_start(0, NULL, 0x4);
+    mt_start(1, "a", 0x4);
+    CHECK("cancel: repeating monitors are remembered",
+          4 == pmix_list_get_size(&prte_pmix_server_globals.monitors));
+    CHECK("cancel: an unknown ID ends nothing", mt_cancel(0, "z", 0, 4));
+    CHECK("cancel: goes where the monitor of that ID and asker is", mt_cancel(0, "a", 0x2, 3));
+    CHECK("cancel: once", mt_cancel(0, "a", 0, 3));
+    CHECK("cancel: no ID ends all of the asker's", mt_cancel(0, NULL, 0x4, 1));
+    CHECK("cancel: and nobody else's", mt_cancel(1, "a", 0x4, 0));
+    mt_start(0, "a", 0xa);
+    CHECK("cancel: a daemon that has failed is not asked", mt_cancel(0, "a", 0x2, 0));
+
+    PMIX_LIST_DESTRUCT(&prte_pmix_server_globals.monitors);
+    pmix_pointer_array_set_item(prte_job_data, jdata->index, NULL);
+    for (i = 0; i < 3; i++) {
+        proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, i);
+        proc->node = NULL;
+    }
+    PMIX_RELEASE(jdata);
+    for (i = 0; i < MT_NNODES; i++) {
+        pmix_pointer_array_set_item(prte_node_pool, nodes[i]->index, NULL);
+        PMIX_RELEASE(nodes[i]);
+    }
+    PMIX_RELEASE(prte_node_pool);
+    PMIX_RELEASE(prte_job_data);
+    PMIX_DESTRUCT(&prte_rml_base.failed_dmns);
+    prte_node_pool = saved_pool;
+    prte_job_data = saved_jobs;
+    prte_rml_base.n_dmns = saved_ndmns;
+    prte_rml_base.failed_dmns = saved_failed;
+    prte_process_info.nodename = saved_name;
+    *PRTE_PROC_MY_NAME = saved_me;
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_monitor_targets\n");
     }
     return failures;
 }
@@ -3930,6 +4195,16 @@ static int test_query_qualifiers(void)
     q.nqual = 1;
     PMIX_INFO_LOAD(&q.qualifiers[0], PMIX_NSPACE, "unit-test-query@nope", PMIX_STRING);
     CHECK("an unknown namespace is reported as such", PMIX_ERR_BAD_PARAM == run_query(&q));
+    PMIX_QUERY_DESTRUCT(&q);
+
+    /* the topology keys are defined as the local topology: another node's
+     * is refused rather than answered with this one's */
+    PMIX_QUERY_CONSTRUCT(&q);
+    PMIx_Argv_append_nosize(&q.keys, PMIX_HWLOC_XML_V2);
+    PMIX_INFO_CREATE(q.qualifiers, 1);
+    q.nqual = 1;
+    PMIX_INFO_LOAD(&q.qualifiers[0], PMIX_HOSTNAME, "unit-test-elsewhere", PMIX_STRING);
+    CHECK("another node's topology is not supported", PMIX_ERR_NOT_SUPPORTED == run_query(&q));
     PMIX_QUERY_DESTRUCT(&q);
 
     /* ...and a key this DVM does not implement still says so */
@@ -7546,6 +7821,7 @@ int main(void)
     failures += test_departed_jobs();
     failures += test_dmodex_job_wait();
     failures += test_monitor_accounting();
+    failures += test_monitor_targets();
     failures += test_connections();
     failures += test_connection_fate_sharing();
     failures += test_tool_spawn_parent();

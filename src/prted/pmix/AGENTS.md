@@ -46,7 +46,7 @@ upcall; each file below implements a related group of them.
 | `pmix_server_notify.c` | `notify_event` (up), and the RML receive that fans a peer's event out to local clients (down). |
 | `pmix_server_group.c` | `group` — a thin pass-through to grpcomm. |
 | `pmix_server_job_ctrl.c` | `job_control` — kill/terminate/signal, as daemon commands; define-pset/delete-pset, decided by the master — see "Process sets" below. |
-| `pmix_server_monitor.c` | `monitor` — heartbeat/file monitoring, fanned out to all daemons and collected. |
+| `pmix_server_monitor.c` | `monitor` — resource usage of other nodes and their processes: sent to the daemons that own them, collected, and ended there on a cancel or when the asker leaves. |
 | `pmix_server_alloc*.c` | `allocate`, relayed to the DVM master and on to a scheduler. |
 | `pmix_server_session.c` | `session_control` — see its own section below. |
 
@@ -542,8 +542,34 @@ buffer is still the caller's, emptied of its payload or not. See
 directory that reaches its callback tail through a failed send has to release
 its buffer on the way.
 
+**A monitor request goes only to the daemons it concerns.** PMIx samples
+the node it is told to sample, and the relayed request carries
+`PMIX_MONITOR_LOCAL_ONLY`, so a daemon that is sent a request answers it,
+whatever nodes it names. `prte_pmix_server_monitor_targets()` therefore
+resolves the `PMIX_MONITOR_TARGET_*` directives to daemons before anything is
+sent. It falls back to an xcast (`req->everyone`) where the request concerns
+every node, or names a job this daemon has not heard of. Something named that
+does not exist, or whose daemon is gone, is accounted as one more daemon that
+failed, so the answer is `PMIX_ERR_PARTIAL_SUCCESS`, or the reason if there was
+nothing else to ask.
+
+Our own node is PMIx's to sample, before it up-calls - but only if it
+recognized the node: by the one hostname we gave it, or by a process we
+registered. Named by an alias or a nodeid, our node is ours to ask, and we
+send ourselves the request. That is why the receiver ignores its own message
+only when it was broadcast.
+
+**A repeating monitor has to be ended where it runs.** PMIx ends one on the
+node where it is told to, and on the asker's node when the asker leaves, and
+knows nothing of the others. `prte_pmix_server_globals.monitors` records who
+was sent each one, on the asker's daemon. A `PMIX_MONITOR_CANCEL` goes to those
+daemons only, and `prte_pmix_server_monitor_departed()`, called from both
+`_client_finalized()` and `_lost_conn()`, cancels on behalf of an asker that
+left. It carries the uid and gid PMIx stamped on the original request, as a
+PMIx server refuses a relayed request that does not say whom it is for.
+
 **A collecting relay must complete on *every* path.** `monitor`
-fans out to all daemons and counts responses (`ndaemons` vs `nreported`).
+fans out to daemons and counts responses (`ndaemons` vs `nreported`).
 It increments `nreported` as soon as a response arrives, so a response
 that then fails to unpack must still fall through to the "have all
 daemons reported?" check. Returning early there means that if the *last*
@@ -557,7 +583,7 @@ daemon that goes quiet is one the requestor counts forever.
 number in the requestor's tracker, and why.
 
 **A daemon that dies mid-collective is accounted, not waited on.** Nothing
-in this rollup is keyed on the routing tree — it xcasts the request and then
+in this rollup is keyed on the routing tree — it sends the request and then
 counts direct replies — so the tree can be repaired around a dead daemon
 while the request goes on counting a DVM that no longer exists. It is wired
 into the same dispatch every other in-flight collective uses:
@@ -599,14 +625,13 @@ accumulating the collective's own result; and that it keeps the **first**
 non-success rather than the last, which used to mean one daemon's failure was
 erased by the next daemon's success.
 
-**And a count of zero completes too.** `ndaemons` is `num_daemons - 1`,
-because the requesting daemon skips its own copy of the broadcast — so on
-a DVM of one it is zero, the xcast reaches nobody who will answer, and the
-completion test lives *only* in the response handler that nothing will
-ever run. PMIx has already taken this node's own contribution before
-up-calling (it asks the host only about participation it judges remote,
-and merges the local half itself), so an empty success is the whole of the
-honest answer. `mfn()` gives it before it builds anything.
+**And a count of zero completes too.** On a DVM of one, or for a cancel of
+a monitor that never left this node, there is no daemon to ask, and the
+completion test would wait for a response handler that nothing will ever
+run. PMIx has already taken this node's own contribution before up-calling
+(it asks the host only about participation it judges remote, and merges the
+local half itself), so an empty success is the whole of the honest answer.
+`mfn()` gives it before it builds anything.
 
 **The monitor tracker carries two indices and they name different
 arrays.** `local_index` is our own room — in `local_reqs` on the daemon
@@ -1249,7 +1274,7 @@ Deferral is per **key**, not per query and not per request, because the
 things a daemon must answer for *itself* can arrive in the same
 `PMIx_Query_info` as a key only the master can answer: `PMIX_HWLOC_XML_V1`
 and `_V2` export this node's topology, `PMIX_SERVER_URI` is this daemon's
-own URI (the only one it answers - another node's is refused with
+own URI (for all of them another node's is refused with
 `PMIX_ERR_NOT_SUPPORTED`), and `PMIX_QUERY_LOCAL_PROC_TABLE` means the procs
 this daemon is hosting. Relaying a whole query would answer those about
 the master.
