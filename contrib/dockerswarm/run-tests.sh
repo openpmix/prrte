@@ -2092,11 +2092,16 @@ stdin_flow_per_job_case() {
          head -c 1048576 /dev/urandom | base64 > /tmp/flow.in' >/dev/null 2>&1
     bsz=$(RUN 'wc -c < /tmp/flow.in' | tr -d ' ')
 
+    # Each job is sent the bulk input twice, with a gap between. For A the
+    # first starts the pause and the second is what it holds: a daemon asks
+    # for a pause by a message, and what feeds the job goes on sending until
+    # that has come back through the master, so all of an input sent in one go
+    # may be gone by then.
     RUN 'cd /tmp
          (cat flow.in; sleep 9; cat flow.in) | \
              timeout 60 prun --host node3:1 -n 1 sh -c "cat > /tmp/flow_b.out" >flow_b.log 2>&1 &
          sleep 3
-         (cat flow.in; touch /tmp/flow_a.fed) | \
+         (cat flow.in; sleep 5; cat flow.in; touch /tmp/flow_a.fed) | \
              timeout 90 prun --host node2:1 -n 1 \
                  sh -c "while [ ! -e /tmp/flow.go ]; do sleep 1; done; cat > /tmp/flow_a.out" >flow_a.log 2>&1 &
          sleep 16' >/dev/null 2>&1
@@ -2117,15 +2122,16 @@ stdin_flow_per_job_case() {
         sleep 1
     done
     out=$(ON 2 'md5sum < /tmp/flow_a.out 2>/dev/null' | awk '{print $1}')
-    [ -n "$out" ] && [ "$out" = "$(RUN 'md5sum < /tmp/flow.in' | awk '{print $1}')" ] \
+    [ -n "$out" ] && [ "$out" = "$(RUN 'cat /tmp/flow.in /tmp/flow.in | md5sum' | awk '{print $1}')" ] \
         && ok "...and the paused job got all of its own once it read" \
         || bad "the paused job did not get its stdin back intact: $(RUN 'tail -c 200 /tmp/flow_a.log' | tr '\n' ' ')"
 
-    # the bulk input again, for a prun on node2 and a reader on node3
+    # the bulk input again, twice as before, for a prun on node2 and a reader
+    # on node3
     ON 3 'rm -f /tmp/flow.go /tmp/flow_c.out' >/dev/null 2>&1
     ONT 2 'cd /tmp; rm -f flow_c.*
            head -c 1048576 /dev/urandom | base64 > flow_c.in
-           (cat flow_c.in; touch /tmp/flow_c.fed) | \
+           (cat flow_c.in; sleep 4; cat flow_c.in; touch /tmp/flow_c.fed) | \
                timeout 60 prun --host node3:1 -n 1 \
                    sh -c "while [ ! -e /tmp/flow.go ]; do sleep 1; done; cat > /tmp/flow_c.out" >flow_c.log 2>&1 &
            sleep 7; test -e /tmp/flow_c.fed && touch /tmp/flow_c.early; wait' >/dev/null 2>&1 &
@@ -2136,7 +2142,7 @@ stdin_flow_per_job_case() {
         && ok "a tool attached to another daemon is paused too, and let go" \
         || bad "a tool attached to another daemon was not paused, or never let go"
     out=$(ON 3 'md5sum < /tmp/flow_c.out 2>/dev/null' | awk '{print $1}')
-    [ -n "$out" ] && [ "$out" = "$(ON 2 'md5sum < /tmp/flow_c.in' | awk '{print $1}')" ] \
+    [ -n "$out" ] && [ "$out" = "$(ON 2 'cat /tmp/flow_c.in /tmp/flow_c.in | md5sum' | awk '{print $1}')" ] \
         && ok "...and its job got all of its stdin" \
         || bad "its job's stdin did not arrive intact: $(ON 2 'tail -c 200 /tmp/flow_c.log' | tr '\n' ' ')"
     ON 2 'rm -f /tmp/flow_c.*' >/dev/null 2>&1

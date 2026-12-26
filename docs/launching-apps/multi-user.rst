@@ -63,5 +63,7 @@ An allocation request may name a group its requester belongs to with
 
 With no resource manager, the DVM applies the time an allocation request
 asks for (``PMIX_ALLOC_TIME``): the allocation ends that long after the
-request is granted. A later ``PMIX_ALLOC_EXTEND`` naming a time sets a new
-limit, that long from then.
+request is granted. A later ``PMIX_ALLOC_EXTEND`` naming a time adds it to
+what is left of the limit, and leaves an allocation with no limit without
+one. To set a new limit, counted from then, name it with
+``PMIX_ALLOC_TIME_LIMIT`` instead.
