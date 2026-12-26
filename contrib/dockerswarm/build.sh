@@ -835,6 +835,13 @@ build_linux() {
                 /prrte-src/contrib/dockerswarm/envspawn.c \
                 -I"$PMIX_PREFIX/include" -L"$PMIX_PREFIX/lib" -Wl,-rpath,"$PMIX_PREFIX/lib" -lpmix
 
+            # childout: a PMIx client that spawns a job on a named node, and
+            # lets its output go where output of a spawned job goes.
+            echo ">>>> childout (output of a spawned job) test client"
+            gcc ${asan_cflags:-} -O0 -g -o /opt/prte/prte/bin/childout \
+                /prrte-src/contrib/dockerswarm/childout.c \
+                -I"$PMIX_PREFIX/include" -L"$PMIX_PREFIX/lib" -Wl,-rpath,"$PMIX_PREFIX/lib" -lpmix -lpthread
+
             # roletool: a PMIx tool that asks the DVM for what only some users
             # may have - the scheduler role, a spawn naming another job as its
             # parent, a new session - so it can be run as a second user.
