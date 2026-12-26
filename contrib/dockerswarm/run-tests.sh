@@ -1203,9 +1203,9 @@ test_rmaps() {
 #     that forks the process, not by the tool.  The only place to see whether
 #     they were applied - and applied in the right order - is a REMOTE proc's
 #     own environment.
-#   - --output file=... is written by each daemon.  Its ':'-delimited
-#     qualifiers (raw, copy/nocopy) decide whether output is also copied back
-#     over the wire, so file-vs-stdout is a cross-daemon observation.
+#   - --output file=... is written once, where the launcher runs, from output
+#     every daemon forwards.  Which node the files are on, and whether a copy
+#     (copy/nocopy) reaches the terminal, are cross-daemon observations.
 #   - a job's personality is resolved again on every daemon (odls looks it up
 #     with detect_proxy from the job's personality list), so a personality
 #     the daemons cannot resolve is a launch-time failure, not a CLI one.
@@ -1373,25 +1373,25 @@ test_schizo() {
     # Without "pattern" the name is a stem PMIx annotates with the namespace
     # and rank.  With it, the name is the user's own and its '%' conversions
     # are expanded - including in the DIRECTORY part, which is why this is a
-    # multi-node case: each daemon creates the directory its own expansion
-    # names, and %h differs between them.
+    # multi-node case: %h is the node the process ran on, while prterun, on
+    # node1, writes the files of them all.
     for n in 1 2 3; do ON "$n" 'rm -rf /tmp/szpat' >/dev/null 2>&1; done
     out=$(RUN 'prterun --host node2:1,node3:1 -np 2 --map-by node \
                  --output "file=/tmp/szpat/%h/rank-%R:pattern" \
                  bash -c "echo PAT-\$PMIX_RANK"' 2>&1)
     f=0
     for n in 2 3; do
-        ON "$n" 'cat /tmp/szpat/node'"$n"'/rank-*.out 2>/dev/null' | grep -q '^PAT-' && f=$((f+1))
+        RUN 'cat /tmp/szpat/node'"$n"'/rank-*.out 2>/dev/null' | grep -q '^PAT-' && f=$((f+1))
     done
     [ "$f" = 2 ] \
-        && ok "each daemon expanded %h/%R and wrote under the directory it named" \
-        || bad "pattern expansion produced files on $f/2 nodes: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+        && ok "%h/%R named the node and rank of each process" \
+        || bad "pattern expansion named $f/2 of the processes' nodes: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
     # and the stream suffix is still appended, so stdout and stderr are split
     for n in 1 2 3; do ON "$n" 'rm -rf /tmp/szpat' >/dev/null 2>&1; done
     RUN 'prterun --host node2:1 -np 1 --output "file=/tmp/szpat/r%r:pattern" \
            bash -c "echo P-OUT; echo P-ERR 1>&2"' >/dev/null 2>&1
-    o=$(ON 2 'cat /tmp/szpat/r0.out 2>/dev/null')
-    e=$(ON 2 'cat /tmp/szpat/r0.err 2>/dev/null')
+    o=$(RUN 'cat /tmp/szpat/r0.out 2>/dev/null')
+    e=$(RUN 'cat /tmp/szpat/r0.err 2>/dev/null')
     [ "$(echo "$o" | tr -d '\r')" = "P-OUT" ] && [ "$(echo "$e" | tr -d '\r')" = "P-ERR" ] \
         && ok "the .out/.err suffix still splits the streams under a pattern" \
         || bad "pattern streams wrong (out='$o' err='$e')"
@@ -1409,8 +1409,8 @@ test_schizo() {
     # win and silently discarded the rest.  "copy" is the discriminator:
     # nocopy is also the default, so only asking for copy can tell whether
     # the qualifier was read at all.  Both orders must behave identically.
-    # Each rank's file is written by its own daemon, so this also checks the
-    # directive survived the wire.
+    # prterun writes both ranks' files, on node1, and the daemons that host
+    # the ranks write none: they used to leave a second copy of each.
     for q in "copy:raw" "raw:copy"; do
         for n in 1 2 3; do ON "$n" 'rm -rf /tmp/szout' >/dev/null 2>&1; done
         out=$(RUN "prterun --host node2:1,node3:1 -np 2 --map-by node \
@@ -1423,8 +1423,15 @@ test_schizo() {
         for n in 2 3; do
             ON "$n" 'grep -rl SZ-FILE-OK /tmp/szout 2>/dev/null | head -1' | grep -q . && f=$((f+1))
         done
-        [ "$f" = 2 ] && ok "--output file=...:$q wrote a file on each daemon" \
-                     || bad "--output file=...:$q produced files on $f/2 nodes"
+        n=$(RUN 'grep -rl SZ-FILE-OK /tmp/szout 2>/dev/null | wc -l' | tr -d ' \r')
+        if ! pmix_cap PMIX_CAP_IOF_DELIVER_LOCAL; then
+            skp "who writes --output file=...:$q (PMIx predates PMIX_CAP_IOF_DELIVER_LOCAL)"
+        else
+            [ "$n" = 2 ] && ok "--output file=...:$q wrote both ranks' files where prterun runs" \
+                         || bad "--output file=...:$q wrote $n/2 files where prterun runs"
+            [ "$f" = 0 ] && ok "...and no second copy where the ranks ran" \
+                         || bad "--output file=...:$q left a second copy on $f of the ranks' nodes"
+        fi
     done
     # and nocopy really does keep it off stdout
     for n in 1 2 3; do ON "$n" 'rm -rf /tmp/szout' >/dev/null 2>&1; done
@@ -4211,6 +4218,37 @@ test_prted() {
                 [ "$m" = 1 ] \
                     && ok "...and the daemon that does host a rank still wrote its file" \
                     || bad "output-to-file broke on the hosting daemon ($m files, expected 1)"
+            fi
+
+            # The output of a job spawned by one of the tool's processes
+            # goes where its parent's does.  The master relays the parent's to
+            # the daemon the parent's spawn came through, which it did not
+            # pass on to the child: with the tool, the parent and the child on
+            # three nodes, nothing the child wrote reached the tool.
+            out=$(ONT 3 'timeout -k 5 45 prun --host node1:1 -n 1 /opt/prte/prte/bin/childout node2 2>&1')
+            n=$(echo "$out" | grep -cE '^CHILD-(OUT|ERR)')
+            [ "$n" = 2 ] \
+                && ok "a tool on a non-master daemon was sent the output of a job its job spawned" \
+                || bad "a spawned job's output did not reach the tool ($n/2 lines): $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            if pmix_attr PMIX_IOF_FILE_WRITER; then
+                for i in 1 2 3; do ON $i 'rm -rf /tmp/childout; mkdir -p /tmp/childout' >/dev/null 2>&1; done
+                out=$(ONT 3 'timeout -k 5 45 prun --host node1:1 -n 1 /opt/prte/prte/bin/childout node2 /tmp/childout/X 2>&1')
+                n=$(ON 3 'cat /tmp/childout/X.* 2>/dev/null | grep -cE "^CHILD-(OUT|ERR)"' | tr -d ' \r')
+                m=0
+                for i in 1 2; do ON $i 'ls /tmp/childout 2>/dev/null' | grep -q . && m=$((m+1)); done
+                [ "$n" = 2 ] && [ "$m" = 0 ] \
+                    && ok "...and the file the spawned job asked for is where the tool runs, and only there" \
+                    || bad "the spawned job's file: $n/2 lines on the tool's node, files on $m other nodes: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+                # A job that is not to inherit sends the tool no output, but
+                # the tool still writes the files that job names.
+                for i in 1 2 3; do ON $i 'rm -rf /tmp/childout; mkdir -p /tmp/childout' >/dev/null 2>&1; done
+                out=$(ONT 3 'timeout -k 5 45 prun --host node1:1 --map-by :noinherit -n 1 /opt/prte/prte/bin/childout node2 /tmp/childout/X 2>&1')
+                n=$(ON 3 'cat /tmp/childout/X.* 2>/dev/null | grep -cE "^CHILD-(OUT|ERR)"' | tr -d ' \r')
+                m=$(echo "$out" | grep -cE '^CHILD-(OUT|ERR)')
+                [ "$n" = 2 ] && [ "$m" = 0 ] \
+                    && ok "...also when the spawned job does not inherit, and the tool's terminal stays quiet" \
+                    || bad "a job that does not inherit: $n/2 lines in its file, $m on the terminal: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+                for i in 1 2 3; do ON $i 'rm -rf /tmp/childout' >/dev/null 2>&1; done
             fi
 
             # What the master writes about a job ITSELF - the map, the

@@ -969,12 +969,34 @@ void prte_rmaps_base_map_job(int fd, short args, void *cbdata)
                  * only to say NO: absence of the attribute, like absence
                  * of PMIX_IOF_INHERIT, means the job inherits. */
                 prte_set_bool_attribute(&jdata->attributes, PRTE_JOB_NO_IOF_INHERIT, PRTE_ATTR_GLOBAL, true);
-            } else if (NULL != iof_parent) {
+            }
+            /* Relay it even so: the tool that launched the parent also
+             * writes the output files this job names, if any, and only PMIx
+             * knows that. The server the output arrives at gives a tool
+             * nothing the attribute above says it is not to have. */
+            if (NULL != iof_parent) {
                 rc = pmix_bitmap_copy(&jdata->iof_daemons, &iof_parent->iof_daemons);
                 if (PMIX_SUCCESS != rc) {
                     /* not fatal to the launch - the job simply starts with
                      * no inherited watchers, which is what it had before */
                     PMIX_ERROR_LOG(rc);
+                }
+                /* The parent's set does not name the daemon of the tool
+                 * that launched the parent: the relay serves that one from
+                 * the parent's originator, and the child's originator is
+                 * the daemon of the process that spawned it. Add it here,
+                 * or the tool is never sent this job's output. STRICT, and
+                 * the daemon namespace only, for the reasons given in
+                 * prte_iof_hnp_relay_to_tool() */
+                if (prte_job_requested_by_tool(iof_parent) &&
+                    PMIX_RANK_IS_VALID(iof_parent->originator.rank) &&
+                    PMIX_CHECK_NSPACE_STRICT(iof_parent->originator.nspace,
+                                             PRTE_PROC_MY_NAME->nspace)) {
+                    rc = pmix_bitmap_set_bit(&jdata->iof_daemons,
+                                             (int) iof_parent->originator.rank);
+                    if (PMIX_SUCCESS != rc) {
+                        PMIX_ERROR_LOG(rc);
+                    }
                 }
             }
         } else {

@@ -380,7 +380,7 @@ need a relay through the master, which is the only process that can route:
 | tool's stdin → the job | tool → its daemon's `push_stdin` → RML (`IOF_HNP`, stream `STDIN`) → HNP's `push_stdin` → hosting daemon → proc's stdin pipe |
 | the job's output → tool | hosting daemon → RML (`IOF_HNP`) → HNP → `relay_to_tool` → RML (`IOF_PROXY`, stream `STDOUT`/`STDERR`) → tool's daemon → `PMIx_server_IOF_deliver` → tool |
 
-Two things make the output half less obvious than it looks:
+Three things make the output half less obvious than it looks:
 
 - **Part of it already works, which is what hides the rest.** A daemon
   hands its own procs' output to its own PMIx server as well as forwarding
@@ -397,6 +397,17 @@ Two things make the output half less obvious than it looks:
   not relay at all (`PRTE_PMIX_IOF_DELIVER_LOCAL`, set by
   [`config/prte_setup_pmix.m4`](../../../config/prte_setup_pmix.m4)) rather
   than relay unsafely.
+- **A daemon does not emit its own procs' output either**, for the same
+  reason and by the same directive (`iof_prted_read.c`). `--output file=` is
+  written once, from what every daemon forwards: by the tool that launched
+  the job, or else by the HNP — `prterun` itself, or the master of a DVM
+  running a job nobody is attached to. Each file used to be written on the
+  proc's node as well.
+
+A job spawned by another job's proc has its output sent where its parent's
+goes. The mapper copies the parent's `iof_daemons` to it, and adds the daemon
+the parent's own launching tool is attached to: that one is served from the
+parent's `originator`, which the child does not share.
 
 Who the tool's daemon is comes from `jdata->originator`. On the master that
 field is the **daemon that relayed the spawn** — `plm_base_receive`
