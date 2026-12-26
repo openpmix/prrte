@@ -40,6 +40,7 @@
  *
  *   spawnloop [--iters N] [--kids N] [--apps N] [--self] [--child] [--hold S]
  *             [--cmd PATH]
+ *   spawnloop --events PATH|stop
  *
  * --self makes EVERY rank spawn on its own, and connect only to the children
  * it asked for - the shape MPI_Comm_spawn_multiple on COMM_SELF produces, and
@@ -58,6 +59,12 @@
  * alive on its node, across every job there, so it takes three overlapping
  * jobs to show whether the runtime is handing out duplicates.
  *
+ * --events spawns PATH once and says which of the events the runtime raises
+ * about a launch came to us, and whether each came before PMIx_Spawn returned.
+ * "stop" spawns this binary held in PMIx_Init for a debugger instead. Run from
+ * a shell it attaches to the daemon on its node as a tool; launched as a job it
+ * is an application process.
+ *
  * Output lines, all prefixed SPWN so the harness can grep:
  *
  *   SPWN PARENT <rank> HOST <hostname> NODERANK <nr>
@@ -65,6 +72,8 @@
  *   SPWN ITER <i> OK <child nspace> <seconds>
  *   SPWN FAIL <what> <iter> <status string>
  *   SPWN DONE <iterations completed>
+ *   SPWN EVENT <event> BEFORE|AFTER
+ *   SPWN SPAWNED <status string>
  *
  * A hang is a failure too, and the harness times the whole run out; the
  * per-iteration line is what tells you which iteration it hung on.
@@ -78,6 +87,7 @@
 #include <unistd.h>
 
 #include <pmix.h>
+#include <pmix_tool.h>
 
 static pmix_proc_t myproc;
 
@@ -154,6 +164,73 @@ static int be_child(void)
     return 0;
 }
 
+static volatile bool spawn_returned = false;
+
+static void launch_event(size_t id, pmix_status_t status, const pmix_proc_t *source,
+                         pmix_info_t info[], size_t ninfo, pmix_info_t *results, size_t nresults,
+                         pmix_event_notification_cbfunc_fn_t cbfunc, void *cbdata)
+{
+    (void) id;
+    (void) source;
+    (void) info;
+    (void) ninfo;
+    (void) results;
+    (void) nresults;
+    printf("SPWN EVENT %s %s\n", PMIx_Error_string(status), spawn_returned ? "AFTER" : "BEFORE");
+    fflush(stdout);
+    if (NULL != cbfunc) {
+        cbfunc(PMIX_EVENT_ACTION_COMPLETE, NULL, 0, NULL, NULL, cbdata);
+    }
+}
+
+/* spawn one job, and say what we were told about its launch */
+static int show_events(const char *cmd, const char *self)
+{
+    pmix_status_t codes[] = {PMIX_ERR_JOB_FAILED_TO_LAUNCH, PMIX_LAUNCH_COMPLETE,
+                             PMIX_EVENT_JOB_START, PMIX_READY_FOR_DEBUG};
+    bool client = (NULL != getenv("PMIX_NAMESPACE"));
+    bool stop = (0 == strcmp(cmd, "stop"));
+    pmix_nspace_t nspace;
+    pmix_info_t info;
+    pmix_app_t *app;
+    pmix_status_t rc;
+    size_t n;
+
+    rc = client ? PMIx_Init(&myproc, NULL, 0) : PMIx_tool_init(&myproc, NULL, 0);
+    if (PMIX_SUCCESS != rc) {
+        printf("SPWN FAIL events-init 0 %s\n", PMIx_Error_string(rc));
+        return 1;
+    }
+    /* a handler for each: they are not delivered to a default handler */
+    for (n = 0; n < sizeof(codes) / sizeof(codes[0]); n++) {
+        PMIx_Register_event_handler(&codes[n], 1, NULL, 0, launch_event, NULL, NULL);
+    }
+
+    PMIX_APP_CREATE(app, 1);
+    app->cmd = strdup(stop ? self : cmd);
+    app->maxprocs = 1;
+    PMIx_Argv_append_nosize(&app->argv, app->cmd);
+    if (stop) {
+        PMIx_Argv_append_nosize(&app->argv, "--hold");
+        PMIx_Argv_append_nosize(&app->argv, "1");
+    }
+    PMIX_INFO_LOAD(&info, PMIX_DEBUG_STOP_IN_INIT, NULL, PMIX_BOOL);
+    rc = PMIx_Spawn(stop ? &info : NULL, stop ? 1 : 0, app, 1, nspace);
+    spawn_returned = true;
+    printf("SPWN SPAWNED %s\n", PMIx_Error_string(rc));
+    fflush(stdout);
+    PMIX_APP_FREE(app, 1);
+
+    /* long enough for one that comes later */
+    sleep(3);
+    if (client) {
+        PMIx_Finalize(NULL, 0);
+    } else {
+        PMIx_tool_finalize();
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     pmix_proc_t procs[2];
@@ -161,7 +238,7 @@ int main(int argc, char **argv)
     pmix_status_t rc;
     char nsp2[PMIX_MAX_NSLEN + 1];
     char selfpath[4096];
-    const char *cmd = NULL;
+    const char *cmd = NULL, *events = NULL;
     ssize_t len;
     int iters = 25, kids = 2, hold = 0, napps = 1, nfailed = 0, i, n;
     size_t a;
@@ -187,9 +264,12 @@ int main(int argc, char **argv)
             hold = atoi(argv[++n]);
         } else if (0 == strcmp(argv[n], "--cmd") && n + 1 < argc) {
             cmd = argv[++n];
+        } else if (0 == strcmp(argv[n], "--events") && n + 1 < argc) {
+            events = argv[++n];
         } else {
             fprintf(stderr, "usage: %s [--iters N] [--kids N] [--apps N] "
-                            "[--child] [--hold S] [--orphan] [--cmd PATH]\n", argv[0]);
+                            "[--child] [--hold S] [--orphan] [--cmd PATH] "
+                            "[--events PATH|stop]\n", argv[0]);
             return 1;
         }
     }
@@ -217,6 +297,10 @@ int main(int argc, char **argv)
         return 1;
     }
     selfpath[len] = '\0';
+
+    if (NULL != events) {
+        return show_events(events, selfpath);
+    }
 
     if (PMIX_SUCCESS != (rc = PMIx_Init(&myproc, NULL, 0))) {
         printf("SPWN FAIL parent-init 0 %s\n", PMIx_Error_string(rc));

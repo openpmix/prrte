@@ -233,8 +233,11 @@ DVM uses. That helper deliberately takes values rather than
 `prte_job_t`/`prte_proc_t`/`prte_app_context_t`, precisely so a tool — which
 has none of them — can call it.
 
-Both deliveries use the blocking form on purpose: the write has to be queued
-before the response, or the requestor is gone when it arrives. The report is
+Either way the write has to be queued before the response, or the requestor is
+gone when it arrives. On the master's own node that is what the blocking form
+is for; a requestor on another node is reached through its own daemon, to
+which `prte_pmix_server_notify_requester()` sends the event ahead of the
+response. The report is
 single-shot (`PRTE_JOB_FLAG_ERR_REPORTED`, claimed here so the later job-end
 path cannot repeat it in the DVM's voice), and a job that launched and
 *then* failed never reaches this path at all — its response was already sent,
