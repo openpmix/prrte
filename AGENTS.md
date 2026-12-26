@@ -951,15 +951,16 @@ or process. The marker also serves its original purpose of breaking the
 xcast echo loop (an event broadcast to every daemon must not be
 re-injected and re-broadcast when it arrives).
 
-The requesters/targets of these notifications are tools connected to
-**this** HNP, so local delivery is sufficient and the marker is always
-correct. Omit it only when the event genuinely must reach processes on
-**other** daemons — and in that case never originate it with a blocking
-`PMIx_Notify_event` on the progress thread (use the non-blocking form
-with a real completion callback instead). Getting this wrong produces an
-intermittent, hard-to-trace hang: the symptom is a wedged progress
-thread (`futex_wait_queue`, event base idle) that stops servicing
-everything, including new `PMIx_tool_init` connections.
+An event raised this way reaches only the clients of **this** daemon's PMIx
+server. The process that asked for a job may be a client of any other, so an
+event for it goes through `prte_pmix_server_notify_requester()`, which passes
+it to the daemon that relayed the request; the marker is needed there too.
+Omit the marker only when the event must be broadcast to every daemon — and
+in that case never originate it with a blocking `PMIx_Notify_event` on the
+progress thread (use the non-blocking form with a real completion callback
+instead). Getting this wrong produces an intermittent, hard-to-trace hang:
+the symptom is a wedged progress thread (`futex_wait_queue`, event base idle)
+that stops servicing everything, including new `PMIx_tool_init` connections.
 
 ---
 
