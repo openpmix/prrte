@@ -512,23 +512,6 @@ AC_DEFUN([PRTE_CHECK_PMIX],[
                        [$prte_pmix_nspace_update],
                        [Whether PMIx_server_register_nspace takes PMIX_NSPACE_UPDATE to mark an update])
 
-    AC_MSG_CHECKING([for LTO compatibility])
-    PRTE_CHECK_PMIX_CAP([LTO],
-                        [PRTE_PMIX_LTO_CAPABILITY=1
-                         AC_MSG_RESULT([yes])],
-                        [AC_MSG_RESULT([no])
-                         AC_MSG_WARN([Your PMIx version either does not have])
-                         AC_MSG_WARN([the capabilities feature or does not])
-                         AC_MSG_WARN([include the PMIX_CAP_LTO capability flag])
-                         AC_MSG_WARN([This build will not be compatible with the])
-                         AC_MSG_WARN([LTO optimizer. All LTO-related flags will])
-                         AC_MSG_WARN([be removed from the build])
-                         PRTE_PMIX_LTO_CAPABILITY=0])
-
-    AC_DEFINE_UNQUOTED([PRTE_PMIX_LTO_CAPABILITY],
-                       [$PRTE_PMIX_LTO_CAPABILITY],
-                       [Whether or not PMIx has the LTO capability flag set])
-
     dnl The elastic-DVM completion contract directs two PMIx events at the
     dnl process that requested a DVM size change: PMIX_DVM_IS_READY on success
     dnl and PMIX_ERR_DVM_MOD on failure.  These are plain #define'd status
