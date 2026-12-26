@@ -44,14 +44,27 @@ Supported values include:
 * ``MERGE-STDERR-TO-STDOUT`` merges stderr into stdout
 
 * ``DIR=DIRNAME`` redirects output from application processes into
-  ``DIRNAME/job/rank/std[out,err,diag]``. The provided name will be
-  converted to an absolute path
+  ``DIRNAME/<namespace>/rank.<rank>/std[out,err,diag]``. The provided name
+  will be converted to an absolute path
 
-* ``FILE=FILENAME`` redirects output from application processes into
-  ``filename.rank``. The provided name will be converted to an absolute
-  path
+* ``FILE=FILENAME`` redirects output from application processes into two
+  files per process, ``FILENAME.<namespace>.<rank>.out`` and
+  ``FILENAME.<namespace>.<rank>.err``. The rank is zero-padded to the width
+  of the job's largest rank. The provided name will be converted to an
+  absolute path. To choose the names yourself, see ``PATTERN`` below
 
 Only one of ``DIR`` and ``FILE`` may be given.
+
+The files are written on the node where ``prun`` or ``prterun`` runs,
+whichever nodes the processes are on, so the file system does not have to be
+shared. ``prun`` has to stay attached to the job for its files to be written.
+
+A job that one of the processes spawns is written there too. If its spawn
+request names no files, it has files like those of the job that spawned it,
+with its own namespace in their names |mdash| or it shares the same file, if a
+``PATTERN`` gives the two the same name. The other choices given to
+``--output``, such as ``TAG``, apply to it as well unless its spawn request
+says otherwise.
 
 Supported qualifiers include:
 

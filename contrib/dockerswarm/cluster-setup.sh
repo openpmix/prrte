@@ -130,6 +130,7 @@ jobend     contrib/dockerswarm/jobend.c
 pmixloop   contrib/dockerswarm/pmixloop.c
 faulty     contrib/dockerswarm/faulty.c
 envspawn   contrib/dockerswarm/envspawn.c
+childout   contrib/dockerswarm/childout.c
 roletool   contrib/dockerswarm/roletool.c
 peerinfo   contrib/dockerswarm/peerinfo.c
 slotinfo   contrib/dockerswarm/slotinfo.c

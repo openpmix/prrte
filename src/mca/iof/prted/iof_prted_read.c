@@ -57,6 +57,33 @@ static void lkcbfunc(pmix_status_t status, void *cbdata)
     PMIX_RELEASE(p);
 }
 
+/* Our own processes' output goes to our PMIx server for the tools attached
+ * to us, and to the HNP. The HNP is sent every process's output, so it is the
+ * one to write what the job's output directives call for: with --output
+ * file=, writing here too left a copy of each file on the node the process
+ * ran on, beside the one the HNP or the job's launcher wrote. Without a PMIx
+ * that can be told so for a delivery, both are still written. */
+static const pmix_info_t *deliver_directives(size_t *ndirs)
+{
+#if PRTE_PMIX_IOF_DELIVER_LOCAL
+    static pmix_info_t not_here;
+    static bool ready = false;
+    bool flag = false;
+
+    /* PMIx reads this on its own thread after we return, so it has to
+     * outlive the call - one static, built once, serves every delivery */
+    if (!ready) {
+        PMIX_INFO_LOAD(&not_here, PMIX_IOF_LOCAL_OUTPUT, &flag, PMIX_BOOL);
+        ready = true;
+    }
+    *ndirs = 1;
+    return &not_here;
+#else
+    *ndirs = 0;
+    return NULL;
+#endif
+}
+
 void prte_iof_prted_read_handler(int fd, short event, void *cbdata)
 {
     prte_iof_read_event_t *rev = (prte_iof_read_event_t *) cbdata;
@@ -67,6 +94,8 @@ void prte_iof_prted_read_handler(int fd, short event, void *cbdata)
     prte_iof_proc_t *proct = (prte_iof_proc_t *) rev->proc;
     prte_iof_deliver_t *p;
     pmix_iof_channel_t pchan;
+    const pmix_info_t *dirs;
+    size_t ndirs;
     pmix_status_t prc;
     PRTE_HIDE_UNUSED_PARAMS(event);
 
@@ -127,7 +156,8 @@ void prte_iof_prted_read_handler(int fd, short event, void *cbdata)
     } else {
         memcpy(p->bo.bytes, data, numbytes);
         p->bo.size = numbytes;
-        prc = PMIx_server_IOF_deliver(&p->source, pchan, &p->bo, NULL, 0, lkcbfunc, (void*)p);
+        dirs = deliver_directives(&ndirs);
+        prc = PMIx_server_IOF_deliver(&p->source, pchan, &p->bo, dirs, ndirs, lkcbfunc, (void*)p);
         if (PMIX_SUCCESS != prc) {
             PMIX_ERROR_LOG(prc);
             PMIX_RELEASE(p);
