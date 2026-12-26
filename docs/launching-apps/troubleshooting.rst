@@ -102,6 +102,29 @@ or set ``PMIX_MCA_ptl_base_legacy_peers=1`` in the environment of
 ``prte`` or ``prterun``. Either reaches every daemon of the DVM. The
 alternative is to rebuild the application against PMIx v7.0 or later.
 
+An older ``prun`` does not connect, or does not return
+------------------------------------------------------
+
+Use the ``prun`` that comes with the PRRTE running the DVM. One from an
+earlier PRRTE release can fail against a newer DVM in two ways:
+
+* It reports ``prun failed to initialize, likely due to no DVM being
+  available`` although the DVM is running. A ``prun`` built against a
+  PMIx earlier than v7.0 can connect only when legacy peers are turned
+  on, as described above.
+
+* Its job runs and ends, but ``prun`` never returns. Releases before
+  v3.0.14, and those of the v4 series, sent the ``PMIX_NOTIFY_COMPLETION``
+  directive, which asks to be told when the job ends, with a value that
+  was never set. When that value happens to be *false*, a v5.0 or later
+  DVM does as it was asked and sends no notice when the job succeeds, so
+  ``prun`` waits forever. Earlier DVMs ignored the directive.
+
+  The DVM cannot correct for this, as it cannot tell such a request from
+  that of a tool that does not want the notice. If the ``prun`` that
+  comes with the DVM cannot be used, use one from v3.0.14 or later in
+  the v3.0 series.
+
 Problems when running across multiple hosts
 -------------------------------------------
 
