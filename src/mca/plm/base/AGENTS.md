@@ -249,9 +249,7 @@ jobs' apps, through `session->jobs`: a job is there from the moment it is
 accepted, while `prte_pmix_server_globals.psets` has its sets only once it is
 registered, several events later, and two requests could both pass in
 between. The sets defined at run time have no app to name them, so those it
-does take from `psets`. A request
-that adds procs to a running job is in no session's list, so its names are
-checked again as its apps join the job (`begin()` in `plm_base_job_grow.c`).
+does take from `psets`.
 
 **A spawn request arrives with no namespace — so name it, first thing.**
 The requester cannot name what it sends: the jobid counter is the HNP's,

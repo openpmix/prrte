@@ -997,80 +997,6 @@ static bool slice_rendezvous(prte_odls_jcaddy_t *cd)
     return true;
 }
 
-/* A launch message for a job this daemon already holds is a grow
- * (PMIx_Spawn with PMIX_SPAWN_ADD_TO_NSPACE): it carries the whole job as it
- * now is, and the ranks from first_rank on are the ones being added.  Those,
- * and the apps they belong to, join the job object we have - which is the
- * one our local children, our PMIx registration and everything else here
- * already point at - and the copy that brought them is dropped.  The procs
- * are wired to their nodes by the caller, like those of any launch.
- *
- * The last of the job's procs here may have ended already: state/prted then
- * reported that to the master and released the job's map, keeping the object.
- * The message reaches every daemon, so this is so whether or not any of the
- * new procs are ours. The job then takes the map that came with the message,
- * every proc is wired to its node again by the caller - what we tell our PMIx
- * server describes them all, those that have ended included - and the end of
- * the procs it has here from now on is there to be reported. */
-static int merge_grow(prte_job_t *jdata, prte_job_t *update, uint32_t first_rank)
-{
-    prte_app_context_t *app;
-    prte_proc_t *pptr;
-    int n, rc;
-
-    if (PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_TERM_NOTIFIED)) {
-        if (NULL == update->map) {
-            return PRTE_ERR_BAD_PARAM;
-        }
-        if (NULL != jdata->map) {
-            PMIX_RELEASE(jdata->map);
-        }
-        jdata->map = update->map;
-        update->map = NULL;
-        /* the nodes are counted as the procs are wired to them */
-        jdata->map->num_nodes = 0;
-        for (n = 0; n < jdata->procs->size; n++) {
-            pptr = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, n);
-            if (NULL != pptr) {
-                /* the backpointer is borrowed, not retained */
-                pptr->node = NULL;
-            }
-        }
-        prte_remove_attribute(&jdata->attributes, PRTE_JOB_TERM_NOTIFIED);
-    }
-
-    for (n = 0; n < update->apps->size; n++) {
-        app = (prte_app_context_t *) pmix_pointer_array_get_item(update->apps, n);
-        if (NULL == app || NULL != pmix_pointer_array_get_item(jdata->apps, app->idx)) {
-            continue;
-        }
-        PMIX_RETAIN(app);
-        rc = pmix_pointer_array_set_item(jdata->apps, app->idx, app);
-        if (PMIX_SUCCESS != rc) {
-            PMIX_RELEASE(app);
-            return prte_pmix_convert_status(rc);
-        }
-        jdata->num_apps++;
-    }
-    for (n = 0; n < update->procs->size; n++) {
-        pptr = (prte_proc_t *) pmix_pointer_array_get_item(update->procs, n);
-        if (NULL == pptr || pptr->name.rank < first_rank ||
-            NULL != pmix_pointer_array_get_item(jdata->procs, pptr->name.rank)) {
-            continue;
-        }
-        PMIX_RETAIN(pptr);
-        rc = pmix_pointer_array_set_item(jdata->procs, pptr->name.rank, pptr);
-        if (PMIX_SUCCESS != rc) {
-            PMIX_RELEASE(pptr);
-            return prte_pmix_convert_status(rc);
-        }
-    }
-    jdata->num_procs = update->num_procs;
-    prte_set_attribute(&jdata->attributes, PRTE_JOB_GROW_RANK, PRTE_ATTR_LOCAL,
-                       &first_rank, PMIX_UINT32);
-    return PRTE_SUCCESS;
-}
-
 int prte_odls_base_default_construct_child_list(pmix_data_buffer_t *buffer, pmix_nspace_t *job,
                                                 prte_odls_base_fork_local_proc_fn_t fork_local)
 {
@@ -1091,9 +1017,6 @@ int prte_odls_base_default_construct_child_list(pmix_data_buffer_t *buffer, pmix
     pmix_envar_t envt;
     char *tmp;
     prte_job_pack_mode_t mode = PRTE_JOB_PACK_ALL;
-    prte_job_t *existing = NULL;
-    uint32_t grow_rank, *grptr = &grow_rank;
-    bool grow;
 
     PMIX_OUTPUT_VERBOSE((5, prte_odls_base_framework.framework_output,
                          "%s odls:constructing child list", PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
@@ -1146,31 +1069,15 @@ int prte_odls_base_default_construct_child_list(pmix_data_buffer_t *buffer, pmix
             rc = PRTE_ERR_NOT_FOUND;
             goto REPORT_ERROR;
         }
-        /* the job we hold is the one our PMIx server was given when it
-         * launched, should it now be growing */
-        existing = jdata;
         if (NULL == jdata->schizo) {
             prte_show_help_job(jdata, "help-schizo-base.txt", "no-proxy", true,
                                prte_tool_basename, "NULL");
             rc = PRTE_ERR_NOT_FOUND;
             goto REPORT_ERROR;
         }
-    } else if (NULL != (existing = prte_get_job_data_object(jdata->nspace)) &&
-               prte_get_attribute(&jdata->attributes, PRTE_JOB_GROW_RANK,
-                                  (void **) &grptr, PMIX_UINT32)) {
-        /* procs being added to a job we already hold - see merge_grow */
-        rc = merge_grow(existing, jdata, grow_rank);
-        jdata->index = -1;
-        PMIX_RELEASE(jdata);
-        jdata = existing;
-        if (PRTE_SUCCESS != rc) {
-            PRTE_ERROR_LOG(rc);
-            goto REPORT_ERROR;
-        }
     } else {
         /* The launch message is what gives a daemon this job, so the
-         * namespace has to be free - unless the job is growing, above.  If
-         * it is not, the copy we just unpacked
+         * namespace has to be free.  If it is not, the copy we just unpacked
          * - the one holding our procs - is not the one the rest of the launch
          * will find by name: launch_local looks the job up, gets the other
          * copy, sees no local procs and forks nothing, and the job waits
@@ -1209,9 +1116,6 @@ int prte_odls_base_default_construct_child_list(pmix_data_buffer_t *buffer, pmix
             free(tmp);
         }
     }
-
-    /* procs being added to a job that is running - see merge_grow */
-    grow = prte_get_attribute(&jdata->attributes, PRTE_JOB_GROW_RANK, NULL, PMIX_UINT32);
 
     /* unpack the byte object containing any application setup info - there
      * might not be any, so it isn't an error if we don't find things */
@@ -1264,12 +1168,6 @@ int prte_odls_base_default_construct_child_list(pmix_data_buffer_t *buffer, pmix
          * applied in is the value the process ends up with. */
         for (m = ninfo; m > 0; m--) {
             size_t idx = m - 1;
-            /* a job we already hold was given these when it launched, and
-             * still has them: adding them again would apply a prepend or
-             * append twice to the procs it is now adding */
-            if (grow && NULL != existing) {
-                break;
-            }
             pmix_info_t *iptr = &info[idx];
             bool is_unset = (0 == strcmp(iptr->key, PMIX_UNSET_ENVAR));
             bool is_envar = (0 == strcmp(iptr->key, PMIX_SET_ENVAR)
@@ -1318,19 +1216,6 @@ int prte_odls_base_default_construct_child_list(pmix_data_buffer_t *buffer, pmix
         }
     }
 
-    /* A growing job has procs here already, wired to their nodes when they
-     * were launched, and nodes in its map.  Only the procs being added are
-     * wired below, and a node they land on that the job already uses is
-     * already in its map. */
-    if (grow && !PRTE_PROC_IS_MASTER) {
-        for (n = 0; n < jdata->map->nodes->size; n++) {
-            node = (prte_node_t *) pmix_pointer_array_get_item(jdata->map->nodes, n);
-            if (NULL != node) {
-                PRTE_FLAG_SET(node, PRTE_NODE_FLAG_MAPPED);
-            }
-        }
-    }
-
     /* now that the node array in the job map and jdata are completely filled out,
      * we need to "wireup" the procs to their nodes so other utilities can
      * locate them */
@@ -1342,7 +1227,7 @@ int prte_odls_base_default_construct_child_list(pmix_data_buffer_t *buffer, pmix
             /* not ready for use yet */
             continue;
         }
-        if (!PRTE_PROC_IS_MASTER && NULL == pptr->node) {
+        if (!PRTE_PROC_IS_MASTER) {
             /* connect the proc to its node here */
             pmix_output_verbose(5, prte_odls_base_framework.framework_output,
                                 "%s GETTING DAEMON FOR PROC %s WITH PARENT %s",
@@ -1416,13 +1301,6 @@ int prte_odls_base_default_construct_child_list(pmix_data_buffer_t *buffer, pmix
         if (NULL != node) {
             PRTE_FLAG_UNSET(node, PRTE_NODE_FLAG_MAPPED);
         }
-    }
-
-    /* our PMIx server holds this job already, so what it is told now is
-     * an update of it */
-    if (grow && NULL != existing) {
-        prte_set_bool_attribute(&jdata->attributes, PRTE_JOB_NSPACE_UPDATE,
-                                PRTE_ATTR_LOCAL, true);
     }
 
     /* create the caddy that carries the launch through the
