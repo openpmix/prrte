@@ -355,6 +355,10 @@ not interchangeable:
 | `PMIX_LAUNCH_COMPLETE` | the launch proxy of a tool-requested (`PRTE_JOB_DVM_JOB`) spawn | **success only** — the event says the job is running, and a tool is entitled to read it that way |
 | the spawn response (status + nspace + room) | the originator, locally or over `PRTE_RML_TAG_LAUNCH_RESP` | always; this is what releases `PMIx_Spawn` |
 
+Both events go through `prte_pmix_server_notify_requester()`, since the
+requester may be a client of another daemon's PMIx server, which ours cannot
+reach.
+
 `PRTE_JOB_SPAWN_NOTIFIED` makes the whole thing single-shot on both the
 local and the relayed path.
 

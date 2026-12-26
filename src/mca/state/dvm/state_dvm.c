@@ -558,8 +558,7 @@ static void job_started(int fd, short args, void *cbdata)
         /* provide the timestamp */
         PMIX_INFO_LOAD(&iptr[3], PMIX_EVENT_TIMESTAMP, &timestamp, PMIX_TIME);
         PMIX_INFO_LOAD(&iptr[4], "prte.notify.donotloop", NULL, PMIX_BOOL);
-        PMIx_Notify_event(PMIX_EVENT_JOB_START, &prte_process_info.myproc, PMIX_RANGE_CUSTOM, iptr,
-                          5, NULL, NULL);
+        prte_pmix_server_notify_requester(jdata, PMIX_EVENT_JOB_START, iptr, 5);
         PMIX_INFO_FREE(iptr, 5);
     }
 
@@ -646,8 +645,7 @@ static void ready_for_debug(int fd, short args, void *cbdata)
     }
     PMIX_INFO_LIST_RELEASE(tinfo);
 
-    PMIx_Notify_event(PMIX_READY_FOR_DEBUG, PRTE_PROC_MY_NAME, PMIX_RANGE_CUSTOM, iptr,
-                      ninfo, NULL, NULL);
+    prte_pmix_server_notify_requester(jdata, PMIX_READY_FOR_DEBUG, iptr, ninfo);
     PMIX_INFO_FREE(iptr, ninfo);
 
 DONE:

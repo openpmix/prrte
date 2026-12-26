@@ -2259,7 +2259,14 @@ it is enforced here:
   returns `PMIX_OPERATION_SUCCEEDED` synchronously without
   thread-shifting. Without it, a *blocking* `PMIx_Notify_event` issued
   from the progress thread deadlocks against its own deferred upcall.
-- It also breaks the xcast echo: `pmix_server_notify()` (the RML receive)
+- An event for the process that asked for a job is raised with
+  `prte_pmix_server_notify_requester()`. `PMIx_Notify_event` with the marker
+  reaches only our own PMIx server's clients, and the requester may be
+  another daemon's: the helper then sends the event to that daemon
+  (`jdata->originator`) on `PRTE_RML_TAG_NOTIFICATION`. It goes ahead of the
+  spawn response, which takes the same route, so the requester has the event
+  before its `PMIx_Spawn` returns.
+- The marker also breaks the xcast echo: `pmix_server_notify()` (the RML receive)
   broadcasts to every daemon including the originator, and the originator
   must update its group registry but must not re-notify its own clients.
 

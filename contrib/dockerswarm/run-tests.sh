@@ -10531,6 +10531,49 @@ test_errmgr() {
         && ok "a daemon that cannot start is still reported as one (rc=$rc)" \
         || bad "a daemon that could not start was not reported (rc=$rc): $(echo "$out" | tr '\n' ' ' | tail -c 250)"
     cleanup_swarm
+
+    banner "errmgr: whoever asked for a launch hears how it went, from any node"
+    # The master raises an event for the requester of a launch: why it failed,
+    # which prun turns into its message, or that it started, is complete, or is
+    # stopped for a debugger.  The requester is a client of its own daemon's
+    # PMIx server, so off the master's node the event has to be passed to that
+    # daemon.  It used to be raised at the master alone, and a prun anywhere
+    # else said only that PMIx_Spawn failed.  It has to come before the answer
+    # to the spawn, too, or prun has gone when it arrives.  Both nodes are
+    # asked the same things: node1 is what node2 has to match.
+    if ! prted_dvm_start 'node1:4,node2:4,node3:4'; then
+        bad "could not start a DVM for the launch event tests"
+        cleanup_swarm
+        return
+    fi
+    for n in 1 2; do
+        out=$(ONT $n 'timeout -k 5 45 prun --host node3:1 -n 1 /nonexistent/prte-no-such-cmd 2>&1; echo RC=$?')
+        c=$(echo "$out" | grep -c 'Executable: */nonexistent/prte-no-such-cmd')
+        [ "$c" = 1 ] && echo "$out" | grep -q 'Node: *node3' && ! echo "$out" | grep -q 'RC=0' \
+            && ok "a prun on node$n is told what could not be started, and where" \
+            || bad "a prun on node$n was told $c times what could not be started: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+
+        out=$(ONT $n "timeout -k 5 45 $SL --events /nonexistent/prte-no-such-cmd" 2>&1)
+        echo "$out" | grep -q 'SPWN EVENT PMIX_ERR_JOB_FAILED_TO_LAUNCH BEFORE' \
+            && ok "...as is any tool there, before its spawn returns" \
+            || bad "a tool on node$n had no failure event before its spawn returned: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+
+        out=$(ONT $n "timeout -k 5 45 prun --host node$n:1 -n 1 $SL --events /nonexistent/prte-no-such-cmd" 2>&1)
+        echo "$out" | grep -q 'SPWN EVENT PMIX_ERR_JOB_FAILED_TO_LAUNCH BEFORE' \
+            && ok "...and an application process there" \
+            || bad "an application process on node$n had no failure event: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+
+        out=$(ONT $n "timeout -k 5 45 $SL --events stop" 2>&1)
+        echo "$out" | grep -q 'SPWN EVENT PMIX_EVENT_JOB_START ' \
+            && echo "$out" | grep -q 'SPWN EVENT PMIX_LAUNCH_COMPLETE BEFORE' \
+            && ok "a tool on node$n is told that its job started and is launched" \
+            || bad "a tool on node$n was not told of its launch: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        echo "$out" | grep -q 'SPWN EVENT PMIX_READY_FOR_DEBUG' \
+            && ok "...and that it is stopped for a debugger" \
+            || bad "a tool on node$n was not told its job is stopped: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    done
+    RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+    cleanup_swarm
 }
 
 ########################################################################
