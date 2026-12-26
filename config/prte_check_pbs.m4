@@ -26,41 +26,30 @@
 
 # PRTE_SETUP_PBS
 # --------------------------------------------------------
-# Decide, once, whether PBS support is being built: --with-pbs, or
-# --with-tm, which asks for PBS daemon launch and so for PBS support as
-# well. Sets prte_check_pbs_happy. Everything that needs the answer gets it
+# Decide, once, whether PBS support is being built, and find what it
+# needs. --with-pbs asks for both halves of it: ras/pbs, which reads the
+# job's allocation, and plm/tm, which starts the daemons as tasks of the
+# job. The first needs nothing of PBS's to build. The second runs a helper
+# program that calls PBS's TM API, so it needs tm.h and libpbs.
+#
+# Sets prte_check_pbs_happy, and prte_pbs_CPPFLAGS, prte_pbs_LDFLAGS and
+# prte_pbs_LIBS for the helper. Everything that needs the answer gets it
 # through PRTE_CHECK_PBS, which requires this, so the components that ask
 # - ras/pbs and plm/tm - may be configured in either order.
 AC_DEFUN([PRTE_SETUP_PBS],[
     AC_ARG_WITH([pbs],
-           [AS_HELP_STRING([--with-pbs],
-                           [Build PBS support (default: no). Launching the daemons as PBS tasks also needs PBS's TM library, which is then required: see --with-tm and --without-tm])])
+           [AS_HELP_STRING([--with-pbs(=DIR)],
+                           [Build PBS support (default: no), optionally adding DIR/include, DIR/lib, and DIR/lib64 to the search path for tm.h and libpbs. Only PRRTE's TM helper program links libpbs])])
+    AC_ARG_WITH([pbs-libdir],
+           [AS_HELP_STRING([--with-pbs-libdir=DIR],
+                           [Search for libpbs in DIR])])
 
-    prte_check_pbs_why=
-    if test "$with_pbs" = "no" ; then
-        prte_check_pbs_happy="no"
-        AS_IF([test -n "$with_tm" && test "$with_tm" != "no"],
-              [AC_MSG_WARN([--with-tm asks for daemon launch through PBS's TM])
-               AC_MSG_WARN([library, which needs PBS support, but --without-pbs])
-               AC_MSG_WARN([was also given. Drop one of the two.])
-               AC_MSG_ERROR([Cannot continue])])
-    elif test -n "$with_pbs" ; then
-        prte_check_pbs_happy="yes"
-    elif test -n "$with_tm" && test "$with_tm" != "no" ; then
-        # a PBS launcher without the PBS allocator would take its nodes
-        # from somewhere other than the job, and could start daemons on
-        # none of them that are not in it
-        prte_check_pbs_happy="yes"
-        prte_check_pbs_why=" (implied by --with-tm)"
-    else
-        prte_check_pbs_happy="no"
-    fi
-
-    AS_IF([test "$prte_check_pbs_happy" = "yes"],
+    AS_IF([test -z "$with_pbs" || test "$with_pbs" = "no"],
+          [prte_check_pbs_happy="no"
+           prte_pbs_SUMMARY="no"],
           [ # PBS supports only linux
             case $host in
             *-linux*)
-                    prte_check_pbs_happy="yes"
                     ;;
             *)
                     AC_MSG_WARN([PBS support was requested, but we are not on])
@@ -70,9 +59,34 @@ AC_DEFUN([PRTE_SETUP_PBS],[
                     AC_MSG_ERROR([Cannot continue])
                     ;;
             esac
-        ])
 
-    PRTE_SUMMARY_ADD([Resource Managers], [PBS], [], [${prte_check_pbs_happy}${prte_check_pbs_why}])
+            # Name libpbs alone: it brings its own crypto and zlib, and
+            # naming them here would link the helper against whichever
+            # libcrypto the build's search path finds first, beside
+            # libpbs's.
+            OAC_CHECK_PACKAGE([pbs],
+                              [prte_pbs],
+                              [tm.h],
+                              [pbs],
+                              [tm_init],
+                              [prte_check_pbs_happy="yes"],
+                              [prte_check_pbs_happy="no"])
+
+            # Without the library plm/tm cannot be built, and the daemons
+            # would be launched with ssh: PBS would neither account for
+            # them nor clean them up, and nothing would say so.
+            # --enable-testbuild-launchers builds without it by design.
+            AS_IF([test "$prte_check_pbs_happy" = "no" &&
+                   test "$prte_testbuild_launchers" != "1"],
+                  [AC_MSG_WARN([PBS support was requested (--with-pbs), but PBS's tm.h])
+                   AC_MSG_WARN([and libpbs were not found. PRRTE needs them to start its])
+                   AC_MSG_WARN([daemons as tasks of a PBS job. Name the directory PBS is])
+                   AC_MSG_WARN([installed in with --with-pbs=DIR and, if libpbs is not in])
+                   AC_MSG_WARN([its lib or lib64, the one it is in with])
+                   AC_MSG_WARN([--with-pbs-libdir=DIR.])
+                   AC_MSG_ERROR([Cannot continue])])])
+
+    PRTE_SUMMARY_ADD([Resource Managers], [PBS], [], [${prte_pbs_SUMMARY}])
 ])
 
 # PRTE_CHECK_PBS(prefix, [action-if-found], [action-if-not-found])
@@ -81,6 +95,9 @@ AC_DEFUN([PRTE_CHECK_PBS],[
     AC_REQUIRE([PRTE_SETUP_PBS])
 
     AS_IF([test "$prte_check_pbs_happy" = "yes"],
-          [$2],
+          [$1_CPPFLAGS="$prte_pbs_CPPFLAGS"
+           $1_LDFLAGS="$prte_pbs_LDFLAGS"
+           $1_LIBS="$prte_pbs_LIBS"
+           $2],
           [$3])
 ])

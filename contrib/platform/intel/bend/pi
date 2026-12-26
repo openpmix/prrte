@@ -13,4 +13,3 @@ enable_memchecker=no
 enable_ipv6=no
 enable_install_libpmix=yes
 with_memory_manager=no
-with_tm=no
