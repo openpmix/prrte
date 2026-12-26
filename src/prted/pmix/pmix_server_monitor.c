@@ -303,20 +303,31 @@ static void add_daemons(pmix_bitmap_t *to, pmix_bitmap_t *from)
     }
 }
 
+static bool repeats(const prte_pmix_server_req_t *req)
+{
+    uint32_t rate = 0;
+    size_t n;
+
+    for (n = 0; n < req->ndirs; n++) {
+        if (PMIx_Check_key(req->directives[n].key, PMIX_MONITOR_RESOURCE_RATE) &&
+            PMIX_SUCCESS != PMIx_Value_get_number(&req->directives[n].value, &rate, PMIX_UINT32)) {
+            rate = 0;
+        }
+    }
+    return 0 < rate;
+}
+
 void prte_pmix_server_monitor_record(prte_pmix_server_req_t *req)
 {
     prte_pmix_server_monitor_t *mon;
     const char *id = NULL;
-    uint32_t rate = 0;
     size_t n, nident = 0;
 
+    if (!repeats(req)) {
+        return;
+    }
     for (n = 0; n < req->ndirs; n++) {
-        if (PMIx_Check_key(req->directives[n].key, PMIX_MONITOR_RESOURCE_RATE)) {
-            if (PMIX_SUCCESS != PMIx_Value_get_number(&req->directives[n].value, &rate,
-                                                      PMIX_UINT32)) {
-                rate = 0;
-            }
-        } else if (PMIx_Check_key(req->directives[n].key, PMIX_MONITOR_ID)) {
+        if (PMIx_Check_key(req->directives[n].key, PMIX_MONITOR_ID)) {
             if (PMIX_STRING == req->directives[n].value.type) {
                 id = req->directives[n].value.data.string;
             }
@@ -324,9 +335,6 @@ void prte_pmix_server_monitor_record(prte_pmix_server_req_t *req)
                    PMIx_Check_key(req->directives[n].key, PMIX_GRPID)) {
             ++nident;
         }
-    }
-    if (0 == rate) {
-        return;
     }
 
     mon = PMIX_NEW(prte_pmix_server_monitor_t);
@@ -393,6 +401,28 @@ void prte_pmix_server_monitor_forget(prte_pmix_server_req_t *req)
             (void) pmix_bitmap_set_bit(&req->expected_dmns, (int) r);
         }
     }
+}
+
+/* The master may have narrowed down where a request is to go since its
+ * monitor was recorded. False if the monitor was canceled meanwhile, or its
+ * requester left, so that it must not be started at all */
+static bool monitor_confirm(prte_pmix_server_req_t *req)
+{
+    prte_pmix_server_monitor_t *mon;
+
+    if (!repeats(req)) {
+        return true;
+    }
+    PMIX_LIST_FOREACH(mon, &prte_pmix_server_globals.monitors, prte_pmix_server_monitor_t)
+    {
+        if (mon->req == req) {
+            mon->everyone = req->everyone;
+            pmix_bitmap_clear_all_bits(&mon->dmns);
+            add_daemons(&mon->dmns, &req->expected_dmns);
+            return true;
+        }
+    }
+    return false;
 }
 
 /* The request that started a monitor has its answer. If no daemon could
@@ -513,7 +543,7 @@ static void monitor_check_complete(prte_pmix_server_req_t *req)
 
 /* Account a daemon departure against every monitor collective in flight.
  *
- * A monitor request fans out with an xcast and then counts direct replies,
+ * A monitor request goes to each daemon and then counts direct replies,
  * so nothing in it is keyed on the routing tree and nothing repairs it when
  * the tree changes: a daemon that dies mid-collective simply never answers,
  * and the requestor counts for the life of the DVM.  Unlike a fence, there
@@ -606,14 +636,293 @@ static void send_monitor_request(prte_pmix_server_req_t *req, pmix_data_buffer_t
     }
 }
 
+/* Answer a request without having asked anyone */
+static void answer_request(prte_pmix_server_req_t *req, pmix_status_t st)
+{
+    monitor_settled(req, false);
+    if (0 <= req->local_index) {
+        pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, req->local_index, NULL);
+    }
+    if (NULL != req->infocbfunc) {
+        req->infocbfunc(st, NULL, 0, req->cbdata, NULL, NULL);
+    }
+    PMIX_RELEASE(req);
+}
+
+/* ---- whose nodes may be asked about ----
+ *
+ * A node can be reserved for a user, and then only those who may use the
+ * reservation are told about it - by a query for the slots of a node, say. A
+ * node's load, memory, disks and networks are no different, but the only one
+ * to know the reservations is the master, so a daemon asks it before it sends
+ * a request for them. The usage of a process needs none of this: whether a
+ * requester may see it goes by the process's job, which PMIx judges where it
+ * takes the sample. */
+
+static bool asks_about_nodes(const prte_pmix_server_req_t *req)
+{
+    return !PMIx_Check_key(req->monitor->key, PMIX_MONITOR_CANCEL) &&
+           !PMIx_Check_key(req->monitor->key, PMIX_MONITOR_PROC_RESOURCE_USAGE);
+}
+
+pmix_status_t prte_pmix_server_monitor_screen(pmix_bitmap_t *dmns, bool *everyone,
+                                              const pmix_proc_t *requestor,
+                                              const pmix_info_t *info, size_t ninfo)
+{
+    prte_job_t *daemons;
+    prte_proc_t *dmn;
+    /* it can take a group lookup to decide, and nodes of a session mostly
+     * come together */
+    prte_session_t *session, *last = NULL;
+    bool ok = true, all = *everyone;
+    pmix_rank_t r;
+
+    daemons = prte_get_job_data_object(PRTE_PROC_MY_NAME->nspace);
+    if (NULL == daemons) {
+        return PMIX_ERR_NOT_FOUND;
+    }
+    for (r = 0; r < prte_rml_base.n_dmns; r++) {
+        if (!pmix_bitmap_is_set_bit(dmns, (int) r)) {
+            continue;
+        }
+        dmn = (prte_proc_t *) pmix_pointer_array_get_item(daemons->procs, (int) r);
+        session = (NULL == dmn || NULL == dmn->node) ? NULL : dmn->node->session;
+        if (NULL == session || prte_default_session == session) {
+            continue;
+        }
+        if (session != last) {
+            ok = prte_pmix_server_session_usable(session, requestor, info, ninfo);
+            last = session;
+        }
+        if (ok) {
+            continue;
+        }
+        if (!all) {
+            return PMIX_ERR_NO_PERMISSIONS;
+        }
+        (void) pmix_bitmap_clear_bit(dmns, (int) r);
+        *everyone = false;
+    }
+    return PMIX_SUCCESS;
+}
+
+/* Which daemons, on the wire: whether all of them, then their vpids */
+static pmix_status_t pack_daemons(pmix_data_buffer_t *msg, pmix_bitmap_t *dmns, bool everyone)
+{
+    pmix_status_t rc;
+    pmix_rank_t r;
+    size_t n = 0;
+
+    for (r = 0; r < prte_rml_base.n_dmns; r++) {
+        n += pmix_bitmap_is_set_bit(dmns, (int) r) ? 1 : 0;
+    }
+    rc = PMIx_Data_pack(NULL, msg, &everyone, 1, PMIX_BOOL);
+    if (PMIX_SUCCESS == rc) {
+        rc = PMIx_Data_pack(NULL, msg, &n, 1, PMIX_SIZE);
+    }
+    for (r = 0; PMIX_SUCCESS == rc && r < prte_rml_base.n_dmns; r++) {
+        if (pmix_bitmap_is_set_bit(dmns, (int) r)) {
+            rc = PMIx_Data_pack(NULL, msg, &r, 1, PMIX_PROC_RANK);
+        }
+    }
+    return rc;
+}
+
+static pmix_status_t unpack_daemons(pmix_data_buffer_t *msg, pmix_bitmap_t *dmns, bool *everyone)
+{
+    pmix_status_t rc;
+    pmix_rank_t r;
+    size_t n = 0;
+    int32_t cnt = 1;
+
+    rc = PMIx_Data_unpack(NULL, msg, everyone, &cnt, PMIX_BOOL);
+    cnt = 1;
+    if (PMIX_SUCCESS == rc) {
+        rc = PMIx_Data_unpack(NULL, msg, &n, &cnt, PMIX_SIZE);
+    }
+    for (; PMIX_SUCCESS == rc && 0 < n; n--) {
+        cnt = 1;
+        rc = PMIx_Data_unpack(NULL, msg, &r, &cnt, PMIX_PROC_RANK);
+        /* the DVM may have grown since the sender counted its daemons, or
+         * since we did, so one we have no knowledge of is no error */
+        if (PMIX_SUCCESS == rc && r < prte_rml_base.n_dmns &&
+            PMIX_SUCCESS != pmix_bitmap_set_bit(dmns, (int) r)) {
+            rc = PMIX_ERR_NOMEM;
+        }
+    }
+    return rc;
+}
+
+/* Ask the master which nodes this request may cover */
+static pmix_status_t ask_master(prte_pmix_server_req_t *req)
+{
+    pmix_data_buffer_t *msg;
+    pmix_status_t rc;
+    size_t n, nident = 0;
+    int ret;
+
+    for (n = 0; n < req->ndirs; n++) {
+        nident += PMIx_Check_key(req->directives[n].key, PMIX_USERID) ? 1 : 0;
+    }
+    PMIX_DATA_BUFFER_CREATE(msg);
+    rc = PMIx_Data_pack(NULL, msg, &req->local_index, 1, PMIX_INT);
+    if (PMIX_SUCCESS == rc) {
+        rc = PMIx_Data_pack(NULL, msg, &req->target, 1, PMIX_PROC);
+    }
+    if (PMIX_SUCCESS == rc) {
+        rc = PMIx_Data_pack(NULL, msg, &nident, 1, PMIX_SIZE);
+    }
+    for (n = 0; PMIX_SUCCESS == rc && n < req->ndirs; n++) {
+        if (PMIx_Check_key(req->directives[n].key, PMIX_USERID)) {
+            rc = PMIx_Data_pack(NULL, msg, &req->directives[n], 1, PMIX_INFO);
+        }
+    }
+    if (PMIX_SUCCESS == rc) {
+        rc = pack_daemons(msg, &req->expected_dmns, req->everyone);
+    }
+    if (PMIX_SUCCESS == rc) {
+        PRTE_RML_RELIABLE_SEND(ret, PRTE_PROC_MY_HNP->rank, msg, PRTE_RML_TAG_MONITOR_CHECK);
+        if (PRTE_SUCCESS == ret) {
+            return PMIX_SUCCESS;
+        }
+        rc = prte_pmix_convert_rc(ret);
+    }
+    PMIX_ERROR_LOG(rc);
+    PMIX_DATA_BUFFER_RELEASE(msg);
+    return rc;
+}
+
+void pmix_server_monitor_check(int status, pmix_proc_t *sender, pmix_data_buffer_t *buffer,
+                               prte_rml_tag_t tg, void *cbdata)
+{
+    pmix_data_buffer_t *reply;
+    pmix_info_t *ident = NULL;
+    pmix_proc_t requestor;
+    pmix_bitmap_t dmns;
+    pmix_status_t rc, st;
+    size_t nident = 0;
+    bool everyone = false;
+    int32_t cnt = 1;
+    int room, ret;
+    PRTE_HIDE_UNUSED_PARAMS(status, tg, cbdata);
+
+    // the room number comes first: with it we can at least say no
+    rc = PMIx_Data_unpack(NULL, buffer, &room, &cnt, PMIX_INT);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+        return;
+    }
+    PMIX_CONSTRUCT(&dmns, pmix_bitmap_t);
+    cnt = 1;
+    st = PMIx_Data_unpack(NULL, buffer, &requestor, &cnt, PMIX_PROC);
+    if (PMIX_SUCCESS == st) {
+        cnt = 1;
+        st = PMIx_Data_unpack(NULL, buffer, &nident, &cnt, PMIX_SIZE);
+    }
+    if (PMIX_SUCCESS == st && !prte_pmix_count_fits_type(buffer, nident, PMIX_INFO)) {
+        nident = 0;
+        st = PMIX_ERR_BAD_PARAM;
+    }
+    if (PMIX_SUCCESS == st && 0 < nident) {
+        PMIX_INFO_CREATE(ident, nident);
+        cnt = (int32_t) nident;
+        st = (NULL == ident) ? PMIX_ERR_NOMEM
+                             : PMIx_Data_unpack(NULL, buffer, ident, &cnt, PMIX_INFO);
+    }
+    if (PMIX_SUCCESS == st) {
+        st = unpack_daemons(buffer, &dmns, &everyone);
+    }
+    if (PMIX_SUCCESS == st) {
+        st = prte_pmix_server_monitor_screen(&dmns, &everyone, &requestor, ident, nident);
+    } else {
+        PMIX_ERROR_LOG(st);
+    }
+    if (NULL != ident) {
+        PMIX_INFO_FREE(ident, nident);
+    }
+
+    PMIX_DATA_BUFFER_CREATE(reply);
+    rc = PMIx_Data_pack(NULL, reply, &room, 1, PMIX_INT);
+    if (PMIX_SUCCESS == rc) {
+        rc = PMIx_Data_pack(NULL, reply, &st, 1, PMIX_STATUS);
+    }
+    if (PMIX_SUCCESS == rc && PMIX_SUCCESS == st) {
+        rc = pack_daemons(reply, &dmns, everyone);
+    }
+    PMIX_DESTRUCT(&dmns);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+        PMIX_DATA_BUFFER_RELEASE(reply);
+        return;
+    }
+    PRTE_RML_RELIABLE_SEND(ret, sender->rank, reply, PRTE_RML_TAG_MONITOR_CHECK_RESP);
+    if (PRTE_SUCCESS != ret) {
+        PRTE_ERROR_LOG(ret);
+        PMIX_DATA_BUFFER_RELEASE(reply);
+    }
+}
+
+static void start_request(prte_pmix_server_req_t *req);
+
+void pmix_server_monitor_check_resp(int status, pmix_proc_t *sender, pmix_data_buffer_t *buffer,
+                                    prte_rml_tag_t tg, void *cbdata)
+{
+    prte_pmix_server_req_t *req;
+    pmix_bitmap_t dmns;
+    pmix_status_t rc, st;
+    bool everyone = false;
+    int32_t cnt = 1;
+    int room;
+    pmix_rank_t r;
+    PRTE_HIDE_UNUSED_PARAMS(status, sender, tg, cbdata);
+
+    rc = PMIx_Data_unpack(NULL, buffer, &room, &cnt, PMIX_INT);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+        return;
+    }
+    req = prte_pmix_server_req_find(room, PRTE_PMIX_SERVER_REQ_MONITOR);
+    if (NULL == req || 0 < req->ndaemons) {
+        /* gone, or not waiting for this */
+        PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
+        return;
+    }
+    cnt = 1;
+    rc = PMIx_Data_unpack(NULL, buffer, &st, &cnt, PMIX_STATUS);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+        st = rc;
+    }
+    if (PMIX_SUCCESS == st) {
+        PMIX_CONSTRUCT(&dmns, pmix_bitmap_t);
+        st = unpack_daemons(buffer, &dmns, &everyone);
+        for (r = 0; PMIX_SUCCESS == st && r < prte_rml_base.n_dmns; r++) {
+            if (!pmix_bitmap_is_set_bit(&req->expected_dmns, (int) r)) {
+                continue;
+            }
+            if (!pmix_bitmap_is_set_bit(&dmns, (int) r)) {
+                (void) pmix_bitmap_clear_bit(&req->expected_dmns, (int) r);
+            } else if (pmix_bitmap_is_set_bit(&prte_rml_base.failed_dmns, (int) r)) {
+                /* lost while we were asking */
+                (void) pmix_bitmap_clear_bit(&req->expected_dmns, (int) r);
+                req->lacking = (PMIX_SUCCESS == req->lacking) ? PMIX_ERR_UNREACH : req->lacking;
+            }
+        }
+        req->everyone = req->everyone && everyone;
+        PMIX_DESTRUCT(&dmns);
+    }
+    if (PMIX_SUCCESS != st) {
+        answer_request(req, st);
+        return;
+    }
+    start_request(req);
+}
+
 static void mfn(int sd, short args, void *cbdata)
 {
     prte_pmix_server_req_t *req = (prte_pmix_server_req_t*)cbdata;
-    pmix_data_buffer_t msg;
-    pmix_status_t rc, missing = PMIX_SUCCESS;
+    pmix_status_t rc;
     pmix_rank_t r;
-    bool cancel;
-    int ret;
     PRTE_HIDE_UNUSED_PARAMS(sd, args);
 
     PMIX_ACQUIRE_OBJECT(req);
@@ -625,16 +934,58 @@ static void mfn(int sd, short args, void *cbdata)
      * The identities are what let a later death be accounted for: a bare
      * count cannot say whether the daemon that just died had already
      * reported, and both readings of that are wrong. */
-    cancel = PMIx_Check_key(req->monitor->key, PMIX_MONITOR_CANCEL);
-    if (cancel) {
+    if (PMIx_Check_key(req->monitor->key, PMIX_MONITOR_CANCEL)) {
         prte_pmix_server_monitor_forget(req);
     } else {
-        missing = prte_pmix_server_monitor_targets(req);
-        if (PMIX_ERR_NOMEM == missing) {
-            rc = missing;
-            PMIX_ERROR_LOG(rc);
-            goto errorout;
+        req->lacking = prte_pmix_server_monitor_targets(req);
+        if (PMIX_ERR_NOMEM == req->lacking) {
+            PMIX_ERROR_LOG(req->lacking);
+            answer_request(req, req->lacking);
+            return;
         }
+        prte_pmix_server_monitor_record(req);
+    }
+
+    if (asks_about_nodes(req)) {
+        if (!PRTE_PROC_IS_MASTER) {
+            for (r = 0; r < prte_rml_base.n_dmns; r++) {
+                if (pmix_bitmap_is_set_bit(&req->expected_dmns, (int) r)) {
+                    break;
+                }
+            }
+            if (r < prte_rml_base.n_dmns) {
+                /* ndaemons stays zero until we know whom to wait for, which
+                 * keeps the fault handler away until then */
+                prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_MONITOR);
+                rc = ask_master(req);
+                if (PMIX_SUCCESS != rc) {
+                    answer_request(req, rc);
+                }
+                return;
+            }
+        } else {
+            rc = prte_pmix_server_monitor_screen(&req->expected_dmns, &req->everyone,
+                                                 &req->target, req->directives, req->ndirs);
+            if (PMIX_SUCCESS != rc) {
+                answer_request(req, rc);
+                return;
+            }
+        }
+    }
+    start_request(req);
+}
+
+/* We know which daemons to ask, so ask them */
+static void start_request(prte_pmix_server_req_t *req)
+{
+    pmix_data_buffer_t msg;
+    pmix_status_t rc;
+    pmix_rank_t r;
+    int ret;
+
+    if (!PMIx_Check_key(req->monitor->key, PMIX_MONITOR_CANCEL) && !monitor_confirm(req)) {
+        answer_request(req, PMIX_SUCCESS);
+        return;
     }
     req->ndaemons = 0;
     for (r = 0; r < prte_rml_base.n_dmns; r++) {
@@ -648,15 +999,14 @@ static void mfn(int sd, short args, void *cbdata)
      * gathered this node's own contribution before up-calling, so what we
      * have to say is only whether something named could not be found. */
     if (0 == req->ndaemons) {
-        if (NULL != req->infocbfunc) {
-            req->infocbfunc(missing, NULL, 0, req->cbdata, NULL, NULL);
-        }
-        PMIX_RELEASE(req);
+        answer_request(req, req->lacking);
         return;
     }
 
-    // cache the request
-    prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_MONITOR);
+    // cache the request, if it was not to wait for the master
+    if (0 > req->local_index) {
+        prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_MONITOR);
+    }
 
     // create the request
     PMIX_DATA_BUFFER_CONSTRUCT(&msg);
@@ -714,12 +1064,12 @@ static void mfn(int sd, short args, void *cbdata)
      * daemon will never report at all - so clear the caller's value out of
      * it rather than letting an ordinary monitor code read as a failure. */
     req->pstatus = PMIX_SUCCESS;
-    if (PMIX_SUCCESS != missing) {
+    if (PMIX_SUCCESS != req->lacking) {
         /* what cannot be asked counts as asked and failed, so that the
          * answer says it is not the whole of what was wanted */
         ++req->ndaemons;
         ++req->nreported;
-        req->pstatus = missing;
+        req->pstatus = req->lacking;
     }
 
     // pack the directives, if given
@@ -748,9 +1098,6 @@ static void mfn(int sd, short args, void *cbdata)
             goto errorout;
         }
     }
-    if (!cancel) {
-        prte_pmix_server_monitor_record(req);
-    }
     send_monitor_request(req, &msg);
     PMIX_DATA_BUFFER_DESTRUCT(&msg);
     /* it is over already if none of them could be sent to */
@@ -758,6 +1105,7 @@ static void mfn(int sd, short args, void *cbdata)
     return;
 
 errorout:
+    monitor_settled(req, false);
     // need to alert the PMIx server so nothing hangs
     if (NULL != req->infocbfunc) {
         req->infocbfunc(rc, NULL, 0, req->cbdata, prte_pmix_server_req_release, req);

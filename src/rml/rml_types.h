@@ -254,6 +254,11 @@ typedef void (*prte_rml_buffer_callback_fn_t)(int status, pmix_proc_t *peer,
 /* the same, for a fence, connect or disconnect */
 #define PRTE_RML_TAG_FENCE_EXPIRE         89
 
+/* A daemon asks the master which nodes a monitor request may be told about -
+ * only the master knows who a node is reserved for - and is answered */
+#define PRTE_RML_TAG_MONITOR_CHECK        90
+#define PRTE_RML_TAG_MONITOR_CHECK_RESP   91
+
 #define PRTE_RML_TAG_MAX                 100
 
 #define PRTE_RML_TAG_NTOH(t) ntohl(t)

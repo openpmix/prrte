@@ -34,6 +34,7 @@
  *   roletool <uri> alloc-naming <alloc-id>
  *   roletool <uri> allocprops <alloc-id>
  *   roletool <uri> allocnodes [<alloc-id>]
+ *   roletool <uri> nodeusage <host>
  *   roletool <uri> signal <signum> <nspace:rank|nspace:*>...
  *   roletool <uri> alloc-reqid <req-id> <count> <seconds>
  *   roletool <uri> alloc-extend-reqid <req-id> <time>
@@ -84,6 +85,8 @@
  *   allocprops   ask for the properties of allocation <alloc-id>
  *   allocnodes   ask for the nodes of allocation <alloc-id>, or of the
  *                whole DVM (PMIX_QUERY_ALLOCATION)
+ *   nodeusage    ask what node <host> is using, by a query and by a monitor
+ *                request, and then what every node is, by a monitor request
  *   signal       send <signum> by PMIx_Job_control (PMIX_JOB_CTRL_SIGNAL)
  *                to every target given, each <nspace>:<rank>, or
  *                <nspace>:* for the whole job
@@ -131,6 +134,8 @@
  *   ROLE ALLOCPROPS <status>
  *   ROLE ALLOCNODE <hostname>    (one per node told)
  *   ROLE ALLOCNODES <status>
+ *   ROLE USED <QUERY|MONITOR|ALL> <hostname>  (nodeusage: one per node told)
+ *   ROLE USAGE <QUERY|MONITOR|ALL> <status>
  *   ROLE SIGNAL <status>
  *   ROLE REQID-EXTEND <status>
  *   ROLE WATCHING                (alloc-watch: the handler is in place)
@@ -251,12 +256,60 @@ static void usage(const char *name)
             " alloc-release <alloc-id> | alloc-extend <alloc-id> <time> |"
             " instantiate-id <session-id> <hosts> <alloc-id|-> |"
             " alloc-naming <alloc-id> | allocprops <alloc-id> | allocnodes [<alloc-id>] |"
+            " nodeusage <host> |"
             " signal <signum> <nspace:rank|nspace:*>... |"
             " alloc-reqid <req-id> <count> <seconds> |"
             " alloc-extend-reqid <req-id> <time> | spawn-leave <usec> <cmd> [args...] |"
             " alloc-watch <seconds> | warn <alloc-id> | sched-warn <alloc-id> |"
             " get <nspace> <rank> <key>\n",
             name);
+}
+
+/* Print whose usage we were told of */
+static void print_usage(const char *how, const pmix_info_t *info, size_t ninfo)
+{
+    const pmix_info_t *list;
+    size_t n, k, sz;
+
+    for (n = 0; n < ninfo; n++) {
+        if (PMIX_DATA_ARRAY != info[n].value.type || NULL == info[n].value.data.darray ||
+            PMIX_INFO != info[n].value.data.darray->type) {
+            continue;
+        }
+        list = (const pmix_info_t *) info[n].value.data.darray->array;
+        sz = info[n].value.data.darray->size;
+        for (k = 0; k < sz; k++) {
+            if (PMIX_CHECK_KEY(&list[k], PMIX_HOSTNAME) && PMIX_STRING == list[k].value.type) {
+                printf("ROLE USED %s %s\n", how, list[k].value.data.string);
+            }
+        }
+    }
+}
+
+/* Ask by monitor request what this node is using, or every node if NULL */
+static pmix_status_t monitor_node(const char *how, char *node)
+{
+    pmix_info_t monitor, dir, *results = NULL;
+    pmix_data_array_t all = {.type = PMIX_INFO, .size = 0, .array = NULL};
+    pmix_data_array_t nodes = {.type = PMIX_STRING, .size = 0, .array = NULL};
+    size_t nresults = 0;
+    pmix_status_t rc;
+
+    if (NULL != node) {
+        nodes.array = &node;
+        nodes.size = 1;
+    }
+    PMIX_INFO_LOAD(&monitor, PMIX_MONITOR_NODE_RESOURCE_USAGE, &all, PMIX_DATA_ARRAY);
+    PMIX_INFO_LOAD(&dir, PMIX_MONITOR_TARGET_NODES, &nodes, PMIX_DATA_ARRAY);
+    rc = PMIx_Process_monitor(&monitor, PMIX_SUCCESS, &dir, 1, &results, &nresults);
+    print_usage(how, results, nresults);
+    printf("ROLE USAGE %s %s\n", how, PMIx_Error_string(rc));
+    if (NULL != results) {
+        PMIX_INFO_FREE(results, nresults);
+    }
+    PMIX_INFO_DESTRUCT(&monitor);
+    PMIX_INFO_DESTRUCT(&dir);
+    return rc;
 }
 
 /* Print the properties PMIX_QUERY_ALLOC_PROPERTIES gives for allocation
@@ -412,6 +465,7 @@ int main(int argc, char **argv)
         (0 == strcmp(op, "alloc-naming") && 4 != argc) ||
         (0 == strcmp(op, "allocprops") && 4 != argc) ||
         (0 == strcmp(op, "allocnodes") && 3 != argc && 4 != argc) ||
+        (0 == strcmp(op, "nodeusage") && 4 != argc) ||
         (0 == strcmp(op, "alloc-reqid") && 6 != argc) ||
         (0 == strcmp(op, "alloc-extend-reqid") && 5 != argc) ||
         (0 == strcmp(op, "alloc-watch") && 4 != argc) ||
@@ -745,6 +799,27 @@ int main(int argc, char **argv)
             PMIX_INFO_FREE(results, nresults);
         }
         PMIX_QUERY_DESTRUCT(&query);
+
+    } else if (0 == strcmp(op, "nodeusage")) {
+        pmix_query_t query;
+        pmix_info_t *results = NULL;
+        size_t nresults = 0;
+
+        PMIX_QUERY_CONSTRUCT(&query);
+        query.keys = (char **) calloc(2, sizeof(char *));
+        query.keys[0] = strdup(PMIX_QUERY_NODE_RESOURCE_USAGE);
+        PMIX_INFO_CREATE(query.qualifiers, 1);
+        query.nqual = 1;
+        PMIX_INFO_LOAD(&query.qualifiers[0], PMIX_HOSTNAME, argv[3], PMIX_STRING);
+        rc = PMIx_Query_info(&query, 1, &results, &nresults);
+        print_usage("QUERY", results, nresults);
+        printf("ROLE USAGE QUERY %s\n", PMIx_Error_string(rc));
+        if (NULL != results) {
+            PMIX_INFO_FREE(results, nresults);
+        }
+        PMIX_QUERY_DESTRUCT(&query);
+        (void) monitor_node("MONITOR", argv[3]);
+        rc = monitor_node("ALL", NULL);
 
     } else if (0 == strcmp(op, "allocprops")) {
         rc = print_alloc_props(argv[3]);

@@ -171,8 +171,10 @@ typedef struct {
     pmix_bitmap_t expected_dmns;
     pmix_bitmap_t reported_dmns;
     /* the fan-out goes to every daemon rather than to those expected_dmns
-     * names - used only by the monitor collective */
+     * names, and why something the request named cannot be asked about - used
+     * only by the monitor collective */
     bool everyone;
+    pmix_status_t lacking;
     pmix_data_range_t range;
     pmix_proc_t proxy;
     pmix_proc_t target;
@@ -231,6 +233,15 @@ PRTE_EXPORT pmix_status_t prte_pmix_server_monitor_targets(prte_pmix_server_req_
  * forgets them. */
 PRTE_EXPORT void prte_pmix_server_monitor_record(prte_pmix_server_req_t *req);
 PRTE_EXPORT void prte_pmix_server_monitor_forget(prte_pmix_server_req_t *req);
+
+/* Master only: which of these daemons' nodes may this requester be told the
+ * usage of?  One reserved for another user (prte_pmix_server_session_usable)
+ * is left out if everyone was asked, and otherwise refuses the request with
+ * PMIX_ERR_NO_PERMISSIONS, as it was named.  Clears everyone if any is left
+ * out. */
+PRTE_EXPORT pmix_status_t prte_pmix_server_monitor_screen(pmix_bitmap_t *dmns, bool *everyone,
+                                                          const pmix_proc_t *requestor,
+                                                          const pmix_info_t *info, size_t ninfo);
 
 /* A client or tool of ours has left: end what it has running elsewhere */
 PRTE_EXPORT void prte_pmix_server_monitor_departed(const pmix_proc_t *proc);
@@ -657,6 +668,14 @@ PRTE_EXPORT extern void prte_server_lost_connection(size_t evhdlr_registration_i
 PRTE_EXPORT extern void pmix_server_monitor_request(int status, pmix_proc_t *sender,
                                                     pmix_data_buffer_t *buffer, prte_rml_tag_t tg,
                                                     void *cbdata);
+
+PRTE_EXPORT extern void pmix_server_monitor_check(int status, pmix_proc_t *sender,
+                                                  pmix_data_buffer_t *buffer,
+                                                  prte_rml_tag_t tg, void *cbdata);
+
+PRTE_EXPORT extern void pmix_server_monitor_check_resp(int status, pmix_proc_t *sender,
+                                                       pmix_data_buffer_t *buffer,
+                                                       prte_rml_tag_t tg, void *cbdata);
 
 PRTE_EXPORT extern void pmix_server_monitor_resp(int status, pmix_proc_t *sender,
                                                  pmix_data_buffer_t *buffer, prte_rml_tag_t tg,
