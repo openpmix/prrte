@@ -68,9 +68,9 @@
 #    Include support for Libfabric. "lf_location" is Libfabric install
 #    path. Requires use of option "-b".
 #
-# -t tm_location
-#    Include support for Torque/PBS Pro. "tm_location" is path of the
-#    Torque/PBS Pro header files. Requires use of option "-b".
+# -t pbs_location
+#    Include support for PBS. "pbs_location" is the directory PBS is
+#    installed in. Requires use of option "-b".
 #
 # -d
 #    Build with debugging support. By default,
@@ -136,7 +136,7 @@ orig_param="$@"
 #
 # usage information
 #
-usage="Usage: $0 [-b][-o][-m][-d][-u][-s][-h] [-n name][-f lf_location][-t tm_location] tarball
+usage="Usage: $0 [-b][-o][-m][-d][-u][-s][-h] [-n name][-f lf_location][-t pbs_location] tarball
 
   -b
              build all-in-one binary RPM only (required for all other flags to work)
@@ -159,9 +159,9 @@ usage="Usage: $0 [-b][-o][-m][-d][-u][-s][-h] [-n name][-f lf_location][-t tm_lo
              include Libfabric support from <lf_location>. Requires -b flag.
              {default: try to build with Libfabric support}
 
-  -t tm_location
-             include Torque/PBS Pro support from tm_location. Requires -b flag.
-             {default: try to build with Torque/PBS Pro}
+  -t pbs_location
+             include PBS support from pbs_location. Requires -b flag.
+             {default: without PBS support}
 
   -d         build with Debugging support
              {default: without debugging support}
@@ -201,7 +201,7 @@ while getopts bn:omif:t:dc:r:sh flag; do
          ;;
       f) libfabric_path="$OPTARG"
          ;;
-      t) configure_options="$configure_options --with-tm=$OPTARG"
+      t) configure_options="$configure_options --with-pbs=$OPTARG"
          ;;
       d) configure_options="$configure_options --enable-debug"
          ;;

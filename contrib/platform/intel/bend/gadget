@@ -23,7 +23,6 @@ enable_contrib_no_build=libnbc
 enable_mca_no_build=btl-tcp,btl-sm,rcache-udreg
 enable_mca_direct=pml-ob1
 with_memory_manager=no
-with_tm=no
 with_verbs=no
 with_portals=no
 with_valgrind=no

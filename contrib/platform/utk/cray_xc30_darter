@@ -21,7 +21,6 @@ enable_binaries=yes
 
 # Components to load/ignore
 with_alps=yes
-with_tm=no
 with_slurm=no
 with_xpmem=yes
 with_verbs=no

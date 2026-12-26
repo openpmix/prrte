@@ -77,7 +77,6 @@ $SRC_DIR/configure \
 	--disable-mpi-f77 \
 	--disable-mpi-f90 \
 	--disable-heterogeneous \
-	--without-tm \
 	--with-alps \
 	--with-threads \
 	--with-platform=${SRC_DIR}/contrib/platform/${PLATFORM} \
