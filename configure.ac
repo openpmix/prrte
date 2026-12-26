@@ -758,14 +758,6 @@ prte_show_title "Configure PMIx"
 
 PRTE_CHECK_PMIX
 
-# Check for LTO flags - adapt as necessary. Need to delay
-# this check until after we check PMIx as we need to
-# determine its compatibility first
-_PRTE_CHECK_LTO_FLAG($CPPFLAGS, CPPFLAGS)
-_PRTE_CHECK_LTO_FLAG($CFLAGS, CFLAGS)
-_PRTE_CHECK_LTO_FLAG($LDFLAGS, LDFLAGS)
-_PRTE_CHECK_LTO_FLAG($LIBS, LIBS)
-
 ##################################
 # HWLOC
 ##################################
