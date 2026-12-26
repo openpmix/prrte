@@ -530,6 +530,13 @@ PRTE_EXPORT extern void pmix_server_notify(int status, pmix_proc_t *sender,
 PRTE_EXPORT extern void prte_pmix_server_notify_requester(prte_job_t *jdata, pmix_status_t code,
                                                           pmix_info_t *info, size_t ninfo);
 
+/* Raise an event for a process we know only by name, such as one that asked
+ * for an allocation: there is no job to say which daemon it is attached to,
+ * so every daemon is sent the event, and the one that has the process delivers
+ * it. info is as for prte_pmix_server_notify_requester(). */
+PRTE_EXPORT extern void prte_pmix_server_notify_any_node(pmix_status_t code, pmix_info_t *info,
+                                                         size_t ninfo);
+
 PRTE_EXPORT extern void pmix_server_tconn_return(int status, pmix_proc_t *sender,
                                                  pmix_data_buffer_t *buffer, prte_rml_tag_t tg,
                                                  void *cbdata);

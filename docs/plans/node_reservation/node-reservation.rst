@@ -600,11 +600,11 @@ warning.  Two directions are involved:
   ``pmix_server.c``).  The handler keys off the event's ``PMIX_ALLOC_ID`` to
   find the reservation (``prte_get_session_object_from_id``), recovers the proc
   that requested the allocation from ``session->requestor`` (recorded at
-  creation — see below), and re-emits the event **only to that process** — a
-  directed notification, not a DVM-wide broadcast — by restricting the
-  notification range to it through the existing relay machinery
-  (``pmix_server_notify_event`` / ``PMIx_Notify_event`` with a proc-scoped
-  custom range, the same path PRRTE already uses for directed events).  The
+  creation — see below), and re-emits the event **only to that process**, by
+  restricting the notification range to it.  The process may be attached to
+  any daemon, so every daemon is sent the event
+  (``prte_pmix_server_notify_any_node``), and the one that has the process
+  delivers it.  The
   relayed payload carries the same ``PMIX_ALLOC_ID``, the user's
   ``PMIX_ALLOC_REQ_ID`` when one was supplied, and ``PMIX_TIME_REMAINING``
   (``uint32_t`` seconds) unchanged from the scheduler.

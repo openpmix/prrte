@@ -836,7 +836,6 @@ static void _alloc_timeout_warning(int sd, short args, void *cbdata)
     pmix_info_t *rinfo;
     pmix_data_array_t parray;
     pmix_proc_t ptarg;
-    pmix_status_t rc;
     PRTE_HIDE_UNUSED_PARAMS(sd, args);
 
     PMIX_ACQUIRE_OBJECT(cd);
@@ -872,10 +871,9 @@ static void _alloc_timeout_warning(int sd, short args, void *cbdata)
     /* assemble a directed (custom-range) notification to the requestor only.
      * The event carries "prte.notify.donotloop" so our own notify_event
      * server upcall short-circuits instead of thread-shifting and re-xcasting
-     * it -- the requestor is a tool local to this HNP, so PMIx delivers the
-     * event locally.  Without the marker the blocking PMIx_Notify_event below
-     * (on the progress thread) would deadlock against the deferred upcall
-     * handler (see the AGENTS.md rule on locally-originated notifications). */
+     * it.  Without the marker a blocking PMIx_Notify_event (on the progress
+     * thread) would deadlock against the deferred upcall handler (see the
+     * AGENTS.md rule on locally-originated notifications). */
     nrinfo = 3;  /* custom range + alloc id + donotloop marker */
     if (NULL != session->user_refid) {
         nrinfo++;
@@ -892,7 +890,7 @@ static void _alloc_timeout_warning(int sd, short args, void *cbdata)
     /* PMIX_INFO_LOAD deep-copies the data array, so the stack copy is fine */
     PMIX_INFO_LOAD(&rinfo[idx++], PMIX_EVENT_CUSTOM_RANGE, &parray, PMIX_DATA_ARRAY);
     PMIX_INFO_LOAD(&rinfo[idx++], PMIX_ALLOC_ID, session->alloc_refid, PMIX_STRING);
-    /* keep delivery local: do not loop back through our own server upcall */
+    /* do not loop back through our own server upcall */
     PMIX_INFO_LOAD(&rinfo[idx++], "prte.notify.donotloop", NULL, PMIX_BOOL);
     if (NULL != session->user_refid) {
         PMIX_INFO_LOAD(&rinfo[idx++], PMIX_ALLOC_REQ_ID, session->user_refid, PMIX_STRING);
@@ -900,11 +898,7 @@ static void _alloc_timeout_warning(int sd, short args, void *cbdata)
     if (have_time) {
         PMIX_INFO_LOAD(&rinfo[idx++], PMIX_TIME_REMAINING, &time_remaining, PMIX_UINT32);
     }
-    rc = PMIx_Notify_event(PMIX_ALLOC_TIMEOUT_WARNING, PRTE_PROC_MY_NAME,
-                           PMIX_RANGE_CUSTOM, rinfo, nrinfo, NULL, NULL);
-    if (PMIX_SUCCESS != rc && PMIX_OPERATION_SUCCEEDED != rc) {
-        PMIX_ERROR_LOG(rc);
-    }
+    prte_pmix_server_notify_any_node(PMIX_ALLOC_TIMEOUT_WARNING, rinfo, nrinfo);
     PMIX_INFO_FREE(rinfo, nrinfo);
 
 done:

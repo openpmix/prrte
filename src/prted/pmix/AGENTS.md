@@ -2266,6 +2266,11 @@ it is enforced here:
   (`jdata->originator`) on `PRTE_RML_TAG_NOTIFICATION`. It goes ahead of the
   spawn response, which takes the same route, so the requester has the event
   before its `PMIx_Spawn` returns.
+- An event for a process known only by name - whoever asked for an allocation,
+  told that the DVM has grown or shrunk or that its time is running out - is
+  raised with `prte_pmix_server_notify_any_node()`. No job says which daemon
+  has the process, so every daemon is sent the event; its custom range is what
+  keeps it to the one process.
 - The marker also breaks the xcast echo: `pmix_server_notify()` (the RML receive)
   broadcasts to every daemon including the originator, and the originator
   must update its group registry but must not re-notify its own clients.

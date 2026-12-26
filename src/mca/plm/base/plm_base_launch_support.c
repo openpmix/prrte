@@ -3781,7 +3781,6 @@ static void dvm_mod_notify(const pmix_proc_t *requester, const char *alloc_id,
     pmix_data_array_t parray;
     pmix_proc_t ptarg;
     size_t nrinfo, idx;
-    pmix_status_t rc;
     struct timeval *granted = NULL;
     struct timeval *submitted = NULL;
 
@@ -3791,12 +3790,11 @@ static void dvm_mod_notify(const pmix_proc_t *requester, const char *alloc_id,
      * them, and — on failure — the underlying cause so the requester can
      * distinguish what went wrong rather than only that something did.  The
      * event also carries "prte.notify.donotloop" so our own notify_event server upcall
-     * short-circuits instead of thread-shifting and re-xcasting it: the
-     * requester is a tool local to this HNP, so PMIx delivers the event
-     * locally and no broadcast is needed.  Without the marker the upcall
-     * would defer its work onto this progress thread while the blocking
-     * PMIx_Notify_event below is parked here waiting for it -- a self-deadlock
-     * (see the AGENTS.md rule on locally-originated event notifications). */
+     * short-circuits instead of thread-shifting and re-xcasting it.  Without
+     * the marker the upcall would defer its work onto this progress thread
+     * while a blocking PMIx_Notify_event is parked here waiting for it -- a
+     * self-deadlock (see the AGENTS.md rule on locally-originated event
+     * notifications). */
     nrinfo = 2;  /* custom range + donotloop marker */
     if (NULL != alloc_id) {
         nrinfo++;
@@ -3836,7 +3834,7 @@ static void dvm_mod_notify(const pmix_proc_t *requester, const char *alloc_id,
          * allocation - an activation asks for none */
         PMIX_INFO_LOAD(&rinfo[idx++], PMIX_ALLOC_ID, (void *) alloc_id, PMIX_STRING);
     }
-    /* keep delivery local: do not loop back through our own server upcall */
+    /* do not loop back through our own server upcall */
     PMIX_INFO_LOAD(&rinfo[idx++], "prte.notify.donotloop", NULL, PMIX_BOOL);
     if (NULL != req_id) {
         PMIX_INFO_LOAD(&rinfo[idx++], PMIX_ALLOC_REQ_ID, (void *) req_id, PMIX_STRING);
@@ -3854,11 +3852,8 @@ static void dvm_mod_notify(const pmix_proc_t *requester, const char *alloc_id,
     if (NULL != submitted) {
         PMIX_INFO_LOAD(&rinfo[idx++], PMIX_ALLOC_SUBMIT_TIME, submitted, PMIX_TIMEVAL);
     }
-    rc = PMIx_Notify_event(code, PRTE_PROC_MY_NAME, PMIX_RANGE_CUSTOM,
-                           rinfo, nrinfo, NULL, NULL);
-    if (PMIX_SUCCESS != rc && PMIX_OPERATION_SUCCEEDED != rc) {
-        PMIX_ERROR_LOG(rc);
-    }
+    /* the requester may be attached to any daemon */
+    prte_pmix_server_notify_any_node(code, rinfo, nrinfo);
     PMIX_INFO_FREE(rinfo, nrinfo);
 #else
     /* The installed PMIx defines neither DVM modification event code, so the
