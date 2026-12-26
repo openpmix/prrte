@@ -310,6 +310,9 @@ static void _client_finalized(int sd, short args, void *cbdata)
 
     PMIX_ACQUIRE_OBJECT(cd);
 
+    /* client or tool, end the monitors it has running on other nodes */
+    prte_pmix_server_monitor_departed(&cd->proc);
+
     if (NULL != cd->server_object) {
         /* we were passed back the prte_proc_t - so this is a process we
          * launched, and the ODLS will see it go away. Nothing more to do:

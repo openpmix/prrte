@@ -2055,15 +2055,14 @@ void prte_odls_base_spawn_proc(int fd, short sd, void *cbdata)
         state = PRTE_PROC_STATE_FAILED_TO_START;
         goto errorout;
     }
-    if (PRTE_PROC_IS_MASTER) {
-        /* locally store the pid */
-        pidval.type = PMIX_PID;
-        pidval.data.pid = child->pid;
-        /* store the PID for later retrieval */
-        rc = PMIx_Store_internal(&child->name, PMIX_PROC_PID, &pidval);
-        if (PMIX_SUCCESS != rc) {
-            PMIX_ERROR_LOG(rc);
-        }
+    /* Record the pid with our own PMIx server, on every daemon: it samples
+     * the resource usage of a process at the pid recorded for it, and only
+     * the server on the process's own node can take that sample */
+    pidval.type = PMIX_PID;
+    pidval.data.pid = child->pid;
+    rc = PMIx_Store_internal(&child->name, PMIX_PROC_PID, &pidval);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
     }
     spawn_report(child, PRTE_PROC_STATE_RUNNING, PRTE_SUCCESS);
     PMIX_RELEASE(cd);

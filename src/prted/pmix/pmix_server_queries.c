@@ -49,6 +49,7 @@
 #include "src/rml/rml.h"
 #include "src/runtime/prte_globals.h"
 #include "src/util/name_fns.h"
+#include "src/util/proc_info.h"
 
 #include "src/prted/pmix/pmix_server_internal.h"
 
@@ -305,6 +306,27 @@ static size_t count_visible(prte_pmix_server_op_caddy_t *cd, pmix_query_t *q, pm
         }
     }
     return num;
+}
+
+/* Do the qualifiers of a query leave it asking about our own node?  They do
+ * if they name none.  The topology keys are defined as the local topology,
+ * and this daemon holds no other. */
+static bool names_this_node(const char *hostname, uint32_t nodeid)
+{
+    prte_node_t *node;
+
+    if (NULL != hostname) {
+        if (prte_check_host_is_local(hostname)) {
+            return true;
+        }
+        node = prte_node_match(NULL, hostname);
+    } else if (UINT32_MAX != nodeid) {
+        node = (prte_node_t *) pmix_pointer_array_get_item(prte_node_pool, nodeid);
+    } else {
+        return true;
+    }
+    return (NULL != node && NULL != node->daemon &&
+            node->daemon->name.rank == PRTE_PROC_MY_NAME->rank);
 }
 
 /* ==================================================================== *
@@ -1068,6 +1090,10 @@ static void _query(int sd, short args, void *cbdata)
                 }
 
             } else if (PMIx_Check_key(q->keys[n], PMIX_HWLOC_XML_V1)) {
+                if (!names_this_node(hostname, nodeid)) {
+                    ret = PMIX_ERR_NOT_SUPPORTED;
+                    goto done;
+                }
                 if (NULL != prte_hwloc_topology) {
                     char *xmlbuffer = NULL;
                     int len;
@@ -1090,6 +1116,10 @@ static void _query(int sd, short args, void *cbdata)
                 }
 
             } else if (PMIx_Check_key(q->keys[n], PMIX_HWLOC_XML_V2)) {
+                if (!names_this_node(hostname, nodeid)) {
+                    ret = PMIX_ERR_NOT_SUPPORTED;
+                    goto done;
+                }
                 if (NULL != prte_hwloc_topology) {
                     char *xmlbuffer = NULL;
                     int len;

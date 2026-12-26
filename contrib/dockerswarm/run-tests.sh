@@ -3405,6 +3405,76 @@ PT=/opt/prte/prte/bin/proctable
 PI=/opt/prte/prte/bin/peerinfo
 # ...and the client that asks its own daemon how big the allocation is.
 SI=/opt/prte/prte/bin/slotinfo
+# ...and the client that asks for the resource usage of other nodes.
+US=/opt/prte/prte/bin/usage
+
+# Resource usage of other nodes and processes.  Rank N runs on node N+1, and
+# the usage client prints one USED line for each node or process it was given
+# numbers for.  Every daemon samples whatever node it is on, so one that was
+# not asked for and answers anyway shows up here as an extra line.
+usage_case() {
+    # what is being checked, the client's arguments, and what it must print
+    local out got
+    out=$(PRUN "--host node1:1,node2:1,node3:1,node4:1 -n 4 --map-by node $US $2" 2>&1)
+    got=$(echo "$out" | tr -d '\r' | awk '$1=="USED" {print $3 $4} $1=="STATUS" {print $3}' |
+          sort | tr '\n' ' ')
+    [ "$got" = "$3 " ] \
+        && ok "$1" \
+        || bad "$1: wanted '$3', got '$got': $(echo "$out" | tr '\n' ' ' | tail -c 300)"
+}
+
+test_usage() {
+    local out m n
+
+    banner "prted: resource usage comes from the nodes asked about, and no others"
+    if ! RUN "test -x $US"; then
+        skp "usage client not installed -- re-run ./build.sh"
+        return
+    fi
+    cleanup_swarm
+    if ! prted_dvm_start 'node1:2,node2:2,node3:2,node4:2'; then
+        bad "could not start a DVM for the resource-usage test"
+    else
+        usage_case "the master's client is given the one node it named" \
+                   "0 monitor nodes node4" "NODEnode4 PMIX_SUCCESS"
+        usage_case "...and so is a daemon's" \
+                   "1 monitor nodes node4" "NODEnode4 PMIX_SUCCESS"
+        usage_case "...with its own node, when it names both" \
+                   "1 monitor nodes node2,node4" \
+                   "NODEnode2 NODEnode4 PMIX_SUCCESS"
+        usage_case "a process on a third node" "1 monitor procs 3" "PMIX_SUCCESS PROC3"
+        usage_case "a process of the asker's own node" "2 monitor procs 2" "PMIX_SUCCESS PROC2"
+        usage_case "every process of the job, once each" \
+                   "1 monitor procs all" "PMIX_SUCCESS PROC0 PROC1 PROC2 PROC3"
+        usage_case "a node nobody has is not found" \
+                   "1 monitor nodes nosuchnode" "PMIX_ERR_NOT_FOUND"
+        usage_case "another node's topology is refused" \
+                   "1 query topo host node4" "PMIX_ERR_NOT_SUPPORTED"
+        RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
+    fi
+
+    # A monitor that repeats has to end on the other node when the asker
+    # cancels it, and when the asker leaves without doing so.  The client
+    # prints QUIET well after either, and nothing may be sampled from then
+    # on.  prterun, because only the launch that starts the daemons can make
+    # them verbose.
+    for m in cancel exit; do
+        cleanup_swarm
+        out=$(RUN "timeout -k 5 90 prterun --host node1:1,node2:1,node3:1,node4:1 -n 4 \
+                     --map-by node --leave-session-attached \
+                     --prtemca prte_pmix_server_verbose 2 $US 1 repeat 3 $m" 2>&1 | tr -d '\r')
+        n=$(echo "$out" | awk '$1=="UPDATES" {print $3}')
+        [ "${n:-0}" -ge 2 ] \
+            && ok "a repeating monitor on another node reports ($m)" \
+            || bad "no updates from another node ($m): $(echo "$out" | tail -c 300)"
+        n=$(echo "$out" | awk '/^QUIET/ {q=1} /generated event code/ && /MONITOR/ && q {c++}
+                               END {print q ? c+0 : "none"}')
+        [ "$n" = 0 ] \
+            && ok "...and ends there on $m" \
+            || bad "...and does not end there on $m: $n more after it should have"
+    done
+    cleanup_swarm
+}
 
 # Cross-check one peerinfo run.  Every rank prints a SELF line about itself
 # and a PEER line about each of the others, in the same field order, so the
@@ -3758,6 +3828,8 @@ test_pmix() {
         RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
     fi
     cleanup_swarm
+
+    test_usage
 
     banner "pmix: the derivation is actually what answered"
     # Consistency alone cannot tell the two implementations apart -- a
