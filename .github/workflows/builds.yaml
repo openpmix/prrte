@@ -5,13 +5,18 @@ on: [pull_request]
 permissions:
   contents: read
 
+# a new push to a pull request replaces the run of the one before it
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   macos:
+    # GitHub has few macOS machines to give out, and a job that waits too
+    # long for one is canceled. So this is one job. The vpath build and the
+    # documentation do not depend on the system, and are left to the ubuntu
+    # job.
     runs-on: macos-latest
-    strategy:
-      matrix:
-        path: ['non-vpath', 'vpath']
-        sphinx: ['no-sphinx', 'sphinx']
     steps:
     - name: Install dependencies
       run: brew install libevent hwloc autoconf automake libtool
@@ -46,24 +51,6 @@ jobs:
       run: |
         ./autogen.pl
 
-        sphinx=
-        if test "${{ matrix.sphinx }}" = sphinx; then
-            # The macos Github Action environment gets angry at us if
-            # we try to pip install into the global environment.  So
-            # make a virtual environment and install sphinx into that.
-            python -m venv venv
-            . ./venv/bin/activate
-            pip3 install -r docs/requirements.txt
-            sphinx=--enable-sphinx
-        fi
-
-        c=./configure
-        if test "${{ matrix.path }}" = vpath; then
-            mkdir build
-            cd build
-            c=../configure
-        fi
-
         # Homebrew doesn't install Libevent's (or libev's) header or
         # library files into a default search location.  Shrug.  So
         # use pkg-config to get the location and explicitly pass it to
@@ -71,7 +58,7 @@ jobs:
         libevent_cppflags=$(pkg-config libevent --cflags)
         libevent_ldflags=$(pkg-config libevent --libs | perl -pe 's/^.*(-L[^ ]+).*$/\1/')
 
-        $c --prefix=$RUNNER_TEMP/prteinstall --with-pmix=$RUNNER_TEMP/pmixinstall $sphinx \
+        ./configure --prefix=$RUNNER_TEMP/prteinstall --with-pmix=$RUNNER_TEMP/pmixinstall \
             --enable-devel-check \
             --enable-testbuild-launchers \
             CPPFLAGS=$libevent_cppflags \
@@ -79,11 +66,7 @@ jobs:
         make -j
         make install
     - name: Run unit tests
-      run: |
-        if test "${{ matrix.path }}" = vpath; then
-            cd build
-        fi
-        make check
+      run: make check
     - name: Build examples
       run: |
         pushd examples
