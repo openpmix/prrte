@@ -84,13 +84,15 @@ Highlights
 * **Survivable daemon failures.** A reliable messaging layer (RELM)
   beneath the RML, routing-tree repair when a daemon dies, and
   boot-epoch stamps so a stale incarnation cannot rejoin. A daemon that
-  returns is re-inserted and caught up. Group constructs complete on the
-  survivors. A lost daemon's node is marked down and leaves the
-  allocation, fences complete once every process on a daemon has
-  departed, and a restarted process takes part in them again. A daemon
-  that cannot connect directly to another reaches it through the routing
-  tree. Only a daemon's message that cannot be read at all still ends the
-  DVM, and a DVM that ends on an error exits with a failure status.
+  returns is re-inserted and caught up. A group construct that asks for
+  ``PMIX_GROUP_FT_COLLECTIVE`` completes on the survivors, whether a
+  daemon or a single process was lost. A lost daemon's node is marked down
+  and leaves the allocation, fences complete once every process on a
+  daemon has departed, and a restarted process takes part in them again. A
+  daemon that cannot connect directly to another reaches it through the
+  routing tree. Only a daemon's message that cannot be read at all still
+  ends the DVM, and a DVM that ends on an error exits with a failure
+  status.
 
 * **Mapping by device.** ``--map-by device=<class|name>`` places
   processes against GPUs, NICs, or fabric devices, with ``ppr:N:device=``,
@@ -116,7 +118,7 @@ Highlights
 
 * **Per-app placement for MPMD jobs.** Each app context carries its own
   ``--map-by``, ``--rank-by``, ``--bind-to``, ``--membind``, and
-  ``pe-list`` directives.
+  ``pe-list`` directives. (** also appeared: 4.1.0, for ``--map-by``)
 
 * **Collectives reworked.** ``grpcomm`` is now plain code rather than an
   MCA framework. Large broadcasts are scattered and gathered, fences can
@@ -208,10 +210,23 @@ Highlights
   Session directories, logs, and staged files resist planted links and
   foreign ownership.
 
+* **Resource usage.** What nodes and processes are using can be asked for
+  with ``PMIx_Process_monitor``, once or repeatedly, or by the queries
+  ``PMIX_QUERY_NODE_RESOURCE_USAGE`` and
+  ``PMIX_QUERY_PROC_RESOURCE_USAGE``. The node or process may be anywhere
+  in the DVM, and only the daemons concerned are asked. A query that names
+  one node or process returns its usage, and one that names none returns
+  an array with an entry for each. If some could not be sampled, the
+  request says so by its status. A repeating monitor ends on every node
+  when it is canceled or its requester leaves. (** also appeared: 4.1.0,
+  for ``PMIx_Process_monitor``)
+
 * **PMIx server surface.** Every PMIx callback and upcall is
   thread-shifted onto PRRTE's progress thread. Queries a daemon cannot
   answer, including ``PMIX_QUERY_PROC_TABLE``, are relayed to the DVM
-  master, so the answer no longer depends on which daemon was asked.
+  master, so the answer no longer depends on which daemon was asked. A
+  query for the hwloc topology of another node is refused with
+  ``PMIX_ERR_NOT_SUPPORTED`` rather than answered with the local one.
   ``prun``, ``prterun``, and ``pterm`` reflect the job's outcome in
   their exit status. With PMIx v7, ``--report-uri`` takes ``tcp-`` and
   ``tcp+`` for the TCP URI that clients of earlier PMIx releases use;
@@ -249,11 +264,10 @@ Highlights
   tool's request goes only to that tool, and the build checks every
   ``show_help`` call against its topic and argument count.
 
-* **Also new:** resource usage monitoring, ``ras/flux``, ``rmaps/lsf``,
-  and ``--activate`` to start a daemon on an allocated node. A node on
-  which hwloc finds no cores, as on OpenBSD, has its hardware threads
-  used in their place, and PRRTE runs for a user who has no home
-  directory.
+* **Also new:** ``ras/flux``, ``rmaps/lsf`` (** also appeared: 4.1.0), and
+  ``--activate`` to start a daemon on an allocated node. A node on which
+  hwloc finds no cores, as on OpenBSD, has its hardware threads used in
+  their place, and PRRTE runs for a user who has no home directory.
 
 * **Documentation.** Full man pages for ``prte``, ``prterun``, ``prun``,
   ``pterm``, and ``prted``, built from the same source as ``--help``; a
