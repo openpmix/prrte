@@ -960,11 +960,9 @@ hazards. Four things about it that are not local to any one arm:
   result list empty, which is indistinguishable at `done:` from having looked
   and found nothing — so an ungated substitution replaces every real error
   with `PMIX_ERR_NOT_FOUND` and the caller cannot tell "there is no such
-  thing" from "you asked wrongly". An arm that adds no result and does *not*
-  set `ret` — the two resource-usage ones — makes the query answer "looked
-  and found nothing" where the default arm would have said
-  `PMIX_ERR_NOT_SUPPORTED`; see
-  [`docs/todo.rst`](../../../docs/todo.rst).
+  thing" from "you asked wrongly". An arm that adds no result has to set
+  `ret`: otherwise the query answers "looked and found nothing" where the
+  default arm would have said `PMIX_ERR_NOT_SUPPORTED`.
 - **A qualifier belongs to the query that carried it, and only to that
   one.** `_query()` walks an *array* of `pmix_query_t`, each with its own
   qualifiers, and the scratch variables they are parsed into are declared
@@ -1097,6 +1095,30 @@ when the master received the request), the
 the requester's job may since have ended), and its owner's `PMIX_USERID`
 and `PMIX_GRPID`. Each is returned only where it is known: a tool's command
 line is whatever it sent when it connected, and may be absent.
+
+### Resource usage is asked of the monitor path
+
+`PMIX_QUERY_NODE_RESOURCE_USAGE` and `PMIX_QUERY_PROC_RESOURCE_USAGE` are the
+only keys whose answer is not in this process: PMIx samples usage, on the node
+in question. The arms work out the nodes or processes meant, and
+`usage_request()` has `PMIx_Process_monitor_nb()` ask for them with
+`PMIX_MONITOR_PROXY` naming the caller, so PMIx and `pmix_server_monitor.c`
+judge the request as the caller's own.
+
+- **The master answers them all.** Both arms start with
+  `visible_alloc_nodes()`, which defers on a daemon.
+- **`_query()` returns before the answer is in.** It leaves the caddy and the
+  results with a `prte_usage_query_t`, and the last request to be answered
+  calls `query_complete()`. If another key fails meanwhile the query completes
+  at once, `cd` stays NULL there, and the late answers are dropped.
+- **The usage of one named node or process is the value of the key itself.** A
+  query that names none gets an array with an entry for each.
+- **Some of the nodes or processes missing is `PMIX_QUERY_PARTIAL_SUCCESS`**,
+  which `pmix_server_query_resp()` therefore passes on: every key has a
+  result, so counting them would call it a success.
+- A process is named by `PMIX_PROCID`, or `PMIX_NSPACE` and `PMIX_RANK`; no
+  rank is all of them, and a node then limits it to those on that node. A node
+  is named by `PMIX_HOSTNAME` or `PMIX_NODEID`; none is the nodes of the job.
 
 ### An unknown namespace is not always a client error
 
