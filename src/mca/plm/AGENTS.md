@@ -96,7 +96,7 @@ codes). A few load-bearing boundaries and values:
 | Proc state | `UNTERMINATED = 15`; `RUNNING = 4`, `REGISTERED = 5`; `TERMINATED = 20`; `ERROR = 50` (error codes are offsets from it — `FAILED_TO_START = ERROR+3`, `COMM_FAILED = ERROR+6`, `ABORTED = ERROR+2`, …). Anything `< UNTERMINATED` means still-running. |
 | Job state | `LAUNCH_DAEMONS = 8`, `DAEMONS_LAUNCHED = 9`, `DAEMONS_REPORTED = 10`, `VM_READY = 11`, `RUNNING = 14`; `UNTERMINATED = 30`, `TERMINATED = 31`; `ERROR = 50` (`FAILED_TO_START = ERROR+3`, `NEVER_LAUNCHED = ERROR+10`, `MAP_FAILED = ERROR+19`, …). |
 | Node state | `UP = 3`, `DOWN = 2`, `DO_NOT_USE = 5`, `NOT_INCLUDED = 6`, `ADDED = 7`. |
-| PLM commands | `LAUNCH_JOB_CMD = 1`, `UPDATE_PROC_STATE = 2`, `REGISTERED_CMD = 3`, `TOOL_ATTACHED_CMD = 4`, `READY_FOR_DEBUG_CMD = 5`, `LOCAL_LAUNCH_COMP_CMD = 6`, `TOOL_DEPARTED_CMD = 7`. |
+| PLM commands | `LAUNCH_JOB_CMD = 1`, `UPDATE_PROC_STATE = 2`, `REGISTERED_CMD = 3`, `TOOL_ATTACHED_CMD = 4`, `READY_FOR_DEBUG_CMD = 5`, `LOCAL_LAUNCH_COMP_CMD = 6`, `TOOL_DEPARTED_CMD = 7`, `ABORT_PROC_CMD = 8`. |
 
 Note the sequences deliberately **skip** some offsets (e.g. job error
 `ERROR+15`) — do not reuse a gap assuming it is free.
@@ -448,6 +448,11 @@ thread-safe on the progress thread) and switches on
   "this peer was not a client of mine", and a namespace that turns out to be
   an application job must not be terminated on the strength of that. An
   unknown namespace is not an error; the DVM may have discarded it already.
+- **`PRTE_PLM_ABORT_PROC_CMD`** — a client named a proc of another node in
+  `PMIx_Abort`. Its daemon checks that it may and passes on the proc and the
+  status; the master activates `CALLED_ABORT` for that proc. This is a
+  request, not a report, so it may come from any daemon. A proc the master
+  does not hold is logged and dropped.
 
 ### orted command-line construction
 
@@ -580,7 +585,10 @@ daemon via `prte_grpcomm.xcast(PRTE_RML_TAG_DAEMON, …)`:
   `prte_plm_base_prted_exit_late()` is for — see below.
 - `prte_plm_base_prted_terminate_job(nspace)` — wildcard-proc → kill.
 - `prte_plm_base_prted_kill_local_procs(procs)` —
-  `PRTE_DAEMON_KILL_LOCAL_PROCS`.
+  `PRTE_DAEMON_KILL_LOCAL_PROCS`. A NULL `procs` kills every proc in the DVM:
+  the command then names nobody, which is what the daemons take that to mean.
+  An array with nothing in it is therefore never sent, and is answered
+  `PRTE_ERR_NOT_FOUND`.
 - `prte_plm_base_prted_signal_local_procs(job, signal)` - the whole of one
   job, or every job for an empty nspace - and
   `prte_plm_base_prted_signal_targets(targets, ntargets, signal)`, which both

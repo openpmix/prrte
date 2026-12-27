@@ -2027,11 +2027,13 @@ no thread-shift, and no pointer from one side into the other.
   launches itself is our user's (`plm_base_receive.c`).
 - **Where it is applied:** IOF pull (a stop is always honored), stdin,
   job control (a halt of the DVM is for root and our user alone; SIGNAL and
-  KILL with no targets reach only the jobs the requester may access; named
-  targets it may not access refuse the request), abort (by the owner of the
-  calling process's job - the up-call names no identity - and always allowed
-  within its own job), and queries (naming another job is checked; job
-  listings and resolve leave out jobs the requester may not access).
+  KILL with no targets reach only the jobs the requester may access, and do
+  nothing if it has none; named targets it may not access refuse the request,
+  and a KILL none of whose named targets exists is `PMIX_ERR_NOT_FOUND`),
+  abort (by the owner of the calling process's job - the up-call names no
+  identity - and always allowed within its own job), and queries (naming
+  another job is checked; job listings and resolve leave out jobs the
+  requester may not access).
   Monitoring needs nothing here: the relayed directives carry the
   requester's `PMIX_USERID`, and each node's PMIx applies the rule to it.
 - **Session operations** - pause, signal, shrink, release, terminate
