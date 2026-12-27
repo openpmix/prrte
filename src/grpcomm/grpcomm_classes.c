@@ -219,6 +219,8 @@ static void gccon(prte_grpcomm_group_t *p)
     p->my_contribution = NULL;
     p->departed = NULL;
     p->ndeparted = 0;
+    p->lost = NULL;
+    p->nlost = 0;
     p->grpinfo = PMIx_Info_list_start();
     p->endpts = PMIx_Info_list_start();
     PMIX_CONSTRUCT(&p->pending, pmix_list_t);
@@ -236,6 +238,7 @@ static void gcdes(prte_grpcomm_group_t *p)
     if (NULL != p->departed) {
         PMIX_PROC_FREE(p->departed, p->ndeparted);
     }
+    free(p->lost);
     if (NULL != p->sig) {
         PMIX_RELEASE(p->sig);
     }

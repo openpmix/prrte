@@ -410,7 +410,8 @@ PRTE_EXPORT bool prte_grpcomm_same_members(const pmix_proc_t *a, size_t na,
 /* The blob for this daemon from an upcall's directives. bo is left empty
  * unless the local status is PMIX_ERR_TIMEOUT - or the call is a bootstrap
  * leader's or a follower's (solo), each one proc, which the controller
- * counts by who it is; *known is false when a blob was wanted and the
+ * counts by who it is, or a construct's that lost a member, which the
+ * controller has to leave out; *known is false when a blob was wanted and the
  * server sent no list. */
 PRTE_EXPORT pmix_status_t prte_grpcomm_participant_blob(const pmix_info_t *dirs, size_t ndirs,
                                                         bool solo, pmix_byte_object_t *bo,
@@ -492,6 +493,12 @@ PRTE_EXPORT pmix_status_t prte_grpcomm_nonparticipants(const pmix_proc_t *member
                                                        const pmix_proc_t *added, size_t nadded,
                                                        pmix_data_buffer_t *blobs, size_t nblobs,
                                                        pmix_proc_t **out, size_t *nout);
+/* The members lost before they took part, from the blobs of daemons whose
+ * PMIx server reported a loss (PMIX_ERR_LOST_CONNECTION): each such daemon's
+ * members, less those its blob names. The caller frees *out. */
+PRTE_EXPORT pmix_status_t prte_grpcomm_lost_members(const pmix_proc_t *members, size_t nmembers,
+                                                    pmix_data_buffer_t *blobs, size_t nblobs,
+                                                    pmix_proc_t **out, size_t *nout);
 
 /* "ns:r, ns:r, ... and N more", naming at most max of them, for a message;
  * the caller frees it */
@@ -867,6 +874,11 @@ typedef struct {
     // release so each daemon can tell its own clients who went missing.
     pmix_proc_t *departed;
     size_t ndeparted;
+    // Members lost by themselves, on a daemon that lives on, before they took
+    // part. The controller leaves them out of the final membership; they are
+    // not in the release, as the PMIx server that lost one tells the survivors.
+    pmix_proc_t *lost;
+    size_t nlost;
     void *grpinfo;  // info list of group info
     void *endpts;   // info list of endpts
     /* Every completion this tracker still owes, one per up-call the PMIx

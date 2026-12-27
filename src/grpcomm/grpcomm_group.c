@@ -409,14 +409,19 @@ int prte_grpcomm_group(pmix_group_operation_t op, char *grpid,
      * touches no PRRTE object, so it is safe on the PMIx thread. */
     {
         /* a bootstrap leader's or a follower's call is one proc, counted by
-         * who it is - so its list always goes */
-        bool solo = (NULL == procs);
+         * who it is - so its list always goes. So does that of a construct
+         * that lost a member here: see settle_lost_members() */
+        bool send = (NULL == procs);
         size_t n;
 
-        for (n = 0; !solo && NULL != directives && n < ndirs; n++) {
-            solo = PMIX_CHECK_KEY(&directives[n], PMIX_GROUP_BOOTSTRAP);
+        for (n = 0; !send && NULL != directives && n < ndirs; n++) {
+            send = PMIX_CHECK_KEY(&directives[n], PMIX_GROUP_BOOTSTRAP) ||
+                   (PMIX_GROUP_CONSTRUCT == op &&
+                    PMIX_CHECK_KEY(&directives[n], PMIX_LOCAL_COLLECTIVE_STATUS) &&
+                    PMIX_STATUS == directives[n].value.type &&
+                    PMIX_ERR_LOST_CONNECTION == directives[n].value.data.status);
         }
-        if (PMIX_SUCCESS != prte_grpcomm_participant_blob(directives, ndirs, solo, &cd->pbo,
+        if (PMIX_SUCCESS != prte_grpcomm_participant_blob(directives, ndirs, send, &cd->pbo,
                                                           &cd->pknown)) {
             cd->pknown = false;
         }
@@ -1252,7 +1257,7 @@ static bool member_is_departed(prte_grpcomm_group_t *coll, const pmix_proc_t *me
 {
     size_t n;
 
-    if (0 == coll->ndeparted) {
+    if (0 == coll->ndeparted && 0 == coll->nlost) {
         return false;
     }
     if (prte_grpcomm_job_ended(member->nspace)) {
@@ -1263,6 +1268,11 @@ static bool member_is_departed(prte_grpcomm_group_t *coll, const pmix_proc_t *me
     }
     for (n = 0; n < coll->ndeparted; n++) {
         if (PMIX_CHECK_PROCID(member, &coll->departed[n])) {
+            return true;
+        }
+    }
+    for (n = 0; n < coll->nlost; n++) {
+        if (PMIX_CHECK_PROCID(member, &coll->lost[n])) {
             return true;
         }
     }
@@ -2345,8 +2355,10 @@ void prte_grpcomm_grp_recv(int status, pmix_proc_t *sender,
         PMIX_RELEASE(sig);
         return;
     }
+    /* any other failure takes the place of a lost member, which a
+     * fault-tolerant construct goes on without */
     if (PMIX_SUCCESS != st &&
-        PMIX_SUCCESS == coll->status) {
+        (PMIX_SUCCESS == coll->status || PMIX_ERR_LOST_CONNECTION == coll->status)) {
         coll->status = st;
     }
 
@@ -2553,6 +2565,37 @@ static bool all_reported(prte_grpcomm_group_t *coll)
     return coll->expired || added_reported(coll);
 }
 
+/* On the controller: a PMIx server reports PMIX_ERR_LOST_CONNECTION when one
+ * of its clients went before it called and the rest have all called. To a
+ * construct that asked for PMIX_GROUP_FT_COLLECTIVE that is not a failure: it
+ * is of the survivors. So note who was lost, for the final membership to leave
+ * out, and go on. The survivors hear of the loss from the PMIx server that
+ * saw it.
+ *
+ * A bootstrap has no list of members to leave anyone out of, and without the
+ * participants from every such server we cannot say who was lost: both fail,
+ * as does a construct that did not ask. */
+static void settle_lost_members(prte_grpcomm_group_t *coll)
+{
+    pmix_status_t rc;
+
+    if (PMIX_ERR_LOST_CONNECTION != coll->status || PMIX_GROUP_CONSTRUCT != coll->sig->op ||
+        !coll->sig->ft_collective || coll->bootstrap || coll->punknown) {
+        return;
+    }
+    rc = prte_grpcomm_lost_members(coll->sig->members, coll->sig->nmembers, coll->pblobs,
+                                   coll->npblobs, &coll->lost, &coll->nlost);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+        return;
+    }
+    pmix_output_verbose(1, prte_grpcomm_globals.output,
+                        "%s grpcomm:group \"%s\" going on without %d lost member(s)",
+                        PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), coll->sig->groupID,
+                        (int) coll->nlost);
+    coll->status = PMIX_SUCCESS;
+}
+
 static void check_complete(prte_grpcomm_group_t *coll)
 {
     int rc;
@@ -2576,6 +2619,7 @@ static void check_complete(prte_grpcomm_group_t *coll)
     coll->converged = true;
     if (PRTE_PROC_IS_MASTER) {
         fold_added(coll);
+        settle_lost_members(coll);
         if (!coll->bootstrap && !added_reported(coll) && PMIX_SUCCESS == coll->status) {
             /* the time ran out on them */
             coll->status = PMIX_ERR_TIMEOUT;
