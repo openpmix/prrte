@@ -94,6 +94,19 @@ Evaluated at the controller, per in-flight operation:
      - yes
      - unset
      - aborts ``PMIX_GROUP_CONSTRUCT_ABORT`` (prior behavior)
+   * - construct
+     - no, but it lost some of its members
+     - set
+     - **completes on survivors**, reduced membership; the PMIx server that
+       saw the loss sends ``PMIX_GROUP_MEMBER_FAILED``
+   * - construct
+     - no, but it lost some of its members
+     - unset
+     - fails ``PMIX_ERR_LOST_CONNECTION`` (prior behavior)
+   * - construct
+     - no, but it lost all of its members
+     - any
+     - waits until its ``PMIX_TIMEOUT`` (see `Out of scope`_)
    * - destruct
      - yes
      - —
@@ -286,6 +299,9 @@ testing anything.
 Out of scope
 ------------
 
+* **A daemon that lives on after all of its members have gone.** Nobody is left
+  there to call, so it never contributes, and a construct waits for it until its
+  ``PMIX_TIMEOUT``. Give a fault-tolerant construct a timeout.
 * **Bootstrap operations.** They have no resolved daemon set, and ``nleaders``
   is a count with no identities, so the controller cannot work out how much of
   one died. Keep the unconditional abort; recording leader identities is the
