@@ -81,7 +81,7 @@ static const char code_owner_marker = 1;
 /* does uid own path or a directory above it? */
 static bool owns_path(uid_t uid, const char *path)
 {
-    char buf[PATH_MAX];
+    char buf[PRTE_PATH_MAX];
     struct stat st;
     char *slash;
 
@@ -158,7 +158,7 @@ static bool code_owner(uid_t uid)
            owns_path(uid, path);
 #elif defined(HAVE_DLFCN_H) && defined(HAVE_DLADDR)
     Dl_info info;
-    char real[PATH_MAX];
+    char *real = NULL, *new_real;
 
     if (0 == dladdr((const void *) &code_owner_marker, &info) || NULL == info.dli_fname ||
         '/' != info.dli_fname[0]) {
@@ -167,7 +167,21 @@ static bool code_owner(uid_t uid)
     if (owns_path(uid, info.dli_fname)) {
         return true;
     }
-    return NULL != realpath(info.dli_fname, real) && owns_path(uid, real);
+
+#ifdef PATH_MAX
+    real = (char*) malloc(PATH_MAX);
+#endif
+    new_real = realpath(info.dli_fname, real);
+    if (NULL != new_real) {
+        bool ret = owns_path(uid, new_real);
+        free(new_real);
+        return ret;
+    }
+#ifdef PATH_MAX
+    free(real);
+#endif
+
+    return false;
 #else
     (void) uid;
     return false;
