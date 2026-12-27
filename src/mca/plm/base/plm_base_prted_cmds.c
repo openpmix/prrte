@@ -15,7 +15,7 @@
  * Copyright (c) 2019      Research Organization for Information Science
  *                         and Technology (RIST).  All rights reserved.
  * Copyright (c) 2020      Cisco Systems, Inc.  All rights reserved
- * Copyright (c) 2021-2024 Nanook Consulting  All rights reserved.
+ * Copyright (c) 2021-2026 Nanook Consulting  All rights reserved.
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -167,7 +167,7 @@ int prte_plm_base_prted_kill_local_procs(pmix_pointer_array_t *procs)
     int rc;
     pmix_data_buffer_t cmd;
     prte_daemon_cmd_flag_t command = PRTE_DAEMON_KILL_LOCAL_PROCS;
-    int v;
+    int v, nnamed = 0;
     prte_proc_t *proc;
 
     PMIX_OUTPUT_VERBOSE((5, prte_plm_base_framework.framework_output,
@@ -195,6 +195,14 @@ int prte_plm_base_prted_kill_local_procs(pmix_pointer_array_t *procs)
                 PMIX_DATA_BUFFER_DESTRUCT(&cmd);
                 return rc;
             }
+            ++nnamed;
+        }
+        if (0 == nnamed) {
+            /* A command that names no procs is how the daemons are told to
+             * kill every one they have, which is what a NULL array asks for.
+             * An array with nothing in it asks for no such thing */
+            PMIX_DATA_BUFFER_DESTRUCT(&cmd);
+            return PRTE_ERR_NOT_FOUND;
         }
     }
     /* goes to all daemons */

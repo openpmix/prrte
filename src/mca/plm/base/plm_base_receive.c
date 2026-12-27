@@ -1841,6 +1841,37 @@ moveon:
         }
         break;
 
+    case PRTE_PLM_ABORT_PROC_CMD:
+        /* A client of the sender asked for this proc, which is on some other
+         * node, to be aborted, and the sender has checked that it may. It is
+         * a request and not a report on the proc, so it need not come from
+         * the proc's own daemon. */
+        count = 1;
+        rc = PMIx_Data_unpack(NULL, buffer, &name, &count, PMIX_PROC);
+        if (PMIX_SUCCESS != rc) {
+            PMIX_ERROR_LOG(rc);
+            goto CLEANUP;
+        }
+        count = 1;
+        rc = PMIx_Data_unpack(NULL, buffer, &exit_code, &count, PMIX_INT32);
+        if (PMIX_SUCCESS != rc) {
+            PMIX_ERROR_LOG(rc);
+            goto CLEANUP;
+        }
+        PMIX_OUTPUT_VERBOSE((5, prte_plm_base_framework.framework_output,
+                             "%s plm:base:receive abort of %s with status %d requested through %s",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(&name),
+                             (int) exit_code, PRTE_NAME_PRINT(sender)));
+        proc = prte_get_proc_object(&name);
+        if (NULL == proc) {
+            /* its job may have ended while this was on its way */
+            report_unknown(sender, &name, "abort request");
+            break;
+        }
+        proc->exit_code = exit_code;
+        PRTE_ACTIVATE_PROC_STATE(&proc->name, PRTE_PROC_STATE_CALLED_ABORT);
+        break;
+
     case PRTE_PLM_LOCAL_LAUNCH_COMP_CMD:
         PMIX_OUTPUT_VERBOSE((5, prte_plm_base_framework.framework_output,
                             "%s plm:base:receive local launch complete command from %s",

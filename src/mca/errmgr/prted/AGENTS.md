@@ -151,10 +151,14 @@ order:
 
 Then, per specific application-proc state:
 
+- **not local** → ignore, whatever the state: the HNP takes a report on a
+  proc only from the daemon that hosts it, and marking the job
+  `PRTE_JOB_FAIL_NOTIFIED` for one would silence the failures of the procs we
+  do host. A client's abort of a proc elsewhere goes to the HNP as a request
+  instead (`abort_proc()` in `pmix_server_gen.c`).
 - **`CALLED_ABORT`** → record `child->state`; unless
   `PRTE_JOB_FAIL_NOTIFIED`, pack just this proc and reliable-send to the
   HNP, then set the dedup flag (skipped for recoverable jobs).
-- **not local** → ignore (only the owning daemon reports a proc).
 - **`TERM_NON_ZERO`** → same report-once-to-HNP dance. The state is left
   alone if the proc failed to start: the process forked for it exits too, and
   the report is to name the failed start.

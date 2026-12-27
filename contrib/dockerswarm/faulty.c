@@ -14,6 +14,9 @@
  *   faulty <mode> [seconds]
  *
  *       abort     the victim calls PMIx_Abort(7)      -> CALLED_ABORT
+ *       abortjob  the same, naming its own whole job by wildcard
+ *       abortpeer the same, naming only the rank below it, which mapped by
+ *                 node is on another node
  *       exit      the victim exits with status 7      -> TERM_NON_ZERO
  *       signal    the victim raises SIGSEGV           -> ABORTED_BY_SIG
  *       nosync    the victim _exit(0)s without ever
@@ -95,7 +98,7 @@ int main(int argc, char **argv)
 {
     pmix_status_t rc;
     pmix_value_t *val = NULL;
-    pmix_proc_t wildcard;
+    pmix_proc_t wildcard, target;
     uint32_t nprocs = 1;
     const char *mode = (1 < argc) ? argv[1] : "clean";
     int secs = (2 < argc) ? atoi(argv[2]) : 10;
@@ -144,6 +147,16 @@ int main(int argc, char **argv)
             fflush(stdout);
             PMIx_Abort(7, "faulty: deliberate abort", NULL, 0);
             /* PMIx_Abort returns; the runtime kills us */
+            sleep(secs);
+        } else if (0 == strcmp(mode, "abortjob") || 0 == strcmp(mode, "abortpeer")) {
+            PMIX_LOAD_PROCID(&target, myproc.nspace,
+                             (0 == strcmp(mode, "abortjob") || 0 == myproc.rank)
+                                 ? PMIX_RANK_WILDCARD : myproc.rank - 1);
+            printf("FLT %u ABORTING\n", myproc.rank);
+            fflush(stdout);
+            rc = PMIx_Abort(7, "faulty: deliberate abort", &target, 1);
+            printf("FLT %u ABORT %s\n", myproc.rank, PMIx_Error_string(rc));
+            fflush(stdout);
             sleep(secs);
         } else if (0 == strcmp(mode, "exit")) {
             printf("FLT %u EXITING 7\n", myproc.rank);
