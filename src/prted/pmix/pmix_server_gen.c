@@ -342,6 +342,46 @@ pmix_status_t pmix_server_client_finalized_fn(const pmix_proc_t *proc, void *ser
     return PMIX_SUCCESS;
 }
 
+/* Abort one process. The master decides what becomes of the job, wherever the
+ * process is. It is told by the process's own daemon, which reports on it -
+ * and as nobody else's report on it is taken, any other daemon passes the
+ * request on to the master instead. */
+static pmix_status_t abort_proc(prte_proc_t *p, int status)
+{
+    pmix_data_buffer_t *req;
+    prte_plm_cmd_flag_t cmd = PRTE_PLM_ABORT_PROC_CMD;
+    int32_t code = status;
+    pmix_status_t ret;
+    int rc;
+
+    if (PRTE_PROC_IS_MASTER || PRTE_FLAG_TEST(p, PRTE_PROC_FLAG_LOCAL)) {
+        p->exit_code = status;
+        PRTE_ACTIVATE_PROC_STATE(&p->name, PRTE_PROC_STATE_CALLED_ABORT);
+        return PMIX_SUCCESS;
+    }
+
+    PMIX_DATA_BUFFER_CREATE(req);
+    ret = PMIx_Data_pack(NULL, req, &cmd, 1, PMIX_UINT8);
+    if (PMIX_SUCCESS == ret) {
+        ret = PMIx_Data_pack(NULL, req, &p->name, 1, PMIX_PROC);
+    }
+    if (PMIX_SUCCESS == ret) {
+        ret = PMIx_Data_pack(NULL, req, &code, 1, PMIX_INT32);
+    }
+    if (PMIX_SUCCESS != ret) {
+        PMIX_ERROR_LOG(ret);
+        PMIX_DATA_BUFFER_RELEASE(req);
+        return ret;
+    }
+    PRTE_RML_RELIABLE_SEND(rc, PRTE_PROC_MY_HNP->rank, req, PRTE_RML_TAG_PLM);
+    if (PRTE_SUCCESS != rc) {
+        PRTE_ERROR_LOG(rc);
+        PMIX_DATA_BUFFER_RELEASE(req);
+        return prte_pmix_convert_rc(rc);
+    }
+    return PMIX_SUCCESS;
+}
+
 /* the fields being passed include:
  *
  * cd->proc: the process that called "abort". Note that this isn't
@@ -374,7 +414,7 @@ static void _client_abort(int sd, short args, void *cbdata)
     prte_pmix_server_op_caddy_t *cd = (prte_pmix_server_op_caddy_t *) cbdata;
     prte_job_t *jdata;
     pmix_proc_t pname;
-    prte_proc_t *p;
+    prte_proc_t *p, *target;
     /* the loop below is what normally sets this, and an empty procs array
      * skips it entirely - release: reads it either way and hands it to the
      * caller's completion */
@@ -397,9 +437,7 @@ static void _client_abort(int sd, short args, void *cbdata)
             PMIX_ERROR_LOG(PMIX_ERR_NOT_FOUND);
             rc = PMIX_ERR_NOT_FOUND;
         } else {
-            p->exit_code = cd->status;
-            PRTE_ACTIVATE_PROC_STATE(&p->name, PRTE_PROC_STATE_CALLED_ABORT);
-            rc = PMIX_SUCCESS;
+            rc = abort_proc(p, cd->status);
         }
         goto release;
     }
@@ -429,7 +467,7 @@ static void _client_abort(int sd, short args, void *cbdata)
     // otherwise, we need to abort the specified procs
     for (n=0; n < cd->nprocs; n++) {
         if (PMIX_RANK_WILDCARD == cd->procs[n].rank) {
-            // just declare it for rank=0
+            // one proc speaks for the job
             jdata = prte_get_job_data_object(cd->procs[n].nspace);
             if (NULL == jdata) {
                 PMIX_ERROR_LOG(PMIX_ERR_NOT_FOUND);
@@ -437,27 +475,25 @@ static void _client_abort(int sd, short args, void *cbdata)
                 goto release;
             }
             jdata->exit_code = cd->status;
-            PMIx_Load_procid(&pname, cd->procs[n].nspace, 0);
-            p = prte_get_proc_object(&pname);
-            if (NULL == p) {
-                PMIX_ERROR_LOG(PMIX_ERR_NOT_FOUND);
-                rc = PMIX_ERR_NOT_FOUND;
-                goto release;
+            if (NULL != p && PMIX_CHECK_NSPACE_STRICT(cd->procs[n].nspace, cd->proc.nspace)) {
+                /* the caller's own job, so the caller does - the same as
+                 * naming no procs at all */
+                target = p;
+            } else {
+                PMIx_Load_procid(&pname, cd->procs[n].nspace, 0);
+                target = prte_get_proc_object(&pname);
             }
-            p->exit_code = cd->status;
-            PRTE_ACTIVATE_PROC_STATE(&pname, PRTE_PROC_STATE_CALLED_ABORT);
-            rc = PMIX_SUCCESS;
-
         } else {
-            p = prte_get_proc_object(&cd->procs[n]);
-            if (NULL == p) {
-                PMIX_ERROR_LOG(PMIX_ERR_NOT_FOUND);
-                rc = PMIX_ERR_NOT_FOUND;
-                goto release;
-            }
-            p->exit_code = cd->status;
-            PRTE_ACTIVATE_PROC_STATE(&p->name, PRTE_PROC_STATE_CALLED_ABORT);
-            rc = PMIX_SUCCESS;
+            target = prte_get_proc_object(&cd->procs[n]);
+        }
+        if (NULL == target) {
+            PMIX_ERROR_LOG(PMIX_ERR_NOT_FOUND);
+            rc = PMIX_ERR_NOT_FOUND;
+            goto release;
+        }
+        rc = abort_proc(target, cd->status);
+        if (PMIX_SUCCESS != rc) {
+            goto release;
         }
     }
 

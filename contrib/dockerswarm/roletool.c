@@ -34,6 +34,7 @@
  *   roletool <uri> allocprops <alloc-id>
  *   roletool <uri> allocnodes [<alloc-id>]
  *   roletool <uri> signal <signum> <nspace:rank|nspace:*>...
+ *   roletool <uri> kill <nspace:rank|nspace:*>...
  *   roletool <uri> alloc-reqid <req-id> <count> <seconds>
  *   roletool <uri> alloc-extend-reqid <req-id> <time>
  *
@@ -80,6 +81,7 @@
  *   signal       send <signum> by PMIx_Job_control (PMIX_JOB_CTRL_SIGNAL)
  *                to every target given, each <nspace>:<rank>, or
  *                <nspace>:* for the whole job
+ *   kill         the same, but killing them (PMIX_JOB_CTRL_KILL)
  *   alloc-reqid  ask for <count> new allocations of no nodes, each under
  *                PMIX_ALLOC_REQ_ID <req-id>; then extend by <req-id> alone
  *                for 600 seconds, show the first one's properties, and
@@ -198,6 +200,7 @@ static void usage(const char *name)
             " instantiate-id <session-id> <hosts> <alloc-id|-> |"
             " alloc-naming <alloc-id> | allocprops <alloc-id> | allocnodes [<alloc-id>] |"
             " signal <signum> <nspace:rank|nspace:*>... |"
+            " kill <nspace:rank|nspace:*>... |"
             " alloc-reqid <req-id> <count> <seconds> |"
             " alloc-extend-reqid <req-id> <time> | spawn-leave <usec> <cmd> [args...]\n",
             name);
@@ -342,6 +345,7 @@ int main(int argc, char **argv)
         (0 == strcmp(op, "claim") && 5 != argc && 6 != argc) ||
         (0 == strcmp(op, "purge") && 5 != argc) ||
         (0 == strcmp(op, "signal") && 5 > argc) ||
+        (0 == strcmp(op, "kill") && 4 > argc) ||
         (0 == strcmp(op, "notify") && 4 != argc) ||
         (0 == strcmp(op, "instantiate-for") && 7 != argc) ||
         (0 == strcmp(op, "instantiate-owned") && 7 != argc) ||
@@ -707,28 +711,34 @@ int main(int argc, char **argv)
         PMIX_INFO_DESTRUCT(&dirs[0]);
         PMIX_INFO_DESTRUCT(&dirs[1]);
 
-    } else if (0 == strcmp(op, "signal")) {
+    } else if (0 == strcmp(op, "signal") || 0 == strcmp(op, "kill")) {
+        bool kill_them = (0 == strcmp(op, "kill"));
         pmix_proc_t *tgts;
-        int ntgts = argc - 4, k, sig;
+        int first = kill_them ? 3 : 4;
+        int ntgts = argc - first, k, sig;
         char *colon;
 
         /* targets are <nspace>:<rank>, "*" for the whole job */
-        sig = atoi(argv[3]);
+        sig = kill_them ? 0 : atoi(argv[3]);
         tgts = (pmix_proc_t *) calloc((size_t) ntgts, sizeof(pmix_proc_t));
         for (k = 0; NULL != tgts && k < ntgts; k++) {
-            colon = strrchr(argv[4 + k], ':');
+            colon = strrchr(argv[first + k], ':');
             if (NULL == colon) {
                 break;
             }
             *colon = '\0';
-            PMIX_LOAD_PROCID(&tgts[k], argv[4 + k],
+            PMIX_LOAD_PROCID(&tgts[k], argv[first + k],
                              (0 == strcmp(colon + 1, "*")) ? PMIX_RANK_WILDCARD
                                                            : (pmix_rank_t) strtoul(colon + 1, NULL, 10));
         }
         if (NULL == tgts || k < ntgts) {
             rc = PMIX_ERR_BAD_PARAM;
         } else {
-            PMIX_INFO_LOAD(&dirs[0], PMIX_JOB_CTRL_SIGNAL, &sig, PMIX_INT);
+            if (kill_them) {
+                PMIX_INFO_LOAD(&dirs[0], PMIX_JOB_CTRL_KILL, NULL, PMIX_BOOL);
+            } else {
+                PMIX_INFO_LOAD(&dirs[0], PMIX_JOB_CTRL_SIGNAL, &sig, PMIX_INT);
+            }
             lock_init(&lock);
             rc = PMIx_Job_control_nb(tgts, (size_t) ntgts, dirs, 1, ctrl_cb, &lock);
             if (PMIX_SUCCESS != rc) {
@@ -739,7 +749,7 @@ int main(int argc, char **argv)
             rc = lock.status;
             PMIX_INFO_DESTRUCT(&dirs[0]);
         }
-        printf("ROLE SIGNAL %s\n", PMIx_Error_string(rc));
+        printf("ROLE %s %s\n", kill_them ? "KILL" : "SIGNAL", PMIx_Error_string(rc));
         free(tgts);
 
     } else if (0 == strcmp(op, "purge")) {

@@ -541,6 +541,18 @@ static void proc_errors(int fd, short args, void *cbdata)
         goto cleanup;
     }
 
+    /* if this is not a local proc for this job, we can
+     * ignore this call - the HNP takes a report on a proc only from
+     * the daemon that hosts it, and marking the job as reported would
+     * silence the failures of the procs we do host
+     */
+    if (!PRTE_FLAG_TEST(child, PRTE_PROC_FLAG_LOCAL)) {
+        PMIX_OUTPUT_VERBOSE((2, prte_errmgr_base_framework.framework_output,
+                             "%s errmgr:prted:proc_errors proc is not local - ignoring error",
+                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
+        goto cleanup;
+    }
+
     if (PRTE_PROC_STATE_CALLED_ABORT == state) {
         /* update the state */
         child->state = state;
@@ -591,16 +603,6 @@ static void proc_errors(int fd, short args, void *cbdata)
                 prte_set_bool_attribute(&jdata->attributes, PRTE_JOB_FAIL_NOTIFIED, PRTE_ATTR_LOCAL, true);
             }
         }
-        goto cleanup;
-    }
-
-    /* if this is not a local proc for this job, we can
-     * ignore this call
-     */
-    if (!PRTE_FLAG_TEST(child, PRTE_PROC_FLAG_LOCAL)) {
-        PMIX_OUTPUT_VERBOSE((2, prte_errmgr_base_framework.framework_output,
-                             "%s errmgr:prted:proc_errors proc is not local - ignoring error",
-                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
         goto cleanup;
     }
 

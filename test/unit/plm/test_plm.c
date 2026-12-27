@@ -338,6 +338,28 @@ ssh_done:
 }
 
 /*
+ * A kill command that names no procs tells the daemons to kill every proc they
+ * have, so an array with nothing in it must not become one. Nothing here can
+ * send, so a refusal is the only way to get an answer at all.
+ */
+static int test_kill_names_nobody(void)
+{
+    int failures = 0;
+    pmix_pointer_array_t procs;
+
+    PMIX_CONSTRUCT(&procs, pmix_pointer_array_t);
+    pmix_pointer_array_init(&procs, 1, INT_MAX, 1);
+    CHECK("an empty array is refused",
+          PRTE_ERR_NOT_FOUND == prte_plm_base_prted_kill_local_procs(&procs));
+    PMIX_DESTRUCT(&procs);
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_kill_names_nobody\n");
+    }
+    return failures;
+}
+
+/*
  * wrap_args quotes the VALUE of any option whose name ends in "mca" so a
  * multi-word value survives the trip through a shell or a launcher.
  */
@@ -2365,6 +2387,7 @@ int main(void)
 
     failures += test_state_code_uniqueness();
     failures += test_module_contract();
+    failures += test_kill_names_nobody();
     failures += test_wrap_args();
     failures += test_setup_prted_cmd();
     failures += test_append_basic_args();

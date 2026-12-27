@@ -265,7 +265,7 @@ static pmix_status_t process_job_ctrl(prte_pmix_server_op_caddy_t *cd)
     const pmix_info_t *directives = cd->directives;
     size_t ntargets = cd->nprocs, ndirs = cd->ndirs;
     pmix_status_t rc;
-    int prc, j;
+    int prc, j, nkill;
     int32_t signum;
     size_t m, n;
     prte_proc_t *proc;
@@ -287,6 +287,7 @@ static pmix_status_t process_job_ctrl(prte_pmix_server_op_caddy_t *cd)
                 return PMIX_ERR_NO_PERMISSIONS;
             }
             /* convert the list of targets to a pointer array */
+            nkill = 0;
             if (NULL == targets && all) {
                 ptrarray = NULL;
             } else if (NULL == targets) {
@@ -305,6 +306,7 @@ static pmix_status_t process_job_ctrl(prte_pmix_server_op_caddy_t *cd)
                     }
                     PMIX_LOAD_PROCID(&proc->name, jdata->nspace, PMIX_RANK_WILDCARD);
                     pmix_pointer_array_add(&parray, proc);
+                    ++nkill;
                 }
                 ptrarray = &parray;
             } else {
@@ -330,8 +332,17 @@ static pmix_status_t process_job_ctrl(prte_pmix_server_op_caddy_t *cd)
                         PMIX_RETAIN(proc);
                     }
                     pmix_pointer_array_add(&parray, proc);
+                    ++nkill;
                 }
                 ptrarray = &parray;
+            }
+            if (NULL != ptrarray && 0 == nkill) {
+                /* None is none - not every proc, which is what a kill that
+                 * names no one means to the daemons. Either no proc that was
+                 * named exists, or none was named and the requester has no
+                 * job to end */
+                PMIX_DESTRUCT(&parray);
+                return (NULL == targets) ? PMIX_OPERATION_SUCCEEDED : PMIX_ERR_NOT_FOUND;
             }
             prc = prte_plm.terminate_procs(ptrarray);
             if (PRTE_SUCCESS != prc) {

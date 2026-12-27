@@ -4151,6 +4151,50 @@ test_prted() {
     RUN 'rm -f /tmp/sigA.out /tmp/sigB.out /tmp/sigC.out /tmp/sigD.out'
     cleanup_swarm
 
+    banner "prted: a job-control kill reaches the procs it names, and only those"
+    # A kill none of whose targets exists went out as a command naming no
+    # procs, which is how the daemons are told to kill every one they have.
+    for n in 1 2; do kill_stray "$n" sleep; done
+    if ! RUN "test -x $ROLETOOL"; then
+        skp "roletool not installed -- re-run ./build.sh"
+    elif ! prted_dvm_start 'node1:4,node2:4'; then
+        bad "could not start a DVM for the job-control kill test"
+    else
+        uri=$(RUN "head -1 $PRTED_URI" 2>/dev/null | tr -d '\r\n')
+        ON 2 'printf "#!/bin/sh\necho NS=\$PMIX_NAMESPACE RANK=\$PMIX_RANK\nexec sleep 120\n" > /tmp/killtgt.sh && chmod +x /tmp/killtgt.sh'
+        PRUN_BG /tmp/killA.out '--host node2:1 -n 1 /tmp/killtgt.sh'
+        PRUN_BG /tmp/killB.out '--host node2:1 -n 1 /tmp/killtgt.sh'
+        sleep 10
+        nsA=$(RUN 'sed -n "s/^NS=\([^ ]*\) .*/\1/p" /tmp/killA.out' | tr -d '\r' | head -1)
+        n=$(ON 2 'pgrep -c -x sleep' 2>/dev/null | tr -d ' \r')
+        if [ -z "$nsA" ] || [ "$n" != 2 ]; then
+            bad "could not get two jobs running on node2 (saw $n procs; A=$nsA)"
+        else
+            out=$(RUN "timeout 60 $ROLETOOL '$uri' kill '$nsA:99'" 2>&1)
+            sleep 4
+            n=$(ON 2 'pgrep -c -x sleep' 2>/dev/null | tr -d ' \r')
+            [ "$n" = 2 ] \
+                && ok "a kill naming a rank the job does not have killed nothing" \
+                || bad "a kill naming a rank the job does not have left $n of 2 procs"
+            echo "$out" | grep -q "ROLE KILL PMIX_ERR_NOT_FOUND" \
+                && ok "...and the requester was told it was not found" \
+                || bad "...expected PMIX_ERR_NOT_FOUND: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            out=$(RUN "timeout 60 $ROLETOOL '$uri' kill '$nsA:0' '$nsA:99'" 2>&1)
+            sleep 4
+            n=$(ON 2 'pgrep -c -x sleep' 2>/dev/null | tr -d ' \r')
+            if [ "$n" = 1 ] && echo "$out" | grep -q "ROLE KILL PMIX_SUCCESS"; then
+                ok "a kill naming a rank that exists reached it, and no other job"
+            else
+                bad "a kill naming rank 0 of one job left $n procs, expected 1: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            fi
+        fi
+        for n in 1 2; do kill_stray "$n" sleep; done
+        RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+    fi
+    ON 2 'rm -f /tmp/killtgt.sh; true'
+    RUN 'rm -f /tmp/killA.out /tmp/killB.out'
+    cleanup_swarm
+
     banner "prted: a tool attached to a NON-MASTER daemon completes its job"
     # A prun started on a compute node of a persistent DVM, with no --dvm-uri,
     # finds its LOCAL daemon's rendezvous file and attaches there instead of to
@@ -8708,6 +8752,35 @@ test_errmgr() {
         RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
     else
         bad "could not start a DVM for the abort test"
+    fi
+    cleanup_swarm
+
+    banner "errmgr: an abort that names procs works from any node"
+    # Naming its own whole job, and naming one rank of another node, from
+    # rank 3 on node4.  The daemon there used to report the abort as the named
+    # proc's own - rank 0's for a whole job.  The HNP takes a report on a proc
+    # only from the daemon that hosts it, so nothing was aborted, and the
+    # caller was told it had been.
+    cleanup_swarm
+    if prted_dvm_start 'node1:1,node2:1,node3:1,node4:1'; then
+        for c in abortjob abortpeer; do
+            out=$(PRUN "--host node1:1,node2:1,node3:1,node4:1 -n 4 --map-by node $FLT $c 25" 2>&1)
+            rc=$?
+            n=$(echo "$out" | grep -c 'SURVIVED')
+            if ! echo "$out" | grep -q 'FLT 3 ABORTING'; then
+                bad "$c: rank 3 never reached its abort: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            elif [ "$rc" = 7 ] && [ "$n" = 0 ]; then
+                ok "$c: the job ended with the status given (7)"
+            else
+                bad "$c: expected status 7 and no survivors, got rc=$rc and $n survivor(s)"
+            fi
+        done
+        RUN 'pgrep -x prte' >/dev/null 2>&1 \
+            && ok "...and the DVM survived both" \
+            || bad "the DVM died along with an aborted job"
+        RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+    else
+        bad "could not start a DVM for the named-abort test"
     fi
     cleanup_swarm
 
