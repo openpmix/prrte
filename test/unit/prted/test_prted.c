@@ -3630,6 +3630,12 @@ static int test_query_visible_nodes(void)
           PMIX_ERR_NO_PERMISSIONS == vq_run(PMIX_NUM_SLOTS, me, "unit-test-vq-theirs", NULL));
     CHECK("visible: slots of a node in it are refused",
           PMIX_ERR_NO_PERMISSIONS == vq_run(PMIX_NUM_SLOTS, me, NULL, "unit-test-vq-theirs"));
+    CHECK("visible: the usage of a node in it is refused",
+          PMIX_ERR_NO_PERMISSIONS == vq_run(PMIX_QUERY_NODE_RESOURCE_USAGE, me, NULL,
+                                            "unit-test-vq-theirs"));
+    CHECK("visible: the usage of a node nobody has is not found",
+          PMIX_ERR_NOT_FOUND == vq_run(PMIX_QUERY_NODE_RESOURCE_USAGE, me, NULL,
+                                       "unit-test-vq-nobodys"));
     CHECK("visible: slots of a general node are told",
           PMIX_SUCCESS == vq_run(PMIX_NUM_SLOTS, me, NULL, "unit-test-vq-general") &&
               2 == vq_count);

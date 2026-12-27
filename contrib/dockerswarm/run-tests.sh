@@ -3366,8 +3366,8 @@ usage_case() {
     # what is being checked, the client's arguments, and what it must print
     local out got
     out=$(PRUN "--host node1:1,node2:1,node3:1,node4:1 -n 4 --map-by node $US $2" 2>&1)
-    got=$(echo "$out" | tr -d '\r' | awk '$1=="USED" {print $3 $4} $1=="STATUS" {print $3}' |
-          sort | tr '\n' ' ')
+    got=$(echo "$out" | tr -d '\r' | awk '$1=="USED" {print $3 $4 $5} $1=="STATUS" {print $3}' |
+          LC_ALL=C sort | tr '\n' ' ')
     [ "$got" = "$3 " ] \
         && ok "$1" \
         || bad "$1: wanted '$3', got '$got': $(echo "$out" | tr '\n' ' ' | tail -c 300)"
@@ -3400,6 +3400,32 @@ test_usage() {
                    "1 monitor nodes nosuchnode" "PMIX_ERR_NOT_FOUND"
         usage_case "another node's topology is refused" \
                    "1 query topo host node4" "PMIX_ERR_NOT_SUPPORTED"
+
+        # ...and the same by query, which the master answers whoever is asked.
+        # One node or process is the value of the key itself; only a query that
+        # names none gets a list.
+        usage_case "a query on the master, for another node" \
+                   "0 query node host node3" "NODEnode3flat PMIX_SUCCESS"
+        usage_case "...on a daemon, for another daemon's node" \
+                   "1 query node host node4" "NODEnode4flat PMIX_SUCCESS"
+        usage_case "...for its own node" \
+                   "1 query node host node2" "NODEnode2flat PMIX_SUCCESS"
+        usage_case "...for the master's node, by nodeid" \
+                   "1 query node id 0" "NODEnode1flat PMIX_SUCCESS"
+        usage_case "...for the nodes of the asker's job" \
+                   "1 query node" \
+                   "NODEnode1list NODEnode2list NODEnode3list NODEnode4list PMIX_SUCCESS"
+        usage_case "...for a node nobody has" \
+                   "1 query node host nosuchnode" "PMIX_ERR_NOT_FOUND"
+        usage_case "...for a process on another node" \
+                   "1 query procs 3" "PMIX_SUCCESS PROC3flat"
+        usage_case "...for every process of the job, once each" \
+                   "1 query procs all" \
+                   "PMIX_SUCCESS PROC0list PROC1list PROC2list PROC3list"
+        usage_case "...for those on one node" \
+                   "1 query procs all host node3" "PMIX_SUCCESS PROC2list"
+        usage_case "...for a rank the job does not have" \
+                   "1 query procs 9" "PMIX_ERR_NOT_FOUND"
         RUN "timeout -k 5 30 pterm --dvm-uri file:$PRTED_URI" >/dev/null 2>&1
     fi
 
