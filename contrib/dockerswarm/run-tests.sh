@@ -8128,6 +8128,47 @@ test_grpcomm_ft() {
     fi
     cleanup_swarm
 
+    banner "grpcomm: an FT construct survives losing one process"
+    # The daemon lives on here, so it is its PMIx server that reports the loss
+    # (PMIX_ERR_LOST_CONNECTION as the local status) and tells the survivors,
+    # each of them once.  Rank 4 is the second one on node1: a daemon that has
+    # lost its only member has nobody left to call, and is still waited for.
+    if prted_dvm_start 'node1:2,node2:1,node3:1,node4:1'; then
+        PRUN_BG /tmp/grp-ft1.out "--rtos recoverable,notifyerrors --host node1:2,node2:1,node3:1,node4:1 -n 5 --map-by node $GC --ft --hold-last 10 ft1grp"
+        sleep 4
+        n=$(ON 1 'for p in $(pgrep -x groupcon); do grep -qz "^PMIX_RANK=4$" /proc/$p/environ && kill -9 $p && echo killed; done' 2>/dev/null | grep -c killed)
+        if [ "$n" != 1 ]; then
+            bad "rank 4 is not on node1 to kill -- the job did not land where expected"
+        else
+            n=0
+            while [ "$n" -lt 30 ]; do
+                RUN 'pgrep -x prun' >/dev/null 2>&1 || break
+                sleep 1; n=$((n+1))
+            done
+            out=$(RUN 'tr -d "\\000" < /tmp/grp-ft1.out' 2>&1)
+            n=$(echo "$out" | grep -c 'CONSTRUCT PMIX_SUCCESS')
+            [ "$n" = 4 ] \
+                && ok "all 4 surviving ranks completed the construct" \
+                || bad "$n of 4 survivors completed the construct: $(echo "$out" | grep CONSTRUCT | tr '\n' ' ' | tail -c 300)"
+            n=$(echo "$out" | grep -c 'MEMBERS 4')
+            [ "$n" = 4 ] \
+                && ok "...without the lost process in the membership" \
+                || bad "survivors did not agree on a membership of 4: $(echo "$out" | grep MEMBERS | tr '\n' ' ' | tail -c 200)"
+            n=$(echo "$out" | grep 'MEMBER-FAILED .*:4$' | sort -u | wc -l | tr -d ' ')
+            [ "$n" = 4 ] && [ "$(echo "$out" | grep -c MEMBER-FAILED)" = 4 ] \
+                && ok "...and every survivor, on every node, was told of it once" \
+                || bad "$n of 4 survivors were told of the loss: $(echo "$out" | grep MEMBER-FAILED | tr '\n' ' ' | tail -c 250)"
+            n=$(echo "$out" | grep -c 'DONE 0')
+            [ "$n" = 4 ] \
+                && ok "...and the reduced group was intact and usable" \
+                || bad "$n of 4 survivors finished cleanly: $(echo "$out" | grep -E 'CID-FAIL|DONE' | tr '\n' ' ' | tail -c 250)"
+        fi
+        RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+    else
+        bad "could not start a DVM for the lost-process group test"
+    fi
+    cleanup_swarm
+
     banner "grpcomm: losing a relay-only daemon does not stall a construct"
     # A daemon that hosts no member but sits between the controller and one
     # that does.  Nothing about the membership changes, so the construct must

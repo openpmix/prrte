@@ -1604,13 +1604,24 @@ application) hung every survivor in `MPI_Finalize`.
   counting the empty node, and depends on the departed set instead. Reproduce
   with `--prtemca rml_base_radix 2` on four nodes, one rank each.
 
-Not covered: the group collective, while the job runs on. A construct over a
-whole namespace has the same shape, but whether it may complete without a
-member is the caller's choice (`PMIX_GROUP_FT_COLLECTIVE`), so it needs its
-own policy rather than this one. A job that ends altogether is the next
-section, for both. Covered by `test_fence_departed` in
-`test/unit/grpcomm/test_grpcomm.c`; the multi-daemon case needs the
-dockerswarm harness.
+Not covered: the group collective, while the job runs on. A daemon whose
+members have **all** gone before any of them called still has nobody to call
+the construct, so the operation waits for it until its `PMIX_TIMEOUT`, if it
+was given one, whether or not it asked for `PMIX_GROUP_FT_COLLECTIVE`. A
+daemon that loses only *some* of its members does contribute, with
+`PMIX_ERR_LOST_CONNECTION` as its local status; `settle_lost_members()` takes
+that as a failure unless the construct asked for `PMIX_GROUP_FT_COLLECTIVE`,
+and then goes on without them. Who they are is worked out on the controller,
+from the participant list such a daemon sends: its members, less those on the
+list. A server that has already counted the lost process out can give the ones
+it has left as `PMIX_RANK_LOCAL_PEERS`, and then it is our own record of the
+process that says it has ended. The members lost this way go in
+`coll->lost`, not `coll->departed`: the PMIx server that saw the loss tells
+the survivors on every node, so `notify_members_lost()` must not.
+`test_added_members` covers the controller's part. A job that ends altogether
+is the next section, for both. The departed set is covered by
+`test_fence_departed` in `test/unit/grpcomm/test_grpcomm.c`; the multi-daemon
+case needs the dockerswarm harness.
 
 ## A job that ends
 

@@ -1191,8 +1191,9 @@ pmix_status_t prte_grpcomm_blob_procs(const pmix_byte_object_t *bo, pmix_proc_t 
     return rc;
 }
 
-/* a member, alive and taking no part, is added to out */
-static pmix_status_t add_if_absent(const pmix_proc_t *m, prte_proc_t *p,
+/* a member, alive and taking no part, is added to out - or, if it is the
+ * lost ones that are wanted, any member that took no part */
+static pmix_status_t add_if_absent(const pmix_proc_t *m, prte_proc_t *p, bool lost,
                                    const prte_grpcomm_parts_t *parts, pmix_proc_t **out,
                                    size_t *nout, size_t *size)
 {
@@ -1204,7 +1205,7 @@ static pmix_status_t add_if_absent(const pmix_proc_t *m, prte_proc_t *p,
     }
     /* not taking part is something only the living can do */
     if (NULL == p || NULL == p->node || NULL == p->node->daemon ||
-        PRTE_PROC_STATE_UNTERMINATED < p->state || prte_grpcomm_proc_departed(m)) {
+        (!lost && PRTE_PROC_STATE_UNTERMINATED < p->state) || prte_grpcomm_proc_departed(m)) {
         return PMIX_SUCCESS;
     }
     /* a daemon that sent no blob had every local member take part */
@@ -1216,17 +1217,20 @@ static pmix_status_t add_if_absent(const pmix_proc_t *m, prte_proc_t *p,
         return PMIX_SUCCESS;
     }
     PMIX_LOAD_PROCID(&pair, m->nspace, d);
+    /* once a server has counted a proc out, the ones it has left are all of
+     * its local peers - so that does not say a proc known to be dead called */
     if (NULL != bsearch(&pair, parts->covered, parts->ncovered, sizeof(pmix_proc_t),
-                        proc_order)) {
+                        proc_order) &&
+        !(lost && PRTE_PROC_STATE_UNTERMINATED < p->state)) {
         return PMIX_SUCCESS;
     }
     return parts_add(out, nout, size, m->nspace, m->rank);
 }
 
-pmix_status_t prte_grpcomm_nonparticipants(const pmix_proc_t *members, size_t nmembers,
-                                           const pmix_proc_t *added, size_t nadded,
-                                           pmix_data_buffer_t *blobs, size_t nblobs,
-                                           pmix_proc_t **out, size_t *nout)
+static pmix_status_t find_absent(const pmix_proc_t *members, size_t nmembers,
+                                 const pmix_proc_t *added, size_t nadded, bool lost,
+                                 pmix_data_buffer_t *blobs, size_t nblobs, pmix_proc_t **out,
+                                 size_t *nout)
 {
     prte_grpcomm_parts_t parts;
     pmix_proc_t *res = NULL, cand;
@@ -1275,7 +1279,7 @@ pmix_status_t prte_grpcomm_nonparticipants(const pmix_proc_t *members, size_t nm
         nlist = (0 == k) ? nmembers : nadded;
         for (i = 0; PMIX_SUCCESS == rc && NULL != list && i < nlist; i++) {
             if (PMIX_RANK_WILDCARD != list[i].rank) {
-                rc = add_if_absent(&list[i], NULL, &parts, &res, &nres, &rsize);
+                rc = add_if_absent(&list[i], NULL, lost, &parts, &res, &nres, &rsize);
                 continue;
             }
             jdata = prte_get_job_data_object(list[i].nspace);
@@ -1288,7 +1292,7 @@ pmix_status_t prte_grpcomm_nonparticipants(const pmix_proc_t *members, size_t nm
                     continue;
                 }
                 PMIX_LOAD_PROCID(&cand, p->name.nspace, p->name.rank);
-                rc = add_if_absent(&cand, p, &parts, &res, &nres, &rsize);
+                rc = add_if_absent(&cand, p, lost, &parts, &res, &nres, &rsize);
             }
         }
     }
@@ -1316,6 +1320,21 @@ pmix_status_t prte_grpcomm_nonparticipants(const pmix_proc_t *members, size_t nm
     *out = res;
     *nout = nres;
     return PMIX_SUCCESS;
+}
+
+pmix_status_t prte_grpcomm_nonparticipants(const pmix_proc_t *members, size_t nmembers,
+                                           const pmix_proc_t *added, size_t nadded,
+                                           pmix_data_buffer_t *blobs, size_t nblobs,
+                                           pmix_proc_t **out, size_t *nout)
+{
+    return find_absent(members, nmembers, added, nadded, false, blobs, nblobs, out, nout);
+}
+
+pmix_status_t prte_grpcomm_lost_members(const pmix_proc_t *members, size_t nmembers,
+                                        pmix_data_buffer_t *blobs, size_t nblobs,
+                                        pmix_proc_t **out, size_t *nout)
+{
+    return find_absent(members, nmembers, NULL, 0, true, blobs, nblobs, out, nout);
 }
 
 char *prte_grpcomm_procs_string(const pmix_proc_t *procs, size_t nprocs, size_t max)

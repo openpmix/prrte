@@ -569,6 +569,28 @@ static int test_group_participants(void)
     rc = prte_grpcomm_nonparticipants(&wild, 1, NULL, 0, blobs, 2, &np, &nnp);
     CHECK("participants: a member that ended is not one that did not take part",
           PMIX_SUCCESS == rc && 0 == nnp && NULL == np);
+
+    /* which is just who a lost member is */
+    rc = prte_grpcomm_lost_members(&wild, 1, blobs, 2, &np, &nnp);
+    CHECK("participants: a member that ended without taking part was lost",
+          PMIX_SUCCESS == rc && 1 == nnp && NULL != np && PMIX_CHECK_PROCID(&np[0], &three));
+    free(np);
+    np = NULL;
+    proc->state = PRTE_PROC_STATE_RUNNING;
+    rc = prte_grpcomm_lost_members(&wild, 1, blobs, 2, &np, &nnp);
+    CHECK("participants: and so was one we have yet to hear has ended",
+          PMIX_SUCCESS == rc && 1 == nnp && NULL != np && PMIX_CHECK_PROCID(&np[0], &three));
+    free(np);
+    np = NULL;
+
+    /* daemon 1 names its local peers: the ones it has left, if one ended */
+    proc = (prte_proc_t *) pmix_pointer_array_get_item(jdata->procs, 1);
+    proc->state = PRTE_PROC_STATE_ABORTED_BY_SIG;
+    rc = prte_grpcomm_lost_members(&wild, 1, blobs, 1, &np, &nnp);
+    CHECK("participants: a member that ended is not one of its daemon's local peers",
+          PMIX_SUCCESS == rc && 1 == nnp && NULL != np && 1 == np[0].rank);
+    free(np);
+    np = NULL;
     proc->state = PRTE_PROC_STATE_RUNNING;
 
     /* an added member is a member */
@@ -5316,6 +5338,8 @@ static int test_job_ended(void)
  * added member's names nobody, and says which proc of "added-job" it is.
  * A founder's names ranks 0 and 1 as the members and, if `nadd` is not
  * zero, those of `add` as the ones to add. */
+static pmix_status_t added_st = PMIX_SUCCESS;   // a founder's local status
+static bool added_ft = false;                   // PMIX_GROUP_FT_COLLECTIVE
 static void added_call(pmix_rank_t from, bool founder, pmix_rank_t who, const pmix_rank_t *add,
                        size_t nadd)
 {
@@ -5327,7 +5351,7 @@ static void added_call(pmix_rank_t from, bool founder, pmix_rank_t who, const pm
     uint32_t gen = 4;
     char *id = "added-group";
     bool f = false, t = true, named = false;
-    pmix_status_t st = PMIX_SUCCESS;
+    pmix_status_t st = founder ? added_st : PMIX_SUCCESS;
 
     PMIX_LOAD_PROCID(&sender, PRTE_PROC_MY_NAME->nspace, from);
     PMIX_LOAD_PROCID(&procs[0], "added-job", 0);
@@ -5352,11 +5376,19 @@ static void added_call(pmix_rank_t from, bool founder, pmix_rank_t who, const pm
     if (0 < nadd) {
         (void) PMIx_Data_pack(NULL, buf, adds, (int32_t) nadd, PMIX_PROC);
     }
-    (void) PMIx_Data_pack(NULL, buf, &f, 1, PMIX_BOOL);     // ft_collective
+    (void) PMIx_Data_pack(NULL, buf, &added_ft, 1, PMIX_BOOL);
     (void) PMIx_Data_pack(NULL, buf, &st, 1, PMIX_STATUS);
     (void) PMIx_Data_pack(NULL, buf, &timeout, 1, PMIX_INT);
     (void) PMIx_Data_pack(NULL, buf, &zero, 1, PMIX_SIZE);  // group info
     (void) PMIx_Data_pack(NULL, buf, &zero, 1, PMIX_SIZE);  // endpoints
+    if (founder && PMIX_ERR_LOST_CONNECTION == st) {
+        /* its member was lost: none of those named took part there */
+        pmix_rank_t self = PRTE_PROC_MY_NAME->rank;
+
+        PRTE_PROC_MY_NAME->rank = from;
+        named = (PMIX_SUCCESS == prte_grpcomm_empty_participant_blob(&bo));
+        PRTE_PROC_MY_NAME->rank = self;
+    }
     if (!founder && PMIX_RANK_INVALID != who) {
         /* on its own node, a proc is the only one of its job */
         pmix_rank_t self = PRTE_PROC_MY_NAME->rank;
@@ -5382,6 +5414,9 @@ static void added_call(pmix_rank_t from, bool founder, pmix_rank_t who, const pm
 
 /* the members a construct's release says never took part */
 static size_t added_nnonpart;
+/* its final membership, and the lost ones it has daemons tell the members of */
+static size_t added_nfinal, added_ndeparted;
+static pmix_proc_t added_final;
 static pmix_proc_t added_nonpart;
 
 static int added_stub_xcast(prte_rml_tag_t tag, pmix_data_buffer_t *msg)
@@ -5424,6 +5459,13 @@ static int added_stub_xcast(prte_rml_tag_t tag, pmix_data_buffer_t *msg)
         added_nonpart = procs[0];
     }
     added_nnonpart = n;
+    ENDED_UNPACK(&n, 1, PMIX_SIZE);         // final membership
+    if (0 < n && 4 >= n) {
+        ENDED_UNPACK(procs, (int32_t) n, PMIX_PROC);
+        added_final = procs[0];
+    }
+    added_nfinal = n;
+    ENDED_UNPACK(&added_ndeparted, 1, PMIX_SIZE);
     return PRTE_SUCCESS;
 }
 
@@ -5585,6 +5627,40 @@ static int test_added_members(void)
     CHECK("added: and says who never called",
           1 == added_nnonpart && 3 == added_nonpart.rank &&
               PMIX_CHECK_NSPACE_STRICT(added_nonpart.nspace, "added-job"));
+
+    /* daemon 1's member was lost, and the daemon was not. A fault-tolerant
+     * construct is of the one that is left, and the release does not have
+     * daemons tell it - the PMIx server that lost the member does */
+    added_reset();
+    added_ft = true;
+    added_call(0, true, 0, NULL, 0);
+    added_st = PMIX_ERR_LOST_CONNECTION;
+    added_nfinal = 0;
+    added_ndeparted = 1;
+    added_call(1, true, 1, NULL, 0);
+    CHECK("lost: a fault-tolerant construct goes on without the member",
+          rounds_converged(true, 4) && PMIX_SUCCESS == added_op()->status);
+    CHECK("lost: and leaves it out of the group",
+          1 == added_nfinal && 0 == added_final.rank && 0 == added_ndeparted);
+
+    /* another daemon's failure is one, whichever came first */
+    added_reset();
+    added_call(1, true, 1, NULL, 0);
+    added_st = PMIX_ERR_BAD_PARAM;
+    added_call(0, true, 0, NULL, 0);
+    CHECK("lost: it does not hide another failure",
+          rounds_converged(true, 4) && PMIX_ERR_BAD_PARAM == added_op()->status);
+
+    /* nobody asked for a fault-tolerant one */
+    added_reset();
+    added_ft = false;
+    added_st = PMIX_SUCCESS;
+    added_call(0, true, 0, NULL, 0);
+    added_st = PMIX_ERR_LOST_CONNECTION;
+    added_call(1, true, 1, NULL, 0);
+    CHECK("lost: any other construct fails",
+          rounds_converged(true, 4) && PMIX_ERR_LOST_CONNECTION == added_op()->status);
+    added_st = PMIX_SUCCESS;
 
     prte_grpcomm_release_bcast = prte_grpcomm_xcast;
     rounds_drop();
