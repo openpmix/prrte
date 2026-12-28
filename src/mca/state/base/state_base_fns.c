@@ -1094,6 +1094,7 @@ void prte_state_base_recover_resources(prte_job_t *jdata, prte_proc_t *pptr)
     hwloc_obj_t obj;
     hwloc_obj_type_t type;
     hwloc_cpuset_t boundcpus, tgt;
+    char *cpus = NULL;
 
     node = pptr->node;
     map = jdata->map;
@@ -1172,12 +1173,17 @@ void prte_state_base_recover_resources(prte_job_t *jdata, prte_proc_t *pptr)
     /* release the resources held by the proc - only the first
      * cpu in the proc's cpuset was used to mark usage */
     if (NULL != pptr->cpuset) {
-        if (0 != (rc = hwloc_bitmap_list_sscanf(boundcpus, pptr->cpuset))) {
-            pmix_output(0, "hwloc_bitmap_sscanf returned %s for the string %s",
-                        prte_strerror(rc), pptr->cpuset);
+        cpus = (NULL == pptr->cpus_taken) ? pptr->cpuset : pptr->cpus_taken;
+        if ('\0' == cpus[0]) {
+            /* it shared cpus others hold, and has none to give back */
             goto next;
         }
-        if (takeall) {
+        if (0 != (rc = hwloc_bitmap_list_sscanf(boundcpus, cpus))) {
+            pmix_output(0, "hwloc_bitmap_sscanf returned %s for the string %s",
+                        prte_strerror(rc), cpus);
+            goto next;
+        }
+        if (takeall || NULL != pptr->cpus_taken) {
             tgt = boundcpus;
         } else {
             /* we only want to restore the first CPU of whatever region

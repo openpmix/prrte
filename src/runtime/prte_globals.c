@@ -1265,6 +1265,7 @@ static void prte_proc_construct(prte_proc_t *proc)
     proc->node = NULL;
     proc->obj = NULL;
     proc->cpuset = NULL;
+    proc->cpus_taken = NULL;
     proc->exit_code = 0; /* Assume we won't fail unless otherwise notified */
     proc->rml_uri = NULL;
     proc->flags = 0;
@@ -1285,6 +1286,8 @@ static void prte_proc_destruct(prte_proc_t *proc)
         free(proc->cpuset);
         proc->cpuset = NULL;
     }
+    free(proc->cpus_taken);
+    proc->cpus_taken = NULL;
     if (NULL != proc->rml_uri) {
         free(proc->rml_uri);
         proc->rml_uri = NULL;

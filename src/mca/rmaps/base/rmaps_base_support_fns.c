@@ -160,6 +160,52 @@ static bool node_in_targets(prte_node_t *nd,
     return false;
 }
 
+bool prte_rmaps_base_node_usable(prte_job_t *jdata, prte_node_t *node)
+{
+    prte_session_t **targets;
+    size_t ntargets;
+
+    /* the set of sessions whose nodes this job may map onto. The HNP
+     * resolves PRTE_JOB_SPAWN_TARGET into jdata->target_sessions; absent that,
+     * the job maps onto its own (primary) session - preserving the historical
+     * single-session behavior. */
+    if (NULL != jdata->target_sessions && 0 < jdata->num_target_sessions) {
+        targets = jdata->target_sessions;
+        ntargets = jdata->num_target_sessions;
+    } else {
+        targets = &jdata->session;
+        ntargets = 1;
+    }
+    if (!node_in_targets(node, targets, ntargets)) {
+        return false;
+    }
+    if (PRTE_FLAG_TEST(node, PRTE_NODE_NON_USABLE)) {
+        return false;
+    }
+    if (PRTE_NODE_STATE_DOWN == node->state) {
+        PMIX_OUTPUT_VERBOSE((10, prte_rmaps_base_framework.framework_output,
+                             "NODE %s IS MARKED DOWN", node->name));
+        return false;
+    }
+    if (PRTE_NODE_STATE_NOT_INCLUDED == node->state) {
+        PMIX_OUTPUT_VERBOSE((10, prte_rmaps_base_framework.framework_output,
+                             "NODE %s IS MARKED NO_INCLUDE", node->name));
+        return false;
+    }
+    /* it wasn't included in the vm (e.g., by -host) */
+    if (NULL == node->daemon) {
+        PMIX_OUTPUT_VERBOSE((10, prte_rmaps_base_framework.framework_output,
+                             "NODE %s HAS NO DAEMON", node->name));
+        return false;
+    }
+    if (0 == node->index && !prte_hnp_is_allocated) {
+        PMIX_OUTPUT_VERBOSE((10, prte_rmaps_base_framework.framework_output,
+                             "HNP NODE %s IS NOT ALLOCATED", node->name));
+        return false;
+    }
+    return true;
+}
+
 /*
  * Query the registry for all nodes allocated to a specified app_context
  */
@@ -322,24 +368,9 @@ int prte_rmaps_base_get_target_nodes(pmix_list_t *allocated_nodes,
     int32_t i;
     int rc;
     char *hosts = NULL;
-    prte_session_t **targets;
-    size_t ntargets;
-    prte_session_t *deftarget[1];
+
     /** set default answer */
     *total_num_slots = 0;
-
-    /* determine the set of sessions whose nodes this job may map onto. The HNP
-     * resolves PRTE_JOB_SPAWN_TARGET into jdata->target_sessions; absent that,
-     * the job maps onto its own (primary) session - preserving the historical
-     * single-session behavior. */
-    if (NULL != jdata->target_sessions && 0 < jdata->num_target_sessions) {
-        targets = jdata->target_sessions;
-        ntargets = jdata->num_target_sessions;
-    } else {
-        deftarget[0] = jdata->session;
-        targets = deftarget;
-        ntargets = 1;
-    }
 
     /* Build the job's node set from the resources of the session(s) it may
      * map onto, then narrow that set with whatever the app specified. The
@@ -370,14 +401,6 @@ int prte_rmaps_base_get_target_nodes(pmix_list_t *allocated_nodes,
     for (i = 0; i < prte_node_pool->size; i++) {
         if (NULL != (node = (prte_node_t *) pmix_pointer_array_get_item(prte_node_pool, i))) {
 
-            /* ignore nodes that are not in the job's targeted session set */
-            if (!node_in_targets(node, targets, ntargets)) {
-                continue;
-            }
-            /* ignore nodes that are non-usable */
-            if (PRTE_FLAG_TEST(node, PRTE_NODE_NON_USABLE)) {
-                continue;
-            }
             /* ignore nodes that are marked as do-not-use for this mapping */
             if (PRTE_NODE_STATE_DO_NOT_USE == node->state) {
                 PMIX_OUTPUT_VERBOSE((10, prte_rmaps_base_framework.framework_output,
@@ -386,28 +409,7 @@ int prte_rmaps_base_get_target_nodes(pmix_list_t *allocated_nodes,
                 node->state = PRTE_NODE_STATE_UP;
                 continue;
             }
-            if (PRTE_NODE_STATE_DOWN == node->state) {
-                PMIX_OUTPUT_VERBOSE((10, prte_rmaps_base_framework.framework_output,
-                                     "NODE %s IS MARKED DOWN", node->name));
-                continue;
-            }
-            if (PRTE_NODE_STATE_NOT_INCLUDED == node->state) {
-                PMIX_OUTPUT_VERBOSE((10, prte_rmaps_base_framework.framework_output,
-                                     "NODE %s IS MARKED NO_INCLUDE", node->name));
-                /* not to be used */
-                continue;
-            }
-            /* if this node wasn't included in the vm (e.g., by -host), ignore it,
-             * unless we are mapping prior to launching the vm
-             */
-            if (NULL == node->daemon) {
-                PMIX_OUTPUT_VERBOSE((10, prte_rmaps_base_framework.framework_output,
-                                     "NODE %s HAS NO DAEMON", node->name));
-                continue;
-            }
-            if(0 == node->index && !prte_hnp_is_allocated){
-                PMIX_OUTPUT_VERBOSE((10, prte_rmaps_base_framework.framework_output,
-                                     "HNP NODE %s IS NOT ALLOCATED", node->name));
+            if (!prte_rmaps_base_node_usable(jdata, node)) {
                 continue;
             }
             /* retain a copy for our use in case the item gets
@@ -1069,10 +1071,11 @@ int prte_rmaps_base_check_support(prte_job_t *jdata,
                                   prte_node_t *node,
                                   prte_rmaps_options_t *options)
 {
+    prte_binding_policy_t policy = PRTE_RMAPS_BIND_WORD(jdata, options);
     struct hwloc_topology_support *support;
 
     if (PRTE_FLAG_TEST(jdata, PRTE_JOB_FLAG_TOOL) ||
-        PRTE_BIND_TO_NONE == PRTE_GET_BINDING_POLICY(jdata->map->binding)) {
+        PRTE_BIND_TO_NONE == PRTE_GET_BINDING_POLICY(policy)) {
         return PRTE_SUCCESS;
     }
 
@@ -1084,8 +1087,8 @@ int prte_rmaps_base_check_support(prte_job_t *jdata,
      */
     if (!support->cpubind->set_thisproc_cpubind &&
         !support->cpubind->set_thisthread_cpubind) {
-        if (PRTE_BINDING_REQUIRED(jdata->map->binding) &&
-            PRTE_BINDING_POLICY_IS_SET(jdata->map->binding)) {
+        if (PRTE_BINDING_REQUIRED(policy) &&
+            PRTE_BINDING_POLICY_IS_SET(policy)) {
             /* we are required to bind but cannot */
             prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "rmaps:cpubind-not-supported",
                                true, node->name);
@@ -1102,7 +1105,7 @@ int prte_rmaps_base_check_support(prte_job_t *jdata,
      */
     if (!support->membind->set_thisproc_membind &&
         !support->membind->set_thisthread_membind &&
-        PRTE_BINDING_POLICY_IS_SET(jdata->map->binding)) {
+        PRTE_BINDING_POLICY_IS_SET(policy)) {
         if (PRTE_HWLOC_BASE_MBFA_WARN == prte_hwloc_base_mbfa && !options->membind_warned) {
             prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "rmaps:membind-not-supported",
                                true, node->name);

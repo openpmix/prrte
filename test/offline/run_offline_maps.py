@@ -710,6 +710,24 @@ def group_cases(topo):
                hostspec, pool, map_by="seq:file=" + seq, n=2,
                expect_counts={"node0": 1, "node1": 1}, expect="map")
 
+    # a range of cpus that runs backwards names none
+    yield Case("group.%s.seq-backwards" % topo.name, "seq", topo, "even",
+               hostspec, pool, n=1, expect="reject",
+               map_by="seq:file=" + os.path.join(os.path.dirname(seq), "seq-backwards.txt"),
+               expect_banner="could not be resolved against the node's topology")
+
+    # nodes that are alike each have a binding limit of their own
+    npkg = topo.count("Package")
+    if npkg >= 1:
+        yield Case("group.%s.bind-limit" % topo.name, "limit", topo, "even",
+                   hostspec, pool, map_by="node", bind_to="package:limit=1",
+                   n=3 * npkg, expect="map",
+                   expect_counts={"node0": npkg, "node1": npkg, "node2": npkg})
+        yield Case("group.%s.bind-limit-over" % topo.name, "limit", topo, "even",
+                   hostspec, pool, map_by="node", bind_to="package:limit=1",
+                   n=3 * npkg + 1, expect="reject",
+                   expect_banner="no available cpus")
+
     # a host named more than once has a slot for each mention
     yield Case("group.%s.host-twice" % topo.name, "hosts", topo, "twice",
                "node0,node0,node1", [("node0", 2), ("node1", 1)], n=3,

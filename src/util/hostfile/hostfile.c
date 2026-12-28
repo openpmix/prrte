@@ -78,39 +78,31 @@ static void hostfile_parse_error(const pmix_info_t *req, size_t nreq, const char
  * error -- including "boards", "sockets" and "cores", which the lexer had
  * dedicated rules for and the parser has never had a case for.
  */
-typedef enum {
-    HKEY_UNKNOWN = 0,
-    HKEY_SLOTS,
-    HKEY_SLOTS_MAX,
-    HKEY_USERNAME,
-    HKEY_PORT
-} hostfile_key_t;
-
-static hostfile_key_t hostfile_keyword(const char *word)
+prte_hostfile_key_t prte_util_hostfile_keyword(const char *word)
 {
     static const struct {
         const char *spelling;
-        hostfile_key_t key;
-    } table[] = {{"slots", HKEY_SLOTS},
-                 {"cpu", HKEY_SLOTS},
-                 {"count", HKEY_SLOTS},
-                 {"slots-max", HKEY_SLOTS_MAX},
-                 {"slots_max", HKEY_SLOTS_MAX},
-                 {"max-slots", HKEY_SLOTS_MAX},
-                 {"max_slots", HKEY_SLOTS_MAX},
-                 {"cpu-max", HKEY_SLOTS_MAX},
-                 {"cpu_max", HKEY_SLOTS_MAX},
-                 {"max-cpu", HKEY_SLOTS_MAX},
-                 {"max_cpu", HKEY_SLOTS_MAX},
-                 {"count-max", HKEY_SLOTS_MAX},
-                 {"count_max", HKEY_SLOTS_MAX},
-                 {"max-count", HKEY_SLOTS_MAX},
-                 {"max_count", HKEY_SLOTS_MAX},
-                 {"username", HKEY_USERNAME},
-                 {"user-name", HKEY_USERNAME},
-                 {"user_name", HKEY_USERNAME},
-                 {"port", HKEY_PORT},
-                 {NULL, HKEY_UNKNOWN}};
+        prte_hostfile_key_t key;
+    } table[] = {{"slots", PRTE_HKEY_SLOTS},
+                 {"cpu", PRTE_HKEY_SLOTS},
+                 {"count", PRTE_HKEY_SLOTS},
+                 {"slots-max", PRTE_HKEY_SLOTS_MAX},
+                 {"slots_max", PRTE_HKEY_SLOTS_MAX},
+                 {"max-slots", PRTE_HKEY_SLOTS_MAX},
+                 {"max_slots", PRTE_HKEY_SLOTS_MAX},
+                 {"cpu-max", PRTE_HKEY_SLOTS_MAX},
+                 {"cpu_max", PRTE_HKEY_SLOTS_MAX},
+                 {"max-cpu", PRTE_HKEY_SLOTS_MAX},
+                 {"max_cpu", PRTE_HKEY_SLOTS_MAX},
+                 {"count-max", PRTE_HKEY_SLOTS_MAX},
+                 {"count_max", PRTE_HKEY_SLOTS_MAX},
+                 {"max-count", PRTE_HKEY_SLOTS_MAX},
+                 {"max_count", PRTE_HKEY_SLOTS_MAX},
+                 {"username", PRTE_HKEY_USERNAME},
+                 {"user-name", PRTE_HKEY_USERNAME},
+                 {"user_name", PRTE_HKEY_USERNAME},
+                 {"port", PRTE_HKEY_PORT},
+                 {NULL, PRTE_HKEY_UNKNOWN}};
     int i;
 
     for (i = 0; NULL != table[i].spelling; i++) {
@@ -118,7 +110,7 @@ static hostfile_key_t hostfile_keyword(const char *word)
             return table[i].key;
         }
     }
-    return HKEY_UNKNOWN;
+    return PRTE_HKEY_UNKNOWN;
 }
 
 /*
@@ -300,7 +292,7 @@ static int hostfile_parse_line(const pmix_info_t *req, size_t nreq, char **field
     char *node_name = NULL;
     char *written = NULL;
     const char *entry;
-    hostfile_key_t key;
+    prte_hostfile_key_t key = PRTE_HKEY_UNKNOWN;
     int i, rc, count;
 
     entry = fields[0];
@@ -416,15 +408,15 @@ static int hostfile_parse_line(const pmix_info_t *req, size_t nreq, char **field
 options:
     /* the rest of the line is "<key> = <value>" groups */
     while (0 <= i && NULL != fields[i]) {
-        key = hostfile_keyword(fields[i]);
-        if (HKEY_UNKNOWN == key || NULL == fields[i + 1] || 0 != strcmp("=", fields[i + 1])
+        key = prte_util_hostfile_keyword(fields[i]);
+        if (PRTE_HKEY_UNKNOWN == key || NULL == fields[i + 1] || 0 != strcmp("=", fields[i + 1])
             || NULL == fields[i + 2]) {
             hostfile_parse_error(req, nreq, fields[i]);
             goto refuse;
         }
 
         switch (key) {
-        case HKEY_USERNAME:
+        case PRTE_HKEY_USERNAME:
             /* an account to reach the host as - refused, as "user@host" is
              * (hostfile_parse_host) */
             {
@@ -438,7 +430,7 @@ options:
             }
             goto refuse;
 
-        case HKEY_PORT:
+        case PRTE_HKEY_PORT:
             if (PRTE_SUCCESS != parse_count(fields[i + 2], &count)) {
                 prte_show_help_info(req, nreq, "help-hostfile.txt", "port", true,
                                cur_hostfile_name, fields[i + 2]);
@@ -448,7 +440,7 @@ options:
                                PMIX_INT);
             break;
 
-        case HKEY_SLOTS:
+        case PRTE_HKEY_SLOTS:
             if (PRTE_SUCCESS != parse_count(fields[i + 2], &count)) {
                 prte_show_help_info(req, nreq, "help-hostfile.txt", "slots", true,
                                cur_hostfile_name, fields[i + 2]);
@@ -468,7 +460,7 @@ options:
             }
             break;
 
-        case HKEY_SLOTS_MAX:
+        case PRTE_HKEY_SLOTS_MAX:
             if (PRTE_SUCCESS != parse_count(fields[i + 2], &count)) {
                 prte_show_help_info(req, nreq, "help-hostfile.txt", "max_slots", true,
                                cur_hostfile_name, fields[i + 2]);
