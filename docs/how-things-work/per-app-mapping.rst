@@ -165,7 +165,9 @@ keys are:
 * ``PMIX_BINDTO`` — equivalent to ``--bind-to``
 * ``PMIX_MEMBIND`` — equivalent to ``--membind``
 
-``PMIX_PPR`` may also be given per app.
+``PMIX_PPR`` may also be given per app, as ``<number>:<object>`` - the form it
+has for the whole job - or as ``ppr:<number>:<object>``, either one optionally
+followed by ``:pe=<number>``.  Anything else is refused.
 
 When these keys appear in a per-app ``info[]`` array (rather than in the
 job-level ``info[]`` array), PRRTE stores them as per-app attributes on the

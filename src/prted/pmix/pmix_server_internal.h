@@ -126,6 +126,8 @@ typedef struct {
      * allocation a spawn carries - is answered only once it is granted,
      * since its caller reads phase one as the grant. */
     bool answer_when_queued;
+    /* this removes everything a process published */
+    bool purge;
     /* the request is the allocation a spawn carries (PMIX_SPAWN_ALLOC): it
      * is made in the name of whoever asked for the spawn, but for the job
      * being spawned (jdata), which owns a reservation made for it and so
@@ -387,6 +389,8 @@ PRTE_EXPORT extern pmix_status_t pmix_server_dmodex_req_fn(const pmix_proc_t *pr
  * publishing client of its own: it is the only daemon holding the tool
  * connection every other daemon's request is relayed over. */
 PRTE_EXPORT int prte_pmix_server_init_pubsub(void);
+/* a tool or server we were connected to has gone - call on the progress thread */
+PRTE_EXPORT void prte_pmix_server_pubsub_lost(const pmix_proc_t *proc);
 
 PRTE_EXPORT extern pmix_status_t pmix_server_publish_fn(const pmix_proc_t *proc,
                                                         const pmix_info_t info[], size_t ninfo,
@@ -480,6 +484,9 @@ PRTE_EXPORT extern pmix_status_t pmix_server_stdin_fn(const pmix_proc_t *source,
  * Called from the routing tree's fault handler, on the PRRTE progress thread,
  * once at LOCAL scope and again at GLOBAL for the same death. */
 PRTE_EXPORT void prte_pmix_server_fault_handler(const prte_rml_recovery_status_t *status);
+
+/* Answer the direct modex requests that were waiting on daemons now gone */
+PRTE_EXPORT void prte_pmix_server_dmdx_daemons_lost(const pmix_rank_t *failed, size_t nfailed);
 
 PRTE_EXPORT extern pmix_status_t pmix_server_group_fn(pmix_group_operation_t op, char *gpid,
                                                       const pmix_proc_t procs[], size_t nprocs,
@@ -1052,6 +1059,14 @@ PRTE_EXPORT bool prte_pmix_server_job_permitted(uid_t uid, prte_job_t *jdata);
 PRTE_EXPORT bool prte_pmix_server_request_permitted(const pmix_proc_t *requestor,
                                                     const pmix_info_t *info, size_t ninfo,
                                                     prte_job_t *jdata);
+
+/* Is this the very same target? A wildcard rank is a target of its own - the
+ * job's data - and matches no other rank */
+PRTE_EXPORT bool prte_pmix_server_same_target(const pmix_proc_t *a, const pmix_proc_t *b);
+
+/* Can this be read as a time - "[[[days:]hours:]minutes:]seconds"? What cannot
+ * be converts to zero, which is no limit at all */
+PRTE_EXPORT bool prte_pmix_server_time_readable(const char *str);
 
 /* May the requester an up-call's info names declare parent as the parent
  * of the job it asks to start? A job's parent decides the session it runs

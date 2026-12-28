@@ -1186,7 +1186,9 @@ static int test_pset_names(void)
     int failures = 0;
     bool made = (NULL == prte_sessions);
     prte_session_t *session;
-    prte_job_t *held;
+    prte_job_t *held, *parent = NULL, *child = NULL;
+    pmix_proc_t asker;
+    int32_t refs = 0;
 
     if (made) {
         prte_sessions = PMIX_NEW(pmix_pointer_array_t);
@@ -1215,10 +1217,35 @@ static int test_pset_names(void)
 
     /* a job refused after it was accepted gives its names back */
     held->session = session;
-    prte_plm_base_leave_session(held);
+    prte_plm_base_unlink_job(held);
     held->session = NULL;
     CHECK("pset: a refused job leaves its session",
           NULL == pmix_pointer_array_get_item(session->jobs, 0));
+    /* ...and its parent, which would else take it for a child still running */
+    {
+        parent = PMIX_NEW(prte_job_t);
+        child = PMIX_NEW(prte_job_t);
+        PMIX_LOAD_NSPACE(parent->nspace, "spawn.parent");
+        PMIX_LOAD_NSPACE(child->nspace, "spawn.child");
+        PMIX_LOAD_PROCID(&asker, "spawn.parent", 0);
+        prte_set_attribute(&child->attributes, PRTE_JOB_LAUNCH_PROXY, PRTE_ATTR_GLOBAL, &asker,
+                           PMIX_PROC);
+        CHECK("unlink: register the parent", PRTE_SUCCESS == prte_set_job_data_object(parent));
+        prte_plm_base_unlink_job(child);
+        CHECK("unlink: a job on no list is left alone",
+              0 == pmix_list_get_size(&parent->children));
+        PMIX_RETAIN(child);
+        pmix_list_append(&parent->children, &child->super);
+        refs = child->super.super.obj_reference_count;
+        prte_plm_base_unlink_job(child);
+        CHECK("unlink: a refused job leaves its parent",
+              0 == pmix_list_get_size(&parent->children));
+        CHECK("unlink: ...which gives up its reference",
+              refs - 1 == child->super.super.obj_reference_count);
+        PMIX_RELEASE(child);
+        pmix_pointer_array_set_item(prte_job_data, parent->index, NULL);
+        PMIX_RELEASE(parent);
+    }
     /* a job whose session has gone is found in the pool, until it ends */
     CHECK("pset: a name no job holds is free", PRTE_SUCCESS == pset_try("taken", NULL, NULL));
     CHECK("pset: register the job", PRTE_SUCCESS == prte_set_job_data_object(held));

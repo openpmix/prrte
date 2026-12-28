@@ -233,6 +233,7 @@ typedef uint8_t prte_plm_cmd_flag_t;
 #define PRTE_PLM_LOCAL_LAUNCH_COMP_CMD  6
 #define PRTE_PLM_TOOL_DEPARTED_CMD      7
 #define PRTE_PLM_ABORT_PROC_CMD         8
+#define PRTE_PLM_JOB_CANCELLED_CMD      9
 
 END_C_DECLS
 

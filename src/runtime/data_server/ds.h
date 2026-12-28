@@ -230,6 +230,9 @@ PRTE_EXPORT void prte_ds_charge(prte_data_object_t *data);
  * which is exactly why it is one function. */
 PRTE_EXPORT void prte_ds_drop(prte_data_object_t *data);
 
+/* Could this item be stored if its user held nothing else? */
+PRTE_EXPORT bool prte_ds_could_fit(prte_data_object_t *data);
+
 /* Make room for an item about to be stored, evicting the publishing uid's
  * OWN least-recently-used items until it fits.  Returns false when the item
  * could not fit in an empty store, in which case nothing was evicted: a

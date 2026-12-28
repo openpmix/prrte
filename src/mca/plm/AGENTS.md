@@ -400,8 +400,10 @@ thread-safe on the progress thread) and switches on
   Two things about this path are worth internalizing. **Every rejection
   must happen before the job is added to `session->jobs`** — that array
   borrows its entries, so a job rejected afterwards stays as a phantom for the
-  life of the session unless `prte_plm_base_leave_session()` takes it out. And
-  **the job arrives with no namespace, so this is where it is named**: the requester
+  life of the session, and of its parent's list of children, unless
+  `prte_plm_base_unlink_job()` takes it out of both. And
+  **the job
+  arrives with no namespace, so this is where it is named**: the requester
   cannot name it (the jobid counter is the HNP's), and an empty namespace
   is a *wildcard* to `PMIx_Check_nspace`, so an unnamed job matches every
   namespace in the DVM. `prte_plm_base_create_jobid()` runs immediately
@@ -452,6 +454,11 @@ thread-safe on the progress thread) and switches on
   status; the master activates `CALLED_ABORT` for that proc. This is a
   request, not a report, so it may come from any daemon. A proc the master
   does not hold is logged and dropped.
+- **`PRTE_PLM_JOB_CANCELLED_CMD`** — a client of the sender had a job killed or
+  terminated through `PMIx_Job_control`. The sender has checked that it may,
+  and sends the kill itself; this only marks the master's copy of the job, from
+  which what the job is reported to have ended with is decided. A job the
+  master no longer holds is no error: it ended meanwhile.
 
 ### orted command-line construction
 

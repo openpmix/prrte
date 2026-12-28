@@ -1509,7 +1509,7 @@ int prte_plm_base_spawn_response(int32_t status, prte_job_t *jdata)
                          "%s plm:base:launch sending dyn release of job %s to %s",
                          PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_JOBID_PRINT(jdata->nspace),
                          PRTE_NAME_PRINT(&jdata->originator)));
-    PRTE_RML_SEND(rc, jdata->originator.rank, answer, PRTE_RML_TAG_LAUNCH_RESP);
+    PRTE_RML_RELIABLE_SEND(rc, jdata->originator.rank, answer, PRTE_RML_TAG_LAUNCH_RESP);
     if (PRTE_SUCCESS != rc) {
         PRTE_ERROR_LOG(rc);
         PMIX_DATA_BUFFER_RELEASE(answer);
@@ -4242,7 +4242,7 @@ static void grow_failed_release_cache(void)
     for (i = 0; i < failed.size; i++) {
         jptr = (prte_job_t *) pmix_pointer_array_get_item(&failed, i);
         if (NULL != jptr) {
-            prte_plm_base_leave_session(jptr);
+            prte_plm_base_unlink_job(jptr);
             prte_plm_base_spawn_response(prte_pmix_convert_job_state_to_error(PRTE_JOB_STATE_ALLOC_FAILED),
                                          jptr);
         }

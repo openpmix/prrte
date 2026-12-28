@@ -590,6 +590,7 @@ void prte_daemon_recv(int status, pmix_proc_t *sender,
     pmix_pointer_array_t procarray;
     prte_proc_t *proct;
     char *cmd_str = NULL;
+    uint32_t sessionid = 0;
     int32_t num_procs;
     pmix_rank_t *ranks;
     prte_daemon_caddy_t *cd;
@@ -897,6 +898,20 @@ void prte_daemon_recv(int status, pmix_proc_t *sender,
         }
         return;
 
+        /****    SESSION ENDED    ****/
+    case PRTE_DAEMON_SESSION_ENDED_CMD:
+        n = 1;
+        ret = PMIx_Data_unpack(NULL, buffer, &sessionid, &n, PMIX_UINT32);
+        if (PMIX_SUCCESS != ret) {
+            PMIX_ERROR_LOG(ret);
+            goto CLEANUP;
+        }
+        if (!PRTE_PROC_IS_MASTER) {
+            /* the master did so before it told us */
+            prte_state_base_purge_session(sessionid);
+        }
+        break;
+
         /****    SHRINK DVM    ****/
     case PRTE_DAEMON_SHRINK_CMD:
         // get number of daemon ranks to be terminated
@@ -1140,6 +1155,9 @@ static const char *get_prted_comm_cmd_str(int command)
 
     case PRTE_DAEMON_DVM_CLEANUP_JOB_CMD:
         return "PRTE_DAEMON_DVM_CLEANUP_JOB_CMD";
+
+    case PRTE_DAEMON_SESSION_ENDED_CMD:
+        return "PRTE_DAEMON_SESSION_ENDED_CMD";
 
     case PRTE_DAEMON_SHRINK_CMD:
         return "PRTE_DAEMON_SHRINK_CMD";

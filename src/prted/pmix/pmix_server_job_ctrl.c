@@ -56,19 +56,42 @@
  * happened to exit with when we killed them, which it cannot tell from the
  * job having failed on its own.
  *
- * PRTE_ATTR_LOCAL: both readers run on the DVM master, against the master's
- * own copy of the job, so this never needs to travel.
+ * Both readers run on the DVM master, against the master's own copy of the
+ * job, so any other daemon tells the master rather than mark its own.
  *
  * The daemon job is not a job anybody cancelled, and a tool's job object
  * never reaches those readers; skip both. */
 static void mark_cancelled(prte_job_t *jdata)
 {
+    prte_plm_cmd_flag_t cmd = PRTE_PLM_JOB_CANCELLED_CMD;
+    pmix_data_buffer_t *msg = NULL;
+    pmix_status_t rc = PMIX_SUCCESS;
+    int ret = PRTE_SUCCESS;
+
     if (NULL == jdata ||
         PMIX_CHECK_NSPACE_STRICT(jdata->nspace, PRTE_PROC_MY_NAME->nspace) ||
         PRTE_FLAG_TEST(jdata, PRTE_JOB_FLAG_TOOL)) {
         return;
     }
-    prte_set_bool_attribute(&jdata->attributes, PRTE_JOB_CANCELLED, PRTE_ATTR_LOCAL, true);
+    if (PRTE_PROC_IS_MASTER) {
+        prte_set_bool_attribute(&jdata->attributes, PRTE_JOB_CANCELLED, PRTE_ATTR_LOCAL, true);
+        return;
+    }
+    PMIX_DATA_BUFFER_CREATE(msg);
+    rc = PMIx_Data_pack(NULL, msg, &cmd, 1, PMIX_UINT8);
+    if (PMIX_SUCCESS == rc) {
+        rc = PMIx_Data_pack(NULL, msg, &jdata->nspace, 1, PMIX_PROC_NSPACE);
+    }
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+        PMIX_DATA_BUFFER_RELEASE(msg);
+        return;
+    }
+    PRTE_RML_RELIABLE_SEND(ret, PRTE_PROC_MY_HNP->rank, msg, PRTE_RML_TAG_PLM);
+    if (PRTE_SUCCESS != ret) {
+        PRTE_ERROR_LOG(ret);
+        PMIX_DATA_BUFFER_RELEASE(msg);
+    }
 }
 
 /* The jobs a request with no targets reaches when its requester may not
@@ -290,6 +313,9 @@ static pmix_status_t process_job_ctrl(prte_pmix_server_op_caddy_t *cd)
             nkill = 0;
             if (NULL == targets && all) {
                 ptrarray = NULL;
+                for (n = 0; n < (size_t) prte_job_data->size; n++) {
+                    mark_cancelled((prte_job_t *) pmix_pointer_array_get_item(prte_job_data, (int) n));
+                }
             } else if (NULL == targets) {
                 /* every job the requester may access, whole */
                 PMIX_CONSTRUCT(&parray, pmix_pointer_array_t);
@@ -516,13 +542,13 @@ static pmix_status_t assign_group_ctxid(prte_pmix_server_op_caddy_t *cd)
     req->cbdata = cd->cbdata;
     prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_SCHED);
     rc = prte_server_send_request(PRTE_PMIX_GROUP_CTXID, req);
-    if (PRTE_SUCCESS != rc) {
+    if (PMIX_SUCCESS != rc) {
         /* nothing will answer it, so take it back off the tracker and let the
-         * caller report the failure */
+         * caller report the failure - which is a PMIx status already */
         pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs,
                                     req->local_index, NULL);
         PMIX_RELEASE(req);
-        return prte_pmix_convert_rc(rc);
+        return rc;
     }
     PMIX_RELEASE(cd);
     return PMIX_SUCCESS;

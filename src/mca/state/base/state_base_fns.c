@@ -34,6 +34,7 @@
 
 #include "src/mca/errmgr/errmgr.h"
 #include "src/mca/iof/base/base.h"
+#include "src/mca/odls/odls_types.h"
 #include "src/mca/plm/plm.h"
 #include "src/mca/rmaps/base/base.h"
 #include "src/grpcomm/grpcomm.h"
@@ -546,7 +547,11 @@ void prte_state_base_purge_nspace(pmix_nspace_t nspace)
 
 void prte_state_base_purge_session(uint32_t session_id)
 {
+    prte_daemon_cmd_flag_t cmd = PRTE_DAEMON_SESSION_ENDED_CMD;
+    pmix_data_buffer_t buf;
     pmix_proc_t target;
+    pmix_status_t rc = PMIX_SUCCESS;
+    int ret = PRTE_SUCCESS;
 
     /* A session outlives the jobs that ran in it, and their job objects: by
      * the time it ends there may be no namespace left to name.  So the
@@ -555,6 +560,23 @@ void prte_state_base_purge_session(uint32_t session_id)
      * publish is what selects. */
     PMIX_LOAD_PROCID(&target, NULL, PMIX_RANK_WILDCARD);
     purge_data(&target, PMIX_PERSIST_SESSION, session_id);
+
+    /* The other daemons each hold what their own clients published for their
+     * node alone, and only we know that the session is over */
+    if (!PRTE_PROC_IS_MASTER || prte_process_info.num_daemons < 2 || prte_finalizing) {
+        return;
+    }
+    PMIX_DATA_BUFFER_CONSTRUCT(&buf);
+    rc = PMIx_Data_pack(NULL, &buf, &cmd, 1, PMIX_UINT8);
+    if (PMIX_SUCCESS == rc) {
+        rc = PMIx_Data_pack(NULL, &buf, &session_id, 1, PMIX_UINT32);
+    }
+    if (PMIX_SUCCESS != rc) {
+        PMIX_ERROR_LOG(rc);
+    } else if (PRTE_SUCCESS != (ret = prte_grpcomm_xcast(PRTE_RML_TAG_DAEMON, &buf))) {
+        PRTE_ERROR_LOG(ret);
+    }
+    PMIX_DATA_BUFFER_DESTRUCT(&buf);
 }
 
 /* A proc reported a state and we hold no job object to account it against.
