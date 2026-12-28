@@ -23,11 +23,12 @@ command line via the ``--mapby`` option, include:
 * ``SEQ``: (often accompanied by the ``file=<path>`` qualifier)
   assigns one process to each node specified in the file. The
   sequential file is to contain an entry for each desired process, one
-  per line of the file.
+  per line of the file. A spawned job cannot inherit this directive.
 
 * ``RANKFILE``: (often accompanied by the ``file=<path>`` qualifier)
   assigns one process to the node/resource specified in each entry of
-  the file, one per line of the file.
+  the file, one per line of the file. A spawned job cannot inherit this
+  directive.
 
 * ``DEVICE=<class|name>``: assigns one process to each device in the
   node's topology, in PCI bus order.
@@ -227,7 +228,9 @@ job:
   all apps sharing the same nodes.
 
 * ``INHERIT`` / ``NOINHERIT``: whether a spawned child job inherits the
-  parent's policies is a job-wide property.
+  parent's policies is a job-wide property. A mapping by ``pe-list``,
+  ``rankfile`` or ``seq`` cannot be inherited; the child takes the
+  default mapping and ranking in its place.
 
 Apps that say nothing about these are silent, not dissenting. Only
 apps that answer the same question in *opposite* ways are refused, and

@@ -118,7 +118,8 @@ each other, and with any job-level directive.
 
 ``INHERIT`` / ``NOINHERIT``
     These modifiers control whether a spawned child job copies its parent's
-    placement policies.  This is a job-level property, promoted to the job in
+    placement policies, other than a mapping by ``pe-list``, ``rankfile`` or
+    ``seq``, which cannot be inherited.  This is a job-level property, promoted to the job in
     the same way, whether it arrives on the command line or in a per-app
     ``info[]`` array on the PMIx spawn path.
 
