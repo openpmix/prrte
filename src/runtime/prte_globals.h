@@ -581,10 +581,14 @@ typedef struct prte_job_t {
      * through us (pmix_proclist_t) - on the master, the daemons that relay
      * it for their own tools among them.
      *
-     * stdin_paused: they have been told to pause on this job's account. */
+     * stdin_paused: they have been told to pause on this job's account.
+     *
+     * stdin_daemons: on the master, the other daemons that have said procs
+     * of theirs are behind and have not yet said they caught up, by rank. */
     bool stdin_behind;
     bool stdin_paused;
     pmix_list_t stdin_producers;
+    pmix_bitmap_t stdin_daemons;
     /* number of local procs */
     pmix_rank_t num_local_procs;
     /* flags */
@@ -906,6 +910,9 @@ PRTE_EXPORT prte_node_rank_t prte_get_proc_node_rank(const pmix_proc_t *proc);
 /* check to see if two nodes match */
 PRTE_EXPORT prte_node_t* prte_node_match(pmix_list_t *nodes, const char *name);
 PRTE_EXPORT bool prte_nptr_match(prte_node_t *n1, prte_node_t *n2);
+/* Is this node of the pool one the DVM was not extended to because it had
+ * already reached prte_max_vm_size? */
+PRTE_EXPORT bool prte_node_over_vm_size(prte_node_t *node);
 PRTE_EXPORT bool prte_quickmatch(prte_node_t *nd, char *name);
 
 /* global variables used by RTE - instanced in prte_globals.c */

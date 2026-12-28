@@ -122,7 +122,7 @@ void prte_setup_hostname(void)
     if (NULL != prte_strip_prefix && !pmix_net_isaddr(hostname)) {
         prefixes = PMIx_Argv_split(prte_strip_prefix, ',');
         match = false;
-        for (i = 0; NULL != prefixes[i]; i++) {
+        for (i = 0; NULL != prefixes && NULL != prefixes[i]; i++) {
             if (0 == strncmp(hostname, prefixes[i], strlen(prefixes[i]))) {
                 /* remove the prefix and leading zeroes */
                 idx = strlen(prefixes[i]);

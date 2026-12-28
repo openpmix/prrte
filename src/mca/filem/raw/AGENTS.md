@@ -271,7 +271,12 @@ with the job wedged at `VM_READY`.
 
 ### `prte_filem_raw_recv_ack` — completion accounting
 
-Each daemon sends an ack `{file, nspace, status}` per file.
+Each daemon sends an ack `{file, nspace, status, reason}` per file. The
+reason goes to the user in `preload-failed`, once for a file; it is NULL
+where the status says it all, and empty where the daemon has already
+reported the failure itself. A daemon that cannot stage a file says so at
+once, so every ack may be in before the master has read to the end of it:
+`send_chunk` therefore asks `xfer_check_complete()` too, once it has.
 `prte_filem_raw_recv_ack` offers it to each `xfer` in `outbound_files`
 through `prte_filem_raw_take_ack()`, which takes it only for the same job
 and file, and only from a daemon the file was broadcast to — the sender's

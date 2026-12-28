@@ -20,6 +20,7 @@
 
 #include "constants.h"
 #include "src/prted/pmix/pmix_server_internal.h"
+#include "src/util/pmix_output.h"
 #include "src/util/pmix_runas.h"
 #include "src/util/pmix_string_copy.h"
 #include "src/util/prte_show_help.h"
@@ -232,6 +233,8 @@ int prte_textfile_open(prte_textfile_t *tf, const char *path, uid_t uid, gid_t g
      * instead of reporting a typo. */
     copy = tmpfile();
     if (NULL == copy) {
+        pmix_output(0, "Cannot read %s: a temporary file could not be created: %s", path,
+                    strerror(errno));
         return PRTE_ERR_NOT_FOUND;
     }
     /* it holds what the user's file holds: a process we launch closes what

@@ -56,7 +56,10 @@ Two things this got wrong, both of which are the same mistake:
 
 `pterm` calls `prte_init_util(PRTE_PROC_MASTER)` — deliberately. It has
 to resolve `prte_local_tmpdir_base` exactly the way the HNP did, or it
-looks for the rendezvous file in the wrong place.
+looks for the rendezvous file in the wrong place. Nothing may initialize
+any of PRRTE before that call: a parameter reads its value once, when it
+is registered, so one given with `--tune` has to be in the environment
+by then.
 
 ---
 

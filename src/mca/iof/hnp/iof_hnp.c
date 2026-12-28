@@ -478,6 +478,7 @@ static void hnp_complete(const prte_job_t *jdata)
     release_flow_control(jdata->nspace);
     job = prte_get_job_data_object(jdata->nspace);
     if (NULL != job) {
+        pmix_bitmap_clear_all_bits(&job->stdin_daemons);
         prte_iof_base_stdin_resume(job);
         PMIX_LIST_DESTRUCT(&job->stdin_producers);
         PMIX_CONSTRUCT(&job->stdin_producers, pmix_list_t);
@@ -511,7 +512,7 @@ static void release_flow_control(const pmix_nspace_t nspace)
     PMIX_OUTPUT_VERBOSE((1, prte_iof_base_framework.framework_output,
                          "%s iof:hnp releasing stdin flow control",
                          PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
-    prte_iof_base_stdin_resume(jdata);
+    prte_iof_base_stdin_caught_up(jdata);
 }
 
 static void stdin_write_handler(int fd, short event, void *cbdata)

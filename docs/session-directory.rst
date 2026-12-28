@@ -17,7 +17,7 @@ Directory location
 PRRTE decides where to locate the root of the session directory by
 examining the following (in precedence order):
 
-#. If the value of the ``prte_top_session_dir`` MCA parameter is not
+#. If the value of the ``prte_tmpdir_base`` MCA parameter is not
    empty, use that (it defaults to empty).
 
    .. note:: MCA parameters can be set via environment variables, on

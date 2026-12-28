@@ -144,6 +144,12 @@ int prte_util_init_sys_limits(char **errmsg)
     /* each limit is expressed as a "param:value" pair */
     for (i = 0; NULL != lims[i]; i++) {
         lim = PMIx_Argv_split(lims[i], ':');
+        if (NULL == lim) {
+            /* nothing but colons */
+            *errmsg = pmix_show_help_string("help-prte-util.txt", "sys-limit-unrecognized", true,
+                                            lims[i], "");
+            goto out;
+        }
         if (1 == PMIx_Argv_count(lim)) {
             setlim = "max";
         } else {

@@ -109,10 +109,13 @@ int prte_register_paramfile_params(void)
     home = pmix_home_directory(geteuid());
 #endif
     if (NULL != home) {
+        /* the files are read in the order given, and a value in a later one
+         * replaces the same value from an earlier one - so the user's file
+         * has to come after the system's for the user's setting to win */
         pmix_asprintf(&prte_param_files,
-                      "%s" PMIX_PATH_SEP ".prte" PMIX_PATH_SEP "mca-params.conf%c%s" PMIX_PATH_SEP
-                      "prte-mca-params.conf",
-                      home, ',', prte_install_dirs.sysconfdir);
+                      "%s" PMIX_PATH_SEP "prte-mca-params.conf%c%s" PMIX_PATH_SEP
+                      ".prte" PMIX_PATH_SEP "mca-params.conf",
+                      prte_install_dirs.sysconfdir, ',', home);
     } else {
         /* --disable-per-user-config-files, or there is no home directory:
          * only the system file is consulted */

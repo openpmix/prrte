@@ -469,9 +469,17 @@ vocabulary:
   calls `prte_iof_prted_stdin_behind(nspace, true)`, and with `false` when
   the backlog drains. That records it in the job's `stdin_behind` and, if it
   is a change, sends the HNP `{ PRTE_IOF_XOFF or PRTE_IOF_XON, job }`.
-  `prte_iof_hnp_recv` turns it into `prte_iof_base_stdin_pause()` or
-  `prte_iof_base_stdin_resume()` for that job.
+  `prte_iof_hnp_recv` hands it to `prte_iof_base_stdin_daemon()`, which
+  records in the job's `stdin_daemons` which daemons are behind, pauses the
+  job, and resumes it only when none of them - and nothing here - still is.
+  A daemon speaks only on a change, so one that is still behind would not
+  ask again if another's word resumed the job.
+  A write that errors out means the proc closed its stdin. Where it is the
+  only one to get any, that leaves the job paused; with `--stdin all` the
+  others still want theirs, so the daemon says it is not behind.
 - **The HNP's own local procs** never involve the RML at all.
+  A broadcast reaches them through `prte_iof_hnp_stdin_recv`, which records
+  `stdin_behind` and pauses the job itself. For a single proc,
   `push_stdin` returns `PRTE_ERR_OUT_OF_RESOURCE` when a local sink passes
   the same threshold, having recorded it in the same `stdin_behind` and
   paused the job, and the glue in

@@ -65,6 +65,9 @@ shared between users.
 
 Each application context on the command line is separated by a ``:``.
 The options that precede a context's program apply to that context.
+Those that describe the job as a whole, such as ``--timeout``,
+``--stdin`` and ``--output``, apply to all of it whichever context they
+are written in, and may not be given different values in two of them.
 Options are recognized only *before* the program name: the first token
 that is not an option is taken as the executable, and everything after
 it is passed to the program as its arguments. See "Per-app-context
@@ -270,6 +273,12 @@ EXIT STATUS
   job failed without any process having produced an exit status of its
   own |mdash| a job that could not be mapped or launched, for instance.
   Do not attach meaning to the particular value beyond "not zero".
+
+A job belongs to the DVM, not to the ``prun`` that started it. If
+``prun`` itself is ended by a signal, its job goes on running: the DVM
+does not end a job because the tool that asked for it has gone. To end
+such a job, signal its processes, or shut down the DVM with
+:ref:`pterm(1) <man1-pterm>`.
 
 Note that ``prun`` reports the *job's* status, not its own: a failure to
 reach the DVM, or an invalid command line, also exits non-zero.

@@ -122,6 +122,21 @@ static bool dash_host_match(prte_node_t *node, const char *token)
     return id == strtoul(&node->name[j], NULL, 10);
 }
 
+/* Was the host this token names left out of the DVM by its size limit? */
+static bool dash_host_over_vm_size(const char *token)
+{
+    prte_node_t *node;
+    int i;
+
+    for (i = 0; i < prte_node_pool->size; i++) {
+        node = (prte_node_t *) pmix_pointer_array_get_item(prte_node_pool, i);
+        if (NULL != node && prte_node_over_vm_size(node) && dash_host_match(node, token)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /*
  * Does this node answer to one relative-node token ("+n<K>" or "+e[:N]")?
  *
@@ -835,7 +850,7 @@ int prte_util_filter_dash_host_nodes(pmix_list_t *nodes, char *hosts, bool remov
                 }
                 item = next;
             }
-            if (!found_node) {
+            if (!found_node && !dash_host_over_vm_size(mapped_nodes[i])) {
                 /* Leave the entry in place: the loop below reports it by
                  * name. Freeing every entry here regardless of whether it
                  * matched left that report unreachable, so a -host naming
@@ -853,6 +868,8 @@ int prte_util_filter_dash_host_nodes(pmix_list_t *nodes, char *hosts, bool remov
     /* was something specified that was -not- found? */
     for (i = 0; i < len_mapped_node; i++) {
         if (NULL != mapped_nodes[i]) {
+            /* the nodes that were found are off the caller's list */
+            PMIX_LIST_DESTRUCT(&keep);
             prte_show_help_info(req, nreq, "help-dash-host.txt", "not-all-mapped-alloc", true,
                                 mapped_nodes[i]);
             rc = PRTE_ERR_SILENT;

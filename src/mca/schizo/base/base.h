@@ -94,6 +94,11 @@ PRTE_EXPORT int prte_schizo_base_convert(pmix_cli_result_t *results,
 
 PRTE_EXPORT prte_schizo_base_module_t *prte_schizo_base_detect_proxy(char *cmdpath);
 
+/* Step through the tool's own options on a command line, passing over each
+ * application and its arguments: give -1 to get the index of the first
+ * option, and that index to get the next. Returns -1 at the end. */
+PRTE_EXPORT int prte_schizo_base_next_option(char **argv, int current);
+
 /* Normalize deprecated hyphenated CLI option spellings in-place (--map-by,
  * --rank-by, --bind-to, --runtime-options) and return any --personality value
  * found (a pointer into argv, not a copy; NULL if none). */
