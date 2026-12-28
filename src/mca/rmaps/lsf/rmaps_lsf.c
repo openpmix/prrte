@@ -398,7 +398,7 @@ static int lsf_map(prte_job_t *jdata,
                     rc = PRTE_ERR_SILENT;
                     hwloc_bitmap_free(proc_bitmap);
                     goto error;
-                } else if (PRTE_ERROR == rc) {
+                } else if (PRTE_ERROR == rc || PRTE_ERR_BAD_PARAM == rc) {
                     prte_show_help_job(jdata, "help-rmaps_lsf.txt", "bad-syntax", true,
                                        affinity_file);
                     rc = PRTE_ERR_SILENT;

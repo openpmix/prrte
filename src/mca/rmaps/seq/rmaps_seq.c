@@ -617,7 +617,9 @@ static int process_file(char *path, pmix_list_t *list, const pmix_info_t *req, s
     while (NULL != (fields = prte_textfile_next(&tf))) {
         sq = PMIX_NEW(seq_node_t);
         sq->hostname = strdup(fields[0]);
-        if (NULL != fields[1]) {
+        /* a hostfile may be used as the sequence, and "slots=2" on its line
+         * is not a cpu list. The line still places one process. */
+        if (NULL != fields[1] && (NULL == fields[2] || 0 != strcmp(fields[2], "="))) {
             sq->cpuset = strdup(fields[1]);
         }
         pmix_list_append(list, &sq->super);

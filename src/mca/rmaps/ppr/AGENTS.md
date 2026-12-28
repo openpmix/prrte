@@ -72,8 +72,8 @@ to the job would hand every app after it a policy its user never gave.
 1. **Derive the equivalent map/rank policy from `maptype`.** A ppr by an
    object type is recorded as the corresponding `BY<object>` mapping so
    downstream code (display, ranking) is consistent; ppr-by-node becomes
-   by-node/rank-by-node. It also enforces the framework rule that
-   rank-by-fill/span requires an object mapping.
+   by-node/rank-by-node. It also applies the framework's rule for
+   rank-by-fill/span (`prte_rmaps_base_rank_ok()`).
 2. **Cache job-level `pprn` and `cpus_per_rank`** (`jobppn`, `jobpes`)
    before the per-app loop, restoring them per app when an app didn't
    override them (per-app dispatch fills these via

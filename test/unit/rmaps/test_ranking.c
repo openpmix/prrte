@@ -155,6 +155,30 @@ int test_ranking(void)
     CHECK("bynode: n1p1", 3 == rank_of(jdata, 1, 0, 1, 2));
     PMIX_RELEASE(jdata);
 
+    /* === mapped by node or by slot, the object FILL and SPAN rank over is
+     * the node: FILL ranks each node in turn, SPAN goes round them === */
+    jdata = build_map(2, 1, 2);
+    opts_init(&opts, PRTE_RANK_BY_FILL);
+    rc = prte_rmaps_base_compute_vpids(jdata, &opts, -1, NULL);
+    CHECK("fill by node: rc", PRTE_SUCCESS == rc);
+    CHECK("fill by node: n0", 0 == rank_of(jdata, 0, 0, 0, 2) && 1 == rank_of(jdata, 0, 0, 1, 2));
+    CHECK("fill by node: n1", 2 == rank_of(jdata, 1, 0, 0, 2) && 3 == rank_of(jdata, 1, 0, 1, 2));
+    PMIX_RELEASE(jdata);
+    jdata = build_map(2, 1, 2);
+    opts_init(&opts, PRTE_RANK_BY_SPAN);
+    rc = prte_rmaps_base_compute_vpids(jdata, &opts, -1, NULL);
+    CHECK("span by node: rc", PRTE_SUCCESS == rc);
+    CHECK("span by node: n0", 0 == rank_of(jdata, 0, 0, 0, 2) && 2 == rank_of(jdata, 0, 0, 1, 2));
+    CHECK("span by node: n1", 1 == rank_of(jdata, 1, 0, 0, 2) && 3 == rank_of(jdata, 1, 0, 1, 2));
+    PMIX_RELEASE(jdata);
+    CHECK("rank_ok: fill by node", prte_rmaps_base_rank_ok(PRTE_MAPPING_BYNODE, PRTE_RANK_BY_FILL));
+    CHECK("rank_ok: span by slot", prte_rmaps_base_rank_ok(PRTE_MAPPING_BYSLOT, PRTE_RANK_BY_SPAN));
+    CHECK("rank_ok: fill by core", prte_rmaps_base_rank_ok(PRTE_MAPPING_BYCORE, PRTE_RANK_BY_FILL));
+    CHECK("rank_ok: not fill by pe-list",
+          !prte_rmaps_base_rank_ok(PRTE_MAPPING_PELIST, PRTE_RANK_BY_FILL));
+    CHECK("rank_ok: slot by pe-list",
+          prte_rmaps_base_rank_ok(PRTE_MAPPING_PELIST, PRTE_RANK_BY_SLOT));
+
     /* === per-app dispatch: each app is ranked on its own, and the cursor
      * carries the next free rank across the call boundary.  Without that,
      * the second app would start again at zero and collide === */

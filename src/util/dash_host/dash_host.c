@@ -183,6 +183,10 @@ int prte_util_dash_host_compute_slots(prte_node_t *node, char *hosts)
     int n, n_given;
 
     specs = PMIx_Argv_split(hosts, ',');
+    if (NULL == specs) {
+        /* a list that names no host names no slots either */
+        return 0;
+    }
 
     /* see if this node appears in the list */
     for (n = 0; NULL != specs[n]; n++) {
@@ -268,6 +272,14 @@ bool prte_util_node_name_ok(const char *s)
     return true;
 }
 
+/* "--host ," holds only separators: a user who gave a list meant to name
+ * something, so say it named nothing. */
+static int no_host_named(const char *hosts, const pmix_info_t *req, size_t nreq)
+{
+    prte_show_help_info(req, nreq, "help-dash-host.txt", "dash-host:no-host", true, hosts);
+    return PRTE_ERR_SILENT;
+}
+
 /* Add the nodes named by a -host/--host specification to an allocation
  * being built. Every caller is doing exactly that - selecting nodes for a
  * job from an allocation that already exists goes through
@@ -293,8 +305,11 @@ int prte_util_add_dash_host_nodes(pmix_list_t *nodes, char *hosts, const pmix_in
                          "%s dashhost: parsing args %s", PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
                          hosts));
 
-    PMIX_CONSTRUCT(&adds, pmix_list_t);
     host_argv = PMIx_Argv_split(hosts, ',');
+    if (NULL == host_argv) {
+        return no_host_named(hosts, req, nreq);
+    }
+    PMIX_CONSTRUCT(&adds, pmix_list_t);
     if (0 < pmix_list_get_size(nodes)) {
         needcheck = true;
     } else {
@@ -567,6 +582,9 @@ static int parse_dash_host(char ***mapped_nodes, char *hosts, const pmix_info_t 
     char **host_argv = NULL;
 
     host_argv = PMIx_Argv_split(hosts, ',');
+    if (NULL == host_argv) {
+        return no_host_named(hosts, req, nreq);
+    }
     if (prte_hnp_is_allocated) {
         start = 0;
     } else {
@@ -849,6 +867,16 @@ int prte_util_filter_dash_host_nodes(pmix_list_t *nodes, char *hosts, bool remov
                     break;
                 }
                 item = next;
+            }
+            if (!found_node && remove) {
+                /* a host may be named more than once, each mention adding
+                 * a slot, and an earlier one has moved it to "keep" */
+                PMIX_LIST_FOREACH(node, &keep, prte_node_t) {
+                    if (dash_host_match(node, mapped_nodes[i])) {
+                        found_node = true;
+                        break;
+                    }
+                }
             }
             if (!found_node && !dash_host_over_vm_size(mapped_nodes[i])) {
                 /* Leave the entry in place: the loop below reports it by

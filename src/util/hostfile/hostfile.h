@@ -47,6 +47,13 @@ PRTE_EXPORT int prte_util_add_hostfile_nodes(pmix_list_t *nodes, char *hostfile,
 PRTE_EXPORT int prte_util_filter_hostfile_nodes(pmix_list_t *nodes, char *hostfile, bool remove,
                                                 const pmix_info_t *req, size_t nreq);
 
+/* As above, for a job that also gave --host. The host list says which of
+ * the file's nodes the job is to use, so an entry that is not on the list
+ * of nodes is passed over, provided some other entry is. */
+PRTE_EXPORT int prte_util_filter_hostfile_nodes_some(pmix_list_t *nodes, char *hostfile,
+                                                     bool remove, const pmix_info_t *req,
+                                                     size_t nreq);
+
 END_C_DECLS
 
 #endif
