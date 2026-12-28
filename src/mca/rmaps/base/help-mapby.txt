@@ -71,6 +71,7 @@ applied at the job level:
   process to each node specified in the file. The sequential file is
   to contain an entry for each desired process, one per line of the
   file.
+  A spawned job cannot inherit this directive (see "INHERIT" below).
 
 * "PPR:N":resource maps N procs to each instance of the specified
   resource type in the allocation. The resource may be an hwloc object
@@ -80,6 +81,7 @@ applied at the job level:
 * "RANKFILE" (often accompanied by the file=<path> qualifier) assigns
   one process to the node/resource specified in each entry of the
   file, one per line of the file.
+  A spawned job cannot inherit this directive (see "INHERIT" below).
 
 * "PE-LIST=a,b" assigns procs to each node in the allocation based on
   the ORDERED qualifier. The list is comprised of comma-delimited
@@ -93,6 +95,7 @@ applied at the job level:
   number of slots on each node and the total number of specified
   processes. Providing the OVERLOAD qualifier to the "--bindto" option
   removes the check on availability of the CPU in both cases.
+  A spawned job cannot inherit this directive (see "INHERIT" below).
 
 * "DEVICE=<class|name>" assigns one proc to each device in the node's
   topology, in PCI bus order, placing it on the CPUs local to that
@@ -243,6 +246,19 @@ and is refused. For example:
   an application) shall inherit the placement policies of the parent
   job that spawned it. Note that this describes the whole job; written
   in a per-app "--mapby" string it is taken to describe the job.
+
+  What the child job was itself given comes first: its own "INHERIT" or
+  "NOINHERIT" decides, then the one given to its parent, and with
+  neither it does not inherit. Any mapping, ranking or binding directive
+  given to the child is used in place of the parent's.
+
+  Three directives cannot be inherited: "pe-list", "rankfile" and
+  "seq". Each says where the processes of one particular job go, so
+  using it again would put the child on top of its parent. A child that
+  inherits from a job mapped by one of them takes the default mapping and
+  ranking instead, and the rest of the parent's policies as usual. To map
+  a child in one of these ways, give it the directive, with its own list
+  or file, when it is spawned.
 
 * "NOINHERIT" means "!INHERIT". Note that this describes the whole job
   (see above). It also stops a child job from inheriting the parent's

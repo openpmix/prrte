@@ -9386,6 +9386,34 @@ test_odls() {
     fi
     cleanup_swarm
 
+    banner "rmaps: what a spawned job is given decides whether it inherits"
+    # the child's own INHERIT or NOINHERIT, then its parent's
+    for mapby in "ppr:1:node :inherit will" "ppr:1:node - will not" \
+                 "ppr:1:node:inherit - will" "ppr:1:node:inherit :noinherit will not" \
+                 "ppr:1:node:noinherit :inherit will"; do
+        read -r fwd rtos c <<< "$mapby"
+        [ "$rtos" = - ] && rtos=""
+        out=$(RUN "timeout -k 5 60 prterun --host node2:1,node3:1 --prtemca rmaps_base_verbose 5 \
+                     --map-by $fwd -n 1 $ES node3 $rtos" 2>&1)
+        echo "$out" | grep -q "dynamic job .* $c inherit launch" \
+            && ok "parent $fwd, child '$rtos': $c inherit" \
+            || bad "parent $fwd, child '$rtos': $(echo "$out" | grep 'dynamic job' | tail -c 200)"
+    done
+
+    banner "rmaps: a rankfile, seq or pe-list mapping is not inherited"
+    # the child is on another node than the only one the parent's file names
+    RUN 'printf "rank 0=node2 slot=0\n" > /tmp/inh.rf; echo node2 > /tmp/inh.seq' >/dev/null
+    for mapby in rankfile:file=/tmp/inh.rf seq:file=/tmp/inh.seq pe-list=0; do
+        ON 3 'rm -f /tmp/odls-envspawn.out' >/dev/null 2>&1
+        out=$(RUN "timeout -k 5 60 prterun --host node2:2,node3:2 --map-by $mapby:inherit \
+                     -n 1 $ES node3" 2>&1); rc=$?
+        ON 3 'cat /tmp/odls-envspawn.out' 2>&1 | grep -q 'ODLS_HOST=node3' && [ "$rc" = 0 ] \
+            && ok "a child of a job mapped by ${mapby%%[:=]*} was mapped by default" \
+            || bad "$mapby: rc=$rc: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    done
+    RUN 'rm -f /tmp/inh.rf /tmp/inh.seq' >/dev/null 2>&1
+    cleanup_swarm
+
     banner "odls: a spawned job inherits its parent's fwd-environment"
     # The child runs on node3, whose daemon does not have the launcher's
     # environment, so it sees ODLS_FWD only if the directive given to the
