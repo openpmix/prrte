@@ -123,6 +123,14 @@
  *       OTHER <n>", where ANSWERED counts the lookups a publish of <key>
  *       satisfied.
  *
+ *   dataserver unpuball <key> [seconds]
+ *       Publish "<key>.local" on PMIX_RANGE_LOCAL and "<key>.session" on
+ *       PMIX_RANGE_SESSION, take back everything this process published by
+ *       naming no key at all, and look for each.  Prints "UNPUBLISHEDALL
+ *       <status>" and the outcome of the two lookups, neither of which may
+ *       find anything: the first item is in the store of this node's daemon
+ *       and the second in the master's.
+ *
  * <range> is one of session (default), namespace, local, proc-local, global.
  *
  * Why this exists: the store is a SINGLE array on the HNP, and every client
@@ -618,6 +626,54 @@ static int do_persist(const char *key, const char *value, const char *pstr,
     return 0;
 }
 
+static int do_unpuball(const char *key, int seconds)
+{
+    const char *ranges[2] = {"local", "session"};
+    char *names[2] = {NULL, NULL}, *keys[2] = {NULL, NULL};
+    pmix_data_range_t range = PMIX_RANGE_UNDEF;
+    pmix_info_t info[2];
+    pmix_status_t rc;
+    int n, ret = 0;
+
+    rc = PMIx_Init(&myproc, NULL, 0);
+    if (PMIX_SUCCESS != rc) {
+        fprintf(stderr, "ERROR PMIx_Init: %s\n", PMIx_Error_string(rc));
+        return 1;
+    }
+    for (n = 0; n < 2; n++) {
+        if (0 > asprintf(&names[n], "%s.%s", key, ranges[n])) {
+            names[n] = NULL;
+            ret = 1;
+            goto done;
+        }
+        range = parse_range(ranges[n]);
+        PMIX_INFO_LOAD(&info[0], names[n], "taken-back", PMIX_STRING);
+        PMIX_INFO_LOAD(&info[1], PMIX_RANGE, &range, PMIX_DATA_RANGE);
+        rc = PMIx_Publish(info, 2);
+        PMIX_INFO_DESTRUCT(&info[0]);
+        PMIX_INFO_DESTRUCT(&info[1]);
+        if (PMIX_SUCCESS != rc) {
+            fprintf(stderr, "ERROR PMIx_Publish(%s): %s\n", names[n], PMIx_Error_string(rc));
+            ret = 1;
+            goto done;
+        }
+        printf("PUBLISHED %s\n", names[n]);
+    }
+    rc = PMIx_Unpublish(NULL, NULL, 0);
+    printf("UNPUBLISHEDALL %s\n", PMIx_Error_string(rc));
+    fflush(stdout);
+    for (n = 0; n < 2; n++) {
+        keys[0] = names[n];
+        (void) lookup_keys(keys, 1, seconds, false, ranges[n]);
+    }
+
+done:
+    free(names[0]);
+    free(names[1]);
+    PMIx_Finalize(NULL, 0);
+    return ret;
+}
+
 /* manywait: the outcome of each non-blocking lookup */
 static pthread_mutex_t mw_lock = PTHREAD_MUTEX_INITIALIZER;
 static int mw_answered = 0, mw_refused = 0, mw_other = 0;
@@ -707,9 +763,10 @@ int main(int argc, char **argv)
                 "       %s dup <key> <value> [secs] [range] [replace]\n"
                 "       %s unpubonly <key> [secs] [range]\n"
                 "       %s republish <key> [secs] [range]\n"
-                "       %s persist <key> <value> <persistence> [secs] [range]\n",
+                "       %s persist <key> <value> <persistence> [secs] [range]\n"
+                "       %s unpuball <key> [secs]\n",
                 argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0],
-                argv[0], argv[0], argv[0], argv[0]);
+                argv[0], argv[0], argv[0], argv[0], argv[0]);
         return 2;
     }
 
@@ -790,6 +847,13 @@ int main(int argc, char **argv)
         }
         return do_republish(argv[2], (4 > argc) ? 20 : atoi(argv[3]),
                             (5 > argc) ? NULL : argv[4]);
+    }
+    if (0 == strcmp(argv[1], "unpuball")) {
+        if (3 > argc) {
+            fprintf(stderr, "unpuball needs a key\n");
+            return 2;
+        }
+        return do_unpuball(argv[2], (4 > argc) ? 15 : atoi(argv[3]));
     }
     if (0 == strcmp(argv[1], "persist")) {
         if (5 > argc) {

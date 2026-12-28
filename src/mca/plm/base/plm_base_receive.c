@@ -526,9 +526,22 @@ void prte_plm_base_spawn_alloc_granted(prte_job_t *jdata, const char *alloc_id)
     prte_plm.spawn(jdata);
 }
 
-void prte_plm_base_leave_session(prte_job_t *jdata)
+void prte_plm_base_unlink_job(prte_job_t *jdata)
 {
+    prte_job_t *parent, *child;
     int n;
+
+    parent = prte_get_spawn_parent(jdata);
+    if (NULL != parent) {
+        PMIX_LIST_FOREACH(child, &parent->children, prte_job_t) {
+            if (child == jdata) {
+                pmix_list_remove_item(&parent->children, &jdata->super);
+                /* the list's reference */
+                PMIX_RELEASE(jdata);
+                break;
+            }
+        }
+    }
 
     if (NULL == jdata->session || NULL == jdata->session->jobs) {
         return;
@@ -559,7 +572,7 @@ void prte_plm_base_spawn_alloc_failed(prte_job_t *jdata, pmix_status_t status)
      * status is reported by the allocator itself, through show_help and its
      * own events. */
     PRTE_HIDE_UNUSED_PARAMS(status);
-    prte_plm_base_leave_session(jdata);
+    prte_plm_base_unlink_job(jdata);
     prte_plm_base_spawn_response(PMIX_ERR_JOB_ALLOC_FAILED, jdata);
 }
 
@@ -1055,7 +1068,7 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
         }
 
         /* send the response back to the sender */
-        PRTE_RML_SEND(ret, sender->rank, answer, PRTE_RML_TAG_TCONN_RESP);
+        PRTE_RML_RELIABLE_SEND(ret, sender->rank, answer, PRTE_RML_TAG_TCONN_RESP);
         if (PRTE_SUCCESS != ret) {
             PRTE_ERROR_LOG(ret);
             PMIX_DATA_BUFFER_RELEASE(answer);
@@ -1483,8 +1496,8 @@ moveon:
             jdata = NULL;
             own_jdata = false;
         } else if (NULL != jdata) {
-            /* refused after its session took it */
-            prte_plm_base_leave_session(jdata);
+            /* refused after its session and its parent took it */
+            prte_plm_base_unlink_job(jdata);
         }
 
         /* setup the response */
@@ -1517,7 +1530,7 @@ moveon:
         }
 
         /* send the response back to the sender */
-        PRTE_RML_SEND(ret, sender->rank, answer, PRTE_RML_TAG_LAUNCH_RESP);
+        PRTE_RML_RELIABLE_SEND(ret, sender->rank, answer, PRTE_RML_TAG_LAUNCH_RESP);
         if (PRTE_SUCCESS != ret) {
             PRTE_ERROR_LOG(ret);
             PMIX_DATA_BUFFER_RELEASE(answer);
@@ -1802,6 +1815,24 @@ moveon:
         }
         proc->exit_code = exit_code;
         PRTE_ACTIVATE_PROC_STATE(&proc->name, PRTE_PROC_STATE_CALLED_ABORT);
+        break;
+
+    case PRTE_PLM_JOB_CANCELLED_CMD:
+        /* A client of the sender asked for this job to be ended, and the
+         * sender has checked that it may and is seeing to it. What the job is
+         * reported to have ended with is decided here */
+        count = 1;
+        rc = PMIx_Data_unpack(NULL, buffer, &job, &count, PMIX_PROC_NSPACE);
+        if (PMIX_SUCCESS != rc) {
+            PMIX_ERROR_LOG(rc);
+            goto CLEANUP;
+        }
+        jdata = prte_get_job_data_object(job);
+        if (NULL != jdata) {
+            /* else it ended while this was on its way */
+            prte_set_bool_attribute(&jdata->attributes, PRTE_JOB_CANCELLED,
+                                    PRTE_ATTR_LOCAL, true);
+        }
         break;
 
     case PRTE_PLM_LOCAL_LAUNCH_COMP_CMD:

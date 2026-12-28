@@ -430,6 +430,15 @@ A request to start a job gave a directive a value of the wrong type:
 
 The job was not started. Correct the type of the value and try again.
 #
+[spawn-value-unreadable]
+A request to start a job gave a directive a value that cannot be read:
+
+   Directive:  %s
+   Value:      %s
+   Expected:   %s
+
+The job was not started. Correct the value and try again.
+#
 [spawn-access-not-supported]
 A request to start a job gave an access list:
 

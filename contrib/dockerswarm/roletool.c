@@ -35,6 +35,7 @@
  *   roletool <uri> allocnodes [<alloc-id>]
  *   roletool <uri> signal <signum> <nspace:rank|nspace:*>...
  *   roletool <uri> kill <nspace:rank|nspace:*>...
+ *   roletool <uri> get <nspace> <rank> <key> [<seconds>]
  *   roletool <uri> alloc-reqid <req-id> <count> <seconds>
  *   roletool <uri> alloc-extend-reqid <req-id> <time>
  *
@@ -82,6 +83,8 @@
  *                to every target given, each <nspace>:<rank>, or
  *                <nspace>:* for the whole job
  *   kill         the same, but killing them (PMIX_JOB_CTRL_KILL)
+ *   get          PMIx_Get <key> of that process, giving up after <seconds>
+ *                (default 10, and 0 for never)
  *   alloc-reqid  ask for <count> new allocations of no nodes, each under
  *                PMIX_ALLOC_REQ_ID <req-id>; then extend by <req-id> alone
  *                for 600 seconds, show the first one's properties, and
@@ -201,6 +204,7 @@ static void usage(const char *name)
             " alloc-naming <alloc-id> | allocprops <alloc-id> | allocnodes [<alloc-id>] |"
             " signal <signum> <nspace:rank|nspace:*>... |"
             " kill <nspace:rank|nspace:*>... |"
+            " get <nspace> <rank> <key> [<seconds>] |"
             " alloc-reqid <req-id> <count> <seconds> |"
             " alloc-extend-reqid <req-id> <time> | spawn-leave <usec> <cmd> [args...]\n",
             name);
@@ -316,6 +320,8 @@ int main(int argc, char **argv)
     uint64_t ncpus = 1;
     lock_t lock;
     bool flag = true;
+    int limit = 0;
+    pmix_value_t *val = NULL;
 
     if (3 > argc) {
         usage(argv[0]);
@@ -360,6 +366,7 @@ int main(int argc, char **argv)
         (0 == strcmp(op, "allocnodes") && 3 != argc && 4 != argc) ||
         (0 == strcmp(op, "alloc-reqid") && 6 != argc) ||
         (0 == strcmp(op, "alloc-extend-reqid") && 5 != argc) ||
+        (0 == strcmp(op, "get") && 6 != argc && 7 != argc) ||
         (0 == strcmp(op, "spawn-leave") && 5 > argc)) {
         usage(argv[0]);
         return 1;
@@ -427,6 +434,18 @@ int main(int argc, char **argv)
         fflush(stdout);
         usleep((useconds_t) strtoul(argv[3], NULL, 10));
         _exit(0);
+
+    } else if (0 == strcmp(op, "get")) {
+        limit = (7 == argc) ? atoi(argv[6]) : 10;
+        PMIX_LOAD_PROCID(&parent, argv[3], (pmix_rank_t) strtoul(argv[4], NULL, 10));
+        PMIX_INFO_LOAD(&jinfo[0], PMIX_TIMEOUT, &limit, PMIX_INT);
+        /* no limit is the absence of one, as a caller that gives none has it */
+        rc = PMIx_Get(&parent, argv[5], jinfo, (0 < limit) ? 1 : 0, &val);
+        PMIX_INFO_DESTRUCT(&jinfo[0]);
+        printf("ROLE GET %s\n", PMIx_Error_string(rc));
+        if (NULL != val) {
+            PMIX_VALUE_RELEASE(val);
+        }
 
     } else if (0 == strcmp(op, "spawn") || 0 == strcmp(op, "parent")) {
         PMIX_APP_CONSTRUCT(&app);

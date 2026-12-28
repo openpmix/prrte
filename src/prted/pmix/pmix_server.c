@@ -2208,13 +2208,16 @@ static void pmix_server_dmdx_recv(int status, pmix_proc_t *sender,
         return;
     }
     cnt = 1;
+    /* from here on we know which request this is, and whoever made it waits
+     * until it is answered */
     if (PMIX_SUCCESS != (prc = PMIx_Data_unpack(NULL, buffer, &ninfo, &cnt, PMIX_SIZE))) {
         PMIX_ERROR_LOG(prc);
+        send_error(prte_pmix_convert_status(prc), &pproc, sender, index);
         return;
     }
     if (!prte_pmix_count_fits_type(buffer, ninfo, PMIX_INFO)) {
-        prc = PMIX_ERR_BAD_PARAM;
-        PMIX_ERROR_LOG(prc);
+        PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
+        send_error(PRTE_ERR_BAD_PARAM, &pproc, sender, index);
         return;
     }
     if (0 < ninfo) {
@@ -2223,6 +2226,7 @@ static void pmix_server_dmdx_recv(int status, pmix_proc_t *sender,
         if (PMIX_SUCCESS != (prc = PMIx_Data_unpack(NULL, buffer, info, &cnt, PMIX_INFO))) {
             PMIX_ERROR_LOG(prc);
             PMIX_INFO_FREE(info, ninfo);
+            send_error(prte_pmix_convert_status(prc), &pproc, sender, index);
             return;
         }
     }
@@ -2247,12 +2251,11 @@ static void pmix_server_dmdx_recv(int status, pmix_proc_t *sender,
                 prc = PMIx_Value_get_number(&info[sz].value, &timeout, PMIX_INT32);
                 if (PMIX_SUCCESS != prc) {
                     PMIX_ERROR_LOG(prc);
-                    if (NULL != info) {
-                        PMIX_INFO_FREE(info, ninfo);
-                    }
+                    PMIX_INFO_FREE(info, ninfo);
                     if (NULL != key) {
                         free(key);
                     }
+                    send_error(prte_pmix_convert_status(prc), &pproc, sender, index);
                     return;
                 }
                 continue;
@@ -2668,7 +2671,7 @@ static void pmix_server_dmdx_resp(int status, pmix_proc_t *sender,
         if (NULL == req->mdxcbfunc || PMIX_NSPACE_INVALID(req->tproc.nspace)) {
             continue;
         }
-        if (PMIX_CHECK_PROCID(&req->tproc, &pproc)) {
+        if (prte_pmix_server_same_target(&req->tproc, &pproc)) {
             PMIX_RETAIN(d);
             req->mdxcbfunc(pret, d->data, d->ndata, req->cbdata, relcbfunc, d);
             pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, n, NULL);
@@ -2678,6 +2681,44 @@ static void pmix_server_dmdx_resp(int status, pmix_proc_t *sender,
     PMIX_RELEASE(d); // maintain accounting
 }
 
+/* Is this the very same target? Not PMIX_CHECK_PROCID, which takes a wildcard
+ * rank for every rank: a request for a job's own data is not answered by what
+ * comes back for one of its processes, nor the other way round. */
+bool prte_pmix_server_same_target(const pmix_proc_t *a, const pmix_proc_t *b)
+{
+    return a->rank == b->rank && PMIX_CHECK_NSPACE(a->nspace, b->nspace);
+}
+
+/* These daemons are gone. What was asked of them for a process's data, and
+ * whoever waits on that answer, will not hear from them. */
+void prte_pmix_server_dmdx_daemons_lost(const pmix_rank_t *failed, size_t nfailed)
+{
+    prte_pmix_server_req_t *req;
+    size_t i;
+    int n;
+
+    for (n = 0; n < prte_pmix_server_globals.local_reqs.size; n++) {
+        req = prte_pmix_server_req_find(n, PRTE_PMIX_SERVER_REQ_DMODEX);
+        if (NULL == req || PMIX_RANK_VALID < req->proxy.rank) {
+            continue;
+        }
+        for (i = 0; i < nfailed; i++) {
+            if (failed[i] == req->proxy.rank) {
+                break;
+            }
+        }
+        if (i == nfailed) {
+            continue;
+        }
+        pmix_output_verbose(2, prte_pmix_server_globals.output,
+                            "%s DMODX REQ FOR %s:%u - ITS DAEMON %u IS GONE",
+                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
+                            req->tproc.nspace, req->tproc.rank, req->proxy.rank);
+        pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, n, NULL);
+        req->mdxcbfunc(PMIX_ERR_UNREACH, NULL, 0, req->cbdata, NULL, NULL);
+        PMIX_RELEASE(req);
+    }
+}
 
 static void _log_resp(int sd, short args, void *cbdata)
 {
@@ -2711,7 +2752,7 @@ static void _log_resp(int sd, short args, void *cbdata)
                         "Logging response %s sent to daemon %u",
                         PMIx_Error_string(req->pstatus), req->proxy.rank);
 
-    PRTE_RML_SEND(rc, req->proxy.rank, buf,
+    PRTE_RML_RELIABLE_SEND(rc, req->proxy.rank, buf,
                   PRTE_RML_TAG_LOGGING_RESP);
     if (PRTE_SUCCESS != rc) {
         PRTE_ERROR_LOG(rc);
@@ -2917,6 +2958,7 @@ static void _send_alloc_resp(int sd, short args, void *cbdata)
     prte_pmix_server_req_t *req = cd->req;
     pmix_data_buffer_t *buf;
     pmix_status_t rc;
+    bool own_info = (cd->info == req->info);
     PRTE_HIDE_UNUSED_PARAMS(sd, args);
 
     PMIX_ACQUIRE_OBJECT(cd);
@@ -2925,7 +2967,7 @@ static void _send_alloc_resp(int sd, short args, void *cbdata)
      * callers pass the request's OWN info array back as the result (the RAS
      * base does) - do not free it in that case */
     req->pstatus = cd->status;
-    if (req->copy && NULL != req->info && cd->info != req->info) {
+    if (req->copy && NULL != req->info && !own_info) {
         PMIX_INFO_FREE(req->info, req->ninfo);
         req->copy = false;
     }
@@ -2980,11 +3022,16 @@ cleanup:
     if (NULL != cd->rel) {
         cd->rel(cd->relcbdata);
     }
-    req->info = NULL;
-    req->ninfo = 0;
+    if (!own_info) {
+        /* the results were theirs, and have gone back to them */
+        req->info = NULL;
+        req->ninfo = 0;
+    }
 
-    /* Release the server op request data */
+    /* Release the server op request data. The slot is another request's as
+     * soon as it is let go, so forget it: "rel" may come back to clear it */
     pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, req->local_index, NULL);
+    req->local_index = -1;
     PMIX_RELEASE(req);
     PMIX_RELEASE(cd);
 }
@@ -3422,7 +3469,10 @@ static void _req_release(int sd, short args, void *cbdata)
     PRTE_HIDE_UNUSED_PARAMS(sd, args);
 
     PMIX_ACQUIRE_OBJECT(req);
-    pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, req->local_index, NULL);
+    if (0 <= req->local_index) {
+        pmix_pointer_array_set_item(&prte_pmix_server_globals.local_reqs, req->local_index, NULL);
+        req->local_index = -1;
+    }
     PMIX_RELEASE(req);
 }
 
@@ -3480,6 +3530,7 @@ static void rqcon(prte_pmix_server_req_t *p)
     p->copy = false;
     p->dvm_held = false;
     p->answer_when_queued = false;
+    p->purge = false;
     p->spawn_alloc = false;
     memset(&p->submitted, 0, sizeof(p->submitted));
     p->moncopy = false;
