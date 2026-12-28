@@ -85,6 +85,13 @@ the two cases are handled apart.
 gets one. It used to return it straight away, logging it as a `PRTE ERROR`
 on the way, and the `-host` given beside an empty hostfile was never applied.
 
+**A job that gives `--host` as well uses
+`prte_util_filter_hostfile_nodes_some()`.** The host list picks among the
+file's nodes, and an allocation built for that job holds only the hosts in
+the list, so the file's other entries are not on the caller's list and must
+not be refused. A file none of whose nodes is on the list still is, and a
+`--host` that is not in the file is refused by the dash-host filter.
+
 ## What the goldens are for
 
 `test/unit/util/test_hostfile_corpus.c` pairs 78 hostfile bodies with a

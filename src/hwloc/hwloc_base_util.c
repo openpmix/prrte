@@ -928,6 +928,11 @@ static int package_core_to_cpu_set(char *package_core_list, hwloc_topology_t top
             switch (range_cnt) {
             case 1: /* only one core, or a list of cores, specified */
                 list = PMIx_Argv_split(range[0], ',');
+                if (NULL == list) {
+                    /* "," alone names no core */
+                    rc = PRTE_ERR_BAD_PARAM;
+                    break;
+                }
                 for (j = 0; NULL != list[j]; j++) {
                     /* get the indexed core from this package */
                     if (!parse_cpu_id(list[j], &core_id)) {

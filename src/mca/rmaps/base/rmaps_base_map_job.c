@@ -294,8 +294,27 @@ int prte_rmaps_base_resolve_app_options(prte_job_t *jdata,
     have_map = prte_get_attribute(&app->attributes, PRTE_APP_MAPBY, (void **)&u16ptr, PMIX_UINT16);
     if (have_map) {
         appmap = u16;
+        if (0 == PRTE_GET_MAPPING_POLICY(appmap)) {
+            /* qualifiers alone (":PE=2") name no mapping, so the app takes
+             * the default one - which, for several cpus per proc, is by slot
+             * as it is for a job */
+            u16 = 1;
+            prte_get_attribute(&app->attributes, PRTE_APP_PES_PER_PROC, (void **) &u16ptr, PMIX_UINT16);
+            if (1 < u16 && !opts->mapgiven) {
+                PRTE_SET_MAPPING_POLICY(appmap, PRTE_MAPPING_BYSLOT);
+            } else {
+                PRTE_SET_MAPPING_POLICY(appmap, opts->map);
+                if (opts->mapspan) {
+                    PRTE_SET_MAPPING_DIRECTIVE(appmap, PRTE_MAPPING_SPAN);
+                }
+                if (opts->ordered) {
+                    PRTE_SET_MAPPING_DIRECTIVE(appmap, PRTE_MAPPING_ORDERED);
+                }
+            }
+        } else {
+            opts->mapgiven = (0 != (PRTE_MAPPING_GIVEN & PRTE_GET_MAPPING_DIRECTIVE(appmap)));
+        }
         opts->map = PRTE_GET_MAPPING_POLICY(appmap);
-        opts->mapgiven = (0 != (PRTE_MAPPING_GIVEN & PRTE_GET_MAPPING_DIRECTIVE(appmap)));
         opts->mapspan = (0 != (PRTE_MAPPING_SPAN & PRTE_GET_MAPPING_DIRECTIVE(appmap)));
         opts->ordered = (0 != (PRTE_MAPPING_ORDERED & PRTE_GET_MAPPING_DIRECTIVE(appmap)));
         switch (opts->map) {
@@ -440,6 +459,12 @@ int prte_rmaps_base_resolve_app_options(prte_job_t *jdata,
         opts->rank = PRTE_GET_RANKING_POLICY(u16);
     } else if (have_map) {
         opts->rank = prte_rmaps_base_derive_ranking(appmap);
+    }
+    if (!opts->userranked && !prte_rmaps_base_rank_ok(opts->map, opts->rank)) {
+        prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "must-map-by-obj", true,
+                           prte_rmaps_base_print_mapping(opts->map),
+                           prte_rmaps_base_print_ranking(opts->rank));
+        return PRTE_ERR_SILENT;
     }
 
     /* 13. Binding: an explicit per-app --bind-to wins (carrying its overload
@@ -1031,6 +1056,11 @@ void prte_rmaps_base_map_job(int fd, short args, void *cbdata)
      * from the parent's mapping. */
     own_placement = (inherit && NULL != parent && maps_one_job(parent->map->mapping));
 
+    /* the default mapping depends on how many cpus each proc is to have */
+    if (prte_get_attribute(&jdata->attributes, PRTE_JOB_PES_PER_PROC, (void **) &u16ptr, PMIX_UINT16)) {
+        options.cpus_per_rank = u16;
+    }
+
     /* some systems do not report cores - in this case, the hwthreads
      * are the cpus. The default mapping depends on this. */
     if (0 == prte_hwloc_base_get_nbobjs_by_type(prte_hwloc_topology, HWLOC_OBJ_CORE)) {
@@ -1619,19 +1649,13 @@ ranking:
         }
     }
     options.rank = PRTE_GET_RANKING_POLICY(jdata->map->ranking);
-    /* if we are ranking by FILL or SPAN, then we must map by an object */
-    if ((PRTE_RANK_BY_SPAN == options.rank ||
-         PRTE_RANK_BY_FILL == options.rank) &&
-        PRTE_MAPPING_PPR != options.map) {
-        if (options.map < PRTE_MAPPING_BYNUMA ||
-            options.map > PRTE_MAPPING_BYHWTHREAD) {
-            prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "must-map-by-obj",
-                               true, prte_rmaps_base_print_mapping(options.map),
-                               prte_rmaps_base_print_ranking(options.rank));
-            jdata->exit_code = PRTE_ERR_SILENT;
-            PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_MAP_FAILED);
-            goto cleanup;
-        }
+    if (!prte_rmaps_base_rank_ok(options.map, options.rank)) {
+        prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "must-map-by-obj",
+                           true, prte_rmaps_base_print_mapping(options.map),
+                           prte_rmaps_base_print_ranking(options.rank));
+        jdata->exit_code = PRTE_ERR_SILENT;
+        PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_MAP_FAILED);
+        goto cleanup;
     }
     /* define the binding policy for this job - if the user specified one
      * already (e.g., during the call to comm_spawn), then we don't

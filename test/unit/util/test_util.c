@@ -1088,6 +1088,33 @@ static int test_dash_host(void)
     CHECK("a name that does not match selects nothing",
           0 == prte_util_dash_host_compute_slots(nd, spec));
     free(spec);
+
+    /* a list of nothing but separators names no host, and is refused */
+    spec = strdup(",");
+    CHECK("no host: no slots", 0 == prte_util_dash_host_compute_slots(nd, spec));
+    CHECK("no host: refused for a job",
+          PRTE_SUCCESS != prte_util_filter_dash_host_nodes(&nodes, spec, true, NULL, 0));
+    CHECK("no host: the nodes are left alone", 1 == pmix_list_get_size(&nodes));
+    PMIX_LIST_DESTRUCT(&nodes);
+    PMIX_CONSTRUCT(&nodes, pmix_list_t);
+    CHECK("no host: refused for an allocation",
+          PRTE_SUCCESS != prte_util_add_dash_host_nodes(&nodes, spec, NULL, 0));
+    free(spec);
+    PMIX_LIST_DESTRUCT(&nodes);
+
+    /* a host may be named more than once, a slot for each mention */
+    PMIX_CONSTRUCT(&nodes, pmix_list_t);
+    spec = strdup("nodeA,nodeB,nodeC");
+    (void) prte_util_add_dash_host_nodes(&nodes, spec, NULL, 0);
+    free(spec);
+    spec = strdup("nodeB,nodeB,nodeA");
+    CHECK("a repeated host is selected",
+          PRTE_SUCCESS == prte_util_filter_dash_host_nodes(&nodes, spec, true, NULL, 0));
+    CHECK("a repeated host is selected once", 2 == pmix_list_get_size(&nodes));
+    nd = find_node(&nodes, "nodeB");
+    CHECK("a repeated host has a slot per mention",
+          NULL != nd && 2 == prte_util_dash_host_compute_slots(nd, spec));
+    free(spec);
     PMIX_LIST_DESTRUCT(&nodes);
 
     return failures;

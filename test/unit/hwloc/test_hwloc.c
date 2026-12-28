@@ -651,6 +651,8 @@ static int test_cpu_list_parse(void)
     CHECK("a list of only ',' is refused", PRTE_SUCCESS != rc);
     rc = prte_hwloc_base_cpu_list_parse("0;,", topo, false, mask);
     CHECK("an empty item after a good one is refused", PRTE_SUCCESS != rc);
+    rc = prte_hwloc_base_cpu_list_parse("0:,", topo, false, mask);
+    CHECK("a package whose core list is only ',' is refused", PRTE_SUCCESS != rc);
     rc = prte_hwloc_base_cpu_list_parse("P0:", topo, false, mask);
     CHECK("a package with no core list is refused", PRTE_SUCCESS != rc);
     /* and the separators alone do not make a good list bad */

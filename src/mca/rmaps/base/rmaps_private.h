@@ -65,6 +65,9 @@ PRTE_EXPORT void prte_rmaps_base_get_starting_point(pmix_list_t *node_list,
                                                     prte_job_t *jdata);
 
 
+/* Can procs mapped this way be ranked this way? */
+PRTE_EXPORT bool prte_rmaps_base_rank_ok(prte_mapping_policy_t map, prte_ranking_policy_t rank);
+
 PRTE_EXPORT int prte_rmaps_base_compute_vpids(prte_job_t *jdata,
                                               prte_rmaps_options_t *options,
                                               int app_idx,

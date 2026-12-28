@@ -169,16 +169,12 @@ static int ppr_mapper(prte_job_t *jdata,
             options->rank = ranking;
         }
     }
-    if (PRTE_RANK_BY_SPAN == options->rank ||
-        PRTE_RANK_BY_FILL == options->rank) {
-        if (options->map < PRTE_MAPPING_BYNUMA ||
-            options->map > PRTE_MAPPING_BYHWTHREAD) {
-            prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "must-map-by-obj",
-                               true, prte_rmaps_base_print_mapping(options->map),
-                               prte_rmaps_base_print_ranking(options->rank));
-            free(jobppr);
-            return PRTE_ERR_SILENT;
-        }
+    if (!prte_rmaps_base_rank_ok(options->map, options->rank)) {
+        prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "must-map-by-obj",
+                           true, prte_rmaps_base_print_mapping(options->map),
+                           prte_rmaps_base_print_ranking(options->rank));
+        free(jobppr);
+        return PRTE_ERR_SILENT;
     }
 
     pmix_output_verbose(5, prte_rmaps_base_framework.framework_output,
@@ -435,7 +431,8 @@ static int ppr_mapper(prte_job_t *jdata,
                                                     options->maptype, i);
                     }
                     // are there enough cpus on this obj to meet the request?
-                    if (!prte_rmaps_base_check_avail(jdata, app, node, &node_list, obj, options)) {
+                    // no list: a full node would be taken off it once per object
+                    if (!prte_rmaps_base_check_avail(jdata, app, node, NULL, obj, options)) {
                         continue;
                     }
                     for (j=0; j < options->pprn && nprocs_mapped < app->num_procs; j++) {

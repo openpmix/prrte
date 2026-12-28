@@ -63,6 +63,11 @@ directives using the ``--rankby`` command line option:
   on all ``L1cache`` used by the job before circling around to rank
   the second proc on each object.
 
+``FILL`` and ``SPAN`` need procs that were mapped to a resource type. For
+procs mapped by ``node`` or by ``slot`` that resource is the node: ``FILL``
+ranks all the procs on a node before moving to the next, as ``SLOT`` does,
+and ``SPAN`` ranks one proc on each node in turn, as ``NODE`` does.
+
 The ``rankby`` command line option has no qualifiers.
 
 .. note:: Directives are case-insensitive.  ``SPAN`` is the same as
