@@ -730,6 +730,12 @@ int prun_common(pmix_cli_result_t *results,
     }
     PMIX_INFO_LIST_ADD(ret, tinfo, PMIX_TOOL_RANK, &rank, PMIX_PROC_RANK);
 
+    /* where to write our own URI, if asked to */
+    opt = pmix_cmd_line_get_param(results, PRTE_CLI_REPORT_URI);
+    if (NULL != opt) {
+        PMIX_INFO_LIST_ADD(ret, tinfo, PMIX_TCP_REPORT_URI, opt->values[0], PMIX_STRING);
+    }
+
     if (pmix_cmd_line_is_taken(results, PRTE_CLI_DO_NOT_CONNECT)) {
         PMIX_INFO_LIST_ADD(ret, tinfo, PMIX_TOOL_DO_NOT_CONNECT, NULL, PMIX_BOOL);
 

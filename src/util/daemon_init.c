@@ -62,6 +62,11 @@ int prte_daemon_detach_io(void)
         return PRTE_ERR_FATAL;
     }
 
+    /* what has been printed was meant for whoever is there now: output that
+     * goes to a file or a pipe may still be held in the buffer */
+    fflush(stdout);
+    fflush(stderr);
+
     /* connect outputs to /dev/null */
     fd = open("/dev/null", O_RDWR | O_CREAT | O_TRUNC, 0666);
     if (0 > fd) {

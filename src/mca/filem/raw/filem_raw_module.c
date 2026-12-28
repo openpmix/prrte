@@ -241,10 +241,13 @@ static void raw_fault_handler(const prte_rml_recovery_status_t *status){
          */
         nxt = pmix_list_get_next(item);
         outbound = (prte_filem_raw_outbound_t *) item;
+        /* it holds the list being walked */
+        PMIX_RETAIN(outbound);
         PMIX_LIST_FOREACH_SAFE(xfer, nxt_x, &outbound->xfers, prte_filem_raw_xfer_t) {
             credit_departures(xfer, failed, status->failed_ranks.size);
             xfer_check_complete(xfer);
         }
+        PMIX_RELEASE(outbound);
         item = nxt;
     }
 }
@@ -429,8 +432,8 @@ void prte_filem_raw_recv_ack(int status, pmix_proc_t *sender, pmix_data_buffer_t
     prte_filem_raw_outbound_t *outbound;
     prte_filem_raw_xfer_t *xfer;
     pmix_nspace_t nspace;
-    char *file;
-    int st, n, rc;
+    char *file, *reason = NULL, *host = NULL;
+    int st, n, rc, before = PRTE_SUCCESS;
     PRTE_HIDE_UNUSED_PARAMS(status, tag, cbdata);
 
     /* unpack the file */
@@ -455,6 +458,10 @@ void prte_filem_raw_recv_ack(int status, pmix_proc_t *sender, pmix_data_buffer_t
         n = 1;
         rc = PMIx_Data_unpack(NULL, buffer, &st, &n, PMIX_INT32);
     }
+    if (PMIX_SUCCESS == rc) {
+        n = 1;
+        rc = PMIx_Data_unpack(NULL, buffer, &reason, &n, PMIX_STRING);
+    }
     if (PMIX_SUCCESS != rc) {
         PMIX_ERROR_LOG(rc);
         free(file);
@@ -473,21 +480,34 @@ void prte_filem_raw_recv_ack(int status, pmix_proc_t *sender, pmix_data_buffer_t
         for (itm = pmix_list_get_first(&outbound->xfers);
              itm != pmix_list_get_end(&outbound->xfers); itm = pmix_list_get_next(itm)) {
             xfer = (prte_filem_raw_xfer_t *) itm;
+            before = xfer->status;
             rc = prte_filem_raw_take_ack(xfer, sender, nspace, file, st);
             if (0 == rc) {
                 continue;
+            }
+            /* say why the job is about to fail - once for the file, as
+             * what stops one daemon staging it often stops them all */
+            if (0 < rc && PRTE_SUCCESS == before && PRTE_SUCCESS != st &&
+                (NULL == reason || '\0' != reason[0])) {
+                host = prte_get_proc_hostname(sender);
+                prte_show_help_job(prte_get_job_data_object(nspace), "help-prte-filem-raw.txt",
+                                   "preload-failed", true, xfer->src,
+                                   (NULL == host) ? PRTE_NAME_PRINT(sender) : host,
+                                   (NULL == reason) ? prte_strerror(st) : reason);
             }
             if (0 < rc) {
                 xfer_check_complete(xfer);
             }
             free(file);
+            free(reason);
             return;
         }
     }
     /* no matching xfer found (e.g. the transfer already completed and was
-     * retired) - avoid leaking the unpacked filename
+     * retired) - avoid leaking what was unpacked
      */
     free(file);
+    free(reason);
 }
 
 /* the directory app's relative preload names are read against, or NULL */
@@ -1108,8 +1128,14 @@ static int place_file(const pmix_nspace_t nspace, char *my_dir, char *wdir, char
         rc = PRTE_ERR_FILE_READ_FAILURE;
         goto cleanup;
     }
-    close(fdest);
+    /* some file systems report a failed write only here */
+    nb = close(fdest);
     fdest = -1;
+    if (0 != nb) {
+        pmix_output(0, "%s FAILED TO WRITE FILE %s", PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), dest);
+        rc = PRTE_ERR_FILE_WRITE_FAILURE;
+        goto cleanup;
+    }
     if (0 != renameat(dfd, tmpname, dfd, leaf)) {
         pmix_output(0, "%s FAILED TO PLACE FILE %s", PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), dest);
         rc = PRTE_ERR_FILE_WRITE_FAILURE;
@@ -1388,6 +1414,9 @@ static void send_chunk(int xxx, short argc, void *cbdata)
          * and will happily ack it as staged, so this is the only place that
          * knows the bytes the app was promised never left this node.
          */
+        prte_show_help_job(prte_get_job_data_object(rev->nspace), "help-prte-filem-raw.txt",
+                           "preload-cannot-read", true, rev->src, prte_process_info.nodename,
+                           strerror(errno));
         rev->status = PRTE_ERR_FILE_READ_FAILURE;
         numbytes = 0;
     }
@@ -1484,6 +1513,10 @@ static void send_chunk(int xxx, short argc, void *cbdata)
     if (0 == numbytes) {
         close(fd);
         rev->fd = -1;
+        /* a daemon that could not stage the file has said so as soon as it
+         * found out, which may be before now - and if they all have, no ack
+         * is still to come that would end the transfer */
+        xfer_check_complete(rev);
         return;
     }
 
@@ -1530,7 +1563,10 @@ static void chunk_delivered(void *cbdata)
     PMIX_RELEASE(rev);
 }
 
-static void send_complete(char *file, const pmix_nspace_t nspace, int status)
+/* Tell the master how this file fared here, and if badly, why: "reason" is
+ * NULL where the status says all there is to say, and empty where the user
+ * has been told already */
+static void send_complete(char *file, const pmix_nspace_t nspace, int status, const char *reason)
 {
     pmix_data_buffer_t *buf;
     pmix_nspace_t job;
@@ -1548,6 +1584,9 @@ static void send_complete(char *file, const pmix_nspace_t nspace, int status)
         return;
     }
     rc = PMIx_Data_pack(NULL, buf, &status, 1, PMIX_INT32);
+    if (PMIX_SUCCESS == rc) {
+        rc = PMIx_Data_pack(NULL, buf, &reason, 1, PMIX_STRING);
+    }
     if (PMIX_SUCCESS != rc) {
         PMIX_ERROR_LOG(rc);
         PMIX_DATA_BUFFER_RELEASE(buf);
@@ -1629,11 +1668,11 @@ static void incoming_reset(prte_filem_raw_incoming_t *in)
 /* This daemon could not stage the file. The record stays, marked, so the
  * rest of the file's chunks are dropped against it, and the master hears
  * why. */
-static void incoming_failed(prte_filem_raw_incoming_t *in, int status)
+static void incoming_failed(prte_filem_raw_incoming_t *in, int status, const char *reason)
 {
     incoming_reset(in);
     in->failed = true;
-    send_complete(in->file, in->nspace, status);
+    send_complete(in->file, in->nspace, status, reason);
 }
 
 /* tar has finished with the record: drop our reference to it. Cleared by
@@ -1664,14 +1703,14 @@ static void archive_extracted(prte_child_t *child, void *cbdata)
                              "%s filem:raw: unpacking %s failed: status %d",
                              PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), sink->file, child->status));
         PRTE_ERROR_LOG(PRTE_ERROR);
-        incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE);
+        incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE, "tar could not unpack it");
         return;
     }
     /* setup the link points */
     link_archive(sink, sink->members);
     PMIx_Argv_free(sink->members);
     sink->members = NULL;
-    send_complete(sink->file, sink->nspace, PRTE_SUCCESS);
+    send_complete(sink->file, sink->nspace, PRTE_SUCCESS, NULL);
 }
 
 static void archive_member(prte_child_t *child, const char *line, void *cbdata)
@@ -1702,7 +1741,7 @@ static void archive_listed(prte_child_t *child, void *cbdata)
      * archive would write, so it is not extracted */
     if (!prte_child_succeeded(child->status) || sink->members_cut) {
         PRTE_ERROR_LOG(PRTE_ERR_FILE_READ_FAILURE);
-        incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE);
+        incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE, "tar could not list what is in it");
         return;
     }
     if (!prte_filem_base_archive_members_ok(sink->members, &bad)) {
@@ -1710,7 +1749,7 @@ static void archive_listed(prte_child_t *child, void *cbdata)
          * that job */
         prte_show_help(sink->nspace, "help-prte-filem-raw.txt", "preload-archive-refused", true,
                        sink->file, bad, prte_process_info.nodename);
-        incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE);
+        incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE, "");
         return;
     }
 
@@ -1723,7 +1762,7 @@ static void archive_listed(prte_child_t *child, void *cbdata)
         argv[1] = "xzf";
     } else {
         PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
-        incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE);
+        incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE, prte_strerror(PRTE_ERR_BAD_PARAM));
         return;
     }
     /* by its full path: tar starts in the staging directory, not beside
@@ -1743,7 +1782,7 @@ static void archive_listed(prte_child_t *child, void *cbdata)
     opts.cbdata = sink;
     if (PRTE_SUCCESS != (rc = prte_child_start(&opts, &sink->unpack))) {
         PRTE_ERROR_LOG(rc);
-        incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE);
+        incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE, prte_strerror(rc));
     }
 }
 
@@ -1825,6 +1864,7 @@ void prte_filem_raw_recv_files(int status, pmix_proc_t *sender, pmix_data_buffer
     prte_filem_raw_incoming_t *incoming;
     int32_t type = PRTE_FILEM_TYPE_UNKNOWN;
     uint32_t mode = 0;
+    int err = 0;
     pmix_nspace_t nspace;
     PRTE_HIDE_UNUSED_PARAMS(status, tag, cbdata);
 
@@ -1861,7 +1901,7 @@ void prte_filem_raw_recv_files(int status, pmix_proc_t *sender, pmix_data_buffer
      */
     if ('\0' == file[0] || '/' == file[0] || prte_filem_base_has_dotdot(file)) {
         PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
-        send_complete(file, nspace, PRTE_ERR_BAD_PARAM);
+        send_complete(file, nspace, PRTE_ERR_BAD_PARAM, NULL);
         free(file);
         return;
     }
@@ -1892,7 +1932,7 @@ void prte_filem_raw_recv_files(int status, pmix_proc_t *sender, pmix_data_buffer
     }
     if (PMIX_SUCCESS != rc) {
         PMIX_ERROR_LOG(rc);
-        send_complete(file, nspace, prte_pmix_convert_status(rc));
+        send_complete(file, nspace, prte_pmix_convert_status(rc), NULL);
         free(file);
         return;
     }
@@ -1949,7 +1989,7 @@ void prte_filem_raw_recv_files(int status, pmix_proc_t *sender, pmix_data_buffer
         incoming->dir = prte_filem_raw_stage_dir(nspace);
         if (NULL == incoming->dir) {
             PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
-            incoming_failed(incoming, PRTE_ERR_BAD_PARAM);
+            incoming_failed(incoming, PRTE_ERR_BAD_PARAM, NULL);
             free(file);
             return;
         }
@@ -1977,7 +2017,7 @@ void prte_filem_raw_recv_files(int status, pmix_proc_t *sender, pmix_data_buffer
         free(tail);
         if (PMIX_SUCCESS != rc && PMIX_ERR_EXISTS != rc) {
             PMIX_ERROR_LOG(rc);
-            incoming_failed(incoming, PRTE_ERR_FILE_WRITE_FAILURE);
+            incoming_failed(incoming, PRTE_ERR_FILE_WRITE_FAILURE, PMIx_Error_string(rc));
             free(file);
             return;
         }
@@ -1986,9 +2026,10 @@ void prte_filem_raw_recv_files(int status, pmix_proc_t *sender, pmix_data_buffer
                                                        O_RDWR | O_CREAT | O_TRUNC,
                                                        (mode_t) incoming->mode);
         if (0 > incoming->fd) {
+            err = errno;
             pmix_output(0, "%s CANNOT CREATE FILE %s", PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
                         incoming->fullpath);
-            incoming_failed(incoming, PRTE_ERR_FILE_WRITE_FAILURE);
+            incoming_failed(incoming, PRTE_ERR_FILE_WRITE_FAILURE, strerror(err));
             free(file);
             return;
         }
@@ -2038,6 +2079,7 @@ static void write_handler(int fd, short event, void *cbdata)
     pmix_list_item_t *item;
     prte_filem_raw_output_t *output;
     int num_written;
+    int err = 0;
     PRTE_HIDE_UNUSED_PARAMS(fd, event);
 
     PMIX_ACQUIRE_OBJECT(sink);
@@ -2070,7 +2112,7 @@ static void write_handler(int fd, short event, void *cbdata)
                  * the relative name the app will open it by
                  */
                 PMIx_Argv_append_nosize(&sink->link_pts, sink->file);
-                send_complete(sink->file, sink->nspace, PRTE_SUCCESS);
+                send_complete(sink->file, sink->nspace, PRTE_SUCCESS, NULL);
             } else {
                 /* Unarchive the file. It is unpacked at the root of the
                  * job's staging directory - the same point every link point
@@ -2090,7 +2132,7 @@ static void write_handler(int fd, short event, void *cbdata)
 
                 if (PRTE_SUCCESS != rc) {
                     PRTE_ERROR_LOG(rc);
-                    incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE);
+                    incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE, prte_strerror(rc));
                 }
             }
             return;
@@ -2111,14 +2153,15 @@ static void write_handler(int fd, short event, void *cbdata)
                 prte_event_add(&sink->ev, 0);
                 return;
             }
+            err = errno;
             /* otherwise, something bad happened so all we can do is abort
              * this attempt
              */
             PMIX_OUTPUT_VERBOSE((1, prte_filem_base_framework.framework_output,
                                  "%s write:handler error on write for file %s: %s",
-                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), sink->file, strerror(errno)));
+                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), sink->file, strerror(err)));
             PMIX_RELEASE(output);
-            incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE);
+            incoming_failed(sink, PRTE_ERR_FILE_WRITE_FAILURE, strerror(err));
             return;
         } else if (num_written < output->numbytes) {
             /* incomplete write - adjust data to avoid duplicate output */

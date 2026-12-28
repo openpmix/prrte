@@ -365,6 +365,14 @@ table.
   repeat them per app-context; detecting an illegal duplicate is the
   MPMD parser's job.
 
+  Only the tool's own options are looked at, here and in the `parse_tune`,
+  `parse_prte` and `parse_pmix` scans: `prte_schizo_base_next_option()`
+  steps from one to the next, passing over option values and over each
+  application and its arguments, up to the `:` that starts the next one.
+  With no option table to consult it goes by `flag_opts[]`, the options
+  that take no value from the next argument - **add an option there when
+  you add one without a value**, or the argument after it is passed over.
+
   This runs on the raw argv **before any option table exists**, so it
   has to reproduce what `getopt_long` will later accept: both
   `--opt value` **and** `--opt=value`. Handling only the first form

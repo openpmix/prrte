@@ -1506,6 +1506,72 @@ static int test_nprocs(void)
     return failures;
 }
 
+/* An option that describes the job counts wherever on the line it is given:
+ * the tool's own parse stops at the first application. */
+typedef struct {
+    const char *desc;
+    const char *argv[14];
+    bool accept;
+    const char *timeout;   /* the --timeout the tool sees, or NULL */
+    const char *stdin_tgt; /* the same for --stdin */
+} job_wide_case_t;
+
+static job_wide_case_t job_wide_cases[] = {
+    {"jobwide/first-app",
+     {"prterun", "--timeout", "5", "-n", "1", "a", ":", "-n", "1", "b", NULL}, true, "5", NULL},
+    {"jobwide/later-app",
+     {"prterun", "-n", "1", "a", ":", "--timeout", "5", "--stdin", "all", "b", NULL},
+     true, "5", "all"},
+    {"jobwide/no-options-first",
+     {"prterun", "a", "--timeout", "7", ":", "--timeout", "5", "b", NULL}, true, "5", NULL},
+    {"jobwide/agree",
+     {"prterun", "--timeout", "5", "a", ":", "--timeout", "5", "b", NULL}, true, "5", NULL},
+    {"jobwide/differ",
+     {"prterun", "--timeout", "5", "a", ":", "--timeout", "6", "b", NULL}, false, NULL, NULL},
+    {"jobwide/app-argument",
+     {"prterun", "-n", "1", "a", "--timeout", "7", NULL}, true, NULL, NULL},
+    {NULL, {NULL}, false, NULL, NULL}
+};
+
+static bool job_wide_is(pmix_cli_result_t *results, const char *key, const char *want)
+{
+    pmix_cli_item_t *opt = pmix_cmd_line_get_param(results, key);
+
+    if (NULL == want || NULL == opt) {
+        return NULL == want && NULL == opt;
+    }
+    return NULL != opt->values && 0 == strcmp(opt->values[0], want) && NULL == opt->values[1];
+}
+
+static int test_job_wide_options(void)
+{
+    prte_schizo_base_module_t *schizo;
+    job_wide_case_t *c;
+    pmix_cli_result_t results;
+    int failures = 0, rc;
+
+    schizo = envar_test_schizo();
+    if (NULL == schizo) {
+        return 1;
+    }
+    for (c = job_wide_cases; NULL != c->desc; c++) {
+        PMIX_CONSTRUCT(&results, pmix_cli_result_t);
+        rc = PRTE_SUCCESS;
+        if ('-' == c->argv[1][0]) {
+            rc = schizo->parse_cli((char **) c->argv, &results, PMIX_CLI_SILENT);
+        }
+        CHECK(c->desc, PRTE_SUCCESS == rc);
+        rc = prte_collect_job_options(schizo, (char **) c->argv, &results);
+        CHECK(c->desc, c->accept == (PRTE_SUCCESS == rc));
+        if (c->accept) {
+            CHECK(c->desc, job_wide_is(&results, PRTE_CLI_TIMEOUT, c->timeout));
+            CHECK(c->desc, job_wide_is(&results, PRTE_CLI_STDIN, c->stdin_tgt));
+        }
+        PMIX_DESTRUCT(&results);
+    }
+    return failures;
+}
+
 static int test_envar_order(int *nskipped)
 {
     prte_schizo_base_module_t *schizo;
@@ -7095,6 +7161,7 @@ int main(void)
     failures += test_membind_unbound();
     failures += test_prefix_conflicts();
     failures += test_nprocs();
+    failures += test_job_wide_options();
     failures += test_uint_option();
     failures += test_common_cli();
     failures += test_envar_order(&skipped);

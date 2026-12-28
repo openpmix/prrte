@@ -216,6 +216,11 @@ start on each remote node when establishing the DVM.
 Maximum number of daemons to start |mdash| sets the maximum size of the
 DVM.
 
+A node beyond that number is given no daemon, and no job runs on it.
+Naming one in ``--host`` or ``--hostfile`` is not an error: the job uses
+the rest of the nodes named there. The controller's own node counts when
+it is part of the allocation.
+
 ``--prefix <dir>``
 ^^^^^^^^^^^^^^^^^^
 

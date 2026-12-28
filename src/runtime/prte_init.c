@@ -393,13 +393,15 @@ int prte_init_util(prte_proc_type_t flags)
     }
     util_initialized = true;
 
+    /* record the type of proc before the parameters are registered: which
+     * of prte_local_tmpdir_base and prte_remote_tmpdir_base applies to us
+     * depends on it. It is also needed when we finalize */
+    prte_process_info.proc_type = flags;
+
     ret = prte_init_minimum();
     if (PRTE_SUCCESS != ret) {
         return ret;
     }
-
-    /* ensure we know the type of proc for when we finalize */
-    prte_process_info.proc_type = flags;
 
     /* initialize the output system */
     pmix_output_init();

@@ -88,8 +88,122 @@ static struct {
     {.deprecated = "--rank-by",         .canonical = "--rankby"},
     {.deprecated = "--bind-to",         .canonical = "--bindto"},
     {.deprecated = "--runtime-options", .canonical = "--rtos"},
+    /* PMIx's parser gives two values to any option whose name ends in "mca",
+     * and this one takes the name of a file */
+    {.deprecated = "--amca",            .canonical = "--am"},
     {.deprecated = NULL,                .canonical = NULL}
 };
+
+/* the options, of any tool and any personality, that take no value from the
+ * argument following them. Those whose value is optional are here as well,
+ * since getopt_long accepts that value only in the "--opt=value" form */
+static const char *flag_opts[] = {
+    "all", "allow-run-as-root", "arch", "bind-to-core", "bootstrap", "bycore",
+    "bynode", "byslot", "config", "continuous", "daemonize", "debug",
+    "debug-daemons", "debug-daemons-file", "disable-recovery",
+    "display-allocation", "display-comm", "display-comm-finalize",
+    "display-devel-allocation", "display-devel-map", "display-map",
+    "display-topo", "do-not-connect", "do-not-launch", "enable-recovery",
+    "fwd-environment", "get-stack-traces", "help", "hetero-nodes", "hostname",
+    "internal", "leave-session-attached", "merge-stderr-to-stdout",
+    "no-aggregate-help", "no-app-prefix", "no-ready-msg", "nolocal",
+    "nooversubscribe", "noprefix", "output-proctable", "oversubscribe",
+    "parsable", "parseable", "pernode", "preload-binary", "pretty-print",
+    "report-bindings", "report-child-jobs-separately",
+    "report-state-on-timeout", "selected-only", "set-cwd-to-session-dir",
+    "set-sid", "show-failed", "show-progress", "show-version", "soft",
+    "stop-in-app", "stop-in-init", "stop-on-exec", "system-server",
+    "system-server-first", "system-server-only", "tag-output",
+    "timestamp-output", "tree-spawn", "uniform-nodes", "use-hwthread-cpus",
+    "verbose", "version", "xml",
+    NULL
+};
+
+/* How many of the arguments that follow this option are its values? */
+static int count_values(const char *opt)
+{
+    const char *name = NULL;
+    size_t len = 0;
+    int n;
+
+    if (NULL != strchr(opt, '=')) {
+        return 0;
+    }
+    if ('-' != opt[1] && '\0' != opt[1] && '\0' == opt[2]) {
+        // a single letter
+        return (NULL == strchr("hvVpsa", opt[1])) ? 1 : 0;
+    }
+    if ('-' != opt[1] && NULL != strchr("ncN", opt[1]) && isdigit((unsigned char) opt[2])) {
+        // a single letter with its value attached, as in "-n4"
+        return 0;
+    }
+    /* some personalities accept a long option with a single dash */
+    name = ('-' == opt[1]) ? &opt[2] : &opt[1];
+    len = strlen(name);
+    if ((3 <= len && 0 == strcmp(&name[len - 3], "mca") && 0 != strcmp(name, "amca")) ||
+        0 == strcmp(name, PMIX_CLI_PREPEND_ENVAR) ||
+        0 == strcmp(name, PMIX_CLI_APPEND_ENVAR)) {
+        return 2;
+    }
+    for (n = 0; NULL != flag_opts[n]; n++) {
+        if (0 == strcmp(name, flag_opts[n])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/*
+ * Step through the options on a tool's command line, passing over each
+ * application and its arguments. Given the index of an option, or -1 to
+ * start, returns the index of the next one, or -1 when there are no more.
+ * The first argument is the name of the tool, unless it is an option.
+ *
+ * The first argument that is neither an option nor the value of one names
+ * the application, and it and everything after it, up to a ":" that starts
+ * another application, belongs to that application. A "--" ends the options
+ * in the same way.
+ *
+ * This runs before the personality is known, and so before there is an
+ * option table to consult. An option that is not in flag_opts is taken to
+ * have a value if what follows it does not itself look like an option.
+ */
+int prte_schizo_base_next_option(char **argv, int current)
+{
+    int i, nvals = 0;
+
+    if (NULL == argv || NULL == argv[0]) {
+        return -1;
+    }
+    if (0 > current) {
+        i = ('-' == argv[0][0]) ? 0 : 1;
+    } else {
+        i = current + 1;
+        nvals = count_values(argv[current]);
+        if (2 == nvals) {
+            for (; 0 < nvals && NULL != argv[i]; nvals--) {
+                ++i;
+            }
+        } else if (1 == nvals && NULL != argv[i] && '-' != argv[i][0] &&
+                   0 != strcmp(argv[i], ":")) {
+            ++i;
+        }
+    }
+    while (NULL != argv[i]) {
+        if (0 == strcmp(argv[i], ":")) {
+            ++i;
+            continue;
+        }
+        if ('-' == argv[i][0] && '\0' != argv[i][1] && 0 != strcmp(argv[i], "--")) {
+            return i;
+        }
+        /* the application - pass over it and its arguments */
+        while (NULL != argv[i] && 0 != strcmp(argv[i], ":")) {
+            ++i;
+        }
+    }
+    return -1;
+}
 
 char *prte_schizo_base_normalize_argv(char **argv)
 {
@@ -110,8 +224,12 @@ char *prte_schizo_base_normalize_argv(char **argv)
      * AND "--opt=value".  Only recognizing the space-separated form leaves the
      * "=" form to be rejected later as an unrecognized option (for the renamed
      * options) or, worse, silently ignored (for --personality, which would then
-     * drop the invocation onto the default personality). */
-    for (i = 0; NULL != argv[i]; i++) {
+     * drop the invocation onto the default personality).
+     *
+     * Only the tool's own options are looked at: the application may have an
+     * option of the same name, and its arguments are not ours to change. */
+    for (i = prte_schizo_base_next_option(argv, -1); 0 <= i;
+         i = prte_schizo_base_next_option(argv, i)) {
         if (0 == strcmp(argv[i], "--personality")) {
             personality = argv[i + 1];
             continue;
@@ -343,24 +461,20 @@ bool prte_schizo_base_is_if_param(const char *name)
  * instead of the message itself. An option missing its values is
  * therefore passed over in silence: the tool's parse_cli sees the same
  * command line moments later, with the option table and the help content
- * both in place, and reports it properly - and the scan cannot be sure it
- * is looking at one of the tool's own options anyway, since it does not
- * know where the application's arguments begin.
+ * both in place, and reports it properly.
  */
 int prte_schizo_base_parse_prte(int argc, int start, char **argv, char ***target)
 {
     int i;
     bool use;
     char *p1, *p2, *param;
+    PRTE_HIDE_UNUSED_PARAMS(argc, start);
 
     /* the PRRTE check below fixes its list on first use */
     prte_publish_mca_prefixes();
 
-    for (i = 0; i < (argc - start); ++i) {
-        if (0 == strcmp("--", argv[i])) {
-            // quit processing
-            return PRTE_SUCCESS;
-        }
+    for (i = prte_schizo_base_next_option(argv, -1); 0 <= i;
+         i = prte_schizo_base_next_option(argv, i)) {
         if (0 == strcmp("--prtemca", argv[i])) {
             if (NULL == argv[i + 1] || NULL == argv[i + 2]) {
                 /* left for parse_cli to report - see above */
@@ -383,7 +497,6 @@ int prte_schizo_base_parse_prte(int argc, int start, char **argv, char ***target
             }
             free(p1);
             free(p2);
-            i += 2;
             continue;
         }
         if (0 == strcmp("--mca", argv[i])) {
@@ -431,7 +544,6 @@ int prte_schizo_base_parse_prte(int argc, int start, char **argv, char ***target
                     PMIx_Argv_append_nosize(target, p1);
                     PMIx_Argv_append_nosize(target, p2);
                 }
-                i += 2;
             }
             free(p1);
             free(p2);
@@ -445,12 +557,10 @@ int prte_schizo_base_parse_pmix(int argc, int start, char **argv, char ***target
     int i;
     bool use;
     char *p1, *p2, *param;
+    PRTE_HIDE_UNUSED_PARAMS(argc, start);
 
-    for (i = 0; i < (argc - start); ++i) {
-        if (0 == strcmp("--", argv[i])) {
-            // quit processing
-            return PRTE_SUCCESS;
-        }
+    for (i = prte_schizo_base_next_option(argv, -1); 0 <= i;
+         i = prte_schizo_base_next_option(argv, i)) {
         if (0 == strcmp("--pmixmca", argv[i]) || 0 == strcmp("--gpmixmca", argv[i])) {
             if (NULL == argv[i + 1] || NULL == argv[i + 2]) {
                 /* left for parse_cli to report - see parse_prte */
@@ -474,7 +584,6 @@ int prte_schizo_base_parse_pmix(int argc, int start, char **argv, char ***target
             }
             free(p1);
             free(p2);
-            i += 2;
             continue;
         }
         if (0 == strcmp("--mca", argv[i]) || 0 == strcmp("--gmca", argv[i])) {
@@ -515,7 +624,6 @@ int prte_schizo_base_parse_pmix(int argc, int start, char **argv, char ***target
                 }
                 free(p1);
                 free(p2);
-                i += 2;
                 continue;
             }
 
@@ -537,7 +645,6 @@ int prte_schizo_base_parse_pmix(int argc, int start, char **argv, char ***target
                 }
                 free(param);
                 free(p2);
-                i += 2;
                 continue;
             }
 
@@ -565,7 +672,6 @@ int prte_schizo_base_parse_pmix(int argc, int start, char **argv, char ***target
             }
             free(p1);
             free(p2);
-            i += 2;
             continue;
         }
     }
@@ -630,9 +736,8 @@ static char *trim(char *s)
  * chosen, and the ompi personality reads the same files with a richer
  * grammar of its own ("-x", "--mca", several "k=v" tokens to a line). So
  * the pre-scan applies the entries it understands and passes over the
- * rest - including a file it cannot find, since a pre-scan of the raw
- * argv cannot tell a --tune of ours from one in the application's own
- * arguments. The personality that owns the grammar reports those.
+ * rest, including a file it cannot find. The personality that owns the
+ * grammar reports those.
  *
  * With strict == true nothing is applied; every entry is checked, and a
  * line that is not "param = value", a file that cannot be opened, a
@@ -774,6 +879,7 @@ int prte_schizo_base_parse_tune(int argc, int start, char **argv)
     int i, rc;
     size_t len = strlen("--" PRTE_CLI_TUNE);
     char *files = NULL, *tmp;
+    PRTE_HIDE_UNUSED_PARAMS(argc, start);
 
     /* the entries are routed by the PRRTE check, which fixes its list on
      * first use */
@@ -781,16 +887,14 @@ int prte_schizo_base_parse_tune(int argc, int start, char **argv)
 
     /* gather every --tune on the line, in order, so a parameter
      * given different values in two of them is caught */
-    for (i = 0; i < (argc - start) && NULL != argv[i]; ++i) {
-        if (0 == strcmp("--", argv[i])) {
-            break;
-        }
+    for (i = prte_schizo_base_next_option(argv, -1); 0 <= i;
+         i = prte_schizo_base_next_option(argv, i)) {
         tmp = NULL;
         if (0 == strcmp("--" PRTE_CLI_TUNE, argv[i])) {
             if (NULL == argv[i + 1]) {
                 break;
             }
-            tmp = argv[++i];
+            tmp = argv[i + 1];
         } else if (0 == strncmp("--" PRTE_CLI_TUNE, argv[i], len) &&
                    '=' == argv[i][len]) {
             tmp = &argv[i][len + 1];

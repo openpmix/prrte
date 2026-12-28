@@ -1297,6 +1297,19 @@ static int test_stdin_flow_per_job(void)
     iof_spin();
     CHECK("and goes on once neither is behind", iof_flows(pfd[1]));
 
+    /* two daemons behind, and one catches up: the other would not say so
+     * again, so its word has to be remembered */
+    prte_iof_base_stdin_daemon(a, 1, true);
+    prte_iof_base_stdin_daemon(a, 2, true);
+    prte_iof_base_stdin_daemon(a, 1, false);
+    CHECK("one daemon's catching up does not speak for another", a->stdin_paused);
+    a->stdin_behind = true;
+    prte_iof_base_stdin_daemon(a, 2, false);
+    CHECK("nor for a proc of ours", a->stdin_paused);
+    a->stdin_behind = false;
+    prte_iof_base_stdin_daemon(a, 7, false);
+    CHECK("it goes on once none is behind", !a->stdin_paused && iof_flows(pfd[1]));
+
     /* a job ends without its daemon having said it caught up */
     prte_iof_base_stdin_pause(a);
     CHECK("paused again", !iof_flows(pfd[1]));

@@ -38,6 +38,9 @@ existing DVM rather than start one of its own.
 
 Each application context on the command line is separated by a ``:``.
 The options that precede a context's program apply to that context.
+Those that describe the job as a whole, such as ``--timeout``,
+``--stdin`` and ``--output``, apply to all of it whichever context they
+are written in, and may not be given different values in two of them.
 Options are recognized only *before* the program name: the first token
 that is not an option is taken as the executable, and everything after
 it is passed to the program as its arguments. See "Per-app-context
@@ -155,6 +158,11 @@ establishing the DVM.
 ^^^^^^^^^^^^^^^^^^^^^^^
 
 Maximum number of daemons to start.
+
+A node beyond that number is given no daemon, and no job runs on it.
+Naming one in ``--host`` or ``--hostfile`` is not an error: the job uses
+the rest of the nodes named there. The controller's own node counts when
+it is part of the allocation.
 
 ``--keepalive <fd>``
 ^^^^^^^^^^^^^^^^^^^^

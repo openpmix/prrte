@@ -390,6 +390,7 @@ static int _setup_proc_session_dir(prte_job_t *jdata,
 static int setup_base(void)
 {
     int rc;
+    size_t plen = 0;
 
     // only do this once, and only latch that once it has actually worked -
     // a failed attempt used to be remembered as a success
@@ -413,8 +414,14 @@ static int setup_base(void)
         len = PMIx_Argv_count(list);
         /* cycle through the list */
         for (i = 0; i < len; i++) {
-            /* check if prefix matches */
-            if (0 == strncmp(prte_process_info.tmpdir_base, list[i], strlen(list[i]))) {
+            /* check if it is that directory, or one below it */
+            plen = strlen(list[i]);
+            while (1 < plen && '/' == list[i][plen - 1]) {
+                --plen;
+            }
+            if (0 == strncmp(prte_process_info.tmpdir_base, list[i], plen) &&
+                ('\0' == prte_process_info.tmpdir_base[plen] ||
+                 '/' == prte_process_info.tmpdir_base[plen] || '/' == list[i][plen - 1])) {
                 /* this is a prohibited location */
                 prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prte-runtime.txt", "prte:session:dir:prohibited", true,
                                prte_process_info.tmpdir_base, prte_prohibited_session_dirs);
