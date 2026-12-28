@@ -67,7 +67,7 @@ static int finalize(void)
     return PRTE_SUCCESS;
 }
 
-/* Apply a "slots=+N" / "slots=-N" adjustment to a node that is already in the
+/* Apply a change in the slot count to a node that is already in the
  * global pool.
  *
  * Two things the open-coded version got wrong. It clamped at zero but not at
@@ -108,9 +108,7 @@ static void adjust_slots(prte_node_t *nptr, int slots)
  * user did not write, and "a new node may not be given negative slots" is a
  * refusal that then does not fire.
  *
- * Trailing text after the digits is tolerated only as whitespace, which is
- * what the bare strtol() effectively did - this parser reads one keyword per
- * line and ignores whatever follows the value. */
+ * Only whitespace may follow the digits. */
 static bool parse_slots(const char *value, int *result)
 {
     char *endptr = NULL;
@@ -135,6 +133,91 @@ static bool parse_slots(const char *value, int *result)
     return true;
 }
 
+/* Read what follows the name on a line: "<key>=<value>" groups with any
+ * whitespace around the "=", where the key is a hostfile's word for a count
+ * of slots or for the most a host may have. "slots+=N" and "slots-=N", or a
+ * signed value, adjust the count. slots is -1 where the line has none, and
+ * max 0. "port=N" is where the host's ssh listens, 0 where the line does not
+ * say. On failure, bad is what could not be read. */
+static bool parse_counts(char *ptr, int *slots, bool *addslots, int *max, int *port,
+                         const char **bad)
+{
+    char *key = NULL, *end = NULL, sign = '\0';
+    prte_hostfile_key_t kind = PRTE_HKEY_UNKNOWN;
+    int val = 0;
+
+    *slots = -1;
+    *addslots = false;
+    *max = 0;
+    *port = 0;
+    *bad = ptr;
+
+    while (true) {
+        while (isspace((unsigned char) *ptr)) {
+            ++ptr;
+        }
+        if ('\0' == *ptr || '#' == *ptr) {
+            /* more than the most it may have is a contradiction */
+            return 0 == *max || *addslots || *slots <= *max;
+        }
+        key = ptr;
+        *bad = key;
+        while ('\0' != *ptr && '=' != *ptr && !isspace((unsigned char) *ptr)) {
+            ++ptr;
+        }
+        end = ptr;
+        while (isspace((unsigned char) *ptr)) {
+            ++ptr;
+        }
+        sign = '\0';
+        if (('+' == *ptr || '-' == *ptr) && '=' == ptr[1]) {
+            sign = *ptr;
+            ++ptr;
+        } else if (end > key && ('+' == end[-1] || '-' == end[-1])) {
+            --end;
+            sign = *end;
+        }
+        if ('=' != *ptr) {
+            return false;
+        }
+        ++ptr;
+        *end = '\0';
+        kind = prte_util_hostfile_keyword(key);
+        if (PRTE_HKEY_SLOTS != kind && PRTE_HKEY_SLOTS_MAX != kind && PRTE_HKEY_PORT != kind) {
+            return false;
+        }
+        while (isspace((unsigned char) *ptr)) {
+            ++ptr;
+        }
+        *bad = ptr;
+        if (!parse_slots(ptr, &val)) {
+            return false;
+        }
+        if (PRTE_HKEY_SLOTS != kind) {
+            if ('\0' != sign || 0 >= val || !isdigit((unsigned char) *ptr)) {
+                return false;
+            }
+            if (PRTE_HKEY_PORT == kind) {
+                *port = val;
+            } else {
+                *max = val;
+            }
+        } else if ('\0' != sign) {
+            if (!isdigit((unsigned char) *ptr)) {
+                return false;
+            }
+            *addslots = true;
+            *slots = ('-' == sign) ? -val : val;
+        } else {
+            *addslots = !isdigit((unsigned char) *ptr);
+            *slots = val;
+        }
+        while ('\0' != *ptr && !isspace((unsigned char) *ptr)) {
+            ++ptr;
+        }
+    }
+}
+
 /* Read the hosts a request adds from hostfile, for the requester rq
  * describes: as their user and group, and what is wrong with the file is
  * told to them - the tool behind the job a spawn's --add-hostfile came
@@ -146,8 +229,9 @@ static pmix_status_t read_hostfile(const pmix_info_t *rq, size_t nrq, char *host
     gid_t gid;
     prte_textfile_t tf;
     char *line, *cptr, *ptr, *ndname, *lookup;
+    const char *bad = NULL;
     bool addslots, failed = false;
-    int slots, rc;
+    int slots = -1, max = 0, port = 0, rc;
     prte_node_t *nptr, *node;
 
     /* We don't use the hostfile parsing code in src/util because it
@@ -195,55 +279,23 @@ static pmix_status_t read_hostfile(const pmix_info_t *rq, size_t nrq, char *host
             free(line);
             break;
         }
-        addslots = false;
-        // because there can be arbitrary whitespace around keywords,
-        // we manually parse the line to get the directives
+        // terminate the name, and read what follows it
         ptr = cptr;
         while ('\0' != *ptr && !isspace((unsigned char) *ptr)) {
             ++ptr;
         }
-        if ('\0' == *ptr) {
-            // end of the line - just the node name was given
-            slots = -1;
-            goto process;
-        }
-        *ptr = '\0'; // terminate the name
-        // find the '=' sign
-        ++ptr;
-        while ('\0' != *ptr && '=' != *ptr) {
+        if ('\0' != *ptr) {
+            *ptr = '\0';
             ++ptr;
         }
-        if ('\0' == *ptr) {
-            // didn't specify slots - use the default value
-            slots = -1;
-            goto process;
-        }
-        // find the value
-        ++ptr;
-        while ('\0' != *ptr && isspace((unsigned char) *ptr)) {
-            ++ptr;
-        }
-        if ('\0' == *ptr) {
-            // bad syntax
-            PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
-            prte_textfile_close(&tf);
-            free(line);
-            return PMIX_ERR_SILENT;
-        }
-        // if it is a '+' or '-', then we are adjusting
-        // the #slots
-        if ('+' == *ptr || '-' == *ptr) {
-            addslots = true;
-        }
-        if (!parse_slots(ptr, &slots)) {
+        if (!parse_counts(ptr, &slots, &addslots, &max, &port, &bad)) {
             prte_show_help_info(rq, nrq, "help-ras-base.txt", "ras-base:bad-slots", true,
-                           cptr, hostfile, ptr);
+                                cptr, hostfile, bad);
             prte_textfile_close(&tf);
             free(line);
             return PMIX_ERR_BAD_PARAM;
         }
 
-process:
         /* "user@host" used to name an account to reach the host as, and
          * the launcher logged in to it as that account. The DVM reaches
          * every node as its own user and runs no daemon as another, so such
@@ -291,14 +343,32 @@ process:
         nptr = prte_node_index_match_name(pidx, lookup);
         free(lookup);
         if (NULL != nptr) {
+            if (0 < max) {
+                nptr->slots_max = max;
+                adjust_slots(nptr, 0);
+            }
             if (addslots) {
                 adjust_slots(nptr, slots);
+            } else if (0 <= slots) {
+                adjust_slots(nptr, slots - nptr->slots);
+                PRTE_FLAG_SET(nptr, PRTE_NODE_FLAG_SLOTS_GIVEN);
             }
         } else {
             // this is a new node - add it
             node = PMIX_NEW(prte_node_t);
             node->name = strdup(ndname);
             node->state = PRTE_NODE_STATE_ADDED;
+            if (0 < port) {
+                prte_set_attribute(&node->attributes, PRTE_NODE_PORT, PRTE_ATTR_LOCAL, &port,
+                                   PMIX_INT);
+            }
+            if (0 < max) {
+                node->slots_max = max;
+                if (-1 == slots && !addslots) {
+                    /* as in a hostfile, the most it may have is what it has */
+                    slots = max;
+                }
+            }
             if (0 <= slots) {
                 /* they gave us the number of slots, so set it - including an
                  * explicit "slots=0", which means this node contributes none
@@ -307,9 +377,8 @@ process:
                  * count to be computed when the daemon reports its topology. */
                 node->slots = slots;
                 PRTE_FLAG_SET(node, PRTE_NODE_FLAG_SLOTS_GIVEN);
-            } else if (0 > slots && -1 != slots) {
-                // cannot have a new node with negative slots - the -1
-                // is a marker for a node without slots being specified
+            } else if (addslots) {
+                // cannot have a new node with negative slots
                 prte_show_help_info(rq, nrq, "help-ras-base.txt", "negative-slots", true,
                                ndname, slots);
                 PMIX_RELEASE(node);

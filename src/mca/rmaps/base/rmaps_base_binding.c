@@ -115,6 +115,29 @@ static void narrow_to_devices(prte_rmaps_options_t *options)
     hwloc_bitmap_and(prte_rmaps_base.baseset, prte_rmaps_base.baseset, options->devcpus);
 }
 
+void prte_rmaps_base_take_cpus(prte_proc_t *proc, prte_node_t *node, hwloc_const_cpuset_t cpus)
+{
+    hwloc_cpuset_t got = NULL;
+
+    free(proc->cpus_taken);
+    proc->cpus_taken = NULL;
+    if (!hwloc_bitmap_isincluded(cpus, node->available)) {
+        /* some are in use already, and are not this proc's to give back */
+        got = hwloc_bitmap_alloc();
+        hwloc_bitmap_and(got, cpus, node->available);
+        hwloc_bitmap_list_asprintf(&proc->cpus_taken, got);
+        hwloc_bitmap_free(got);
+    }
+    hwloc_bitmap_andnot(node->available, node->available, cpus);
+}
+
+/* The proc shares cpus that are all in use, and took none */
+static void took_no_cpus(prte_proc_t *proc)
+{
+    free(proc->cpus_taken);
+    proc->cpus_taken = strdup("");
+}
+
 static int bind_generic(prte_job_t *jdata, prte_proc_t *proc,
                         prte_node_t *node, hwloc_obj_t obj,
                         prte_rmaps_options_t *options)
@@ -126,12 +149,15 @@ static int bind_generic(prte_job_t *jdata, prte_proc_t *proc,
     hwloc_cpuset_t tgtcpus, tmpcpus;
     int nobjs, n;
     prte_hwloc_obj_data_t *objcnt;
+    prte_binding_policy_t policy = PRTE_RMAPS_BIND_WORD(jdata, options);
+    prte_proc_t *pptr = NULL;
+    unsigned *count = NULL;
 
     pmix_output_verbose(5, prte_rmaps_base_framework.framework_output,
                         "mca:rmaps: bind %s to %s with policy %s",
                         PRTE_NAME_PRINT(&proc->name),
                         hwloc_obj_type_string(options->maptype),
-                        prte_hwloc_base_print_binding(jdata->map->binding));
+                        prte_hwloc_base_print_binding(policy));
     /* initialize */
     if (NULL == obj) {
         target = hwloc_get_root_obj(node->topology->topo);
@@ -150,9 +176,9 @@ static int bind_generic(prte_job_t *jdata, prte_proc_t *proc,
     // check for target object existence
     if (0 == nobjs) {
         // if this is not a default binding policy, then error out
-        if (PRTE_BINDING_POLICY_IS_SET(jdata->map->binding)) {
+        if (PRTE_BINDING_POLICY_IS_SET(policy)) {
             prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "rmaps:binding-target-not-found",
-                               true, prte_hwloc_base_print_binding(jdata->map->binding), node->name);
+                               true, prte_hwloc_base_print_binding(policy), node->name);
             return PRTE_ERR_SILENT;
         }
         // fallback to not binding
@@ -169,9 +195,16 @@ static int bind_generic(prte_job_t *jdata, prte_proc_t *proc,
         } else {
             objcnt = (prte_hwloc_obj_data_t*)tmp_obj->userdata;
         }
-        if (0 < options->limit && options->limit <= objcnt->nprocs) {
-            // skip this object
-            continue;
+        if (0 < options->limit) {
+            count = prte_hwloc_base_node_count(objcnt, node->index);
+            if (NULL == count) {
+                PRTE_ERROR_LOG(PRTE_ERR_OUT_OF_RESOURCE);
+                return PRTE_ERR_OUT_OF_RESOURCE;
+            }
+            if (options->limit <= *count) {
+                // skip this object
+                continue;
+            }
         }
         tmpcpus = tmp_obj->cpuset;
         hwloc_bitmap_and(prte_rmaps_base.available, node->available, tmpcpus);
@@ -200,6 +233,7 @@ static int bind_generic(prte_job_t *jdata, prte_proc_t *proc,
             trg_obj = tmp_obj;
             if (0 < options->limit) {
                 objcnt->nprocs++;
+                ++*count;
             }
             break;
         }
@@ -241,6 +275,7 @@ static int bind_generic(prte_job_t *jdata, prte_proc_t *proc,
             objcnt = (prte_hwloc_obj_data_t *) trg_obj->userdata;
             objcnt->nprocs++;
             set_proc_cpuset(proc, node, trg_obj, options);
+            took_no_cpus(proc);
             pmix_output_verbose(5, prte_rmaps_base_framework.framework_output,
                                 "%s BOUND PROC %s[%s] TO %s (overloaded)",
                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
@@ -249,7 +284,7 @@ static int bind_generic(prte_job_t *jdata, prte_proc_t *proc,
             return PRTE_SUCCESS;
         }
         /* there aren't any appropriate targets under this object */
-        if (PRTE_BINDING_REQUIRED(jdata->map->binding)) {
+        if (PRTE_BINDING_REQUIRED(policy)) {
             prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "rmaps:no-available-cpus", true,
                                node->name);
             return PRTE_ERR_SILENT;
@@ -302,7 +337,7 @@ static int bind_generic(prte_job_t *jdata, prte_proc_t *proc,
     }
     if (NULL == tmp_obj) {
         PRTE_ERROR_LOG(PRTE_ERR_NOT_FOUND);
-        if (PRTE_BINDING_REQUIRED(jdata->map->binding)) {
+        if (PRTE_BINDING_REQUIRED(policy)) {
             prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "rmaps:no-available-cpus", true,
                                node->name);
             return PRTE_ERR_SILENT;
@@ -313,8 +348,17 @@ static int bind_generic(prte_job_t *jdata, prte_proc_t *proc,
 
     hwloc_bitmap_andnot(node->available, node->available, tmp_obj->cpuset);
     if (hwloc_bitmap_iszero(node->available) && options->overload) {
-        /* reset the availability */
+        /* reset the availability - which gives back what this job's procs
+         * took on the node, so none of them has any left to give back */
         hwloc_bitmap_copy(node->available, node->jobcache);
+        for (n = 0; n < node->procs->size; n++) {
+            pptr = (prte_proc_t *) pmix_pointer_array_get_item(node->procs, n);
+            if (NULL != pptr && NULL != pptr->cpuset &&
+                PMIX_CHECK_NSPACE(pptr->name.nspace, jdata->nspace)) {
+                took_no_cpus(pptr);
+            }
+        }
+        took_no_cpus(proc);
     }
     return PRTE_SUCCESS;
 }
@@ -416,6 +460,7 @@ static int bind_to_cpuset(prte_job_t *jdata,
     if (NULL == cpus) {
         /* an overloading proc on a list already fully assigned - there is
          * no entry left to consume and no cpu left to mark */
+        took_no_cpus(proc);
         return PRTE_SUCCESS;
     }
 
@@ -568,7 +613,7 @@ int prte_rmaps_base_bind_proc(prte_job_t *jdata,
      * computing a binding due to our default policy, and no cores are found
      * on this node, just silently skip it - we will not bind
      */
-    if (!PRTE_BINDING_POLICY_IS_SET(jdata->map->binding) &&
+    if (!PRTE_BINDING_POLICY_IS_SET(PRTE_RMAPS_BIND_WORD(jdata, options)) &&
         HWLOC_TYPE_DEPTH_UNKNOWN == hwloc_get_type_depth(node->topology->topo, HWLOC_OBJ_CORE)) {
         pmix_output_verbose(5, prte_rmaps_base_framework.framework_output,
                             "Unable to bind-to core by default on node %s as no cores detected",

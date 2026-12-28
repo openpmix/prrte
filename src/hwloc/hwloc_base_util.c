@@ -961,7 +961,8 @@ static int package_core_to_cpu_set(char *package_core_list, hwloc_topology_t top
                 pmix_output_verbose(5, prte_hwloc_base_output,
                                     "range of cores given: start %s stop %s", range[0], range[1]);
                 if (!parse_cpu_id(range[0], &lower_range) ||
-                    !parse_cpu_id(range[1], &upper_range)) {
+                    !parse_cpu_id(range[1], &upper_range) ||
+                    upper_range < lower_range) {
                     PMIx_Argv_free(range);
                     PMIx_Argv_free(package_core);
                     return PRTE_ERR_BAD_PARAM;
@@ -1108,7 +1109,8 @@ int prte_hwloc_base_cpu_list_parse(const char *slot_str, hwloc_topology_t topo,
 
                 case 2: /* range of core id's was given */
                     if (!parse_cpu_id(range[0], &lower_range) ||
-                        !parse_cpu_id(range[1], &upper_range)) {
+                        !parse_cpu_id(range[1], &upper_range) ||
+                        upper_range < lower_range) {
                         PMIx_Argv_free(range);
                         PMIx_Argv_free(item);
                         PMIx_Argv_free(rngs);
@@ -1679,8 +1681,32 @@ static void reset_level_counters(hwloc_topology_t topo, int depth)
         if (NULL != obj && NULL != obj->userdata) {
             objcnt = (prte_hwloc_obj_data_t *) obj->userdata;
             objcnt->nprocs = 0;
+            free(objcnt->bynode);
+            objcnt->bynode = NULL;
+            objcnt->nnodes = 0;
         }
     }
+}
+
+unsigned *prte_hwloc_base_node_count(prte_hwloc_obj_data_t *objcnt, int index)
+{
+    unsigned *tmp = NULL;
+    int n = 0;
+
+    if (0 > index) {
+        return NULL;
+    }
+    if (objcnt->nnodes <= index) {
+        n = (index < INT_MAX / 2) ? 2 * index + 8 : INT_MAX;
+        tmp = (unsigned *) realloc(objcnt->bynode, n * sizeof(unsigned));
+        if (NULL == tmp) {
+            return NULL;
+        }
+        memset(&tmp[objcnt->nnodes], 0, (n - objcnt->nnodes) * sizeof(unsigned));
+        objcnt->bynode = tmp;
+        objcnt->nnodes = n;
+    }
+    return &objcnt->bynode[index];
 }
 
 void prte_hwloc_base_reset_counters(void)

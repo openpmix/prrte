@@ -858,6 +858,7 @@ static void check_complete_resume(int fd, short args, void *cbdata)
     hwloc_obj_type_t type;
     hwloc_cpuset_t boundcpus, tgt;
     bool takeall;
+    char *cpus = NULL;
     PRTE_HIDE_UNUSED_PARAMS(fd, args);
 
     PMIX_ACQUIRE_OBJECT(caddy);
@@ -1048,12 +1049,17 @@ release:
                  * dangling entry behind in the node's proc array. */
                 if (NULL != proc->cpuset) {
                     do {
-                        if (0 != (rc = hwloc_bitmap_list_sscanf(boundcpus, proc->cpuset))) {
-                            pmix_output(0, "hwloc_bitmap_sscanf returned %s for the string %s",
-                                        prte_strerror(rc), proc->cpuset);
+                        cpus = (NULL == proc->cpus_taken) ? proc->cpuset : proc->cpus_taken;
+                        if ('\0' == cpus[0]) {
+                            /* it shared cpus others hold, and has none to give back */
                             break;
                         }
-                        if (takeall) {
+                        if (0 != (rc = hwloc_bitmap_list_sscanf(boundcpus, cpus))) {
+                            pmix_output(0, "hwloc_bitmap_sscanf returned %s for the string %s",
+                                        prte_strerror(rc), cpus);
+                            break;
+                        }
+                        if (takeall || NULL != proc->cpus_taken) {
                             tgt = boundcpus;
                         } else {
                             /* we only want to restore the first CPU of whatever region

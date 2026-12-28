@@ -1098,7 +1098,13 @@ PMIX_CLASS_INSTANCE(prte_hwloc_topo_data_t,
 static void obj_data_const(prte_hwloc_obj_data_t *ptr)
 {
     ptr->nprocs = 0;
+    ptr->bynode = NULL;
+    ptr->nnodes = 0;
+}
+static void obj_data_dest(prte_hwloc_obj_data_t *ptr)
+{
+    free(ptr->bynode);
 }
 PMIX_CLASS_INSTANCE(prte_hwloc_obj_data_t,
                     pmix_object_t,
-                    obj_data_const, NULL);
+                    obj_data_const, obj_data_dest);

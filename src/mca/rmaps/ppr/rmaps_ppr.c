@@ -294,7 +294,7 @@ static int ppr_mapper(prte_job_t *jdata,
                 rc = PRTE_ERR_SILENT;
                 goto error;
             } else {
-                if (!PRTE_BINDING_POLICY_IS_SET(jdata->map->binding)) {
+                if (!PRTE_BINDING_POLICY_IS_SET(PRTE_RMAPS_BIND_WORD(jdata, options))) {
                     jdata->map->binding = PRTE_BIND_TO_NONE;
                     options->bind = PRTE_BIND_TO_NONE;
                 }
@@ -339,7 +339,7 @@ static int ppr_mapper(prte_job_t *jdata,
                 ncpus = prte_rmaps_base_get_ncpus(node, NULL, options);
                 if ((options->nprocs * options->cpus_per_rank) > ncpus &&
                     options->nprocs <= node->slots_available &&
-                    !PRTE_BINDING_POLICY_IS_SET(jdata->map->binding)) {
+                    !PRTE_BINDING_POLICY_IS_SET(PRTE_RMAPS_BIND_WORD(jdata, options))) {
                     options->bind = PRTE_BIND_TO_NONE;
                     jdata->map->binding = PRTE_BIND_TO_NONE;
                 }
@@ -418,7 +418,7 @@ static int ppr_mapper(prte_job_t *jdata,
                 ncpus = prte_rmaps_base_get_ncpus(node, NULL, options);
                 if ((options->nprocs * options->cpus_per_rank) > ncpus &&
                     options->nprocs <= node->slots_available &&
-                    !PRTE_BINDING_POLICY_IS_SET(jdata->map->binding)) {
+                    !PRTE_BINDING_POLICY_IS_SET(PRTE_RMAPS_BIND_WORD(jdata, options))) {
                     options->bind = PRTE_BIND_TO_NONE;
                     jdata->map->binding = PRTE_BIND_TO_NONE;
                 }

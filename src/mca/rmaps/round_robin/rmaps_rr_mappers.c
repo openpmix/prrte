@@ -92,7 +92,7 @@ int prte_rmaps_rr_byslot(prte_job_t *jdata,
             PRTE_UPDATE_EXIT_STATUS(PRTE_ERROR_DEFAULT_EXIT_CODE);
             return PRTE_ERR_SILENT;
         } else {
-            if (!PRTE_BINDING_POLICY_IS_SET(jdata->map->binding)) {
+            if (!PRTE_BINDING_POLICY_IS_SET(PRTE_RMAPS_BIND_WORD(jdata, options))) {
                 jdata->map->binding = PRTE_BIND_TO_NONE;
                 options->bind = PRTE_BIND_TO_NONE;
                 savebind = options->bind;
@@ -156,7 +156,7 @@ pass:
         ncpus = prte_rmaps_base_get_ncpus(node, NULL, options);
         if (options->nprocs > ncpus &&
             options->nprocs <= node->slots_available &&
-            !PRTE_BINDING_POLICY_IS_SET(jdata->map->binding)) {
+            !PRTE_BINDING_POLICY_IS_SET(PRTE_RMAPS_BIND_WORD(jdata, options))) {
             options->bind = PRTE_BIND_TO_NONE;
             jdata->map->binding = PRTE_BIND_TO_NONE;
         }
@@ -284,7 +284,7 @@ int prte_rmaps_rr_bynode(prte_job_t *jdata,
             PRTE_UPDATE_EXIT_STATUS(PRTE_ERROR_DEFAULT_EXIT_CODE);
             return PRTE_ERR_SILENT;
         } else {
-            if (!PRTE_BINDING_POLICY_IS_SET(jdata->map->binding)) {
+            if (!PRTE_BINDING_POLICY_IS_SET(PRTE_RMAPS_BIND_WORD(jdata, options))) {
                 jdata->map->binding = PRTE_BIND_TO_NONE;
                 options->bind = PRTE_BIND_TO_NONE;
                 savebind = PRTE_BIND_TO_NONE;
@@ -347,7 +347,7 @@ pass:
         ncpus = prte_rmaps_base_get_ncpus(node, NULL, options);
         if (options->nprocs > ncpus &&
             options->nprocs <= node->slots_available &&
-            !PRTE_BINDING_POLICY_IS_SET(jdata->map->binding)) {
+            !PRTE_BINDING_POLICY_IS_SET(PRTE_RMAPS_BIND_WORD(jdata, options))) {
             options->bind = PRTE_BIND_TO_NONE;
             jdata->map->binding = PRTE_BIND_TO_NONE;
         }
@@ -509,7 +509,7 @@ int prte_rmaps_rr_bycpu(prte_job_t *jdata, prte_app_context_t *app,
             PRTE_UPDATE_EXIT_STATUS(PRTE_ERROR_DEFAULT_EXIT_CODE);
             return PRTE_ERR_SILENT;
         } else {
-            if (!PRTE_BINDING_POLICY_IS_SET(jdata->map->binding)) {
+            if (!PRTE_BINDING_POLICY_IS_SET(PRTE_RMAPS_BIND_WORD(jdata, options))) {
                 jdata->map->binding = PRTE_BIND_TO_NONE;
                 options->bind = PRTE_BIND_TO_NONE;
                 savebind = PRTE_BIND_TO_NONE;
@@ -575,7 +575,7 @@ pass:
         ncpus = prte_rmaps_base_get_ncpus(node, NULL, options);
         if (options->nprocs > ncpus &&
             options->nprocs <= node->slots_available &&
-            !PRTE_BINDING_POLICY_IS_SET(jdata->map->binding)) {
+            !PRTE_BINDING_POLICY_IS_SET(PRTE_RMAPS_BIND_WORD(jdata, options))) {
             options->bind = PRTE_BIND_TO_NONE;
             jdata->map->binding = PRTE_BIND_TO_NONE;
         }
@@ -759,7 +759,7 @@ int prte_rmaps_rr_map_targets(prte_job_t *jdata, prte_app_context_t *app,
             PRTE_UPDATE_EXIT_STATUS(PRTE_ERROR_DEFAULT_EXIT_CODE);
             return PRTE_ERR_SILENT;
         } else {
-            if (!PRTE_BINDING_POLICY_IS_SET(jdata->map->binding)) {
+            if (!PRTE_BINDING_POLICY_IS_SET(PRTE_RMAPS_BIND_WORD(jdata, options))) {
                 jdata->map->binding = PRTE_BIND_TO_NONE;
                 options->bind = PRTE_BIND_TO_NONE;
             }

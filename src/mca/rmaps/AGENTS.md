@@ -486,7 +486,13 @@ first with free cpus (honoring an optional per-object `limit`). If none
 is free it either errors (required binding) or, when `overload` is
 allowed, round-robins onto the least-loaded object without consuming
 `node->available` (so a non-overloading later job still sees the node as
-full).
+full). A proc that took none of the cpus it is bound to, or only some, says
+so in `proc->cpus_taken`, so that its end does not free cpus another job
+holds; `prte_rmaps_base_take_cpus()` does this for cpus the user named.
+
+Whether a binding was asked for, and so has to be met, is read from
+`PRTE_RMAPS_BIND_WORD(jdata, options)`: the app's own `--bind-to` where it
+gave one, else the job's.
 
 **Binding to an object means the whole object, read within the job's
 cpu-set.** `set_proc_cpuset()` is the only place a `proc->cpuset` is

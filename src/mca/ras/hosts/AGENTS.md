@@ -74,8 +74,9 @@ the selected allocator and is asked directly. It serves:
 
 - `PMIX_ADD_HOSTFILE` — comma-list of hostfiles parsed by the local
   `process_hostfile` (its own parser, *not* `src/util/hostfile`,
-  because it must accept `slots=+N`/`-N` adjustment syntax). Matches
-  existing pool nodes by name/alias and adjusts slots, or appends new
+  because it must accept `slots+=N`/`slots-=N` and `slots=+N`/`-N`; the
+  keywords are that one's, `prte_util_hostfile_keyword()`). Matches
+  existing pool nodes by name/alias and sets or adjusts slots, or appends new
   `PRTE_NODE_STATE_ADDED` nodes. Rejects a new node given negative slots.
   The file is opened with `prte_textfile_open()` (non-blocking, regular
   files only, decided on the descriptor, and opened and read in a child
@@ -136,7 +137,7 @@ handled something, else `PMIX_ERR_TAKE_NEXT_OPTION`.
     per-node alias lists, and an entry that carries no name at all. This
     file used to spell that walk out for itself and had already drifted from
     it, comparing `nptr->name` with no NULL check.
-- **A `slots=+N` match adjusts the pool entry in place and appends nothing
+- **A match changes the pool entry's slots in place and appends nothing
   to the working list.** Two consequences that look like oversights and are
   not: `prte_ras_base.total_slots_alloc` is updated by `adjust_slots()`
   itself rather than by `node_insert`, and `prte_nidmap_communicated` is

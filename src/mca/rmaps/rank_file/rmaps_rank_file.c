@@ -497,7 +497,7 @@ static int prte_rmaps_rf_map(prte_job_t *jdata,
                 }
 
                 /* Mark these slots as taken on this node */
-                hwloc_bitmap_andnot(node->available, node->available, proc_bitmap);
+                prte_rmaps_base_take_cpus(proc, node, proc_bitmap);
 
                 /* cleanup */
                 free(cpu_bitmap);

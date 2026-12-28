@@ -56,6 +56,10 @@ PRTE_EXPORT PMIX_CLASS_DECLARATION(prte_hwloc_topo_data_t);
 typedef struct {
     pmix_object_t super;
     unsigned nprocs;
+    /* procs bound here on each node, by the node's index in the pool: nodes
+     * that are alike share one topology, and so share this object */
+    unsigned *bynode;
+    int nnodes;
 } prte_hwloc_obj_data_t;
 PRTE_EXPORT PMIX_CLASS_DECLARATION(prte_hwloc_obj_data_t);
 
@@ -321,6 +325,10 @@ PRTE_EXPORT hwloc_obj_t prte_hwloc_base_get_obj_by_type(hwloc_topology_t topo,
 
 // reset all obj counters
 PRTE_EXPORT void prte_hwloc_base_reset_counters(void);
+
+/* The count of procs bound to an object on the node with this pool index -
+ * NULL if there is no such index, or no memory for it */
+PRTE_EXPORT unsigned *prte_hwloc_base_node_count(prte_hwloc_obj_data_t *objcnt, int index);
 
 /**
  * Release the cached data objects PRRTE attaches to the userdata of a
