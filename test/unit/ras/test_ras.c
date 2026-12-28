@@ -445,7 +445,7 @@ static bool nodes_are(prte_bootstrap_config_t *cfg, const char *expected);
  * it - or 0 if there is none or the library cannot be found. */
 static uid_t library_owner(void)
 {
-    char lib[PATH_MAX];
+    char lib[PRTE_PATH_MAX];
     struct stat st;
     char *slash;
     uid_t owner = 0;
@@ -480,9 +480,16 @@ static uid_t library_owner(void)
     fclose(fp);
 #elif defined(HAVE_DLFCN_H) && defined(HAVE_DLADDR)
     Dl_info info;
+    char *real;
 
-    found = 0 != dladdr((const void *) (uintptr_t) &prte_open_config_file, &info) &&
-            NULL != info.dli_fname && NULL != realpath(info.dli_fname, lib);
+    if (0 != dladdr((const void *) (uintptr_t) &prte_open_config_file, &info) &&
+        NULL != info.dli_fname && NULL != (real = realpath(info.dli_fname, NULL))) {
+        if (sizeof(lib) > strlen(real)) {
+            strcpy(lib, real);
+            found = true;
+        }
+        free(real);
+    }
 #endif
     if (!found) {
         return 0;
