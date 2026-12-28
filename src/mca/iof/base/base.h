@@ -273,6 +273,11 @@ PRTE_EXPORT void prte_iof_base_adjust_short_write(prte_iof_write_output_t *outpu
 PRTE_EXPORT void prte_iof_base_stdin_producer(prte_job_t *jdata, const pmix_proc_t *producer);
 PRTE_EXPORT void prte_iof_base_stdin_pause(prte_job_t *jdata);
 PRTE_EXPORT void prte_iof_base_stdin_resume(prte_job_t *jdata);
+/* On the master: the procs of this job on another daemon are behind on their
+ * stdin, or no longer are. The job is paused while any daemon's are */
+PRTE_EXPORT void prte_iof_base_stdin_daemon(prte_job_t *jdata, pmix_rank_t daemon, bool behind);
+/* Resume the job unless procs of it, here or on another daemon, are behind */
+PRTE_EXPORT void prte_iof_base_stdin_caught_up(prte_job_t *jdata);
 
 /* Tell a daemon that this job's stdin is to stop, or may go on: a daemon
  * asking it of the master, or the master of a daemon that relays stdin */

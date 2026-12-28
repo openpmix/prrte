@@ -127,11 +127,7 @@ void prte_iof_hnp_recv(int status, pmix_proc_t *sender, pmix_data_buffer_t *buff
             /* already gone, and its producers were let go when it ended */
             goto CLEAN_RETURN;
         }
-        if (PRTE_IOF_XOFF & stream) {
-            prte_iof_base_stdin_pause(jdata);
-        } else {
-            prte_iof_base_stdin_resume(jdata);
-        }
+        prte_iof_base_stdin_daemon(jdata, sender->rank, 0 != (PRTE_IOF_XOFF & stream));
         goto CLEAN_RETURN;
     }
 
@@ -327,6 +323,7 @@ void prte_iof_hnp_stdin_recv(int status, pmix_proc_t *sender, pmix_data_buffer_t
     int32_t count, numbytes;
     pmix_proc_t target;
     prte_iof_proc_t *proct;
+    prte_job_t *jdata = NULL;
     int rc;
     PRTE_HIDE_UNUSED_PARAMS(status, tag, cbdata);
 
@@ -416,13 +413,17 @@ void prte_iof_hnp_stdin_recv(int status, pmix_proc_t *sender, pmix_data_buffer_t
         if (PRTE_IOF_MAX_INPUT_BUFFERS < prte_iof_base_write_output(&proct->name, stream, data,
                                                                     numbytes,
                                                                     proct->stdinev->wev)) {
-            /* we are the source of this stdin, so there is no upstream to
-             * throttle - just note it
-             */
+            /* the data is queued - have whoever feeds this job pause until
+             * the sink drains, as push_stdin does for a single proc */
             PMIX_OUTPUT_VERBOSE((1, prte_iof_base_framework.framework_output,
                                  "%s stdin buffer backed up for %s",
                                  PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
                                  PRTE_NAME_PRINT(&proct->name)));
+            jdata = prte_get_job_data_object(target.nspace);
+            if (NULL != jdata) {
+                jdata->stdin_behind = true;
+                prte_iof_base_stdin_pause(jdata);
+            }
         }
     }
 

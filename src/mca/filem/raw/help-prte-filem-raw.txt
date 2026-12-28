@@ -85,3 +85,26 @@ An archive is unpacked only if every member has a relative name with
 no ".." in it, and no member lies beneath another that is not a
 directory (a symbolic link, for example). Please rebuild the archive
 from within the directory whose contents it should deliver.
+#
+[preload-cannot-read]
+A file requested for preloading could not be read:
+
+   File:  %s
+   Node:  %s
+   Error: %s
+
+Files to preload are read on the node where the DVM master runs, so the job
+has been aborted. A directory cannot be preloaded as it is - put it in a tar
+archive, which is unpacked where the processes run.
+#
+[preload-failed]
+A file requested for preloading could not be put in place on one of the
+nodes:
+
+   File:  %s
+   Node:  %s
+   Error: %s
+
+The job has been aborted. The file is first written to the session directory
+of the DVM on every node, so check that the file system that is on has room
+for it.

@@ -67,6 +67,16 @@ PRTE_EXPORT int prte_parse_locals(prte_schizo_base_module_t *schizo, pmix_list_t
                                   pmix_list_t *jobdata,
                                   pmix_cli_result_t *results);
 
+/**
+ * Add to the tool's parse of its command line the job-wide options written
+ * in any app segment - "--timeout", "--stdin" and the like. That parse stops
+ * at the first executable. Two segments giving one different values is an
+ * error, and is reported. To be called before any of the options is read,
+ * and with the contents of any app file already part of argv.
+ */
+PRTE_EXPORT int prte_collect_job_options(prte_schizo_base_module_t *schizo, char **argv,
+                                         pmix_cli_result_t *results);
+
 PRTE_EXPORT int prun_common(pmix_cli_result_t *cli,
                             prte_schizo_base_module_t *schizo,
                             int argc, char **argv);

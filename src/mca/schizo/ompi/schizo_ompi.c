@@ -1136,7 +1136,7 @@ static int process_envar(const char *p, char ***cache, char ***cachevals)
                 rc = check_cache(cache, cachevals, p1, value);
             } else {
                 found = false;
-                if (NULL != cache) {
+                if (NULL != *cache) {
                     /* see if it is already in the cache */
                     tmp = *cache;
                     for (k = 0; NULL != tmp[k]; k++) {
@@ -1148,7 +1148,7 @@ static int process_envar(const char *p, char ***cache, char ***cachevals)
                 }
                 if (!found) {
                     prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-schizo-base.txt", "env-not-found", true, p1);
-                    rc = PRTE_ERR_NOT_FOUND;
+                    /* a warning, as it is for a -x on the command line */
                 }
             }
         }
@@ -1176,13 +1176,8 @@ static int process_token(char *token, char ***cache, char ***cachevals)
             return PRTE_ERR_OUT_OF_RESOURCE;
         }
 
-        if (NULL != (ptr = strchr(value, '='))) {
-            *ptr = '\0';
-            rc = check_cache(cache, cachevals, value, ptr + 1);
-        } else {
-            rc = check_cache(cache, cachevals, token, value);
-        }
-
+        /* the value is the variable's own, whatever it contains */
+        rc = check_cache(cache, cachevals, token, value);
         free(value);
     } else {
         *ptr = '\0';
@@ -1742,19 +1737,16 @@ static int parse_env(char **srcenv, char ***dstenv,
     if (NULL != envlist) {
         for (i = 0; NULL != envlist[i]; i++) {
             envtgt = PMIx_Argv_split(envlist[i], ';');
-            for (j = 0; NULL != envtgt[j]; j++) {
+            /* an empty list splits to NULL, not to an empty array */
+            for (j = 0; NULL != envtgt && NULL != envtgt[j]; j++) {
                 if (NULL == (p2 = strchr(envtgt[j], '='))) {
                     p1 = getenv(envtgt[j]);
                     if (NULL == p1) {
                         continue;
                     }
                     p1 = strdup(p1);
-                    if (NULL != (p2 = strchr(p1, '='))) {
-                        *p2 = '\0';
-                        rc = check_cache(&xparams, &xvals, p1, p2 + 1);
-                    } else {
-                        rc = check_cache(&xparams, &xvals, envtgt[j], p1);
-                    }
+                    /* the value is the variable's own, whatever it contains */
+                    rc = check_cache(&xparams, &xvals, envtgt[j], p1);
                     free(p1);
                     if (PRTE_SUCCESS != rc) {
                         PMIx_Argv_free(cache);

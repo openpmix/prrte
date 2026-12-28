@@ -112,6 +112,7 @@ int prun(int argc, char *argv[])
     char *mypidfile = NULL;
     struct stat mypidstat;
     char *param;
+    char *app = NULL;
 
     /* init the globals */
     prte_tool_basename = pmix_basename(argv[0]);
@@ -249,6 +250,35 @@ int prun(int argc, char *argv[])
         schizo->allow_run_as_root(&results); // will exit us if not allowed
     }
 
+    // check for an appfile
+    opt = pmix_cmd_line_get_param(&results, PRTE_CLI_APPFILE);
+    if (NULL != opt) {
+        // the file supplies every app - refuse one named here as well
+        if (PRTE_SUCCESS != prte_check_appfile_tail(results.tail)) {
+            app = PMIx_Argv_join(results.tail, ' ');
+            prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prun.txt", "appfile-with-app", true,
+                           opt->values[0], (NULL == app) ? "" : app);
+            free(app);
+            PRTE_UPDATE_EXIT_STATUS(1);
+            goto DONE;
+        }
+        // parse the file and add its context to the argv array
+        rc = prte_load_appfile(opt->values[0], &pargv);
+        if (PRTE_SUCCESS != rc) {
+            prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prun.txt", "appfile-failure", true, opt->values[0]);
+            PRTE_UPDATE_EXIT_STATUS(1);
+            goto DONE;
+        }
+        pargc = PMIx_Argv_count(pargv);
+    }
+
+    /* what later app segments say of the job as a whole */
+    rc = prte_collect_job_options(schizo, pargv, &results);
+    if (PRTE_SUCCESS != rc) {
+        PRTE_UPDATE_EXIT_STATUS(1);
+        goto DONE;
+    }
+
     opt = pmix_cmd_line_get_param(&results, PRTE_CLI_REPORT_PID);
     if (NULL != opt) {
         /* if the string is a "-", then output to stdout */
@@ -292,34 +322,6 @@ int prun(int argc, char *argv[])
         }
     }
 
-    /* if we were asked to report a uri, set the MCA param to do so */
-    opt = pmix_cmd_line_get_param(&results, PRTE_CLI_REPORT_URI);
-    if (NULL != opt) {
-        prte_pmix_server_globals.report_uri = strdup(opt->values[0]);
-    }
-
-    // check for an appfile
-    opt = pmix_cmd_line_get_param(&results, PRTE_CLI_APPFILE);
-    if (NULL != opt) {
-        // the file supplies every app - refuse one named here as well
-        if (PRTE_SUCCESS != prte_check_appfile_tail(results.tail)) {
-            char *app = PMIx_Argv_join(results.tail, ' ');
-            prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prun.txt", "appfile-with-app", true,
-                           opt->values[0], (NULL == app) ? "" : app);
-            free(app);
-            PRTE_UPDATE_EXIT_STATUS(1);
-            goto DONE;
-        }
-        // parse the file and add its context to the argv array
-        rc = prte_load_appfile(opt->values[0], &pargv);
-        if (PRTE_SUCCESS != rc) {
-            prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prun.txt", "appfile-failure", true, opt->values[0]);
-            PRTE_UPDATE_EXIT_STATUS(1);
-            goto DONE;
-        }
-        pargc = PMIx_Argv_count(pargv);
-    }
-
     // open the ess framework so it can init the signal forwarding
     // list - we don't actually need the components.  prun_common()
     // closes it, because it has to be closed before PMIx_tool_finalize
@@ -328,6 +330,7 @@ int prun(int argc, char *argv[])
                                       PMIX_MCA_BASE_OPEN_DEFAULT);
     if (PMIX_SUCCESS != rc) {
         PMIX_ERROR_LOG(rc);
+        PRTE_UPDATE_EXIT_STATUS(1);
         goto DONE;
     }
 

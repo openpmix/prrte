@@ -205,12 +205,9 @@ int main(int argc, char *argv[])
     /* every failure through the end of setup exits with 1: main() can
      * only hand the shell the low eight bits of what it returns, so a
      * PRRTE error code arrives as a meaningless 251 or 255 */
-    rc = prte_init_minimum();
-    if (PRTE_SUCCESS != rc) {
-        return 1;
-    }
-
-    /* we always need the prrte and pmix params */
+    /* we always need the prrte and pmix params. They must be in the
+     * environment before prte_init_util() registers the parameters, as a
+     * parameter reads the environment only when it is registered */
     rc = prte_schizo_base_parse_prte(argc, 0, argv, NULL);
     if (PRTE_SUCCESS != rc) {
         return 1;

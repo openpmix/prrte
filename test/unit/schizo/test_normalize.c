@@ -97,6 +97,38 @@ int test_normalize(void)
     CHECK("normalize:repeat-2", 0 == strcmp(argv[4], "--mapby"));
     PMIx_Argv_free(argv);
 
+    /*** the application's own arguments are not the tool's to change ***/
+    argv = mkargv("prterun", "--tag-output", "-n", "1", "--map-by", "slot", "./app",
+                  "--bind-to", "core", "--personality", "x", ":",
+                  "-n4", "--bind-to", "none", "--", "app2", "--rank-by", "z", NULL);
+    personality = prte_schizo_base_normalize_argv(argv);
+    CHECK("normalize:app-tool-option", 0 == strcmp(argv[4], "--mapby"));
+    CHECK("normalize:app-args-kept", 0 == strcmp(argv[7], "--bind-to"));
+    CHECK("normalize:app-personality", NULL == personality);
+    CHECK("normalize:app-next-segment", 0 == strcmp(argv[13], "--bindto"));
+    CHECK("normalize:app-after-dashes", 0 == strcmp(argv[17], "--rank-by"));
+    PMIx_Argv_free(argv);
+
+    /*** an MCA option has two values, whatever they look like ***/
+    argv = mkargv("prterun", "--mca", "x", "-1", "--prtemca", "a", "b", "app",
+                  "--mca", "plm_base_verbose", "5", NULL);
+    CHECK("next:first", 1 == prte_schizo_base_next_option(argv, -1));
+    CHECK("next:two-values", 4 == prte_schizo_base_next_option(argv, 1));
+    CHECK("next:stops-at-app", -1 == prte_schizo_base_next_option(argv, 4));
+    (void) prte_schizo_base_parse_prte(PMIx_Argv_count(argv), 0, argv, NULL);
+    CHECK("next:app-mca-kept", 0 == strcmp(argv[8], "--mca"));
+    CHECK("next:app-mca-unset", NULL == getenv("PRTE_MCA_plm_base_verbose"));
+    unsetenv("PRTE_MCA_a");
+    PMIx_Argv_free(argv);
+
+    /* PMIx's parser takes any option ending in "mca" to have two values */
+    argv = PMIx_Argv_split("prog --amca file -np 2 app --amca x", ' ');
+    (void) prte_schizo_base_normalize_argv(argv);
+    CHECK("amca:renamed", 0 == strcmp(argv[1], "--am"));
+    CHECK("amca:application's kept", 0 == strcmp(argv[6], "--amca"));
+    CHECK("amca:one-value", 3 == prte_schizo_base_next_option(argv, 1));
+    PMIx_Argv_free(argv);
+
     /*** strip_quotes ***/
     p = prte_schizo_base_strip_quotes("\"quoted\"");
     CHECK("strip:both", 0 == strcmp(p, "quoted"));

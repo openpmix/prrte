@@ -435,6 +435,7 @@ static void stdin_write_handler(int _fd, short event, void *cbdata)
     prte_iof_write_event_t *wev = sink->wev;
     pmix_list_item_t *item;
     prte_iof_write_output_t *output;
+    prte_job_t *jdata = NULL;
     int num_written;
     PRTE_HIDE_UNUSED_PARAMS(_fd, event);
 
@@ -489,8 +490,13 @@ static void stdin_write_handler(int _fd, short event, void *cbdata)
                  PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), wev->fd));
             PMIX_RELEASE(wev);
             sink->wev = NULL;
-            /* tell the HNP to stop sending us stuff */
-            prte_iof_prted_stdin_behind(sink->name.nspace, true);
+            /* This proc will take no more stdin. If it was the only one to
+             * get any, have the HNP stop sending it. Where every proc of
+             * the job gets a copy the others still want theirs, and what
+             * comes for this one is dropped */
+            jdata = prte_get_job_data_object(sink->name.nspace);
+            prte_iof_prted_stdin_behind(sink->name.nspace,
+                                        NULL == jdata || PMIX_RANK_WILDCARD != jdata->stdin_target);
             return;
         } else if (num_written < output->numbytes) {
             PMIX_OUTPUT_VERBOSE(

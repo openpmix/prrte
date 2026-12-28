@@ -144,7 +144,8 @@ event, and null `sink->wev` to close — the chunk in hand came off the list,
 so releasing the write event does *not* free it, and it leaked here for
 years). Its distinctive
 behavior is **flow-control recovery**: on a fatal write error it says the
-job is behind, and at the `CHECK` label, once the backlog has fallen below
+job is behind, unless every proc of the job gets stdin (the others still
+want theirs), and at the `CHECK` label, once the backlog has fallen below
 `PRTE_IOF_MAX_INPUT_BUFFERS`, or once end-of-input has been written, it
 says the job no longer is. The inline `RHC:` comment flags the unsolved
 case of several procs of a job fighting over XON/XOFF at different
