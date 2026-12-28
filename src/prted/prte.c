@@ -867,7 +867,7 @@ PRTE_EXPORT int prte(int argc, char *argv[])
             if (!proxyrun) {
                 prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prun.txt", "prun:executable-incorrectly-given", true,
                                prte_tool_basename, prte_tool_basename);
-                PRTE_UPDATE_EXIT_STATUS(rc);
+                PRTE_UPDATE_EXIT_STATUS(PRTE_ERR_FATAL);
                 goto DONE;
             }
             /* mark that we are not a persistent DVM */
