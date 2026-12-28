@@ -120,8 +120,8 @@ typedef struct {
     prte_binding_policy_t bind;
     /* the full binding policy word of an app that gave its own --bind-to,
      * directives and all; zero when the app gave none and the job's stand.
-     * Only the map display reads it - "bind" carries the bare policy the
-     * mappers use */
+     * "bind" carries the bare policy; PRTE_RMAPS_BIND_WORD says whether it
+     * was asked for */
     prte_binding_policy_t appbind;
     bool dobind;
     hwloc_obj_type_t hwb;

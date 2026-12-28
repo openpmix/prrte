@@ -1650,12 +1650,30 @@ static int test_hosts_add_hostfile(void)
     char dir[] = "/tmp/prte-ras-addhf-XXXXXX";
     char *path = NULL;
     size_t n;
+    prte_node_t *hnp = NULL;
+    int before = 0, bmax = 0;
+    char line[128], clabel[160];
+    struct {
+        const char *entry;
+        int slots;
+    } counts[] = {{"slots=4", 4},       {"slots+=2", 6},  {"slots-=1", 5},
+                  {"slots=+2", 7},      {"slots=-3", 4},  {"slots += 1", 5},
+                  {"", 5},              {"port=22", 5},   {"cpu=3", 3},
+                  {"max_slots=9", 3},   {"slots=12", 9},  {"max_slots=6", 6},
+                  {"slots=2 max-slots=8", 2}, {"slots-=5", 0}};
     struct {
         const char *content;
         bool accepted;
     } cases[] = {
         {"prte-unit-test-hnp\n", true},
         {"prte-unit-test-hnp slots=1\n", true},
+        {"prte-unit-test-hnp slots = 1  # one\n", true},
+        /* a word that is not a count of slots is not read as one */
+        {"prte-unit-test-hnp nosuch=3\n", false},
+        {"prte-unit-test-hnp slots\n", false},
+        {"prte-unit-test-hnp slots=x\n", false},
+        {"prte-unit-test-hnp slots+=-2\n", false},
+        {"prte-unit-test-hnp slots=5 max_slots=3\n", false},
         /* an account to reach the host as is refused, from anyone */
         {"someuser@prte-unit-test-hnp\n", false},
         {"# a comment\n\n  prte-unit-test-hnp\n", true},
@@ -1719,6 +1737,27 @@ static int test_hosts_add_hostfile(void)
             CHECK(label, PMIX_OPERATION_SUCCEEDED == rc);
         } else {
             CHECK(label, PMIX_OPERATION_SUCCEEDED != rc);
+        }
+    }
+    /* the count of a host the pool already holds */
+    {
+        hnp = (prte_node_t *) pmix_pointer_array_get_item(prte_node_pool, 0);
+        CHECK("addhf: the pool holds our node", NULL != hnp);
+        if (NULL != hnp) {
+            before = hnp->slots;
+            bmax = hnp->slots_max;
+        }
+        for (n = 0; NULL != hnp && n < sizeof(counts) / sizeof(counts[0]); n++) {
+            snprintf(line, sizeof(line), "prte-unit-test-hnp %s\n", counts[n].entry);
+            CHECK("addhf: write hostfile", 0 == write_hostfile(path, line));
+            snprintf(clabel, sizeof(clabel), "addhf: \"%s\" leaves %d slots", counts[n].entry,
+                     counts[n].slots);
+            CHECK(clabel, PMIX_OPERATION_SUCCEEDED == hosts_add_hostfile(mod, path) &&
+                             counts[n].slots == hnp->slots);
+        }
+        if (NULL != hnp) {
+            hnp->slots = before;
+            hnp->slots_max = bmax;
         }
     }
     /* A file of hosts is read as whoever named it - and an account to reach

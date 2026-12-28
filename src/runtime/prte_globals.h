@@ -710,6 +710,11 @@ struct prte_proc_t {
     hwloc_obj_t obj;
     /* cpuset where the proc is bound */
     char *cpuset;
+    /* the cpus it took from its node's available ones, where those are not
+     * the ones its binding implies because some were in use already: empty
+     * if it took none, NULL to go by the binding. Known only to the HNP,
+     * which gives them back */
+    char *cpus_taken;
     /* RML contact info */
     char *rml_uri;
     /* some boolean flags */

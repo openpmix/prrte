@@ -65,6 +65,18 @@ PRTE_EXPORT void prte_rmaps_base_get_starting_point(pmix_list_t *node_list,
                                                     prte_job_t *jdata);
 
 
+/* The binding directive that governs the app being mapped: its own where it
+ * gave one, else the job's */
+#define PRTE_RMAPS_BIND_WORD(j, o) ((0 != (o)->appbind) ? (o)->appbind : (j)->map->binding)
+
+/* May this job place procs on this node? */
+PRTE_EXPORT bool prte_rmaps_base_node_usable(prte_job_t *jdata, prte_node_t *node);
+
+/* Mark cpus the user named for a proc as in use on its node, noting which of
+ * them were still free if not all were */
+PRTE_EXPORT void prte_rmaps_base_take_cpus(prte_proc_t *proc, prte_node_t *node,
+                                           hwloc_const_cpuset_t cpus);
+
 /* Can procs mapped this way be ranked this way? */
 PRTE_EXPORT bool prte_rmaps_base_rank_ok(prte_mapping_policy_t map, prte_ranking_policy_t rank);
 

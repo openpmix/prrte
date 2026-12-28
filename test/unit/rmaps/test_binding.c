@@ -155,12 +155,30 @@ static char *bind_one(fixture_t *f, prte_rmaps_options_t *opts)
     return cpuset;
 }
 
+/* Bind one fresh proc, handing back what it took if asked */
+static int bind_rc(fixture_t *f, prte_rmaps_options_t *opts, char **taken)
+{
+    prte_proc_t *proc;
+    int rc;
+
+    proc = PMIX_NEW(prte_proc_t);
+    PMIX_LOAD_PROCID(&proc->name, "testjob", 0);
+    rc = prte_rmaps_base_bind_proc(f->jdata, proc, f->node, NULL, opts);
+    if (NULL != taken && NULL != proc->cpus_taken) {
+        *taken = strdup(proc->cpus_taken);
+    }
+    PMIX_RELEASE(proc);
+    return rc;
+}
+
 int test_binding(void)
 {
     int failures = 0;
     fixture_t f;
     prte_rmaps_options_t opts;
     char *cpuset, *second;
+    prte_proc_t *proc = NULL;
+    hwloc_bitmap_t set = NULL;
 
     if (!fixture_build(&f)) {
         fprintf(stdout, "  SKIP test_binding (no synthetic topology support)\n");
@@ -241,6 +259,78 @@ int test_binding(void)
     CHECK("bind-to-none leaves the proc unbound", NULL == cpuset);
     free(cpuset);
     opts_free(&opts);
+    fixture_free(&f);
+
+    /* --- a limit counts each node's procs apart ----------------------- *
+     * Nodes that are alike share one topology, and so its objects. */
+    if (!fixture_build(&f)) {
+        return failures;
+    }
+    f.node->index = 0;
+    opts_init(&opts, &f, PRTE_BIND_TO_PACKAGE, HWLOC_OBJ_PACKAGE);
+    opts.limit = 1;
+    cpuset = bind_one(&f, &opts);
+    second = bind_one(&f, &opts);
+    CHECK("a limit of one binds one", NULL != cpuset && NULL == second);
+    free(cpuset);
+    free(second);
+    f.node->index = 40;
+    hwloc_bitmap_copy(f.node->available, f.node->jobcache);
+    cpuset = bind_one(&f, &opts);
+    second = bind_one(&f, &opts);
+    CHECK("...and one more on the next node", NULL != cpuset && NULL == second);
+    free(cpuset);
+    free(second);
+    opts_free(&opts);
+    fixture_free(&f);
+
+    /* --- an app's own binding is required, whatever the job's --------- */
+    if (!fixture_build(&f)) {
+        return failures;
+    }
+    opts_init(&opts, &f, PRTE_BIND_TO_L3CACHE, HWLOC_OBJ_L3CACHE);
+    f.jdata->map->binding = PRTE_BIND_TO_CORE | PRTE_BIND_IF_SUPPORTED;
+    CHECK("a default binding with no such object is skipped",
+          PRTE_SUCCESS == bind_rc(&f, &opts, NULL));
+    PRTE_SET_BINDING_POLICY(opts.appbind, PRTE_BIND_TO_L3CACHE);
+    CHECK("an app's own with no such object is refused",
+          PRTE_SUCCESS != bind_rc(&f, &opts, NULL));
+    opts_free(&opts);
+    fixture_free(&f);
+
+    /* --- a proc that overloads takes no cpus --------------------------- */
+    if (!fixture_build(&f)) {
+        return failures;
+    }
+    hwloc_bitmap_zero(f.node->available);
+    opts_init(&opts, &f, PRTE_BIND_TO_CORE, HWLOC_OBJ_CORE);
+    opts.overload = true;
+    cpuset = NULL;
+    CHECK("overloading a full node binds",
+          PRTE_SUCCESS == bind_rc(&f, &opts, &cpuset));
+    CHECK("...and takes nothing", NULL != cpuset && '\0' == cpuset[0]);
+    free(cpuset);
+    opts_free(&opts);
+    fixture_free(&f);
+
+    /* --- cpus the user named, some of them in use already ------------- */
+    if (!fixture_build(&f)) {
+        return failures;
+    }
+    {
+        proc = PMIX_NEW(prte_proc_t);
+        set = hwloc_bitmap_alloc();
+        hwloc_bitmap_list_sscanf(set, "0-1");
+        prte_rmaps_base_take_cpus(proc, f.node, set);
+        CHECK("free cpus are taken as bound", NULL == proc->cpus_taken);
+        hwloc_bitmap_list_sscanf(set, "1-2");
+        prte_rmaps_base_take_cpus(proc, f.node, set);
+        CHECK("only the free one is noted",
+              NULL != proc->cpus_taken && 0 == strcmp("2", proc->cpus_taken));
+        CHECK("all are marked in use", !hwloc_bitmap_intersects(set, f.node->available));
+        hwloc_bitmap_free(set);
+        PMIX_RELEASE(proc);
+    }
     fixture_free(&f);
 
     if (0 == failures) {

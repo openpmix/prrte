@@ -73,7 +73,8 @@ Per app (honoring `options->app_idx`):
    of `app->num_procs`:
    - Find the named host in the global `prte_node_pool` (`prte_quickmatch`)
      — the hostfile objects are temporaries, so the mapping must be
-     recorded against the real node object.
+     recorded against the real node object. One the job may not use
+     (`prte_rmaps_base_node_usable()`) is an error, not an entry to skip.
    - `get_cpuset` + `check_avail`; `setup_proc` on that node. **`check_avail`
      is given a NULL node list here.** `seq_list` holds `seq_node_t`
      entries, not the `prte_node_t` being placed on, so letting the helper

@@ -283,7 +283,8 @@ app's directives winning over the job's. Both used to read the job alone, so
 in a job whose apps counted cpus differently a hwthread-bound proc was
 released as a core: no core lies inside one hwthread, the lookup printed
 "COULD NOT GET BOUND CPU FOR RESOURCE RELEASE", and the cpu was never
-returned — the DVM shrank until later jobs could not bind.
+returned — the DVM shrank until later jobs could not bind. A proc whose
+`cpus_taken` is set gives back exactly those cpus instead.
 
 ### A proc outlives its node, and a job outlives its map
 

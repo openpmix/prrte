@@ -83,14 +83,15 @@ correct the file or ensure that we are allocated the
 host in advance.
 
 [ras-base:bad-slots]
-A host in an add-hostfile was given a slot count that is not a number:
+The slot count given to a host in an add-hostfile could not be read:
 
   Host:  %s
   File:  %s
-  Given: slots=%s
+  At:    %s
 
-The value must be a whole number - "slots=4" to state a count, or
-"slots=+2"/"slots=-2" to adjust the count of a host the DVM already holds.
+The value must be a whole number - "slots=4" to state a count,
+"slots+=2"/"slots-=2" to adjust the count of a host the DVM already holds,
+or "max_slots=8" for the most the host may have.
 
 A value that is not a number used to be read as zero, which is a meaningful
 count here: the host would have joined the DVM able to run nothing, and
