@@ -190,6 +190,18 @@ void prte_plm_base_daemons_reported(int fd, short args, void *cbdata)
 
     PMIX_ACQUIRE_OBJECT(caddy);
 
+    /* A grow that needed no new daemon comes straight here, but an earlier one
+     * may still be waiting for its own, and what follows needs every daemon's
+     * address. progress_daemons() brings the daemon job back when they are
+     * all in. */
+    if (prte_dvm_started && !pmix_list_is_empty(&prte_grow_campaigns) &&
+        PMIX_CHECK_NSPACE(PRTE_PROC_MY_NAME->nspace, caddy->jdata->nspace) &&
+        caddy->jdata->num_reported < caddy->jdata->num_procs) {
+        caddy->jdata->state = PRTE_JOB_STATE_DAEMONS_LAUNCHED;
+        PMIX_RELEASE(caddy);
+        return;
+    }
+
     /* if we are not launching, then we just assume that all
      * daemons share our topology */
     if (PRTE_ATTR_IS_TRUE(&caddy->jdata->attributes, PRTE_JOB_DO_NOT_LAUNCH)) {
@@ -743,7 +755,15 @@ static void job_timeout_cb(int fd, short event, void *cbdata)
     PMIX_LOAD_PROCID(&pc, jdata->nspace, PMIX_RANK_WILDCARD);
     PMIx_server_IOF_deliver(&pc, PMIX_FWD_STDERR_CHANNEL, &bo, NULL, 0, NULL, NULL);
     free(st);
-    PRTE_UPDATE_EXIT_STATUS(PRTE_ERR_TIMEOUT);
+    /* the job failed, and is reported so when it ends - unless it has failed
+     * already, in a way of its own. The DVM's exit status is only a job's
+     * when the DVM is there for that job. */
+    if (0 == jdata->exit_code) {
+        jdata->exit_code = PRTE_ERR_TIMEOUT;
+    }
+    if (!prte_persistent) {
+        PRTE_UPDATE_EXIT_STATUS(PRTE_ERR_TIMEOUT);
+    }
 
     /* see if they want proc states reported */
     if (PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_REPORT_STATE)) {
@@ -1748,8 +1768,8 @@ typedef struct {
     char *theirs;
 } uniform_refusal_t;
 
-static prte_grow_campaign_t *grow_campaign_of(pmix_rank_t rank);
 static void grow_campaign_failed(prte_grow_campaign_t *camp, pmix_rank_t trigger);
+static prte_grow_campaign_t *grow_campaign_of(pmix_rank_t rank);
 static void grow_refusal_tell(prte_grow_campaign_t *camp, bool tell_cached, const char *node,
                               const char *cpus, const char *src, const char *theirs);
 
@@ -3050,6 +3070,8 @@ static int setup_virtual_machine(prte_job_t *jdata)
     pmix_rank_t vpid;
     pmix_proc_t grow_requester;
     const char *grow_alloc_id = NULL, *grow_req_id = NULL;
+    prte_grow_campaign_t *awaited = NULL;
+    prte_session_t *awaited_by = NULL;
     /* the vpids THIS pass assigned, recorded as they are handed out (elastic
      * mode only - they are what a grow campaign must name) */
     pmix_rank_t *new_vpids = NULL;
@@ -3153,6 +3175,7 @@ static int setup_virtual_machine(prte_job_t *jdata)
                 PMIX_XFER_PROCID(&grow_requester, &sess->requestor);
                 grow_alloc_id = sess->alloc_refid;
                 grow_req_id = sess->user_refid;
+                awaited_by = sess;
                 have_grow_requester = true;
                 break;
             }
@@ -3470,6 +3493,10 @@ process:
         /* if this node is already in the map, skip it */
         if (NULL != node->daemon) {
             num_nodes++;
+            /* an earlier grow may still be waiting for that daemon */
+            if (grow_request && NULL == awaited) {
+                awaited = grow_campaign_of(node->daemon->name.rank);
+            }
             /* maintain accounting */
             PMIX_RELEASE(item);
             continue;
@@ -3642,7 +3669,15 @@ process:
         PMIX_OUTPUT_VERBOSE((5, prte_plm_base_framework.framework_output,
                              "%s plm:base:setup_vm grow required no new daemons",
                              PRTE_NAME_PRINT(PRTE_PROC_MY_NAME)));
-        if (have_grow_requester) {
+        if (NULL != awaited) {
+            /* not yet: the earlier grow answers for this request too, when
+             * the daemon it needs is up */
+            if (NULL != awaited_by &&
+                PRTE_SUCCESS != (rc = campaign_add_requester(awaited, awaited_by))) {
+                PRTE_ERROR_LOG(rc);
+            }
+            adopt_pending_requesters(awaited);
+        } else if (have_grow_requester) {
             dvm_mod_notify(&grow_requester, grow_alloc_id, grow_req_id, true,
                            PMIX_SUCCESS, true);
         }
@@ -4291,7 +4326,13 @@ static void grow_campaign_failed(prte_grow_campaign_t *camp, pmix_rank_t trigger
     prte_plm_base_abort_premap_held();
     /* and once no grow remains, so do the jobs parked waiting for one */
     if (pmix_list_is_empty(&prte_grow_campaigns)) {
+        /* releases and shrinks that waited for the grow are carried out now,
+         * as they are when one succeeds, and before any job is let go */
+        prte_ras_base_replay_deferred_releases();
         grow_failed_release_cache();
+        if (0 == prte_dvm_launch_fence) {
+            prte_plm_base_fence_release();
+        }
     }
 }
 
