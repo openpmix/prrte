@@ -219,6 +219,16 @@ requesting.
 
 Re-run this command with "--help hosts" for further information.
 #
+[dash-host:no-host]
+
+A list of hosts was given that names no host:
+
+   Hosts:  "%s"
+
+Give the name of at least one host, separating several with commas.
+
+Re-run this command with "--help hosts" for further information.
+#
 [dash-host:invalid-name]
 
 A host given in a list of hosts is not a name a host can have:

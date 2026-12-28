@@ -451,8 +451,10 @@ traversal order (ASCII diagrams are in the source):
 - **by-fill** — fill each hwloc object completely before the next object.
 - **by-span** — one rank per object, cycling objects across all nodes.
 
-`fill` and `span` require mapping by an actual hwloc object (numa…hwthread);
-the base rejects them otherwise. `by-user` mappers (rankfile, seq, lsf)
+`fill` and `span` rank over the objects the procs were mapped to. Mapped by
+node or by slot, or by a ppr per node, that object is the node, so `fill` is
+by-slot and `span` is by-node. Any other mapping without an object is refused
+(`prte_rmaps_base_rank_ok()`), for a job and for one app of it alike. `by-user` mappers (rankfile, seq, lsf)
 set the rank themselves; because their `SEQ`/`BYUSER` mapping policy makes
 the base set `options.userranked`, `compute_vpids` only back-fills
 local/app ranks.

@@ -79,7 +79,13 @@ int prte_rmaps_base_filter_nodes(prte_job_t *jdata, prte_app_context_t *app, pmi
             free(hosts);
             return rc;
         }
-        rc = prte_util_filter_hostfile_nodes(nodes, hosts, remove, req, nreq);
+        if (prte_get_attribute(&app->attributes, PRTE_APP_DASH_HOST, NULL, PMIX_STRING)) {
+            /* the -host says which of the file's nodes are wanted, and an
+             * allocation made for this job may hold only those */
+            rc = prte_util_filter_hostfile_nodes_some(nodes, hosts, remove, req, nreq);
+        } else {
+            rc = prte_util_filter_hostfile_nodes(nodes, hosts, remove, req, nreq);
+        }
         PMIX_INFO_FREE(req, nreq);
         if (PRTE_ERR_TAKE_NEXT_OPTION == rc) {
             /* the hostfile was empty and filtered nothing - which is no

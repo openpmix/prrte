@@ -120,6 +120,25 @@ int test_resolve_options(void)
     CHECK("mapnode: bind default", PRTE_BIND_TO_CORE == opts.bind);
     PMIX_RELEASE(app);
 
+    /* === resolve: qualifiers alone leave the mapping to the default, which
+     *     is by slot where each proc is to have several cpus === */
+    app = PMIX_NEW(prte_app_context_t);
+    prte_rmaps_base_set_app_mapping_policy(app, ":PE=2");
+    baseline(&opts);
+    opts.map = PRTE_MAPPING_BYCORE;
+    CHECK("pe only: rc", PRTE_SUCCESS == prte_rmaps_base_resolve_app_options(NULL, app, &opts));
+    CHECK("pe only: map", PRTE_MAPPING_BYSLOT == opts.map);
+    CHECK("pe only: cpus", 2 == opts.cpus_per_rank);
+    PMIX_RELEASE(app);
+    app = PMIX_NEW(prte_app_context_t);
+    prte_rmaps_base_set_app_mapping_policy(app, ":hwtcpus");
+    baseline(&opts);
+    opts.map = PRTE_MAPPING_BYCORE;
+    CHECK("hwtcpus only: rc", PRTE_SUCCESS == prte_rmaps_base_resolve_app_options(NULL, app, &opts));
+    CHECK("hwtcpus only: map", PRTE_MAPPING_BYCORE == opts.map);
+    CHECK("hwtcpus only: cpus", opts.use_hwthreads);
+    PMIX_RELEASE(app);
+
     /* === resolve: per-app map-by package refreshes maptype and defaults === */
     app = PMIX_NEW(prte_app_context_t);
     prte_rmaps_base_set_app_mapping_policy(app, "package");

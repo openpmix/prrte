@@ -106,6 +106,17 @@ static void compute_local_rank(prte_job_t *jdata)
     }
 }
 
+/* FILL and SPAN rank over the objects the procs were mapped to. Mapped by
+ * node or by slot, that object is the node. */
+bool prte_rmaps_base_rank_ok(prte_mapping_policy_t map, prte_ranking_policy_t rank)
+{
+    if (PRTE_RANK_BY_SPAN != rank && PRTE_RANK_BY_FILL != rank) {
+        return true;
+    }
+    return (PRTE_MAPPING_BYNODE <= map && PRTE_MAPPING_BYSLOT >= map) ||
+           PRTE_MAPPING_PPR == map;
+}
+
 int prte_rmaps_base_compute_vpids(prte_job_t *jdata,
                                   prte_rmaps_options_t *options,
                                   int app_idx,
@@ -120,6 +131,17 @@ int prte_rmaps_base_compute_vpids(prte_job_t *jdata,
     pmix_rank_t rank;
     prte_app_context_t *app;
     bool one_found;
+    prte_ranking_policy_t policy = options->rank;
+
+    /* where the object is the node, filling each one in turn is ranking by
+     * slot, and going round them is ranking by node */
+    if (HWLOC_OBJ_MACHINE == options->maptype) {
+        if (PRTE_RANK_BY_FILL == policy) {
+            policy = PRTE_RANK_BY_SLOT;
+        } else if (PRTE_RANK_BY_SPAN == policy) {
+            policy = PRTE_RANK_BY_NODE;
+        }
+    }
 
     if (options->userranked) {
         /* ranking has already been done, but we still need to
@@ -149,7 +171,7 @@ int prte_rmaps_base_compute_vpids(prte_job_t *jdata,
      *     0 1       2 3         8  9     10 11
      *     4 5       6 7        12 13     14 15
      */
-    if (PRTE_RANK_BY_SLOT == options->rank) {
+    if (PRTE_RANK_BY_SLOT == policy) {
         rank = (app_idx >= 0 && NULL != next_vpid) ? (pmix_rank_t)*next_vpid : 0;
         for (j=0; j < jdata->apps->size; j++) {
             if (app_idx >= 0 && j != app_idx) {
@@ -208,7 +230,7 @@ int prte_rmaps_base_compute_vpids(prte_job_t *jdata,
      *     0  2      4  6        1  3       5 7
      *     8 10     12 14        9 11     13 15
      */
-    if (PRTE_RANK_BY_NODE == options->rank) {
+    if (PRTE_RANK_BY_NODE == policy) {
         rank = (app_idx >= 0 && NULL != next_vpid) ? (pmix_rank_t)*next_vpid : 0;
         for (j=0; j < jdata->apps->size; j++) {
             if (app_idx >= 0 && j != app_idx) {
@@ -274,7 +296,7 @@ int prte_rmaps_base_compute_vpids(prte_job_t *jdata,
      *     0 1       4 5         8 9      12 13
      *     2 3       6 7        10 11     14 15
      */
-    if (PRTE_RANK_BY_FILL == options->rank) {
+    if (PRTE_RANK_BY_FILL == policy) {
         rank = (app_idx >= 0 && NULL != next_vpid) ? (pmix_rank_t)*next_vpid : 0;
         for (j=0; j < jdata->apps->size; j++) {
             if (app_idx >= 0 && j != app_idx) {
@@ -353,7 +375,7 @@ int prte_rmaps_base_compute_vpids(prte_job_t *jdata,
      *     0 4       1 5         2 6       3 7
      *     8 12      9 13       10 14     11 15
      */
-    if (PRTE_RANK_BY_SPAN == options->rank) {
+    if (PRTE_RANK_BY_SPAN == policy) {
         rank = (app_idx >= 0 && NULL != next_vpid) ? (pmix_rank_t)*next_vpid : 0;
         for (j=0; j < jdata->apps->size; j++) {
             if (app_idx >= 0 && j != app_idx) {

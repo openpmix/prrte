@@ -245,7 +245,9 @@ This will launch two processes on each of the three nodes.
 
     prun --hostfile myhostfile --host aa ./a.out
 
-This will launch two processes, both on node ``aa``.
+This will launch one process, on node ``aa``: the ``--host`` list picks
+among the hosts in the file, and says how many slots the job has on each.
+Use ``--host aa:2`` for two.
 
 .. code::
 

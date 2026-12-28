@@ -432,7 +432,7 @@ static int prte_rmaps_rf_map(prte_job_t *jdata,
                     rc = PRTE_ERR_SILENT;
                     hwloc_bitmap_free(proc_bitmap);
                     goto error;
-                } else if (PRTE_ERROR == rc) {
+                } else if (PRTE_ERROR == rc || PRTE_ERR_BAD_PARAM == rc) {
                     prte_show_help_job(jdata, "help-rmaps_rank_file.txt", "bad-slot-list", true,
                                        rankfile, (int) entry, slots);
                     rc = PRTE_ERR_SILENT;

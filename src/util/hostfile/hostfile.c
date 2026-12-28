@@ -755,8 +755,8 @@ static bool hostfile_over_vm_size(prte_node_t *entry)
  * on the input list, removing those that
  * are not found in the hostfile
  */
-int prte_util_filter_hostfile_nodes(pmix_list_t *nodes, char *hostfile, bool remove,
-                                    const pmix_info_t *req, size_t nreq)
+static int filter_nodes(pmix_list_t *nodes, char *hostfile, bool remove, bool some,
+                        const pmix_info_t *req, size_t nreq)
 {
     pmix_list_t newnodes, exclude;
     pmix_list_item_t *item1, *item2 = NULL, *next;
@@ -766,7 +766,8 @@ int prte_util_filter_hostfile_nodes(pmix_list_t *nodes, char *hostfile, bool rem
     int num_empty, nodeidx;
     bool want_all_empty = false;
     pmix_list_t keep;
-    bool found;
+    bool found = false, any_found = false;
+    char *missing = NULL;   /* the first entry passed over because of "some" */
     /* The lists are looked up once per entry of the file, so each is
      * indexed (prte_node_index_t) rather than walked: walking the caller's
      * list for every entry made the filter quadratic. nidx is the caller's
@@ -932,6 +933,7 @@ int prte_util_filter_hostfile_nodes(pmix_list_t *nodes, char *hostfile, bool rem
                         /* mark as included */
                         PRTE_FLAG_SET(node_from_list, PRTE_NODE_FLAG_MAPPED);
                     }
+                    any_found = true;
                     --num_empty;
                 }
                 while (remove && next_empty < empties.size &&
@@ -995,7 +997,15 @@ int prte_util_filter_hostfile_nodes(pmix_list_t *nodes, char *hostfile, bool rem
                  * the list is refused below.  This one used to be dropped
                  * without a word, so a hostfile of "+n1" and "+n2" mapped a
                  * job onto one node if the other was not available to it. */
-                if (!found && !prte_node_over_vm_size(node_from_pool)) {
+                if (found) {
+                    any_found = true;
+                } else if (prte_node_over_vm_size(node_from_pool)) {
+                    /* left out of the DVM by its size limit */
+                } else if (some) {
+                    if (NULL == missing) {
+                        missing = strdup(node_from_pool->name);
+                    }
+                } else {
                     prte_show_help_info(req, nreq, "help-hostfile.txt",
                                         "hostfile:extra-node-not-found", true, hostfile,
                                         node_from_pool->name);
@@ -1037,7 +1047,15 @@ int prte_util_filter_hostfile_nodes(pmix_list_t *nodes, char *hostfile, bool rem
              * then that is an error we need to report to the
              * user and abort
              */
-            if (!found && !hostfile_over_vm_size(node_from_file)) {
+            if (found) {
+                any_found = true;
+            } else if (hostfile_over_vm_size(node_from_file)) {
+                /* left out of the DVM by its size limit */
+            } else if (some) {
+                if (NULL == missing) {
+                    missing = strdup(node_from_file->name);
+                }
+            } else {
                 prte_show_help_info(req, nreq, "help-hostfile.txt", "hostfile:extra-node-not-found",
                                     true, hostfile, node_from_file->name);
                 rc = PRTE_ERR_SILENT;
@@ -1055,6 +1073,14 @@ int prte_util_filter_hostfile_nodes(pmix_list_t *nodes, char *hostfile, bool rem
      */
     if (0 != pmix_list_get_size(&newnodes)) {
         prte_show_help_info(req, nreq, "help-hostfile.txt", "not-all-mapped-alloc", true, hostfile);
+        rc = PRTE_ERR_SILENT;
+        goto cleanup;
+    }
+
+    /* none of the file's nodes is one the job can have */
+    if (NULL != missing && !any_found) {
+        prte_show_help_info(req, nreq, "help-hostfile.txt", "hostfile:extra-node-not-found", true,
+                            hostfile, missing);
         rc = PRTE_ERR_SILENT;
         goto cleanup;
     }
@@ -1094,6 +1120,19 @@ cleanup:
     PMIX_LIST_DESTRUCT(&keep);
     PMIX_LIST_DESTRUCT(&newnodes);
     PMIX_LIST_DESTRUCT(&exclude);
+    free(missing);
 
     return rc;
+}
+
+int prte_util_filter_hostfile_nodes(pmix_list_t *nodes, char *hostfile, bool remove,
+                                    const pmix_info_t *req, size_t nreq)
+{
+    return filter_nodes(nodes, hostfile, remove, false, req, nreq);
+}
+
+int prte_util_filter_hostfile_nodes_some(pmix_list_t *nodes, char *hostfile, bool remove,
+                                         const pmix_info_t *req, size_t nreq)
+{
+    return filter_nodes(nodes, hostfile, remove, true, req, nreq);
 }

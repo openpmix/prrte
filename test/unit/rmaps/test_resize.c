@@ -154,6 +154,14 @@ int test_hostfile_cap(void)
     char path[512];
     pmix_list_t nodes;
     prte_node_t *nd;
+    prte_app_context_t *capp = NULL;
+    size_t b;
+    static const struct {
+        const char *hosts;
+        const char *have;
+        bool ok;
+    } both[] = {{"hostA", "hostA", true}, {"hostB", "hostA", false}, {NULL, "hostA", false},
+                {"hostB", "hostB", false}};
 
     if (NULL == write_hostfile("hostA slots=1\n", path, sizeof(path))) {
         fprintf(stderr, "FAIL [hostfile-cap]: could not write a temp hostfile\n");
@@ -347,6 +355,37 @@ int test_hostfile_cap(void)
                   && nd == (prte_node_t *) pmix_list_get_first(&nodes));
         PMIX_LIST_DESTRUCT(&nodes);
         PMIX_RELEASE(app);
+    }
+
+    /* given both, the -host picks among the hostfile's nodes: an entry of
+     * the file that is not to be had is passed over, but not a -host that
+     * is not in the file, nor a file with no node that is to be had */
+    if (NULL == write_hostfile("hostA\nhostX\n", path, sizeof(path))) {
+        fprintf(stderr, "FAIL [hostfile-cap]: could not write a temp hostfile\n");
+        return failures + 1;
+    }
+    {
+        prte_node_pool = PMIX_NEW(pmix_pointer_array_t);
+        pmix_pointer_array_init(prte_node_pool, 4, INT_MAX, 4);
+        for (b = 0; b < sizeof(both) / sizeof(both[0]); b++) {
+            capp = PMIX_NEW(prte_app_context_t);
+            prte_set_attribute(&capp->attributes, PRTE_APP_HOSTFILE, PRTE_ATTR_GLOBAL, path,
+                               PMIX_STRING);
+            if (NULL != both[b].hosts) {
+                prte_set_attribute(&capp->attributes, PRTE_APP_DASH_HOST, PRTE_ATTR_GLOBAL,
+                                   (void *) both[b].hosts, PMIX_STRING);
+            }
+            PMIX_CONSTRUCT(&nodes, pmix_list_t);
+            one_node(&nodes, both[b].have, 4);
+            rc = prte_rmaps_base_filter_nodes(NULL, capp, &nodes, true);
+            CHECK("hostfile and -host", both[b].ok == (PRTE_SUCCESS == rc));
+            CHECK("hostfile and -host: the node is kept",
+                  !both[b].ok || 1 == pmix_list_get_size(&nodes));
+            PMIX_LIST_DESTRUCT(&nodes);
+            PMIX_RELEASE(capp);
+        }
+        PMIX_RELEASE(prte_node_pool);
+        prte_node_pool = NULL;
     }
 
     unlink(path);

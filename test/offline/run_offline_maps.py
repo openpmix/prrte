@@ -624,13 +624,6 @@ class Case:
 
 
 def _expect_for(map_by, rank_by, bind_to):
-    # rank-by fill/span require an object-level map (must-map-by-obj).  This
-    # only arises for slot/node maps, where every bind is accepted, so it is
-    # an unambiguous reject reason.  Match the message's own text: the topic
-    # name appears in the output only in PMIx's "couldn't find that topic"
-    # placeholder, which is what printed until the topic was restored.
-    if rank_by in ("fill", "span") and map_by not in OBJECT_MAPS:
-        return ("reject", "you must map by an object")
     # binding above an object-level map is rejected.
     if not bind_compatible(map_by, bind_to):
         return ("reject", "lies above the mapping object")
@@ -692,6 +685,35 @@ def group_cases(topo):
     yield Case("group.%s.ppr" % topo.name, "ppr", topo, "single", hostspec,
                pool, map_by="ppr:2:package", rank_by="slot", bind_to="package",
                n=2 * npkg, expect="map")
+
+    # a pattern by object on a node that reaches its max_slots
+    yield Case("group.%s.ppr-max" % topo.name, "ppr", topo, "single",
+               "nodeA0:4", [("nodeA0", 4)], map_by="ppr:1:core:oversubscribe",
+               n=3, expect="reject",
+               expect_banner="more processes than the ppr",
+               alloc_args=("--prtemca", "ras", "simulator",
+                           "--prtemca", "ras_simulator_num_nodes", "1",
+                           "--prtemca", "ras_simulator_slots", "2",
+                           "--prtemca", "ras_simulator_max_slots", "2"))
+
+    # several cpus per proc and no mapping named: placed by slot
+    hostspec, pool = LAYOUTS["even"]
+    if topo.count("Core") >= 4:
+        yield Case("group.%s.pe-default" % topo.name, "pes", topo, "even",
+                   hostspec, pool, map_by=":PE=2", n=2,
+                   expect_counts={"node0": 2}, expect="map")
+
+    # a hostfile used as the sequence: one proc per line, "slots=" or not
+    seq = os.path.join(os.path.dirname(os.path.abspath(__file__)), "inputs",
+                       "seq-slots.txt")
+    yield Case("group.%s.seq-slots" % topo.name, "seq", topo, "even",
+               hostspec, pool, map_by="seq:file=" + seq, n=2,
+               expect_counts={"node0": 1, "node1": 1}, expect="map")
+
+    # a host named more than once has a slot for each mention
+    yield Case("group.%s.host-twice" % topo.name, "hosts", topo, "twice",
+               "node0,node0,node1", [("node0", 2), ("node1", 1)], n=3,
+               map_by="slot", expect="map")
 
     # multi-app: two app contexts sharing one job-level policy
     hostspec, pool = LAYOUTS["even"]
@@ -1095,6 +1117,14 @@ def perapp_cases(topo):
                apps=[AppSpec(4, rank_by="node"), AppSpec(4, rank_by="slot")],
                expect="map")
 
+    # one app ranked by fill or span, mapped by node
+    for r in ("fill", "span"):
+        yield Case("perapp.%s.rank.core-node-%s" % (topo.name, r), "perapp",
+                   topo, "even", hostspec, pool,
+                   apps=[AppSpec(4, map_by="core"),
+                         AppSpec(2, map_by="node", rank_by=r)],
+                   expect="map")
+
     # A qualifier that describes the whole job, written in one app's spec.
     # Two mapping directives are what makes the mapping per-app, and once the
     # line is per-app there is no job-level directive left to hang
@@ -1354,12 +1384,17 @@ def check_ranking(case, pmap):
         return v
     n = case.n
     flat = _flat_procs(pmap)
-    if case.rank_by == "slot":
+    # mapped by node or slot, the object fill and span rank over is the node:
+    # fill ranks each node in turn, span goes round them
+    by = case.rank_by
+    if case.map_by in ("node", "slot"):
+        by = {"fill": "slot", "span": "node"}.get(by, by)
+    if by == "slot":
         order = [p.rank for _, p in flat]
         if order != list(range(n)):
             v.append(("R-slot", "ranks in placement order %s != 0..%d"
                       % (order, n - 1)))
-    elif case.rank_by == "node":
+    elif by == "node":
         node_order = [node.name for node in pmap.nodes]
         counts = {node.name: len(node.procs) for node in pmap.nodes}
         exp = _expected_rank_by_node(node_order, counts, n)

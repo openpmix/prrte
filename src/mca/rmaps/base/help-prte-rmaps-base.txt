@@ -723,7 +723,8 @@ the count given.
 #
 [must-map-by-obj]
 When ranking by FILL or by SPAN, you must map by an object
-type (e.g., HWTHREAD, CORE, a cache level, PACKAGE or NUMA):
+type (e.g., HWTHREAD, CORE, a cache level, PACKAGE or NUMA),
+by NODE or by SLOT:
 
   Map policy:   %s
   Rank policy:  %s
