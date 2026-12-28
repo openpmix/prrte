@@ -86,9 +86,10 @@ PRTE_EXPORT void prte_plm_base_spawn_alloc_granted(prte_job_t *jdata,
 PRTE_EXPORT void prte_plm_base_spawn_alloc_failed(prte_job_t *jdata,
                                                   pmix_status_t status);
 /* Take a job that was accepted, and then refused before it was launched, out of
- * its session's list of jobs. Nothing else does: such a job never completes. In
- * the list, it would keep the process set names it asked for. */
-PRTE_EXPORT void prte_plm_base_leave_session(prte_job_t *jdata);
+ * its session's list of jobs and off its parent's list of children. Nothing else
+ * does: such a job never completes. In the first it would keep the process set
+ * names it asked for, and in the second pass for a child still running. */
+PRTE_EXPORT void prte_plm_base_unlink_job(prte_job_t *jdata);
 PRTE_EXPORT void prte_plm_base_spawn_alloc_released(prte_job_t *jdata);
 
 /* Admit every job parked in prte_cache: the DVM is ready and they were only

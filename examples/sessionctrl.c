@@ -17,7 +17,7 @@
  * master is its own authority and executes the request itself, which is what
  * makes this usable as a test client.
  *
- *   sessionctrl instantiate <id> [--hosts LIST] [--time SPEC] [--sep]
+ *   sessionctrl instantiate <id> [--hosts LIST] [--time SPEC | --time-limit SPEC] [--sep]
  *                                [--inherit DISP] [--alloc-id ID]
  *                                [-- <cmd> [args...]]
  *   sessionctrl pause      <id>
@@ -25,7 +25,8 @@
  *   sessionctrl preempt    <id> [--nspace NS]
  *   sessionctrl restore    <id> [--nspace NS]
  *   sessionctrl signal     <id> <signum>
- *   sessionctrl extend     <id> [--hosts LIST] [--time SPEC] [--inherit DISP]
+ *   sessionctrl extend     <id> [--hosts LIST] [--time SPEC | --time-limit SPEC]
+ *                               [--inherit DISP]
  *   sessionctrl terminate  <id>
  *
  * <id> may be given as "all" to address every session under our control.
@@ -113,6 +114,7 @@ static void usage(const char *me)
             "  operations: instantiate pause resume preempt restore signal extend terminate\n"
             "  options:    --hosts LIST   comma-delimited node names\n"
             "              --time SPEC    [[[[months:]days:]hours:]minutes:]seconds\n"
+            "              --time-limit SPEC  the limit itself, where --time adds to one\n"
             "              --np N         procs to start (default 1)\n"
             "              --mapby POLICY mapping policy for those procs (e.g. node)\n"
             "              --nspace NS    limit preempt/restore to one job\n"
@@ -134,7 +136,7 @@ int main(int argc, char **argv)
     pmix_data_array_t appdarray, jobdarray;
     size_t ndirs = 0, n = 0;
     uint32_t sessionid;
-    const char *op, *hosts = NULL, *timespec = NULL, *nspace = NULL;
+    const char *op = NULL, *hosts = NULL, *timespec = NULL, *timelimit = NULL, *nspace = NULL;
     const char *mapby = NULL;
     int signum = 0, i, cmdstart = 0, np = 1;
     bool sep = false, all = false;
@@ -170,6 +172,8 @@ int main(int argc, char **argv)
             hosts = argv[++i];
         } else if (0 == strcmp(argv[i], "--time") && i + 1 < argc) {
             timespec = argv[++i];
+        } else if (0 == strcmp(argv[i], "--time-limit") && i + 1 < argc) {
+            timelimit = argv[++i];
         } else if (0 == strcmp(argv[i], "--np") && i + 1 < argc) {
             np = (int) strtol(argv[++i], &end, 10);
             if ('\0' != *end || 1 > np) {
@@ -212,6 +216,9 @@ int main(int argc, char **argv)
         ndirs++;
     }
     if (NULL != timespec) {
+        ndirs++;
+    }
+    if (NULL != timelimit) {
         ndirs++;
     }
     if (NULL != nspace) {
@@ -263,6 +270,15 @@ int main(int argc, char **argv)
     }
     if (NULL != timespec) {
         PMIX_INFO_LOAD(&dirs[n++], PMIX_ALLOC_TIME, timespec, PMIX_STRING);
+    }
+    if (NULL != timelimit) {
+#if defined(PMIX_ALLOC_TIME_LIMIT)
+        PMIX_INFO_LOAD(&dirs[n++], PMIX_ALLOC_TIME_LIMIT, timelimit, PMIX_STRING);
+#else
+        fprintf(stderr, "%s: --time-limit needs a PMIx with PMIX_ALLOC_TIME_LIMIT\n", argv[0]);
+        PMIX_INFO_FREE(dirs, ndirs);
+        return 1;
+#endif
     }
     if (NULL != nspace) {
         PMIX_INFO_LOAD(&dirs[n++], PMIX_NSPACE, nspace, PMIX_STRING);

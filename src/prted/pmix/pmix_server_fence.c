@@ -267,10 +267,11 @@ static void dmodex_req(int sd, short args, void *cbdata)
         if (NULL == r->mdxcbfunc) {
             continue;
         }
-        if (PMIX_CHECK_PROCID(&r->tproc, &req->tproc) &&
+        if (prte_pmix_server_same_target(&r->tproc, &req->tproc) &&
             prte_pmix_server_same_requester(r->info, r->ninfo, req->info, req->ninfo)) {
-            /* save the request in the array until the
-             * data is returned */
+            /* save the request in the array until the data is returned, by
+             * the daemon that was asked for it */
+            req->proxy = r->proxy;
             prte_pmix_server_req_track(req, PRTE_PMIX_SERVER_REQ_DMODEX);
             return;
         }

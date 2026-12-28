@@ -410,7 +410,11 @@ pmix_status_t prte_ds_lookup(pmix_proc_t *sender, int room_number,
                 gid = info[n].value.data.uint32;
             } else if (PMIx_Check_key(info[n].key, PMIX_TIMEOUT)) {
                 if (PMIX_SUCCESS != PMIx_Value_get_number(&info[n].value, &timeout, PMIX_INT)) {
-                    timeout = 0;
+                    /* taken for none, the lookup would wait with no limit */
+                    PMIX_ERROR_LOG(PMIX_ERR_BAD_PARAM);
+                    PMIX_INFO_FREE(info, ninfo);
+                    PMIx_Argv_free(keys);
+                    return PMIX_ERR_BAD_PARAM;
                 }
             } else if (PMIx_Check_key(info[n].key, PMIX_WAIT)) {
                 /* flag that we wait until the data is present.  The value

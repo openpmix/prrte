@@ -2119,6 +2119,22 @@ static int test_data_server_cap(void)
     ((prte_ds_usage_t *) pmix_list_get_first(&prte_data_store.usage))->bytes -= fresh->nbytes;
     fresh->nbytes = 0;
 
+    /* one that could never be stored is to displace nothing */
+    prte_data_store.max_size = 8;
+    CHECK("cap: an item over the whole limit cannot fit", !prte_ds_could_fit(fresh));
+    CHECK("cap: ...so no room is made for it", !prte_ds_make_room(fresh));
+    CHECK("cap: ...and what was stored still is",
+          old == pmix_pointer_array_get_item(&prte_data_store.store, 0));
+    prte_data_store.max_size = 0;
+    CHECK("cap: with no limit anything fits", prte_ds_could_fit(fresh));
+    prte_data_store.max_size = old->nbytes + 1024;
+    CHECK("cap: an item within the limit fits", prte_ds_could_fit(fresh));
+    prte_data_store.max_size = saved;
+    prte_ds_charge(fresh);
+    prte_data_store.max_size = old->nbytes + fresh->nbytes - 1;
+    ((prte_ds_usage_t *) pmix_list_get_first(&prte_data_store.usage))->bytes -= fresh->nbytes;
+    fresh->nbytes = 0;
+
     CHECK("cap: room is made by evicting the user's only item",
           prte_ds_make_room(fresh));
     CHECK("cap: ...which has left the store",

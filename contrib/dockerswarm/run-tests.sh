@@ -4782,6 +4782,54 @@ test_session() {
                     && ok "...while another session's key beside it was untouched" \
                     || bad "the teardown took data belonging to another session: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
             fi
+
+            # The same for a key published for its own node alone, which is in
+            # the store of that node's daemon and not in the master's - and only
+            # the master knows when a session ends.  Rank 1 looks it up while
+            # the session stands, as nothing outside may run on node4 then.
+            ON 4 'rm -f /tmp/sesslocal.out' >/dev/null 2>&1
+            out=$(RUN "timeout 60 $SESSCTL instantiate 4245 --hosts node4:2 --np 2 \
+                           -- sh -c 'if [ \$PMIX_RANK = 0 ]; then exec $DS persist prte.test.sess.node kept session 200 local; fi; sleep 4; $DS lookup prte.test.sess.node 15 local > /tmp/sesslocal.out; sleep 200'" 2>&1)
+            sleep 10
+            if ! ON 4 'grep -q "^FOUND prte.test.sess.node kept" /tmp/sesslocal.out'; then
+                bad "a key published for node4 alone was not there: $(echo "$out" | tr '\n' ' ' | tail -c 200) $(ON 4 'cat /tmp/sesslocal.out' 2>&1 | tr '\n' ' ' | tail -c 200)"
+            else
+                RUN "timeout 60 $SESSCTL terminate 4245" >/dev/null 2>&1
+                sleep 6
+                out=$(PRUN "--host node4:1 -n 1 $DS lookup prte.test.sess.node 15 local" 2>&1)
+                if echo "$out" | grep -q '^FOUND prte.test.sess.node'; then
+                    bad "SESSION data for one node outlived its session: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+                elif echo "$out" | grep -q '^STATUS '; then
+                    ok "SESSION data published for one node went with its session too"
+                else
+                    bad "could not look for the key after the session ended: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+                fi
+            fi
+            ON 4 'rm -f /tmp/sesslocal.out' >/dev/null 2>&1
+        fi
+
+        banner "session: a time limit given at instantiation ends the session"
+        # PMIX_ALLOC_TIME_LIMIT was read and then never applied, so a session
+        # instantiated with one stayed until it was terminated.
+        if ! pmix_attr PMIX_ALLOC_TIME_LIMIT; then
+            skp "a session's time limit: this PMIx has no PMIX_ALLOC_TIME_LIMIT"
+        else
+            out=$(RUN "timeout 60 $SESSCTL instantiate 4246 --hosts node3:2 --time 60 --time-limit 60" 2>&1)
+            echo "$out" | grep -q 'PMIX_ERR_BAD_PARAM' \
+                && ok "an instantiation giving two time limits is refused" \
+                || bad "two time limits were not refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            out=$(RUN "timeout 60 $SESSCTL instantiate 4247 --hosts node3:2 --time-limit 8" 2>&1)
+            echo "$out" | grep -q PMIX_SUCCESS \
+                || bad "could not instantiate session 4247: $(echo "$out" | tr '\n' ' ' | tail -c 200)"
+            out=$(PRUN '--host node3:1 -n 1 hostname' 2>&1)
+            echo "$out" | grep -q '^node3$' \
+                && bad "session 4247 does not hold its node" \
+                || ok "a session with a limit of 8 seconds holds its node"
+            sleep 12
+            out=$(PRUN '--host node3:1 -n 1 hostname' 2>&1)
+            echo "$out" | grep -q '^node3$' \
+                && ok "...and has ended when they are over" \
+                || bad "session 4247 outlived its limit: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
         fi
 
         banner "session: a fixed-size DVM keeps the nodes a session gives back"
@@ -13086,6 +13134,116 @@ phase() {
 # reaches further than its neighbours.
 have_nodes() { [ "${1:-1}" -le "$NNODES" ]; }
 
+# Requests that one daemon takes and another has to act on.
+test_requests_between_daemons() {
+    local n uri ns out via rc_master rc_other
+
+    banner "prted: a cancelled job is reported as cancelled, whichever daemon took the request"
+    # What a job is reported to have ended with is decided on the master, from a
+    # mark that the daemon taking the request put on its own copy of the job.
+    # Through any other daemon the job was reported with the exit status of the
+    # signal that ended it.
+    cleanup_swarm
+    if ! RUN "test -x $ROLETOOL"; then
+        skp "roletool not installed -- re-run ./build.sh"
+    elif ! prted_dvm_start 'node1:4,node2:4,node3:4'; then
+        bad "could not start a DVM for the cancel test"
+    else
+        uri=$(RUN "head -1 $PRTED_URI" 2>/dev/null | tr -d '\r\n')
+        for n in 1 2 3; do ON $n 'printf "#!/bin/sh\necho NS=\$PMIX_NAMESPACE\nexec sleep 120\n" > /tmp/cancelme.sh && chmod +x /tmp/cancelme.sh'; done
+        for via in master other; do
+            RUN "rm -f /tmp/cancel.out; (timeout 90 prun --dvm-uri file:$PRTED_URI --host node3:1 -n 1 /tmp/cancelme.sh > /tmp/cancel.out 2>&1; echo RC=\$? >> /tmp/cancel.out) > /dev/null 2>&1 &"
+            n=0
+            while [ "$n" -lt 20 ]; do
+                ns=$(RUN 'sed -n "s/^NS=//p" /tmp/cancel.out 2>/dev/null' | tr -d '\r' | head -1)
+                [ -n "$ns" ] && break
+                sleep 1; n=$((n+1))
+            done
+            if [ "$via" = master ]; then
+                out=$(RUN "timeout 60 $ROLETOOL '$uri' kill '$ns:*'" 2>&1)
+            else
+                out=$(ONT 2 "timeout 60 $ROLETOOL - kill '$ns:*'" 2>&1)
+            fi
+            echo "$out" | grep -q 'ROLE KILL PMIX_SUCCESS' \
+                || bad "the cancel through the $via daemon was refused: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            n=0
+            while [ "$n" -lt 30 ]; do
+                RUN 'grep -q "^RC=" /tmp/cancel.out' >/dev/null 2>&1 && break
+                sleep 1; n=$((n+1))
+            done
+            out=$(RUN 'sed -e /^NS=/d /tmp/cancel.out' | tr -d '\r')
+            out=$(echo "$out" | sed "s/$ns/JOB/g")
+            if [ "$via" = master ]; then
+                rc_master=$out
+            else
+                rc_other=$out
+            fi
+        done
+        if [ -n "$rc_master" ] && [ "$rc_master" = "$rc_other" ]; then
+            ok "a job cancelled through node2's daemon ends as one cancelled through the master does"
+        else
+            bad "cancelled through the master: '$(echo "$rc_master" | tr '\n' ' ' | tail -c 200)'; through node2: '$(echo "$rc_other" | tr '\n' ' ' | tail -c 200)'"
+        fi
+        RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+        for n in 1 2 3; do ON $n 'rm -f /tmp/cancelme.sh /tmp/cancel.out'; kill_stray "$n" sleep; done
+    fi
+    cleanup_swarm
+
+    banner "prted: a request for a process's data is answered when its daemon is lost"
+    # node2 asks node3's daemon for something its process never publishes, and
+    # that daemon dies.  Nothing else will ever answer.  The job is recoverable,
+    # so that it stays and does not take the request with it.
+    if ! RUN "test -x $ROLETOOL"; then
+        skp "roletool not installed -- re-run ./build.sh"
+    elif ! prted_dvm_start 'node1:2,node2:2,node3:2,node4:2'; then
+        bad "could not start a DVM for the lost-daemon request test"
+    else
+        PRUN_BG /tmp/lostget.out "--rtos recoverable --host node3:1,node4:1 -n 2 --map-by node sh -c 'echo NS=\$PMIX_NAMESPACE; exec sleep 100'"
+        sleep 6
+        ns=$(RUN 'sed -n "s/^NS=//p" /tmp/lostget.out' | tr -d '\r' | head -1)
+        ONT 2 "rm -f /tmp/lostget2.out; (timeout 60 $ROLETOOL - get '$ns' 0 prte.test.never 0 > /tmp/lostget2.out 2>&1; echo RC=\$? >> /tmp/lostget2.out) > /dev/null 2>&1 &"
+        sleep 5
+        if [ -z "$ns" ] || ON 2 'grep -q "^RC=" /tmp/lostget2.out'; then
+            bad "the request did not wait: ns '$ns', $(ON 2 'cat /tmp/lostget2.out' 2>&1 | tr '\n' ' ' | tail -c 250)"
+        else
+            ON 3 'pkill -9 -x prted' >/dev/null 2>&1
+            n=0
+            while [ "$n" -lt 25 ]; do
+                ON 2 'grep -q "^RC=" /tmp/lostget2.out' >/dev/null 2>&1 && break
+                sleep 1; n=$((n+1))
+            done
+            out=$(ON 2 'cat /tmp/lostget2.out' 2>&1 | tr -d '\r')
+            if echo "$out" | grep -q '^RC=' && ! echo "$out" | grep -q '^RC=124'; then
+                ok "the request was answered ${n}s after the daemon was killed ($(echo "$out" | sed -n 's/^ROLE GET //p' | head -1))"
+            else
+                bad "the request still waits after ${n}s: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+            fi
+        fi
+        RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+        for n in 1 2 3 4; do ON $n 'rm -f /tmp/lostget.out /tmp/lostget2.out'; kill_stray "$n" sleep; done
+    fi
+    cleanup_swarm
+
+    banner "data server: a process that takes back everything takes back what is kept on its node"
+    if ! RUN "test -x $DS"; then
+        skp "dataserver client not installed -- re-run ./build.sh"
+    elif ! prted_dvm_start 'node1:2,node2:2'; then
+        bad "could not start a DVM for the unpublish-everything test"
+    else
+        out=$(PRUN "--host node2:1 -n 1 $DS unpuball prte.test.all" 2>&1)
+        n=$(echo "$out" | grep -c '^PUBLISHED prte.test.all')
+        if [ "$n" = 2 ] && echo "$out" | grep -q '^UNPUBLISHEDALL PMIX_SUCCESS'; then
+            echo "$out" | grep -q '^FOUND' \
+                && bad "something it published is still there: $(echo "$out" | tr '\n' ' ' | tail -c 250)" \
+                || ok "neither what was kept on its node nor what the master held is left"
+        else
+            bad "the publishes or the unpublish failed: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        fi
+        RUN 'timeout -k 5 30 pterm' >/dev/null 2>&1
+    fi
+    cleanup_swarm
+}
+
 test_linux() {
     # Which world are we in?  Everything below this line is identical for
     # both: the cases speak in logical node names and reach them through the
@@ -15631,6 +15789,8 @@ QEOF
     phase test_pmix
 
     phase test_prted
+
+    phase test_requests_between_daemons
 
     phase test_session
 

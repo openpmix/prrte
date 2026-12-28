@@ -430,8 +430,30 @@ static int test_xfer_job_info(void)
     uint32_t u32, *u32ptr;
     pmix_envar_t envt;
     prte_attribute_t *attr;
-    size_t nenvars;
+    size_t nenvars, k;
     bool found_app, flag;
+    struct {
+        const char *what;
+        const char *key;
+        const char *value;
+        bool good;
+    } readable[] = {
+        {"xfer/stdin-all", PMIX_STDIN_TGT, "all", true},
+        {"xfer/stdin-none", PMIX_STDIN_TGT, "none", true},
+        {"xfer/stdin-rank", PMIX_STDIN_TGT, "3", true},
+        {"xfer/stdin-word", PMIX_STDIN_TGT, "rank0", false},
+        {"xfer/stdin-trailing", PMIX_STDIN_TGT, "3x", false},
+        {"xfer/stdin-negative", PMIX_STDIN_TGT, "-1", false},
+        {"xfer/stdin-empty", PMIX_STDIN_TGT, "", false},
+        {"xfer/stdin-too-big", PMIX_STDIN_TGT, "4294967296", false},
+        {"xfer/time-seconds", PMIX_JOB_TIMEOUT, "90", true},
+        {"xfer/time-fields", PMIX_JOB_TIMEOUT, "1:30:00", true},
+        {"xfer/time-unit", PMIX_JOB_TIMEOUT, "5s", true},
+        {"xfer/time-word", PMIX_JOB_TIMEOUT, "soon", false},
+        {"xfer/time-bad-field", PMIX_JOB_TIMEOUT, "1:x", false},
+        {"xfer/time-empty", PMIX_JOB_TIMEOUT, "", false},
+        {"xfer/spawn-time-word", PMIX_SPAWN_TIMEOUT, "soon", false},
+    };
 
     /* a boolean directive lands as a job attribute */
     jdata = fresh_job();
@@ -657,6 +679,19 @@ static int test_xfer_job_info(void)
     PMIX_INFO_DESTRUCT(&info[0]);
     PMIX_RELEASE(jdata);
 
+    /* a value that cannot be read is refused, and never taken for another
+     * one: "rank0" was rank 0, and a time that is no number was no limit */
+    {
+        for (k = 0; k < sizeof(readable) / sizeof(readable[0]); k++) {
+            jdata = fresh_job();
+            PMIX_INFO_LOAD(&info[0], readable[k].key, readable[k].value, PMIX_STRING);
+            CHECK(readable[k].what,
+                  readable[k].good == (PRTE_SUCCESS == prte_pmix_xfer_job_info(jdata, info, 1)));
+            PMIX_INFO_DESTRUCT(&info[0]);
+            PMIX_RELEASE(jdata);
+        }
+    }
+
     jdata = fresh_job();
     /* from the DVM itself, so that it is the value that is judged */
     PMIX_XFER_PROCID(&jdata->originator, PRTE_PROC_MY_NAME);
@@ -780,6 +815,9 @@ static int test_xfer_app(void)
     prte_job_t *jdata;
     prte_app_context_t *app;
     pmix_app_t papp;
+    const char *spelled[] = {"2:node", "ppr:2:node", "2:node:pe=4"};
+    const char *unread[] = {"2", "ppr:2", "node:2", "ppr:node:2", ""};
+    char *pattern = NULL;
 
     /* the ordinary case: cmd, argv and maxprocs come across */
     jdata = fresh_job();
@@ -976,6 +1014,42 @@ static int test_xfer_app(void)
         CHECK("app/ppr-pe-value", 4 == pes);
         PMIX_APP_DESTRUCT(&papp);
         PMIX_RELEASE(jdata);
+
+        /* the whole job's pattern is spelled without the leading "ppr", and
+         * an app's may be too */
+        for (b = 0; b < sizeof(spelled) / sizeof(spelled[0]); b++) {
+            pattern = NULL;
+            jdata = fresh_job();
+            PMIX_APP_CONSTRUCT(&papp);
+            papp.cmd = strdup("hostname");
+            papp.maxprocs = 1;
+            PMIX_INFO_CREATE(papp.info, 1);
+            papp.ninfo = 1;
+            PMIX_INFO_LOAD(&papp.info[0], PMIX_PPR, spelled[b], PMIX_STRING);
+            CHECK(spelled[b], PRTE_SUCCESS == prte_pmix_xfer_app(jdata, &papp));
+            app = (prte_app_context_t *) pmix_pointer_array_get_item(jdata->apps, 0);
+            CHECK("app/ppr-pattern",
+                  NULL != app &&
+                  prte_get_attribute(&app->attributes, PRTE_APP_PPR, (void **) &pattern,
+                                     PMIX_STRING) &&
+                  0 == strcmp(pattern, "2:node"));
+            free(pattern);
+            PMIX_APP_DESTRUCT(&papp);
+            PMIX_RELEASE(jdata);
+        }
+        for (b = 0; b < sizeof(unread) / sizeof(unread[0]); b++) {
+            jdata = fresh_job();
+            PMIX_APP_CONSTRUCT(&papp);
+            papp.cmd = strdup("hostname");
+            papp.maxprocs = 1;
+            PMIX_INFO_CREATE(papp.info, 1);
+            papp.ninfo = 1;
+            PMIX_INFO_LOAD(&papp.info[0], PMIX_PPR, unread[b], PMIX_STRING);
+            CHECK("app/ppr-unreadable-refused",
+                  PRTE_SUCCESS != prte_pmix_xfer_app(jdata, &papp));
+            PMIX_APP_DESTRUCT(&papp);
+            PMIX_RELEASE(jdata);
+        }
     }
 
     return failures;
@@ -7748,7 +7822,11 @@ static int test_dmodex_requester(void)
     prte_proc_t *proc, *dmn;
     prte_node_t *node;
     uint32_t owner = ACC_OWNER;
-    size_t n;
+    size_t n, m;
+    pmix_proc_t wild;
+    pmix_rank_t gone[2] = {4242, 0}, parent = 0;
+    prte_pmix_server_req_t *req = NULL;
+    int i;
     struct {
         const char *what;
         uint32_t uid;
@@ -7833,6 +7911,54 @@ static int test_dmodex_requester(void)
     for (n = 0; n < DMDX_NREQ; n++) {
         for (size_t k = 0; k < 4; k++) {
             PMIX_INFO_DESTRUCT(&info[n][k]);
+        }
+    }
+
+    /* a request for one rank is not completed by the answer for another, nor
+     * by one for the job's data */
+    {
+        parent = proc->parent;
+        PMIX_LOAD_PROCID(&wild, target.nspace, PMIX_RANK_WILDCARD);
+        CHECK("dmdx/same-target",
+              prte_pmix_server_same_target(&target, &target) &&
+              prte_pmix_server_same_target(&wild, &wild) &&
+              !prte_pmix_server_same_target(&target, &wild) &&
+              !prte_pmix_server_same_target(&wild, &target));
+
+        memset(dmdx_calls, 0, sizeof(dmdx_calls));
+        (void) dmdx_ident(info[0], ACC_STRANGER, tool, PMIX_HOSTNAME);
+        (void) dmdx_ident(info[1], ACC_STRANGER, tool, PMIX_HOSTNAME);
+        (void) pmix_server_dmodex_req_fn(&target, info[0], 4, dmdx_cbfunc, (void *) 0);
+        dmdx_spin();
+        /* as if daemon 7 had the process and had been asked: a second request
+         * from the same requester then waits for the same answer */
+        for (i = 0; i < prte_pmix_server_globals.local_reqs.size; i++) {
+            req = prte_pmix_server_req_find(i, PRTE_PMIX_SERVER_REQ_DMODEX);
+            if (NULL != req) {
+                req->proxy.rank = 7;
+            }
+        }
+        proc->parent = 7;
+        (void) pmix_server_dmodex_req_fn(&target, info[1], 4, dmdx_cbfunc,
+                                         (void *) (intptr_t) 1);
+        dmdx_spin();
+        proc->parent = parent;
+        CHECK("dmdx/both-waiting", 2 == dmdx_tracked());
+        prte_pmix_server_dmdx_daemons_lost(gone, 1);
+        dmdx_spin();
+        CHECK("the loss of some other daemon answers nothing",
+              0 == dmdx_calls[0] && 0 == dmdx_calls[1] && 2 == dmdx_tracked());
+        gone[1] = 7;
+        prte_pmix_server_dmdx_daemons_lost(gone, 2);
+        dmdx_spin();
+        CHECK("the loss of the hosting daemon answers every request it had",
+              1 == dmdx_calls[0] && 1 == dmdx_calls[1] &&
+              PMIX_ERR_UNREACH == dmdx_status[0] && PMIX_ERR_UNREACH == dmdx_status[1] &&
+              0 == dmdx_tracked());
+        for (n = 0; n < 2; n++) {
+            for (m = 0; m < 4; m++) {
+                PMIX_INFO_DESTRUCT(&info[n][m]);
+            }
         }
     }
 

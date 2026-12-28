@@ -91,6 +91,9 @@ typedef uint8_t prte_daemon_cmd_flag_t;
 
 #define PRTE_DAEMON_SHRINK_CMD (prte_daemon_cmd_flag_t) 35
 
+/* a session has ended - drop what was published to last as long as it did */
+#define PRTE_DAEMON_SESSION_ENDED_CMD (prte_daemon_cmd_flag_t) 36
+
 /*
  * Identifies which point in the child's setup/exec sequence failed. The
  * child code that runs between fork() and execve() must be

@@ -425,6 +425,7 @@ int main(int argc, char **argv)
     uint64_t ncpus = 1;
     lock_t lock;
     bool flag = true;
+    int limit = 0;
 
     if (3 > argc) {
         usage(argv[0]);
@@ -473,7 +474,7 @@ int main(int argc, char **argv)
         (0 == strcmp(op, "alloc-reqid") && 6 != argc) ||
         (0 == strcmp(op, "alloc-extend-reqid") && 5 != argc) ||
         (0 == strcmp(op, "alloc-watch") && 4 != argc) ||
-        (0 == strcmp(op, "get") && 6 != argc) ||
+        (0 == strcmp(op, "get") && 6 != argc && 7 != argc) ||
         ((0 == strcmp(op, "warn") || 0 == strcmp(op, "sched-warn")) && 4 != argc) ||
         (0 == strcmp(op, "spawn-leave") && 5 > argc)) {
         usage(argv[0]);
@@ -574,11 +575,12 @@ int main(int argc, char **argv)
 
     } else if (0 == strcmp(op, "get")) {
         pmix_value_t *val = NULL;
-        int limit = 10;
 
+        limit = (7 == argc) ? atoi(argv[6]) : 10;
         PMIX_LOAD_PROCID(&parent, argv[3], (pmix_rank_t) strtoul(argv[4], NULL, 10));
         PMIX_INFO_LOAD(&jinfo[0], PMIX_TIMEOUT, &limit, PMIX_INT);
-        rc = PMIx_Get(&parent, argv[5], jinfo, 1, &val);
+        /* no limit is the absence of one, as a caller that gives none has it */
+        rc = PMIx_Get(&parent, argv[5], jinfo, (0 < limit) ? 1 : 0, &val);
         PMIX_INFO_DESTRUCT(&jinfo[0]);
         printf("ROLE GET %s\n", PMIx_Error_string(rc));
         if (NULL != val) {

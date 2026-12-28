@@ -315,6 +315,7 @@ a string in `get_prted_comm_cmd_str()`.
 | `DEFINE_PSET` / `DELETE_PSET` | Record or forget a process set, and tell the local PMIx server. The master did both before it broadcast, so it skips them here: by now it may have changed the set again. |
 | `EXIT_CMD` | Orderly shutdown once our children and routing children are gone. |
 | `HALT_VM_CMD` | Abnormal shutdown; notify attached tools, then terminate. |
+| `SESSION_ENDED_CMD` | A session has ended; drop what our own data store held for as long as it lasted. The master did so before it broadcast. |
 | `SHRINK_CMD` | We are being removed from the DVM (see below). |
 | `DVM_CLEANUP_JOB_CMD` | A job finished; end the collectives waiting for it, deregister its nspace and clear pending server ops. Sent under `prterun` too while another job runs. |
 | `GET_STACK_TRACES` | Run `gstack` on each local proc of a job and ship the output to the HNP. |

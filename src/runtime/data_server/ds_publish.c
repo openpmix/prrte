@@ -532,7 +532,10 @@ pmix_status_t prte_ds_publish(pmix_proc_t *sender,
             PMIX_RELEASE(data);
             return PMIX_ERR_DUPLICATE_KEY;
         }
-        drop_prior(&rq, data);
+        if (prte_ds_could_fit(data)) {
+            drop_prior(&rq, data);
+        }
+        /* else it is refused below, and what it was to replace stays */
     }
     PMIX_DESTRUCT(&rq);
 

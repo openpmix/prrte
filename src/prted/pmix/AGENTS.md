@@ -235,7 +235,9 @@ monitor/tool-connect. The dmodex de-duplication loop in
 `pmix_server_fence.c` had exactly this bug: a `PMIX_RANK_WILDCARD`
 job-level fetch matched the first unrelated entry in the array, got
 parked as "already requested", and was never answered. Compare `tproc`
-against `tproc`.
+against `tproc`, and with `prte_pmix_server_same_target()`, which takes a
+wildcard rank for the target it is - the job's data - and not for a match with
+every rank of the job.
 
 **...and then screen the entries that name no target at all.** Comparing
 `tproc` against `tproc` is only half of it, because a great many requests
@@ -378,6 +380,20 @@ and the ones ras files for an allocation it makes - is filed `LOCAL`, which
 no answer from the wire may complete. If you add an operation, give it a kind
 and look it up by that kind. `test_request_kinds` sends each answer to a room
 holding another kind of request.
+
+**A request waiting on another daemon has to survive that daemon.** A dmodex
+request records the daemon it was sent to in `proxy`, and one parked behind an
+identical request takes that one's. When daemons fail,
+`prte_pmix_server_fault_handler()` has `prte_pmix_server_dmdx_daemons_lost()`
+answer those that were waiting on one of them with `PMIX_ERR_UNREACH`; nothing
+else ever would. For the same reason an answer or a report that somebody waits
+for goes by `PRTE_RML_RELIABLE_SEND`: a message sent with `PRTE_RML_SEND` is
+gone if a daemon that relays it dies.
+
+**A slot is cleared only by the request that is in it.** `local_index` is -1
+until a request is tracked and again once its slot has been given up, and
+`_req_release()` leaves the array alone then. Rooms are reused at once, so
+clearing one twice took out whichever request had it next.
 
 **Two request arrays, two meanings.** `local_reqs` holds requests *we*
 originated and are waiting on; `remote_reqs` holds requests *a peer*
@@ -1393,6 +1409,13 @@ onto PRRTE job and app attributes. Notes for extending them:
   string faults *inside PMIx*. Each of these faulted the daemon the spawn
   request arrived at, which is why `test_xfer_job_info` now pins each of
   them.
+- **...and one that cannot be read is refused, not read as something else.**
+  `strtoul()` makes rank 0 of any word, and `PMIX_CONVERT_TIME` makes no limit
+  at all of a time that is not a number. `PMIX_STDIN_TGT` must be "all",
+  "none" or a whole rank; a time string must pass
+  `prte_pmix_server_time_readable()`; a per-app `PMIX_PPR` must hold a count
+  and an object, with or without the leading "ppr". Each reports
+  `spawn-value-unreadable`.
 - **Read a number with `PMIx_Value_get_number()`, never off a fixed union
   member.** `u16 = info->value.data.uint32` reads four bytes of a union the
   caller may have filled with two, which the truncation back to `uint16_t`
