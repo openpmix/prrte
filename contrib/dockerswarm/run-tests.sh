@@ -12391,6 +12391,28 @@ test_preload_dvm() {
     fi
     cleanup_swarm
 
+    banner "filem: a file no daemon has room to stage ends the job, saying why"
+    # Every daemon reports that it could not stage the file as soon as a
+    # write fails, which is before the master has read the file to its end.
+    # The session directories are put in /dev/shm, which a container has 64MB
+    # of; a node with a large one is not filled for this.
+    sz=$(RUN 'df -Pk /dev/shm | tail -1' | awk '{print $2}')
+    if [ "${sz:-0}" -gt 0 ] && [ "$sz" -le 131072 ]; then
+        RUN "head -c $((sz * 1024 * 3 / 2)) /dev/zero > /tmp/toobig.dat" >/dev/null 2>&1
+        out=$(RUN 'cd /tmp && timeout -k 5 60 prterun --prtemca prte_tmpdir_base /dev/shm --host node2:1,node3:1 \
+                     -n 2 --map-by node --preload-files toobig.dat hostname' 2>&1); rc=$?
+        [ "$rc" != 0 ] && [ "$rc" != 124 ] && [ "$rc" != 137 ] \
+            && ok "the job ended" \
+            || bad "a file that could not be staged left rc=$rc: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        echo "$out" | grep -q 'No space left on device' \
+            && ok "...and says what was wrong" \
+            || bad "no reason given: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        RUN 'rm -f /tmp/toobig.dat' >/dev/null 2>&1
+    else
+        skp "/dev/shm is ${sz:-missing} KB - not filling it"
+    fi
+    cleanup_swarm
+
     banner "filem: a file can be staged once daemons have left and others joined"
     # Staging waits for every daemon to answer.  The one a shrink takes out
     # leaves a hole in the ranks, and a grow after it must not have staging
@@ -13592,6 +13614,18 @@ gcc -o /root/staged_marker /root/staged_marker.c' >/dev/null 2>&1
 
 
     stdin_flow_per_job_case
+    cleanup_swarm
+
+    banner "iof: --stdin all, and one remote proc closes its stdin"
+    # The daemon whose proc went away used to say it was behind for good,
+    # which paused the stdin of every other proc of the job.
+    RUN 'head -c 8000000 /dev/zero > /tmp/stdin_all.in' >/dev/null 2>&1
+    out=$(RUN 'cd /tmp && timeout -k 5 60 prterun --host node2:1,node3:1 -n 2 --map-by node --stdin all \
+                 sh -c "if [ \$PMIX_RANK = 1 ]; then exec 0<&-; else echo got \$(wc -c); fi" < /tmp/stdin_all.in' 2>&1); rc=$?
+    [ "$rc" = 0 ] && echo "$out" | grep -q 'got 8000000' \
+        && ok "the other proc got all of the input" \
+        || bad "rc=$rc: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    RUN 'rm -f /tmp/stdin_all.in' >/dev/null 2>&1
     cleanup_swarm
 
     banner "iof: stdin forwarded to a REMOTE proc (HNP -> prted -> proc)"

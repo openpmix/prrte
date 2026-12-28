@@ -390,7 +390,7 @@ static char *dump_job(prte_job_t *job)
 
 char *prte_dump_aborted_procs(prte_job_t *jdata)
 {
-    prte_job_t *job, *launcher;
+    prte_job_t *job;
     char *output = NULL;
 
     /* if we already reported it, then don't do it again */
@@ -399,33 +399,12 @@ char *prte_dump_aborted_procs(prte_job_t *jdata)
     }
     PRTE_FLAG_SET(jdata, PRTE_JOB_FLAG_ERR_REPORTED);
 
-    /* The launcher is only wanted so we can search its children for the job
-     * that failed; if it is gone, fall back to the job we were handed. Its
-     * absence is routine - a spawned job outlives its parent by default, and
-     * the parent's job object is released as soon as the parent completes. */
-    if (PMIX_NSPACE_INVALID(jdata->launcher)) {
-        launcher = jdata;
-    } else {
-        launcher = prte_get_job_data_object(jdata->launcher);
-        if (NULL == launcher) {
-            PMIX_OUTPUT_VERBOSE((2, prte_state_base_framework.framework_output,
-                                 "%s prte_dump_aborted_procs: launcher %s of job %s is gone - "
-                                 "reporting on that job directly",
-                                 PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
-                                 PRTE_JOBID_PRINT(jdata->launcher),
-                                 PRTE_JOBID_PRINT(jdata->nspace)));
-            launcher = jdata;
-        }
-    }
-
-    /* cycle thru all the children of this launcher to find the
-     * one that caused the error */
-    /* if this is a non-persistent job, it won't have any child
-     * jobs, so look at it directly */
-    if (0 == pmix_list_get_size(&launcher->children)) {
-        output = dump_job(jdata);
-    } else {
-        PMIX_LIST_FOREACH(job, &launcher->children, prte_job_t)
+    /* what happened to the job itself. Only if there is nothing to say of
+     * that can one of the jobs it spawned be the reason it ended. The other
+     * jobs its own parent spawned are not: each is reported when it ends */
+    output = dump_job(jdata);
+    if (NULL == output) {
+        PMIX_LIST_FOREACH(job, &jdata->children, prte_job_t)
         {
             output = dump_job(job);
             if (NULL != output) {

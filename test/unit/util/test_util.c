@@ -1783,6 +1783,82 @@ static int test_hostfile_scale(void)
     }
     return failures;
 }
+/*
+ * A DVM held to prte_max_vm_size leaves nodes of the allocation without a
+ * daemon. A job whose hostfile or --host names one of them runs on the rest;
+ * one that names a node that was never allocated is still refused.
+ */
+static int test_vm_size_filter(void)
+{
+    int failures = 0, rc = 0, n, saved = prte_max_vm_size;
+    prte_node_t *nd[2];
+    pmix_list_t *list = NULL;
+    char path[256], *spec = NULL;
+    const char *names[2] = {"unittest-vm-n01", "unittest-vm-n02"};
+    int pass;
+
+    for (n = 0; n < 2; n++) {
+        nd[n] = PMIX_NEW(prte_node_t);
+        nd[n]->name = strdup(names[n]);
+        nd[n]->index = pmix_pointer_array_add(prte_node_pool, nd[n]);
+    }
+    nd[0]->daemon = PMIX_NEW(prte_proc_t);
+
+    /* with no limit set, then with one */
+    for (pass = 0; pass < 2; pass++) {
+        prte_max_vm_size = (0 == pass) ? -1 : 1;
+
+        list = PMIX_NEW(pmix_list_t);
+        PMIX_RETAIN(nd[0]);
+        pmix_list_append(list, &nd[0]->super);
+        if (NULL == write_hostfile("unittest-vm-n01\nunittest-vm-n02\n", path, sizeof(path))) {
+            fprintf(stderr, "FAIL [vm_size]: could not write a temp hostfile\n");
+            PMIX_LIST_RELEASE(list);
+            failures++;
+            break;
+        }
+        rc = prte_util_filter_hostfile_nodes(list, path, true, NULL, 0);
+        unlink(path);
+        CHECK("vm_size: hostfile", (1 == pass) == (PRTE_SUCCESS == rc));
+        CHECK("vm_size: hostfile keeps the node in the DVM",
+              0 == pass || 1 == pmix_list_get_size(list));
+        PMIX_LIST_RELEASE(list);
+
+        list = PMIX_NEW(pmix_list_t);
+        PMIX_RETAIN(nd[0]);
+        pmix_list_append(list, &nd[0]->super);
+        spec = strdup("unittest-vm-n01:1,unittest-vm-n02:1");
+        rc = prte_util_filter_dash_host_nodes(list, spec, true, NULL, 0);
+        free(spec);
+        CHECK("vm_size: --host", (1 == pass) == (PRTE_SUCCESS == rc));
+        CHECK("vm_size: --host keeps the node in the DVM",
+              0 == pass || 1 == pmix_list_get_size(list));
+        PMIX_LIST_RELEASE(list);
+
+        list = PMIX_NEW(pmix_list_t);
+        PMIX_RETAIN(nd[0]);
+        pmix_list_append(list, &nd[0]->super);
+        spec = strdup("unittest-vm-n01:1,unittest-vm-n03:1");
+        rc = prte_util_filter_dash_host_nodes(list, spec, true, NULL, 0);
+        free(spec);
+        CHECK("vm_size: a node never allocated is refused", PRTE_SUCCESS != rc);
+        CHECK("vm_size: and the one that matched is let go of",
+              1 == nd[0]->super.super.obj_reference_count);
+        PMIX_LIST_RELEASE(list);
+    }
+    prte_max_vm_size = saved;
+    PMIX_RELEASE(nd[0]->daemon);
+    nd[0]->daemon = NULL;
+    for (n = 0; n < 2; n++) {
+        pmix_pointer_array_set_item(prte_node_pool, nd[n]->index, NULL);
+        PMIX_RELEASE(nd[n]);
+    }
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_vm_size_filter\n");
+    }
+    return failures;
+}
+
 
 static int test_sys_limits(void)
 {
@@ -1800,6 +1876,12 @@ static int test_sys_limits(void)
     rc = prte_util_init_sys_limits(&errmsg);
     CHECK("a non-numeric limit is refused", PRTE_SUCCESS != rc);
     CHECK("...and explains why", NULL != errmsg);
+    free(errmsg);
+
+    prte_set_max_sys_limits = ":";
+    errmsg = NULL;
+    rc = prte_util_init_sys_limits(&errmsg);
+    CHECK("a limit with no name is refused", PRTE_SUCCESS != rc && NULL != errmsg);
     free(errmsg);
 
     prte_set_max_sys_limits = "openfiles:-4";
@@ -2715,6 +2797,7 @@ int main(void)
     failures += test_node_names_and_xml();
     failures += test_hostfile();
     failures += test_filter_empty();
+    failures += test_vm_size_filter();
     failures += test_hostname_domain();
     failures += test_hostfile_scale();
     failures += test_textfile();

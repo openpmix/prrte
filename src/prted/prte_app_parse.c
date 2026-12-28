@@ -907,6 +907,116 @@ static int hoist_job_option(pmix_list_t *apps, pmix_cli_result_t *results,
     return rc;
 }
 
+/* The options that describe the job as a whole, or the DVM started to run
+ * it, and that take one value. "--output", "--display" and "--rtos" do too,
+ * but are lists of directives, which prte_parse_locals() merges. */
+static const char *job_wide_options[] = {
+    PRTE_CLI_TIMEOUT,
+    PRTE_CLI_SPAWN_TIMEOUT,
+    PRTE_CLI_STACK_TRACES,
+    PRTE_CLI_REPORT_STATE,
+    PRTE_CLI_STDIN,
+    PRTE_CLI_EXEC_AGENT,
+    PRTE_CLI_XTERM,
+    PRTE_CLI_STOP_ON_EXEC,
+    PRTE_CLI_ENABLE_RECOVERY,
+    PRTE_CLI_MAX_RESTARTS,
+    PRTE_CLI_CONTINUOUS,
+    PRTE_CLI_MEM_ALLOC_KIND,
+    PRTE_CLI_GPU_SUPPORT,
+    PRTE_CLI_DO_NOT_AGG_HELP,
+    PRTE_CLI_FWD_SIGNALS,
+    PRTE_CLI_SET_SID,
+    PRTE_CLI_REPORT_PID,
+    PRTE_CLI_REPORT_URI,
+    PRTE_CLI_DEFAULT_HOSTFILE,
+    PRTE_CLI_LAUNCH_AGENT,
+    PRTE_CLI_MAX_VM_SIZE,
+    PRTE_CLI_KEEPALIVE,
+    PRTE_CLI_DEBUG_DAEMONS,
+    PRTE_CLI_DEBUG_DAEMONS_FILE,
+    PRTE_CLI_LEAVE_SESSION_ATTACHED,
+    NULL
+};
+
+/* Take the job-wide options of one app segment into the tool's own parse */
+static int take_job_options(pmix_cli_result_t *results, pmix_cli_result_t *segment)
+{
+    pmix_cli_item_t *opt, *held = NULL;
+    char *first = NULL, *second = NULL;
+    int n;
+
+    for (n = 0; NULL != job_wide_options[n]; n++) {
+        opt = pmix_cmd_line_get_param(segment, job_wide_options[n]);
+        if (NULL == opt) {
+            continue;
+        }
+        held = pmix_cmd_line_get_param(results, job_wide_options[n]);
+        if (NULL != held) {
+            if (NULL == opt->values || NULL == held->values) {
+                /* it takes no value */
+                continue;
+            }
+            first = PMIx_Argv_join(held->values, ',');
+            second = PMIx_Argv_join(opt->values, ',');
+            if (0 != strcmp(first, second)) {
+                prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-schizo-base.txt",
+                               "conflicting-job-directives", true, job_wide_options[n],
+                               job_wide_options[n], first, second);
+                free(first);
+                free(second);
+                return PRTE_ERR_SILENT;
+            }
+            free(first);
+            free(second);
+            continue;
+        }
+        held = PMIX_NEW(pmix_cli_item_t);
+        if (NULL == held) {
+            return PRTE_ERR_OUT_OF_RESOURCE;
+        }
+        held->key = strdup(job_wide_options[n]);
+        held->values = PMIx_Argv_copy(opt->values);
+        pmix_list_append(&results->instances, &held->super);
+    }
+    return PRTE_SUCCESS;
+}
+
+int prte_collect_job_options(prte_schizo_base_module_t *schizo, char **argv,
+                             pmix_cli_result_t *results)
+{
+    pmix_cli_result_t segment;
+    char **sargv = NULL;
+    int i, rc = PRTE_SUCCESS;
+
+    PMIx_Argv_append_nosize(&sargv, argv[0]);
+    for (i = 1; PRTE_SUCCESS == rc; i++) {
+        if (NULL != argv[i] && 0 != strcmp(argv[i], ":")) {
+            PMIx_Argv_append_nosize(&sargv, argv[i]);
+            continue;
+        }
+        /* a segment that starts with the application has no options */
+        if (NULL != sargv[1] && '-' == sargv[1][0]) {
+            PMIX_CONSTRUCT(&segment, pmix_cli_result_t);
+            rc = schizo->parse_cli(sargv, &segment, PMIX_CLI_SILENT);
+            if (PRTE_SUCCESS == rc) {
+                rc = take_job_options(results, &segment);
+            } else if (PRTE_ERR_SILENT != rc) {
+                fprintf(stderr, "%s: command line error (%s)\n", argv[0], prte_strerror(rc));
+            }
+            PMIX_DESTRUCT(&segment);
+        }
+        if (NULL == argv[i]) {
+            break;
+        }
+        PMIx_Argv_free(sargv);
+        sargv = NULL;
+        PMIx_Argv_append_nosize(&sargv, argv[0]);
+    }
+    PMIx_Argv_free(sargv);
+    return rc;
+}
+
 int prte_parse_locals(prte_schizo_base_module_t *schizo,
                       pmix_list_t *jdata, char *argv[],
                       char ***hostfiles, char ***hosts,

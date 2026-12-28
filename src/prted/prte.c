@@ -50,6 +50,7 @@
 #endif
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <signal.h>
 #ifdef HAVE_SYS_TYPES_H
 #    include <sys/types.h>
@@ -146,6 +147,8 @@ static void clean_abort(int fd, short flags, void *arg);
 static void signal_forward_callback(int fd, short args, void *cbdata);
 static void epipe_signal_callback(int fd, short args, void *cbdata);
 static int prep_singleton(const char *name);
+static int report_pid(pmix_cli_result_t *results);
+static void remove_pidfile(void);
 static bool keepalive = false;
 
 /* The options that are shorthand for MCA parameters (see
@@ -157,6 +160,8 @@ static const pmix_cli_shortcut_t prte_shortcuts[] = {
     {PRTE_CLI_SCHEDULER, "uri:", PRTE_CLI_PRTEMCA, "PRTE_MCA_", "ras_pmix_uri", NULL},
     {PRTE_CLI_SCHEDULER, "ns:", PRTE_CLI_PRTEMCA, "PRTE_MCA_", "ras_pmix_nspace", NULL},
     {PRTE_CLI_SCHEDULER, "system", PRTE_CLI_PRTEMCA, "PRTE_MCA_", "ras_pmix_system_scheduler", "1"},
+    {PRTE_CLI_LAUNCH_AGENT, NULL, PRTE_CLI_PRTEMCA, "PRTE_MCA_", "prte_launch_agent", NULL},
+    {PRTE_CLI_MAX_VM_SIZE, NULL, PRTE_CLI_PRTEMCA, "PRTE_MCA_", "prte_max_vm_size", NULL},
     {NULL, NULL, NULL, NULL, NULL, NULL}
 };
 
@@ -404,8 +409,10 @@ PRTE_EXPORT int prte(int argc, char *argv[])
     pmix_cli_item_t *opt;
     pmix_cli_item_t dispopt;
     bool dispdefault = false;
-    FILE *fp;
     prte_info_item_t *iprteinfo;
+    struct sigaction hup;
+    char *endp = NULL;
+    long size = 0;
 
     /* init the globals */
     PMIX_CONSTRUCT(&apps, pmix_list_t);
@@ -503,7 +510,12 @@ PRTE_EXPORT int prte(int argc, char *argv[])
     /* point the signal trap to a function that will activate that event */
     signal(SIGTERM, abort_signal_callback);
     signal(SIGINT, abort_signal_callback);
-    signal(SIGHUP, abort_signal_callback);
+    /* a hangup that was being ignored when we were started, as nohup
+     * arranges, goes on being ignored */
+    memset(&hup, 0, sizeof(hup));
+    if (0 != sigaction(SIGHUP, NULL, &hup) || SIG_IGN != hup.sa_handler) {
+        signal(SIGHUP, abort_signal_callback);
+    }
 
     /* open the SCHIZO framework */
     rc = pmix_mca_base_framework_open(&prte_schizo_base_framework,
@@ -586,6 +598,33 @@ PRTE_EXPORT int prte(int argc, char *argv[])
         }
     }
 
+    // check for an appfile
+    opt = pmix_cmd_line_get_param(&results, PRTE_CLI_APPFILE);
+    if (NULL != opt) {
+        // the file supplies every app - refuse one named here as well
+        if (PRTE_SUCCESS != prte_check_appfile_tail(results.tail)) {
+            param = PMIx_Argv_join(results.tail, ' ');
+            prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prun.txt", "appfile-with-app", true,
+                           opt->values[0], (NULL == param) ? "" : param);
+            free(param);
+            return 1;
+        }
+        // parse the file and add its context to the argv array
+        rc = prte_load_appfile(opt->values[0], &pargv);
+        if (PRTE_SUCCESS != rc) {
+            prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prun.txt", "appfile-failure", true, opt->values[0]);
+            return 1;
+        }
+        pargc = PMIx_Argv_count(pargv);
+    }
+
+    /* what later app segments say of the job as a whole */
+    rc = prte_collect_job_options(schizo, pargv, &results);
+    if (PRTE_SUCCESS != rc) {
+        PMIX_DESTRUCT(&results);
+        return 1;
+    }
+
     /* the options that are shorthand for MCA parameters. Each is a
      * command-line setting of its parameter: it overrides the environment
      * and the parameter files, and conflicts with a different setting of
@@ -595,7 +634,28 @@ PRTE_EXPORT int prte(int argc, char *argv[])
         PMIX_DESTRUCT(&results);
         return PRTE_ERR_SILENT;
     }
-   /* Did the user specify a default hostfile? */
+    /* these two parameters were registered before the command line was
+     * parsed, and so have already read the environment: give them the
+     * values from the command line directly */
+    opt = pmix_cmd_line_get_param(&results, PRTE_CLI_LAUNCH_AGENT);
+    if (NULL != opt) {
+        free(prte_launch_agent);
+        prte_launch_agent = strdup(opt->values[0]);
+    }
+    opt = pmix_cmd_line_get_param(&results, PRTE_CLI_MAX_VM_SIZE);
+    if (NULL != opt) {
+        errno = 0;
+        size = strtol(opt->values[0], &endp, 10);
+        if (endp == opt->values[0] || '\0' != *endp || 0 != errno || 1 > size || INT_MAX < size) {
+            prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prun.txt", "bad-option-input", true,
+                           prte_tool_basename, "--" PRTE_CLI_MAX_VM_SIZE,
+                           opt->values[0], "a number of daemons, 1 or more");
+            PMIX_DESTRUCT(&results);
+            return 1;
+        }
+        prte_max_vm_size = (int) size;
+    }
+    /* Did the user specify a default hostfile? */
     opt = pmix_cmd_line_get_param(&results, PRTE_CLI_DEFAULT_HOSTFILE);
     if (NULL != opt) {
         char cwd[PRTE_PATH_MAX];
@@ -630,26 +690,6 @@ PRTE_EXPORT int prte(int argc, char *argv[])
      */
     if (0 == geteuid()) {
         schizo->allow_run_as_root(&results); // will exit us if not allowed
-    }
-
-    // check for an appfile
-    opt = pmix_cmd_line_get_param(&results, PRTE_CLI_APPFILE);
-    if (NULL != opt) {
-        // the file supplies every app - refuse one named here as well
-        if (PRTE_SUCCESS != prte_check_appfile_tail(results.tail)) {
-            param = PMIx_Argv_join(results.tail, ' ');
-            prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prun.txt", "appfile-with-app", true,
-                           opt->values[0], (NULL == param) ? "" : param);
-            free(param);
-            return 1;
-        }
-        // parse the file and add its context to the argv array
-        rc = prte_load_appfile(opt->values[0], &pargv);
-        if (PRTE_SUCCESS != rc) {
-            prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prun.txt", "appfile-failure", true, opt->values[0]);
-            return 1;
-        }
-        pargc = PMIx_Argv_count(pargv);
     }
 
     /* decide if we are to use a persistent DVM, or act alone */
@@ -759,12 +799,6 @@ PRTE_EXPORT int prte(int argc, char *argv[])
         prte_pmix_server_globals.report_uri = strdup(opt->values[0]);
     }
 
-    /* if we were given a launch agent, set the MCA param for it */
-    opt = pmix_cmd_line_get_param(&results, PRTE_CLI_LAUNCH_AGENT);
-    if (NULL != opt) {
-        setenv("PRTE_MCA_prte_launch_agent", opt->values[0], true); // cmd line overrides all
-    }
-
     /* If we are supporting a singleton, cache its ID so it can get picked
      * up and registered by server init.  Validate it here, before prte_init:
      * the value is handed straight down to PMIx_server_init as
@@ -793,8 +827,7 @@ PRTE_EXPORT int prte(int argc, char *argv[])
     if (NULL != opt &&
         0 != strcmp(opt->values[0], "all") &&
         0 != strcmp(opt->values[0], "none")) {
-        char *endp = NULL;
-
+        endp = NULL;
         errno = 0;
         (void) strtoul(opt->values[0], &endp, 10);
         if (!isdigit((unsigned char) opt->values[0][0]) ||
@@ -1272,6 +1305,16 @@ PRTE_EXPORT int prte(int argc, char *argv[])
         }
     }
 
+    /* When we daemonized, whoever started us goes on as soon as the DVM is
+     * ready, and our output is detached at that point - so our pid has to
+     * have been reported by then. Otherwise it is reported once the DVM is
+     * ready, as it always has been */
+    if (pmix_cmd_line_is_taken(&results, PRTE_CLI_DAEMONIZE) &&
+        PRTE_SUCCESS != (rc = report_pid(&results))) {
+        PRTE_UPDATE_EXIT_STATUS(rc);
+        goto DONE;
+    }
+
     /* spawn the DVM - we skip the initial steps as this
      * isn't a user-level application */
     PRTE_ACTIVATE_JOB_STATE(jdata, PRTE_JOB_STATE_ALLOCATE);
@@ -1317,55 +1360,10 @@ PRTE_EXPORT int prte(int argc, char *argv[])
         }
     }
 
-    opt = pmix_cmd_line_get_param(&results, PRTE_CLI_REPORT_PID);
-    if (NULL != opt) {
-        /* if the string is a "-", then output to stdout */
-        if (0 == strcmp(opt->values[0], "-")) {
-            fprintf(stdout, "%lu\n", (unsigned long) getpid());
-        } else if (0 == strcmp(opt->values[0], "+")) {
-            /* output to stderr */
-            fprintf(stderr, "%lu\n", (unsigned long) getpid());
-        } else {
-            char *leftover;
-            int outpipe;
-            /* See if it is an integer pipe.  It has to start with a digit
-             * to be one: strtol accepts leading whitespace and a sign and
-             * returns 0 for a string with no digits at all, so an empty
-             * --report-pid value used to write our pid onto file
-             * descriptor 0 and then close our own stdin. */
-            leftover = NULL;
-            outpipe = strtol(opt->values[0], &leftover, 10);
-            if (isdigit((unsigned char) opt->values[0][0]) &&
-                (NULL == leftover || 0 == strlen(leftover))) {
-                /* stitch together the var names and URI */
-                pmix_asprintf(&leftover, "%lu", (unsigned long) getpid());
-                /* output to the pipe */
-                rc = pmix_fd_write(outpipe, strlen(leftover) + 1, leftover);
-                free(leftover);
-                close(outpipe);
-                if (PRTE_SUCCESS != rc) {
-                    /* whoever handed us the pipe is waiting for this and
-                     * has no other way to learn that it never arrived */
-                    pmix_output(0, "Unable to report my PID on pipe %d: %s",
-                                outpipe, prte_strerror(rc));
-                    PRTE_UPDATE_EXIT_STATUS(rc);
-                    goto DONE;
-                }
-            } else {
-                /* must be a file */
-                fp = prte_output_file_open(opt->values[0], 0666, &mypidstat);
-                if (NULL == fp) {
-                    pmix_output(0, "Impossible to open the file %s in write mode: %s\n",
-                                opt->values[0], strerror(errno));
-                    PRTE_UPDATE_EXIT_STATUS(1);
-                    goto DONE;
-                }
-                /* output my PID */
-                fprintf(fp, "%lu\n", (unsigned long) getpid());
-                fclose(fp);
-                mypidfile = strdup(opt->values[0]);
-            }
-        }
+    if (!pmix_cmd_line_is_taken(&results, PRTE_CLI_DAEMONIZE) &&
+        PRTE_SUCCESS != (rc = report_pid(&results))) {
+        PRTE_UPDATE_EXIT_STATUS(rc);
+        goto DONE;
     }
 
     if (prte_persistent) {
@@ -1586,11 +1584,7 @@ proceed:
 DONE:
     /* cleanup and leave */
     prte_finalize();
-
-    if (NULL != mypidfile) {
-        /* only if it is still the file we wrote */
-        prte_output_file_remove(mypidfile, &mypidstat);
-    }
+    remove_pidfile();
 
     if (prte_debug_daemons_flag) {
         fprintf(stderr, "exiting with status %d\n", prte_exit_status);
@@ -1630,6 +1624,71 @@ static void surekill(void)
     }
 }
 
+/* Say what our pid is where --report-pid asks for it. What goes wrong is
+ * reported here */
+static int report_pid(pmix_cli_result_t *results)
+{
+    pmix_cli_item_t *opt;
+    char *leftover = NULL;
+    FILE *fp = NULL;
+    int outpipe = -1, rc = PRTE_SUCCESS;
+
+    opt = pmix_cmd_line_get_param(results, PRTE_CLI_REPORT_PID);
+    if (NULL == opt) {
+        return PRTE_SUCCESS;
+    }
+    /* if the string is a "-", then output to stdout */
+    if (0 == strcmp(opt->values[0], "-")) {
+        fprintf(stdout, "%lu\n", (unsigned long) getpid());
+        return PRTE_SUCCESS;
+    }
+    if (0 == strcmp(opt->values[0], "+")) {
+        /* output to stderr */
+        fprintf(stderr, "%lu\n", (unsigned long) getpid());
+        return PRTE_SUCCESS;
+    }
+    /* See if it is an integer pipe.  It has to start with a digit
+     * to be one: strtol accepts leading whitespace and a sign and
+     * returns 0 for a string with no digits at all, so an empty
+     * --report-pid value used to write our pid onto file
+     * descriptor 0 and then close our own stdin. */
+    outpipe = strtol(opt->values[0], &leftover, 10);
+    if (isdigit((unsigned char) opt->values[0][0]) &&
+        (NULL == leftover || 0 == strlen(leftover))) {
+        pmix_asprintf(&leftover, "%lu", (unsigned long) getpid());
+        rc = pmix_fd_write(outpipe, strlen(leftover) + 1, leftover);
+        free(leftover);
+        close(outpipe);
+        if (PRTE_SUCCESS != rc) {
+            /* whoever handed us the pipe is waiting for this and
+             * has no other way to learn that it never arrived */
+            pmix_output(0, "Unable to report my PID on pipe %d: %s", outpipe, prte_strerror(rc));
+        }
+        return rc;
+    }
+    /* must be a file */
+    fp = prte_output_file_open(opt->values[0], 0666, &mypidstat);
+    if (NULL == fp) {
+        pmix_output(0, "Impossible to open the file %s in write mode: %s\n", opt->values[0],
+                    strerror(errno));
+        return 1;
+    }
+    fprintf(fp, "%lu\n", (unsigned long) getpid());
+    fclose(fp);
+    mypidfile = strdup(opt->values[0]);
+    return PRTE_SUCCESS;
+}
+
+/* the file --report-pid named goes away with us, however we end */
+static void remove_pidfile(void)
+{
+    if (NULL != mypidfile) {
+        prte_output_file_remove(mypidfile, &mypidstat);
+        free(mypidfile);
+        mypidfile = NULL;
+    }
+}
+
 static void clean_abort(int fd, short flags, void *arg)
 {
     PRTE_HIDE_UNUSED_PARAMS(fd, flags);
@@ -1663,6 +1722,7 @@ static void clean_abort(int fd, short flags, void *arg)
     PMIx_Progress_thread_stop(NULL, 0);
 #endif
     surekill();  // ensure we attempt to kill everything
+    remove_pidfile();
     prte_job_session_dir_finalize(NULL);
     PMIx_server_finalize();
     exit(PRTE_ERROR_DEFAULT_EXIT_CODE);
@@ -1698,6 +1758,7 @@ static void abort_signal_callback(int fd)
         second = false;
     } else {
         surekill();  // ensure we attempt to kill everything
+        remove_pidfile();
         prte_finalizing = true;
 #if PRTE_PMIX_STOP_PRGTHRD
         PMIx_Progress_thread_stop(NULL, 0);

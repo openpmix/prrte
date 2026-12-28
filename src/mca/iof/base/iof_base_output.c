@@ -354,3 +354,24 @@ void prte_iof_base_stdin_resume(prte_job_t *jdata)
         }
     }
 }
+
+void prte_iof_base_stdin_caught_up(prte_job_t *jdata)
+{
+    if (!jdata->stdin_behind && pmix_bitmap_is_clear(&jdata->stdin_daemons)) {
+        prte_iof_base_stdin_resume(jdata);
+    }
+}
+
+void prte_iof_base_stdin_daemon(prte_job_t *jdata, pmix_rank_t daemon, bool behind)
+{
+    if (behind) {
+        (void) pmix_bitmap_set_bit(&jdata->stdin_daemons, (int) daemon);
+        prte_iof_base_stdin_pause(jdata);
+        return;
+    }
+    /* one that never said it was behind may have no bit to clear */
+    if ((int) daemon < pmix_bitmap_size(&jdata->stdin_daemons)) {
+        (void) pmix_bitmap_clear_bit(&jdata->stdin_daemons, (int) daemon);
+    }
+    prte_iof_base_stdin_caught_up(jdata);
+}

@@ -791,6 +791,13 @@ prte_node_t* prte_node_match(pmix_list_t *nodes, const char *name)
     return NULL;
 }
 
+bool prte_node_over_vm_size(prte_node_t *node)
+{
+    return 0 < prte_max_vm_size && NULL == node->daemon && PRTE_NODE_STATE_DOWN != node->state &&
+           PRTE_NODE_STATE_NOT_INCLUDED != node->state &&
+           !PRTE_FLAG_TEST(node, PRTE_NODE_NON_USABLE);
+}
+
 /* Does not ask prte_check_host_is_local() about either name, though
  * prte_quickmatch() and prte_node_match() below both do, and this used to as
  * well. Every caller has already resolved local names before it gets here:
@@ -968,6 +975,7 @@ static void prte_job_construct(prte_job_t *job)
     job->stdin_behind = false;
     job->stdin_paused = false;
     PMIX_CONSTRUCT(&job->stdin_producers, pmix_list_t);
+    PMIX_CONSTRUCT(&job->stdin_daemons, pmix_bitmap_t);
     job->num_local_procs = 0;
 
     job->flags = 0;
@@ -1009,6 +1017,7 @@ static void prte_job_destruct(prte_job_t *job)
 
     PMIX_DESTRUCT(&job->iof_daemons);
     PMIX_LIST_DESTRUCT(&job->stdin_producers);
+    PMIX_DESTRUCT(&job->stdin_daemons);
 
     for (n = 0; n < job->apps->size; n++) {
         if (NULL == (app = (prte_app_context_t *) pmix_pointer_array_get_item(job->apps, n))) {

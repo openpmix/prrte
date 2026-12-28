@@ -390,6 +390,16 @@ prefix keys. Written on any later app it stays with that app, and the apps
 that gave none fall back to the defaults: saying nothing is not the same as
 agreeing.
 
+**A job-wide option counts wherever on the line it is given.** The tool's
+own parse stops at the first application, so an option such as `--timeout`
+or `--stdin` given after a `:` was parsed with that app and then never
+looked at. `prte_collect_job_options()` parses each app's segment and adds
+the options listed in `job_wide_options[]` to the tool's results; two
+segments that give one of them different values are refused. **An option
+that describes the job rather than an app has to be in that list.** It runs
+after an app file has been folded into argv and before anything reads the
+results.
+
 **Every exit from `prte_parse_locals()` owns `temp_argv`.** It has three:
 the `create_app()` failure inside the segment loop, the one after it for the
 trailing segment, and the success path. Only the last released it, so any

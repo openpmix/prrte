@@ -736,6 +736,21 @@ static void hostfile_drop_empty(pmix_hash_table_t *where, pmix_pointer_array_t *
     }
 }
 
+/* Was the node this entry names left out of the DVM by its size limit? */
+static bool hostfile_over_vm_size(prte_node_t *entry)
+{
+    prte_node_t *node;
+    int i;
+
+    for (i = 0; i < prte_node_pool->size; i++) {
+        node = (prte_node_t *) pmix_pointer_array_get_item(prte_node_pool, i);
+        if (NULL != node && prte_node_over_vm_size(node) && prte_nptr_match(node, entry)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Parse the provided hostfile and filter the nodes that are
  * on the input list, removing those that
  * are not found in the hostfile
@@ -980,7 +995,7 @@ int prte_util_filter_hostfile_nodes(pmix_list_t *nodes, char *hostfile, bool rem
                  * the list is refused below.  This one used to be dropped
                  * without a word, so a hostfile of "+n1" and "+n2" mapped a
                  * job onto one node if the other was not available to it. */
-                if (!found) {
+                if (!found && !prte_node_over_vm_size(node_from_pool)) {
                     prte_show_help_info(req, nreq, "help-hostfile.txt",
                                         "hostfile:extra-node-not-found", true, hostfile,
                                         node_from_pool->name);
@@ -1022,7 +1037,7 @@ int prte_util_filter_hostfile_nodes(pmix_list_t *nodes, char *hostfile, bool rem
              * then that is an error we need to report to the
              * user and abort
              */
-            if (!found) {
+            if (!found && !hostfile_over_vm_size(node_from_file)) {
                 prte_show_help_info(req, nreq, "help-hostfile.txt", "hostfile:extra-node-not-found",
                                     true, hostfile, node_from_file->name);
                 rc = PRTE_ERR_SILENT;
