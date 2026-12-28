@@ -161,7 +161,6 @@ int prte_register_params(void)
     pmix_output_stream_t lds;
     char *string = NULL;
     char *fstype = NULL;
-    char cwd[MAXPATHLEN];
 
     /* only go thru this once - mpirun calls it twice, which causes
      * any error messages to show up twice
@@ -654,10 +653,6 @@ int prte_register_params(void)
                                       "Allocation contains homogeneous nodes",
                                       PMIX_MCA_BASE_VAR_TYPE_BOOL,
                                       &prte_homo_nodes);
-
-    if (NULL == getcwd(cwd, MAXPATHLEN)) {
-        return PRTE_ERROR;
-    }
 
     /* the parameters naming the MCA parameter files, and prte_bootstrap, are
      * registered ahead of us in prte_register_paramfile_params() - see the
