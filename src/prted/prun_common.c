@@ -1077,7 +1077,8 @@ int prun_common(pmix_cli_result_t *results,
         papps[n].cmd = strdup(app->app.cmd);
         papps[n].argv = PMIx_Argv_copy(app->app.argv);
         papps[n].env = PMIx_Argv_copy(app->app.env);
-        papps[n].cwd = strdup(app->app.cwd);
+        /* NULL when --set-cwd-to-session-dir was given, as in prte.c */
+        papps[n].cwd = (NULL == app->app.cwd) ? NULL : strdup(app->app.cwd);
         papps[n].maxprocs = app->app.maxprocs;
         /* an app that carries no directives of its own is ordinary, and
          * the convert reports it as EMPTY after zeroing the array - but
