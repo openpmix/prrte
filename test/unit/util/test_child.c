@@ -268,7 +268,7 @@ static void test_place(const char *dir)
     char *penv[] = {"printenv", "PRTE_CHILD_TEST", NULL};
     char *env[] = {"PATH=/usr/bin:/bin", "PRTE_CHILD_TEST=xyz", NULL};
     char *nopath[] = {"PATH=/nonexistent", NULL};
-    char real[PATH_MAX], *expect;
+    char *expect;
     prte_child_opts_t o;
     result_t r;
 
@@ -278,10 +278,11 @@ static void test_place(const char *dir)
     o.cwd = dir;
     o.output = PRTE_CHILD_OUTPUT_COLLECT;
     CHECK("cwd: ran", PRTE_SUCCESS == start_and_wait(&o, &r));
-    expect = realpath(dir, real);
+    expect = realpath(dir, NULL);
     CHECK("cwd: started there", NULL != expect && NULL != r.output &&
-                                    0 == strncmp(real, r.output, strlen(real)) &&
-                                    '\n' == r.output[strlen(real)]);
+                                    0 == strncmp(expect, r.output, strlen(expect)) &&
+                                    '\n' == r.output[strlen(expect)]);
+    free(expect);
     result_clear(&r);
 
     o.cwd = "/nonexistent/prte-child-test";
@@ -379,7 +380,7 @@ static void test_status_and_stderr(void)
 static void test_inherit(const char *dir)
 {
     char *argv[] = {"printf", "INHERITED", NULL};
-    char path[PATH_MAX], buf[64];
+    char path[PRTE_PATH_MAX], buf[64];
     prte_child_opts_t o;
     result_t r;
     int fd, save;
