@@ -54,6 +54,17 @@ PRTE_EXPORT int prte_util_filter_hostfile_nodes_some(pmix_list_t *nodes, char *h
                                                      bool remove, const pmix_info_t *req,
                                                      size_t nreq);
 
+/* The keywords a host's line may give a value for */
+typedef enum {
+    PRTE_HKEY_UNKNOWN = 0,
+    PRTE_HKEY_SLOTS,
+    PRTE_HKEY_SLOTS_MAX,
+    PRTE_HKEY_USERNAME,
+    PRTE_HKEY_PORT
+} prte_hostfile_key_t;
+
+PRTE_EXPORT prte_hostfile_key_t prte_util_hostfile_keyword(const char *word);
+
 END_C_DECLS
 
 #endif

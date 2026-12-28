@@ -97,7 +97,9 @@ spellings**, `PRTE_JOB_BINDING_LIMIT` and the per-app
 `PRTE_APP_BINDING_LIMIT`, and both have to trigger
 `prte_hwloc_base_reset_counters()`. Resetting on the job-level one alone
 left a second per-app `--bind-to <obj>:limit=N` finding every object already
-standing at its limit. See [`src/hwloc/AGENTS.md`](../../../hwloc/AGENTS.md).
+standing at its limit. Nodes that are alike share one topology, and so its
+objects, so the limit is held against a count kept per node
+(`prte_hwloc_base_node_count()`). See [`src/hwloc/AGENTS.md`](../../../hwloc/AGENTS.md).
 
 ### A count that comes from a string is not a count yet
 

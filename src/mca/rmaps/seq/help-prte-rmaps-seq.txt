@@ -54,6 +54,14 @@ A process could not be mapped:
 
 Could not continue.
 #
+[seq:node-not-usable]
+The sequence names a node that this job cannot use:
+
+  Node:  %s
+
+The node is down, or is not part of the allocation given to this job.
+Please remove it from the sequence, or use another node.
+#
 [seq:bad-cpuset]
 A sequence file entry named a set of CPUs for its rank, but that set
 could not be resolved against the node's topology:

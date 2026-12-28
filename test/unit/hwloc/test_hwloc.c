@@ -630,6 +630,10 @@ static int test_cpu_list_parse(void)
     CHECK("NULL topology is refused", PRTE_SUCCESS != rc);
     rc = prte_hwloc_base_cpu_list_parse(NULL, topo, false, mask);
     CHECK("NULL list is refused", PRTE_SUCCESS != rc);
+    rc = prte_hwloc_base_cpu_list_parse("1-0", topo, false, mask);
+    CHECK("cpulist:backwards-range", PRTE_ERR_BAD_PARAM == rc);
+    rc = prte_hwloc_base_cpu_list_parse("0:1-0", topo, false, mask);
+    CHECK("cpulist:backwards-core-range", PRTE_ERR_BAD_PARAM == rc);
     rc = prte_hwloc_base_cpu_list_parse("", topo, false, mask);
     CHECK("empty list is refused", PRTE_SUCCESS != rc);
 

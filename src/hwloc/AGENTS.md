@@ -153,7 +153,7 @@ PRRTE stores two *different* PMIx objects on hwloc `userdata` pointers:
 | Where | Type | Set by |
 |-------|------|--------|
 | the topology's **root** object | `prte_hwloc_topo_data_t` (the summary: `computed`, `numa_cutoff`) | `prte_hwloc_base_setup_summary()` |
-| any other object | `prte_hwloc_obj_data_t` (the per-object `nprocs` placement counter) | `rmaps/base/rmaps_base_binding.c` |
+| any other object | `prte_hwloc_obj_data_t` (the per-object placement counters: `nprocs`, and one per node) | `rmaps/base/rmaps_base_binding.c` |
 
 **Who owns the local topology.** `prte_hwloc_topology` is the process's own
 topology, but it is **not** freed by the code that senses it. Its only two

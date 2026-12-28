@@ -53,6 +53,7 @@
 #include "src/util/attr.h"
 #include "src/util/proc_info.h"
 
+#include "src/mca/rmaps/base/base.h"
 #include "src/mca/state/base/base.h"
 #include "src/mca/state/state.h"
 
@@ -1179,6 +1180,72 @@ static int test_cpu_release_policy(void)
     return failures;
 }
 
+/*
+ * A proc that was bound to cpus others already held gives back only the ones
+ * it took itself, and a proc with no such note the first of its binding.
+ */
+static int test_cpus_taken(void)
+{
+    int failures = 0, n;
+    char *left = NULL;
+    prte_job_t *jdata;
+    prte_proc_t *proc;
+    prte_node_t *node;
+    hwloc_topology_t topo;
+    const struct {
+        const char *taken;
+        const char *after;
+    } cases[] = {{NULL, "0"}, {"", ""}, {"1", "1"}};
+
+    if (0 != hwloc_topology_init(&topo)) {
+        return 1;
+    }
+    if (0 != hwloc_topology_set_synthetic(topo, "package:1 core:4 pu:1") ||
+        0 != hwloc_topology_load(topo)) {
+        hwloc_topology_destroy(topo);
+        fprintf(stdout, "  SKIP test_cpus_taken (no synthetic topology support)\n");
+        return 0;
+    }
+    if (NULL == prte_rmaps_base.available) {
+        prte_rmaps_base.available = hwloc_bitmap_alloc();
+    }
+    for (n = 0; n < 3; n++) {
+        left = NULL;
+        jdata = PMIX_NEW(prte_job_t);
+        PMIX_LOAD_NSPACE(jdata->nspace, "taken-test");
+        jdata->map = PMIX_NEW(prte_job_map_t);
+        node = PMIX_NEW(prte_node_t);
+        node->name = strdup("nodeT");
+        node->topology = PMIX_NEW(prte_topology_t);
+        node->topology->topo = topo;
+        node->available = hwloc_bitmap_alloc(); // every cpu is in use
+        /* the map's reference, dropped when the node empties */
+        PMIX_RETAIN(node);
+        pmix_pointer_array_set_item(jdata->map->nodes, 0, node);
+        jdata->map->num_nodes = 1;
+        proc = PMIX_NEW(prte_proc_t);
+        PMIX_LOAD_PROCID(&proc->name, jdata->nspace, 0);
+        proc->cpuset = strdup("0-1");
+        proc->cpus_taken = (NULL == cases[n].taken) ? NULL : strdup(cases[n].taken);
+        PMIX_RETAIN(proc);
+        pmix_pointer_array_set_item(node->procs, 0, proc);
+        node->num_procs = 1;
+        node->slots_inuse = 1;
+        proc->node = node;
+        prte_state_base_recover_resources(jdata, proc);
+        hwloc_bitmap_list_asprintf(&left, node->available);
+        CHECK("taken: a proc gives back what it took",
+              NULL != left && 0 == strcmp(cases[n].after, left));
+        free(left);
+        PMIX_RELEASE(proc);
+        node->topology->topo = NULL;
+        PMIX_RELEASE(node);
+        PMIX_RELEASE(jdata);
+    }
+    hwloc_topology_destroy(topo);
+    return failures;
+}
+
 int main(void)
 {
     int rc, failures = 0;
@@ -1235,6 +1302,7 @@ int main(void)
     failures += test_recover_resources_num_nodes();
     failures += test_recover_resources_tool();
     failures += test_cpu_release_policy();
+    failures += test_cpus_taken();
 
     /* the framework close frees log_file, so take a copy to clean up with */
     logfile = (NULL == prte_state_base.log_file) ? NULL : strdup(prte_state_base.log_file);

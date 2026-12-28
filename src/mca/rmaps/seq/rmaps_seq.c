@@ -165,7 +165,7 @@ static int bind_to_entry_cpuset(prte_job_t *jdata, prte_proc_t *proc,
     }
     hwloc_bitmap_list_asprintf(&proc->cpuset, bits);
     /* consume them so the next entry naming the same node cannot reuse them */
-    hwloc_bitmap_andnot(node->available, node->available, bits);
+    prte_rmaps_base_take_cpus(proc, node, bits);
     hwloc_bitmap_free(bits);
 
     pmix_output_verbose(5, prte_rmaps_base_framework.framework_output,
@@ -463,6 +463,14 @@ process:
                 /* wasn't found - that is an error */
                 prte_show_help_job(jdata, "help-prte-rmaps-seq.txt",
                                    "prte-rmaps-seq:resource-not-found", true, sq->hostname);
+                rc = PRTE_ERR_SILENT;
+                goto error;
+            }
+            if (!prte_rmaps_base_node_usable(jdata, node)) {
+                /* the sequence is what the user asked for, so a node it
+                 * names that cannot be used is an error, not one to skip */
+                prte_show_help_job(jdata, "help-prte-rmaps-seq.txt", "seq:node-not-usable",
+                                   true, sq->hostname);
                 rc = PRTE_ERR_SILENT;
                 goto error;
             }
