@@ -1314,6 +1314,11 @@ static void dvm_notify(int sd, short args, void *cbdata)
         rc = jdata->exit_code;
         jstatus = (0 == rc) ? PMIX_SUCCESS
                             : prte_pmix_convert_job_state_to_error(jdata->state);
+        /* the job's state says it was killed, not that its time limit was
+         * the reason */
+        if (PRTE_ERR_TIMEOUT == rc && PRTE_JOB_STATE_FAILED_TO_START != jdata->state) {
+            jstatus = PMIX_ERR_TIMEOUT;
+        }
     }
     /* a plausible process exit status, or nothing */
     if (0 >= xcode || 255 < xcode) {
