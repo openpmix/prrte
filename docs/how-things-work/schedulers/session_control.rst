@@ -255,9 +255,11 @@ only with a PMIx that defines that attribute.
 Session lifetime
 ----------------
 
-A scheduler may impose a time limit on a session with ``PMIX_ALLOC_TIME`` (in
-``months:days:hours:minutes:seconds``, scanned from the right, so a bare
-``"2"`` is two seconds) or ``PMIX_TIMEOUT`` (in seconds) on the instantiation.
+A scheduler may impose a time limit on a session with ``PMIX_ALLOC_TIME`` or
+``PMIX_ALLOC_TIME_LIMIT`` (in ``months:days:hours:minutes:seconds``, scanned
+from the right, so a bare ``"2"`` is two seconds) or ``PMIX_TIMEOUT`` (in
+seconds) on the instantiation. ``PMIX_ALLOC_TIME_LIMIT`` given together with
+either of the others is refused.
 When the limit expires PRRTE terminates the session exactly as an explicit
 ``PMIX_SESSION_TERMINATE`` would. ``PMIX_SESSION_EXTEND`` adds to what is
 left of the limit. No limit is in force unless one was asked for.

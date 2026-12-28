@@ -264,6 +264,7 @@ void prte_pmix_server_tool_departed(pmix_proc_t *tool)
     int rc;
 
     if (PRTE_PROC_IS_MASTER) {
+        prte_pmix_server_pubsub_lost(tool);
         if (prte_pmix_server_is_scheduler(tool)) {
             /* the scheduler has gone - forget it, so the DVM stops
              * deferring to it */
@@ -795,7 +796,8 @@ static void _toolconn(int sd, short args, void *cbdata)
              * allocation request, so it has to run as root, as the user
              * this DVM runs as, or as one prte_pmix_scheduler_uids names.
              * (cd->uid is the one PMIx authenticated for the connection.) */
-            prte_show_help_proc(&cd->target, "help-prte-runtime.txt",
+            /* to the DVM's user: the name the tool gave need not be its own */
+            prte_show_help_proc(PRTE_PROC_MY_NAME, "help-prte-runtime.txt",
                                 "scheduler-refused", true, cd->target.nspace,
                                 uid_given ? (unsigned) cd->uid : 0, uid_given ? "" : " (not given)");
             if (NULL != cd->toolcbfunc) {
@@ -1353,7 +1355,6 @@ static bool iof_pull_permitted(const pmix_info_t *dirs, size_t ndirs,
 static void _iof_pull(int sd, short args, void *cbdata)
 {
     prte_pmix_server_op_caddy_t *cd = (prte_pmix_server_op_caddy_t *) cbdata;
-    prte_iof_sink_t *sink;
     size_t i;
     PRTE_HIDE_UNUSED_PARAMS(sd, args);
 
@@ -1372,33 +1373,11 @@ static void _iof_pull(int sd, short args, void *cbdata)
         return;
     }
 
-    /* Set up I/O forwarding sinks and handlers for stdout and stderr for each proc
-     * requesting I/O forwarding */
-    for (i = 0; i < cd->nprocs; i++) {
-        /* whoever asked is attached to us, so record us as interested in
-         * this job before setting the sinks up - a stop request is the
-         * one case that must not, since it is asking for the opposite */
-        if (!cd->flag) {
-            record_interest(&cd->procs[i]);
-        }
-        if (cd->channels & PMIX_FWD_STDOUT_CHANNEL) {
-            if (cd->flag) {
-                /* ask the IOF to stop forwarding this channel */
-            } else {
-                PRTE_IOF_SINK_DEFINE(&sink, &cd->procs[i], fileno(stdout), PRTE_IOF_STDOUT,
-                                     prte_iof_base_write_handler);
-                PRTE_IOF_SINK_ACTIVATE(sink->wev);
-            }
-        }
-        if (cd->channels & PMIX_FWD_STDERR_CHANNEL) {
-            if (cd->flag) {
-                /* ask the IOF to stop forwarding this channel */
-            } else {
-                PRTE_IOF_SINK_DEFINE(&sink, &cd->procs[i], fileno(stderr), PRTE_IOF_STDERR,
-                                     prte_iof_base_write_handler);
-                PRTE_IOF_SINK_ACTIVATE(sink->wev);
-            }
-        }
+    /* Our PMIx server delivers the output to whoever asked, and stops when
+     * told to. What it needs of us is that the jobs' output reaches this
+     * daemon - and nothing of us when it is asked to stop */
+    for (i = 0; !cd->flag && i < cd->nprocs; i++) {
+        record_interest(&cd->procs[i]);
     }
     if (NULL != cd->cbfunc) {
         cd->cbfunc(PMIX_SUCCESS, cd->cbdata);

@@ -148,6 +148,12 @@ Three things follow, and each is load-bearing:
   is the one place that designates one; call it immediately before the PMIx
   call, never once at startup.
 
+**A purge a user asks for goes to two stores.** The one it is sent to holds
+what was published to more than one node; what was published on
+`PMIX_RANGE_LOCAL` is in the store of the requester's own daemon.
+`purge_local_store()` in `pmix_server_pub.c` hands that one a copy, under room
+number -1, which no request has: the requester is answered by the other.
+
 **A purge a user asks for takes only that user's data.** `PMIx_Unpublish`
 naming no keys arrives as a purge carrying the requester's stamped
 `PMIX_USERID`/`PMIX_GRPID`, and `purge_store()` then removes only items
@@ -445,7 +451,8 @@ Anything that disposes of the request earlier — a satisfying publish, a
 purge, finalize — releases it, and the destructor is what disarms the
 timer, so every path is covered by `PMIX_RELEASE`. Without the timer a wait
 for a key nobody publishes never returned: the timeout reached the daemon's
-caddy (`req->timeout` in `pmix_server_pub.c`) and went no further.
+caddy (`req->timeout` in `pmix_server_pub.c`) and went no further. A timeout
+that is not a number is refused, since the wait would otherwise have no limit.
 
 **A process may have only `prte_data_server_max_waiting` (64) lookups
 parked at once.** A wait with no `PMIX_TIMEOUT` lasts as long as its
@@ -546,7 +553,7 @@ entry points and each is called by whoever can see that lifetime end:
 | `prte_state_base_purge_proc` | the master, and the daemon that hosted it | a process terminates (both `track_procs` implementations) |
 | `prte_state_base_purge_app` | the master | an app's terminated count reaches its `num_procs` |
 | `prte_state_base_purge_nspace` | the master; every daemon | the job ends (`state_dvm.c`); `PRTE_DAEMON_DVM_CLEANUP_JOB_CMD` |
-| `prte_state_base_purge_session` | the master | `prte_ras_base_teardown_reservation()` |
+| `prte_state_base_purge_session` | the master; every daemon | `prte_ras_base_teardown_reservation()`; `PRTE_DAEMON_SESSION_ENDED_CMD`, which the master broadcasts from the call, as only it knows that a session has ended |
 
 Each purges **its own** store. That is what makes the `PROC` horizon
 affordable — it fires once per terminating process, and a store nothing was
@@ -646,7 +653,9 @@ number. These rules keep it honest:
   not have cost anybody their data on the way — which is also why a publish
   larger than the whole cap is refused before anything is evicted, rather
   than emptying the user's store and failing anyway
-  (`PMIX_ERR_OUT_OF_RESOURCE`).
+  (`PMIX_ERR_OUT_OF_RESOURCE`). One that replaces a value goes by the same
+  rule: the prior value is dropped only if the new one could be stored
+  (`prte_ds_could_fit()`).
 
 Eviction takes the uid's own least-recently-used item, by the same clock the
 retention timeout reads, and ignores persistence — a user's own data is that
@@ -723,6 +732,11 @@ request failed `PMIX_ERR_UNREACH`. Nothing noticed for as long as each job's
 nspace registration also published — that went through `execute()` and
 attached as a side effect. Remove the accidental attach and the feature stops
 working, which is exactly what happened. `prte_ds_relay()` now forces it.
+
+A failed attach is remembered, and reported to every later request rather than
+tried again. A server that was attached and then went away is different:
+`prte_pmix_server_pubsub_lost()` forgets the connection when PMIx reports the
+loss, and the next request attaches anew, once.
 
 **A relay that cannot take the request must still answer.** The dispatch in
 `prte_data_server()` used to log a relay failure and `return`, sending
@@ -864,7 +878,8 @@ the *same* persistence published outside any reservation, which must
 survive: what separates the two is the session id recorded on each item and
 nothing else. Nothing but the session purge can remove either — no job-end
 horizon takes `SESSION` data, and the sweep does not touch it — so the case
-cannot pass by accident.
+cannot pass by accident. A second session does the same with a key on
+`PMIX_RANGE_LOCAL`, which only the daemon of its node holds.
 
 **Not covered:** anything that needs a second *user*. The harness runs as
 one uid in every container, so what the swarm can show of the ownership rule

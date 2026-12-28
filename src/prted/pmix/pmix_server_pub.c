@@ -107,6 +107,27 @@ int prte_pmix_server_init_pubsub(void)
     return server_init_rc;
 }
 
+/* The process with this name is gone. If it was the external data server, the
+ * next request that needs one attaches again. */
+void prte_pmix_server_pubsub_lost(const pmix_proc_t *proc)
+{
+    if (NULL == prte_data_server_uri || !PRTE_PROC_IS_MASTER ||
+        !prte_pmix_server_globals.pubsub_init || PRTE_SUCCESS != server_init_rc ||
+        !PMIX_CHECK_PROCID_STRICT(proc, &prte_pmix_server_globals.server)) {
+        return;
+    }
+    pmix_output_verbose(1, prte_pmix_server_globals.output,
+                        "%s lost the external data server %s",
+                        PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), PRTE_NAME_PRINT(proc));
+    if (prte_pmix_server_globals.primary_server_set &&
+        PMIX_CHECK_PROCID_STRICT(proc, &prte_pmix_server_globals.primary_server)) {
+        prte_pmix_server_globals.primary_server = *PRTE_NAME_INVALID;
+        prte_pmix_server_globals.primary_server_set = false;
+    }
+    prte_pmix_server_globals.server = *PRTE_NAME_INVALID;
+    prte_pmix_server_globals.pubsub_init = false;
+}
+
 static int init_server(void)
 {
     char *server;
@@ -289,6 +310,35 @@ static void scan_directives(prte_pmix_server_req_t *req,
     }
 }
 
+/* Pass a request to remove everything a process published to our own store as
+ * well. It names no room to answer to: the requester is answered by the DVM's
+ * store. On the master of a DVM with no external server the two are one. */
+static void purge_local_store(prte_pmix_server_req_t *req)
+{
+    pmix_data_buffer_t *msg = NULL;
+    pmix_status_t ret = PMIX_SUCCESS;
+    int rc = PRTE_SUCCESS, room = -1;
+
+    if (PRTE_PROC_IS_MASTER && NULL == prte_data_server_uri) {
+        return;
+    }
+    PMIX_DATA_BUFFER_CREATE(msg);
+    ret = PMIx_Data_pack(NULL, msg, &room, 1, PMIX_INT);
+    if (PMIX_SUCCESS == ret) {
+        ret = PMIx_Data_copy_payload(msg, &req->msg);
+    }
+    if (PMIX_SUCCESS != ret) {
+        PMIX_ERROR_LOG(ret);
+        PMIX_DATA_BUFFER_RELEASE(msg);
+        return;
+    }
+    PRTE_RML_RELIABLE_SEND(rc, PRTE_PROC_MY_NAME->rank, msg, PRTE_RML_TAG_DATA_SERVER_LOCAL);
+    if (PRTE_SUCCESS != rc) {
+        PRTE_ERROR_LOG(rc);
+        PMIX_DATA_BUFFER_RELEASE(msg);
+    }
+}
+
 static void execute(int sd, short args, void *cbdata)
 {
     prte_pmix_server_req_t *req = (prte_pmix_server_req_t *) cbdata;
@@ -356,6 +406,11 @@ static void execute(int sd, short args, void *cbdata)
         pmix_output_verbose(1, prte_pmix_server_globals.output, "%s orted:pmix:server range GLOBAL",
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME));
         target = PRTE_PROC_MY_HNP;
+    }
+
+    if (req->purge) {
+        /* what it published for its own node alone is in our own store */
+        purge_local_store(req);
     }
 
     /* send the request to the target */
@@ -530,6 +585,7 @@ pmix_status_t pmix_server_unpublish_fn(const pmix_proc_t *proc, char **keys,
         /* create the caddy */
         req = PMIX_NEW(prte_pmix_server_req_t);
         pmix_asprintf(&req->operation, "PURGE: %s:%d", __FILE__, __LINE__);
+        req->purge = true;
         req->opcbfunc = cbfunc;
         req->cbdata = cbdata;
 

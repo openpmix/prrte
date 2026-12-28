@@ -237,8 +237,9 @@ while it is still ours. Anything that can reject the request must
 therefore run **before** the job is added to `session->jobs` — that array
 *borrows* its entries, and a job leaves it only by completing or being freed.
 What can only be refused later - its hosts, its own allocation - must take it
-out with `prte_plm_base_leave_session()`, or it stays there as a phantom for
-the life of the session.
+out with `prte_plm_base_unlink_job()`, or it stays there as a phantom for
+the life of the session. That takes it off its parent's `children` as well,
+where it would pass for a child still running.
 
 **A process set name is unique in the DVM**, as a group's ID is, and
 `prte_plm_base_check_psets()` refuses a request that repeats one with

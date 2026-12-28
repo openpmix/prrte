@@ -1598,6 +1598,10 @@ static pmix_status_t session_instantiate(prte_pmix_server_req_t *req,
          * session 0, which is in use below. */
         return PMIX_ERR_BAD_PARAM;
     }
+    if (0 <= ctl->timelimit && 0 <= ctl->timeset) {
+        /* one limit, however it is given */
+        return PMIX_ERR_BAD_PARAM;
+    }
     if (prte_session_id_in_use(req->sessionID)) {
         return PMIX_ERR_EXISTS;
     }
@@ -1719,7 +1723,9 @@ static pmix_status_t session_instantiate(prte_pmix_server_req_t *req,
         }
     }
 
-    if (0 < ctl->timelimit) {
+    if (0 < ctl->timeset) {
+        prte_pmix_server_session_set_limit(session, ctl->timeset, true);
+    } else if (0 < ctl->timelimit) {
         prte_pmix_server_session_set_limit(session, ctl->timelimit, true);
     }
 

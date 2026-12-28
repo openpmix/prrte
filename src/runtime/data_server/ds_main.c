@@ -841,6 +841,12 @@ static prte_data_object_t *oldest_of(uint32_t uid)
     return found;
 }
 
+/* Is this within what one user may hold, whatever they hold now? */
+bool prte_ds_could_fit(prte_data_object_t *data)
+{
+    return 0 == prte_data_store.max_size || item_size(data) <= prte_data_store.max_size;
+}
+
 bool prte_ds_make_room(prte_data_object_t *data)
 {
     prte_ds_usage_t *u;
@@ -853,7 +859,7 @@ bool prte_ds_make_room(prte_data_object_t *data)
     /* A publish larger than the whole cap cannot be made to fit, and
      * evicting on its behalf would cost this user everything it holds and
      * still fail.  Refuse it before touching anything. */
-    if (need > prte_data_store.max_size) {
+    if (!prte_ds_could_fit(data)) {
         return false;
     }
     for (;;) {

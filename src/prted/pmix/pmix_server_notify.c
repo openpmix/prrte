@@ -651,7 +651,7 @@ void prte_pmix_server_notify_requester(prte_job_t *jdata, pmix_status_t code,
         PMIX_DATA_BUFFER_RELEASE(bkt);
         return;
     }
-    PRTE_RML_SEND(rc, jdata->originator.rank, bkt, PRTE_RML_TAG_NOTIFICATION);
+    PRTE_RML_RELIABLE_SEND(rc, jdata->originator.rank, bkt, PRTE_RML_TAG_NOTIFICATION);
     if (PRTE_SUCCESS != rc) {
         PRTE_ERROR_LOG(rc);
         PMIX_DATA_BUFFER_RELEASE(bkt);

@@ -30,6 +30,7 @@
 
 #include "prte_config.h"
 
+#include <ctype.h>
 #include <errno.h>
 #ifdef HAVE_UNISTD_H
 #    include <unistd.h>
@@ -122,7 +123,7 @@ void pmix_server_launch_resp(int status, pmix_proc_t *sender,
     rc = PMIx_Data_unpack(NULL, buffer, &ret, &cnt, PMIX_INT32);
     if (PMIX_SUCCESS != rc) {
         PMIX_ERROR_LOG(rc);
-        ret = prte_pmix_convert_rc(rc);
+        ret = rc;
     }
 
     /* unpack the jobid */
@@ -130,7 +131,7 @@ void pmix_server_launch_resp(int status, pmix_proc_t *sender,
     rc = PMIx_Data_unpack(NULL, buffer, &jobid, &cnt, PMIX_PROC_NSPACE);
     if (PMIX_SUCCESS != rc) {
         PMIX_ERROR_LOG(rc);
-        ret = prte_pmix_convert_rc(rc);
+        ret = rc;
     }
     /* we let the above errors fall thru in the vain hope that the room number can
      * be successfully unpacked, thus allowing us to respond to the requestor */
@@ -378,6 +379,22 @@ static int xfer_membind(prte_job_t *jdata, pmix_info_t *info,
     return PRTE_SUCCESS;
 }
 
+bool prte_pmix_server_time_readable(const char *str)
+{
+    char **fields;
+    int n;
+    bool ok;
+
+    fields = PMIx_Argv_split(str, ':');
+    ok = (NULL != fields);
+    for (n = 0; ok && NULL != fields[n]; n++) {
+        /* leading blanks are skipped when it is converted */
+        ok = (0 != isdigit((unsigned char) fields[n][strspn(fields[n], " \t")]));
+    }
+    PMIx_Argv_free(fields);
+    return ok;
+}
+
 int prte_pmix_xfer_job_info(prte_job_t *jdata,
                             pmix_info_t *iptr,
                             size_t ninfo)
@@ -393,6 +410,8 @@ int prte_pmix_xfer_job_info(prte_job_t *jdata,
     prte_app_context_t *app;
     pmix_envar_t envar;
     pmix_data_type_t want;
+    char *end = NULL;
+    unsigned long target = 0;
 
     for (n = 0; n < ninfo; n++) {
         info = &iptr[n];
@@ -473,12 +492,15 @@ int prte_pmix_xfer_job_info(prte_job_t *jdata,
              * GLOBAL so the generic job-attribute pack loop forwards it to the
              * HNP, where the multi-session resolution happens. */
             char *tstr = NULL, *tmp2, *tok;
+            if (PMIX_STRING != info->value.type &&
+                (PMIX_DATA_ARRAY != info->value.type || NULL == info->value.data.darray ||
+                 PMIX_STRING != info->value.data.darray->type)) {
+                return directive_refuse(jdata, info, PMIX_STRING);
+            }
             if (PMIX_STRING == info->value.type) {
                 tok = info->value.data.string;
                 tstr = strdup((NULL == tok) ? "" : tok);
-            } else if (PMIX_DATA_ARRAY == info->value.type &&
-                       NULL != info->value.data.darray &&
-                       PMIX_STRING == info->value.data.darray->type) {
+            } else {
                 char **strs = (char **) info->value.data.darray->array;
                 size_t k;
                 for (k = 0; k < info->value.data.darray->size; k++) {
@@ -902,7 +924,16 @@ int prte_pmix_xfer_job_info(prte_job_t *jdata,
             } else if (0 == strcmp(info->value.data.string, "none")) {
                 jdata->stdin_target = PMIX_RANK_INVALID;
             } else {
-                jdata->stdin_target = strtoul(info->value.data.string, NULL, 10);
+                errno = 0;
+                target = strtoul(info->value.data.string, &end, 10);
+                if (!isdigit((unsigned char) info->value.data.string[0]) || '\0' != *end ||
+                    0 != errno || PMIX_RANK_VALID < target) {
+                    prte_show_help_job(jdata, "help-prte-runtime.txt", "spawn-value-unreadable", true,
+                                       info->key, info->value.data.string,
+                                       "\"all\", \"none\", or the rank of one process");
+                    return PRTE_ERR_BAD_PARAM;
+                }
+                jdata->stdin_target = (pmix_rank_t) target;
             }
 
             /***   INDEX ARGV   ***/
@@ -987,6 +1018,12 @@ int prte_pmix_xfer_job_info(prte_job_t *jdata,
                 if (NULL == info->value.data.string) {
                     return PRTE_ERR_BAD_PARAM;
                 }
+                if (!prte_pmix_server_time_readable(info->value.data.string)) {
+                    prte_show_help_job(jdata, "help-prte-runtime.txt", "spawn-value-unreadable", true,
+                                       info->key, info->value.data.string,
+                                       "a time, as [[[days:]hours:]minutes:]seconds");
+                    return PRTE_ERR_BAD_PARAM;
+                }
                 rc = PMIX_CONVERT_TIME(info->value.data.string);
             } else {
                 i = PMIx_Value_get_number(&info->value, &rc, PMIX_INT);
@@ -1004,6 +1041,12 @@ int prte_pmix_xfer_job_info(prte_job_t *jdata,
                  * string - which PMIX_INFO_LOAD produces for a PMIX_STRING
                  * loaded with no value - faults inside it */
                 if (NULL == info->value.data.string) {
+                    return PRTE_ERR_BAD_PARAM;
+                }
+                if (!prte_pmix_server_time_readable(info->value.data.string)) {
+                    prte_show_help_job(jdata, "help-prte-runtime.txt", "spawn-value-unreadable", true,
+                                       info->key, info->value.data.string,
+                                       "a time, as [[[days:]hours:]minutes:]seconds");
                     return PRTE_ERR_BAD_PARAM;
                 }
                 rc = PMIX_CONVERT_TIME(info->value.data.string);
@@ -1068,6 +1111,9 @@ int prte_pmix_xfer_app(prte_job_t *jdata, pmix_app_t *papp)
     pmix_envar_t envar;
     pmix_data_type_t want;
     char cwd[PRTE_PATH_MAX];
+    char *end = NULL;
+    long lval = 0;
+    int at = 0;
 
     app = PMIX_NEW(prte_app_context_t);
     app->job = (struct prte_job_t*)jdata;
@@ -1211,56 +1257,59 @@ int prte_pmix_xfer_app(prte_job_t *jdata, pmix_app_t *papp)
                     return PRTE_ERR_BAD_PARAM;
                 }
                 ck = PMIx_Argv_split(info->value.data.string, ':');
-                if (3 > PMIx_Argv_count(ck)) {
+                /* the count and the object it is per, spelled as the whole
+                 * job's pattern is ("2:node") or as a mapping policy's is
+                 * ("ppr:2:node") */
+                at = (NULL != ck && 0 == strcasecmp(ck[0], "ppr")) ? 1 : 0;
+                if (at + 2 > PMIx_Argv_count(ck) || !isdigit((unsigned char) ck[at][0])) {
                     PMIx_Argv_free(ck);
+                    prte_show_help_job(jdata, "help-prte-runtime.txt", "spawn-value-unreadable", true,
+                                       info->key,
+                                       (NULL == info->value.data.string) ? "NULL"
+                                                                     : info->value.data.string,
+                                       "<number>:<object>, as in \"2:node\"");
                     return PRTE_ERR_BAD_PARAM;
                 }
-                if (0 == strcasecmp(ck[0], "ppr")) {
-                    /* ck[1] is the count and ck[2] the object - keep both, in
-                     * the spelling the job-level attribute uses. Keeping only
-                     * the count placed the app N-per-whatever-object the job
-                     * had resolved */
-                    pmix_asprintf(&pattern, "%s:%s", ck[1], ck[2]);
-                    prte_set_attribute(&app->attributes, PRTE_APP_PPR,
-                                       PRTE_ATTR_GLOBAL, pattern, PMIX_STRING);
-                    free(pattern);
-                    /* a pattern is a mapping directive: without the policy to
-                     * go with it, the pattern reached no mapper at all. Set it
-                     * on whatever this app's mapping word already holds, so
-                     * qualifiers given alongside are kept */
-                    PRTE_SET_MAPPING_POLICY(appmap, PRTE_MAPPING_PPR);
-                    PRTE_SET_MAPPING_DIRECTIVE(appmap, PRTE_MAPPING_GIVEN);
-                    prte_set_attribute(&app->attributes, PRTE_APP_MAPBY,
-                                       PRTE_ATTR_GLOBAL, &appmap, PMIX_UINT16);
-                    // ck[2] has the object type
-                    pes = 0;
-                    for (n=2; NULL != ck[n]; n++) {
-                        p = strchr(ck[n], '=');
-                        if (NULL != p && 0 == strncmp(ck[n], "pe", 2)) {
-                            char *end;
-                            long lval;
-                            /* the same checks as PE= on a mapping policy:
-                             * the attribute is a uint16, so a bare strtol
-                             * stored "-1" as 65535, dropped 65536 as 0 and
-                             * took text for no value at all */
-                            ++p;
-                            errno = 0;
-                            lval = strtol(p, &end, 10);
-                            if (end == p || '\0' != *end || 0 != errno ||
-                                0 >= lval || UINT16_MAX < lval) {
-                                prte_show_help_job(jdata, "help-prte-rmaps-base.txt",
-                                                   "invalid-value", true, "mapping policy", "pe", ck[n]);
-                                PMIx_Argv_free(ck);
-                                return PRTE_ERR_BAD_PARAM;
-                            }
-                            pes = (uint16_t) lval;
-                            break;
+                /* keep both, in the spelling the job-level attribute
+                 * uses. Keeping only the count placed the app
+                 * N-per-whatever-object the job had resolved */
+                pmix_asprintf(&pattern, "%s:%s", ck[at], ck[at + 1]);
+                prte_set_attribute(&app->attributes, PRTE_APP_PPR,
+                                   PRTE_ATTR_GLOBAL, pattern, PMIX_STRING);
+                free(pattern);
+                /* a pattern is a mapping directive: without the policy to
+                 * go with it, the pattern reached no mapper at all. Set it
+                 * on whatever this app's mapping word already holds, so
+                 * qualifiers given alongside are kept */
+                PRTE_SET_MAPPING_POLICY(appmap, PRTE_MAPPING_PPR);
+                PRTE_SET_MAPPING_DIRECTIVE(appmap, PRTE_MAPPING_GIVEN);
+                prte_set_attribute(&app->attributes, PRTE_APP_MAPBY,
+                                   PRTE_ATTR_GLOBAL, &appmap, PMIX_UINT16);
+                pes = 0;
+                for (n = at + 1; NULL != ck[n]; n++) {
+                    p = strchr(ck[n], '=');
+                    if (NULL != p && 0 == strncmp(ck[n], "pe", 2)) {
+                        /* the same checks as PE= on a mapping policy:
+                         * the attribute is a uint16, so a bare strtol
+                         * stored "-1" as 65535, dropped 65536 as 0 and
+                         * took text for no value at all */
+                        ++p;
+                        errno = 0;
+                        lval = strtol(p, &end, 10);
+                        if (end == p || '\0' != *end || 0 != errno ||
+                            0 >= lval || UINT16_MAX < lval) {
+                            prte_show_help_job(jdata, "help-prte-rmaps-base.txt",
+                                               "invalid-value", true, "mapping policy", "pe", ck[n]);
+                            PMIx_Argv_free(ck);
+                            return PRTE_ERR_BAD_PARAM;
                         }
+                        pes = (uint16_t) lval;
+                        break;
                     }
-                    if (0 < pes) {
-                        prte_set_attribute(&app->attributes, PRTE_APP_PES_PER_PROC,
-                                           PRTE_ATTR_GLOBAL, &pes, PMIX_UINT16);
-                    }
+                }
+                if (0 < pes) {
+                    prte_set_attribute(&app->attributes, PRTE_APP_PES_PER_PROC,
+                                       PRTE_ATTR_GLOBAL, &pes, PMIX_UINT16);
                 }
                 PMIx_Argv_free(ck);
 
@@ -1455,7 +1504,7 @@ static void interim(int sd, short args, void *cbdata)
 {
     prte_pmix_server_op_caddy_t *cd = (prte_pmix_server_op_caddy_t *) cbdata;
     pmix_proc_t *requestor = &cd->proc;
-    prte_job_t *jdata;
+    prte_job_t *jdata, *asker = NULL;
     prte_app_context_t *app;
     int rc;
     size_t n;
@@ -1615,7 +1664,13 @@ complete:
         if (0 == jdata->exit_code) {
             jdata->exit_code = rc;
         }
-        if (prte_persistent) {
+        /* So must the job that prterun was given survive one its processes
+         * asked for and could not have: what becomes of that is for the
+         * process that asked, and is no exit status of ours */
+        asker = prte_get_job_data_object(cd->proc.nspace);
+        if (prte_persistent ||
+            (NULL != asker && !PRTE_FLAG_TEST(asker, PRTE_JOB_FLAG_TOOL) &&
+             !PMIX_CHECK_NSPACE_STRICT(cd->proc.nspace, PRTE_PROC_MY_NAME->nspace))) {
             /* A persistent DVM must survive a failed spawn - a user's typo in,
              * say, a map-by directive cannot be allowed to take down the DVM.
              * The requestor has already been notified of the error through the

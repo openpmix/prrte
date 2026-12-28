@@ -1266,6 +1266,10 @@ static void _query(int sd, short args, void *cbdata)
                 }
 
             } else if (PMIx_Check_key(q->keys[n], PMIX_QUERY_NAMESPACE_INFO)) {
+                /* which jobs a session holds is known on the master alone */
+                if (UINT32_MAX != sessionid && !PRTE_PROC_IS_MASTER) {
+                    goto defer;
+                }
                 PMIX_INFO_LIST_START(cache);
                 /* get the current jobids */
                 for (k = 0; k < prte_job_data->size; k++) {
@@ -1982,7 +1986,11 @@ static void _query(int sd, short args, void *cbdata)
                 /* convert list to array */
                 PMIX_INFO_LIST_CONVERT(rc, nodelist, &dry);
                 PMIX_INFO_LIST_RELEASE(nodelist);
-                if (PMIX_SUCCESS != rc) {
+                if (PMIX_ERR_EMPTY == rc) {
+                    /* an allocation with no node to list is an answer, and
+                     * no reason to give up on the rest of the query */
+                    PMIX_DATA_ARRAY_CONSTRUCT(&dry, 0, PMIX_INFO);
+                } else if (PMIX_SUCCESS != rc) {
                     PMIX_ERROR_LOG(rc);
                     goto done;
                 }

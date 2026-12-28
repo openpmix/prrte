@@ -481,7 +481,7 @@ static void send_monitor_error(pmix_rank_t dvpid, int remote_index, pmix_status_
         return;
     }
 
-    PRTE_RML_SEND(ret, dvpid, msg, PRTE_RML_TAG_MONITOR_RESP);
+    PRTE_RML_RELIABLE_SEND(ret, dvpid, msg, PRTE_RML_TAG_MONITOR_RESP);
     if (PRTE_SUCCESS != ret) {
         PRTE_ERROR_LOG(ret);
         PMIX_DATA_BUFFER_RELEASE(msg);
@@ -570,6 +570,8 @@ void prte_pmix_server_fault_handler(const prte_rml_recovery_status_t *status)
     }
     failed = (pmix_rank_t *) status->failed_ranks.array;
 
+    prte_pmix_server_dmdx_daemons_lost(failed, status->failed_ranks.size);
+
     for (n = 0; n < prte_pmix_server_globals.local_reqs.size; n++) {
         req = (prte_pmix_server_req_t *)
             pmix_pointer_array_get_item(&prte_pmix_server_globals.local_reqs, n);
@@ -622,7 +624,7 @@ static void send_monitor_request(prte_pmix_server_req_t *req, pmix_data_buffer_t
         PMIX_DATA_BUFFER_CREATE(copy);
         rc = PMIx_Data_copy_payload(copy, msg);
         if (PMIX_SUCCESS == rc) {
-            PRTE_RML_SEND(ret, r, copy, PRTE_RML_TAG_MONITOR_REQUEST);
+            PRTE_RML_RELIABLE_SEND(ret, r, copy, PRTE_RML_TAG_MONITOR_REQUEST);
             if (PRTE_SUCCESS == ret) {
                 continue;
             }
@@ -1248,7 +1250,7 @@ static void mycbfn(int sd, short args, void *cbdata)
     }
 
     // send it to the requesting daemon
-    PRTE_RML_SEND(ret, req->proxy.rank, msg, PRTE_RML_TAG_MONITOR_RESP);
+    PRTE_RML_RELIABLE_SEND(ret, req->proxy.rank, msg, PRTE_RML_TAG_MONITOR_RESP);
     if (PRTE_SUCCESS != ret) {
         PRTE_ERROR_LOG(ret);
         rc = prte_pmix_convert_rc(ret);
