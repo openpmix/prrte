@@ -65,6 +65,16 @@ static void inherit_env_directives(prte_job_t *jdata,
                                    prte_job_t *parent,
                                    pmix_proc_t *proxy);
 
+/* Does this mapping place the procs of one particular job, by a list of
+ * cpus or a file that says where each goes? */
+static bool maps_one_job(prte_mapping_policy_t mapping)
+{
+    prte_mapping_policy_t policy = PRTE_GET_MAPPING_POLICY(mapping);
+
+    return PRTE_MAPPING_PELIST == policy || PRTE_MAPPING_BYUSER == policy ||
+           PRTE_MAPPING_SEQ == policy;
+}
+
 /* Parse the count half of a ppr pattern ("N:<object>") - the number of procs
  * to place on each resource. It is multiplied by an object count into an int,
  * so it has to be a positive integer that fits one. A bare strtoul() did not
@@ -687,6 +697,7 @@ void prte_rmaps_base_map_job(int fd, short args, void *cbdata)
     bool fwd_inherit;
     prte_app_context_t *app;
     bool inherit = false;
+    bool own_placement = false;
     pmix_proc_t *nptr = NULL, *target_proc;
     char *tmp, **ck, **env;
     uint16_t u16 = 0, procs_per_target = 0;
@@ -932,12 +943,17 @@ void prte_rmaps_base_map_job(int fd, short args, void *cbdata)
                 inherit = false;
                 parent = NULL;
 
+            } else if (PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_NOINHERIT)) {
+                // what the job itself was given comes first, either way
+                inherit = false;
+
+            } else if (PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_INHERIT)) {
+                inherit = true;
+
             } else if (PRTE_ATTR_IS_TRUE(&parent->attributes, PRTE_JOB_INHERIT)) {
                 inherit = true;
-                // if they didn't specifically direct it not inherit, then pass this on to the child
-                if (!PRTE_ATTR_IS_TRUE(&jdata->attributes, PRTE_JOB_NOINHERIT)) {
-                    prte_set_bool_attribute(&jdata->attributes, PRTE_JOB_INHERIT, PRTE_ATTR_GLOBAL, true);
-                }
+                // pass this on to the child, for the jobs it may spawn
+                prte_set_bool_attribute(&jdata->attributes, PRTE_JOB_INHERIT, PRTE_ATTR_GLOBAL, true);
 
             } else if (PRTE_ATTR_IS_TRUE(&parent->attributes, PRTE_JOB_NOINHERIT)) {
                 inherit = false;
@@ -1007,6 +1023,14 @@ void prte_rmaps_base_map_job(int fd, short args, void *cbdata)
         inherit = true;
     }
 
+    /* A list of cpus, a rankfile or a sequential file says where the procs
+     * of one particular job go: used again, it would put this job on top of
+     * its parent. So a job that inherits from a parent mapped in one of
+     * these ways takes the default mapping and ranking in their place, and
+     * a binding only if the parent was given one, as otherwise it followed
+     * from the parent's mapping. */
+    own_placement = (inherit && NULL != parent && maps_one_job(parent->map->mapping));
+
     /* some systems do not report cores - in this case, the hwthreads
      * are the cpus. The default mapping depends on this. */
     if (0 == prte_hwloc_base_get_nbobjs_by_type(prte_hwloc_topology, HWLOC_OBJ_CORE)) {
@@ -1044,7 +1068,12 @@ void prte_rmaps_base_map_job(int fd, short args, void *cbdata)
          * of whether the application is to select its own devices. */
         prte_binding_policy_t cpu_only = jdata->map->binding & PRTE_BIND_CPU_ONLY;
 
-        if (NULL != parent) {
+        if (own_placement) {
+            /* nor does that choice follow from the parent's mapping */
+            cpu_only |= parent->map->binding & PRTE_BIND_CPU_ONLY;
+        }
+        if (NULL != parent &&
+            (!own_placement || PRTE_BINDING_POLICY_IS_SET(parent->map->binding))) {
             jdata->map->binding = parent->map->binding | cpu_only;
             bind_inherited = true;
         } else if (PRTE_BINDING_POLICY_IS_SET(prte_hwloc_default_binding_policy)) {
@@ -1055,7 +1084,8 @@ void prte_rmaps_base_map_job(int fd, short args, void *cbdata)
             jdata->map->binding = prte_hwloc_default_binding_policy | cpu_only;
             bind_inherited = true;
         } else {
-            jdata->map->binding |= prte_hwloc_default_binding_policy & PRTE_BIND_CPU_ONLY;
+            jdata->map->binding |= cpu_only |
+                                   (prte_hwloc_default_binding_policy & PRTE_BIND_CPU_ONLY);
         }
     }
 
@@ -1063,11 +1093,14 @@ void prte_rmaps_base_map_job(int fd, short args, void *cbdata)
     if (!PRTE_MAPPING_POLICY_IS_SET(jdata->map->mapping)) {
         if (inherit) {
             if (NULL != parent) {
-                // copy across the mapping policy
-                jdata->map->mapping = parent->map->mapping;
+                if (!own_placement) {
+                    // copy across the mapping policy
+                    jdata->map->mapping = parent->map->mapping;
+                }
 
                 /* if not already assigned, inherit the parent's ppr */
-                if (!prte_get_attribute(&jdata->attributes, PRTE_JOB_PPR, NULL, PMIX_STRING)) {
+                if (!own_placement &&
+                    !prte_get_attribute(&jdata->attributes, PRTE_JOB_PPR, NULL, PMIX_STRING)) {
                     /* get the parent job's ppr, if it had one */
                     if (prte_get_attribute(&parent->attributes, PRTE_JOB_PPR, (void **) &tmp, PMIX_STRING)) {
                         prte_set_attribute(&jdata->attributes, PRTE_JOB_PPR, PRTE_ATTR_GLOBAL, tmp, PMIX_STRING);
@@ -1136,8 +1169,15 @@ void prte_rmaps_base_map_job(int fd, short args, void *cbdata)
 
                 // copy over any env directives, but do not overwrite anything already specified
                 inherit_env_directives(jdata, parent, nptr);
-
-            } else {
+            }
+            if (own_placement) {
+                /* the default mapping depends on how many cpus each proc is
+                 * to have, which may just have been inherited */
+                if (prte_get_attribute(&jdata->attributes, PRTE_JOB_PES_PER_PROC, (void **) &u16ptr, PMIX_UINT16)) {
+                    options.cpus_per_rank = u16;
+                }
+            }
+            if (NULL == parent || own_placement) {
                 // bring over the MCA param defaults, where set and not already specified for this job
                 if (!prte_get_attribute(&jdata->attributes, PRTE_JOB_PPR, NULL, PMIX_STRING) &&
                     NULL != prte_rmaps_base.ppr) {
@@ -1158,13 +1198,15 @@ void prte_rmaps_base_map_job(int fd, short args, void *cbdata)
                     }
                 }
 
-                if (!prte_get_attribute(&jdata->attributes, PRTE_JOB_FILE, NULL, PMIX_STRING) &&
+                if (!own_placement &&
+                    !prte_get_attribute(&jdata->attributes, PRTE_JOB_FILE, NULL, PMIX_STRING) &&
                     NULL != prte_rmaps_base.file) {
                     prte_set_attribute(&jdata->attributes, PRTE_JOB_FILE, PRTE_ATTR_GLOBAL,
                                        prte_rmaps_base.file, PMIX_STRING);
                 }
 
-                if (PRTE_MAPPING_GIVEN & PRTE_GET_MAPPING_DIRECTIVE(prte_rmaps_base.mapping)) {
+                if ((PRTE_MAPPING_GIVEN & PRTE_GET_MAPPING_DIRECTIVE(prte_rmaps_base.mapping)) &&
+                    !(own_placement && maps_one_job(prte_rmaps_base.mapping))) {
                     jdata->map->mapping = prte_rmaps_base.mapping;
                 } else {
                     // let the job's personality set the default mapping behavior
@@ -1180,6 +1222,11 @@ void prte_rmaps_base_map_job(int fd, short args, void *cbdata)
                         goto cleanup;
                     }
                 }
+            }
+            if (own_placement &&
+                (PRTE_MAPPING_NO_USE_LOCAL & PRTE_GET_MAPPING_DIRECTIVE(parent->map->mapping))) {
+                /* this much of the parent's mapping does carry over */
+                PRTE_SET_MAPPING_DIRECTIVE(jdata->map->mapping, PRTE_MAPPING_NO_USE_LOCAL);
             }
         } else {
             // let the job's personality set the default mapping behavior
@@ -1545,7 +1592,7 @@ ranking:
         if (!PRTE_RANKING_POLICY_IS_SET(jdata->map->ranking)) {
             did_map = false;
             if (inherit) {
-                if (NULL != parent) {
+                if (NULL != parent && !own_placement) {
                     jdata->map->ranking = parent->map->ranking;
                     did_map = true;
                 } else if (PRTE_RANKING_GIVEN & PRTE_GET_RANKING_DIRECTIVE(prte_rmaps_base.ranking)) {

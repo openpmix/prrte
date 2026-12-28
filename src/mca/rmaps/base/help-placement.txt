@@ -351,7 +351,9 @@ Process Mapping / Ranking / Binding Options
 
   * "INHERIT" indicates that a child job (i.e., one spawned from
     within an application) shall inherit the placement policies of the
-    parent job that spawned it.
+    parent job that spawned it. The "pe-list", "rankfile" and
+    "seq" directives cannot be inherited: the child takes the default
+    mapping and ranking in their place.
 
   * "NOINHERIT" means "!INHERIT"
 
@@ -1188,11 +1190,12 @@ command line via the "--mapby" option, include:
 * "SEQ": (often accompanied by the "file=<path>" qualifier) assigns
   one process to each node specified in the file. The sequential file
   is to contain an entry for each desired process, one per line of the
-  file.
+  file. A spawned job cannot inherit this directive.
 
 * "RANKFILE": (often accompanied by the "file=<path>" qualifier)
   assigns one process to the node/resource specified in each entry of
-  the file, one per line of the file.
+  the file, one per line of the file. A spawned job cannot inherit this
+  directive.
 
 * "DEVICE=<class|name>": assigns one process to each device in the
   node's topology, in PCI bus order.
@@ -1368,7 +1371,9 @@ as a whole, so wherever they are written they are applied to the job:
   all apps sharing the same nodes.
 
 * "INHERIT" / "NOINHERIT": whether a spawned child job inherits the
-  parent's policies is a job-wide property.
+  parent's policies is a job-wide property. A mapping by "pe-list",
+  "rankfile" or "seq" cannot be inherited; the child takes the
+  default mapping and ranking in its place.
 
 Apps that say nothing about these are silent, not dissenting. Only
 apps that answer the same question in *opposite* ways are refused, and

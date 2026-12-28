@@ -188,8 +188,11 @@ framework. Understand its phases before touching anything:
 
 2. **Inheritance.** For dynamic spawns, decide whether the child job
    inherits the parent's mapping/ranking/binding/ppr/pes/cpu-type/env
-   directives (`PRTE_JOB_INHERIT`/`NOINHERIT`, the `prte_rmaps_base.inherit`
-   default). Initial launches inherit the MCA-param defaults.
+   directives (`PRTE_JOB_INHERIT`/`NOINHERIT` on the job itself, then on
+   its parent, then the `prte_rmaps_base.inherit` default). A parent mapped
+   by `pe-list`, `rankfile` or `seq` (`maps_one_job()`) does not pass on its
+   mapping or ranking, nor a binding it was not given: the job takes the
+   defaults for those. Initial launches inherit the MCA-param defaults.
 
 3. **Default policy resolution.** If the user did not pin a mapping
    policy, derive one (`prte_rmaps_base_set_default_mapping()`, or the

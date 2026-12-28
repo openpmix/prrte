@@ -107,7 +107,9 @@ Process Mapping / Ranking / Binding Options
 
   * ``INHERIT`` indicates that a child job (i.e., one spawned from
     within an application) shall inherit the placement policies of the
-    parent job that spawned it.
+    parent job that spawned it. The ``pe-list``, ``rankfile`` and
+    ``seq`` directives cannot be inherited: the child takes the default
+    mapping and ranking in their place.
 
   * ``NOINHERIT`` means ``!INHERIT``
 
