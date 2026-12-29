@@ -1716,6 +1716,8 @@ int prte_rmaps_base_set_app_binding_policy(prte_app_context_t *app, char *spec)
             } else if (PRTE_BINDQUAL_NOOVERLOAD == tag) {
                 tmp = (tmp & ~PRTE_BIND_ALLOW_OVERLOAD);
                 tmp |= PRTE_BIND_OVERLOAD_GIVEN;
+            } else if (PRTE_BINDQUAL_CPU_ONLY == tag) {
+                tmp |= PRTE_BIND_CPU_ONLY;
             } else if (PRTE_BINDQUAL_REPORT == tag) {
                 /* The job-level parser in src/hwloc accepts this and records
                  * PRTE_JOB_REPORT_BINDINGS. There is no per-app counterpart

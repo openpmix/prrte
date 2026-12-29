@@ -183,6 +183,30 @@ static void check_unnameable_refused(void)
     CHECK("unnameable yields no context", NULL == ctx);
     prte_rmaps_base_devices_end(ctx);
 
+    /* CPU binding still has a locality to use even without vendor IDs. */
+    opts.appbind = PRTE_BIND_TO_CORE | PRTE_BIND_GIVEN | PRTE_BIND_CPU_ONLY;
+    opts.bind = PRTE_BIND_TO_CORE;
+    opts.hwb = HWLOC_OBJ_CORE;
+    rc = prte_rmaps_base_devices_begin(NULL, node, &opts, &ctx);
+    CHECK("cpu-only accepts GPUs without vendor IDs", PRTE_SUCCESS == rc);
+    if (PRTE_SUCCESS == rc) {
+        prte_proc_t *proc = PMIX_NEW(prte_proc_t);
+
+        CHECK("cpu-only keeps the GPU locality",
+              NULL != prte_rmaps_base_devices_locale(node, &opts, ctx, 0));
+        CHECK("cpu-only placement succeeds",
+              PRTE_SUCCESS == prte_rmaps_base_devices_record(proc, &opts, ctx, 0));
+        CHECK("cpu-only leaves the device unassigned",
+              !prte_get_attribute(&proc->attributes, PRTE_PROC_DEVICE_ID, NULL, PMIX_DATA_ARRAY));
+        PMIX_RELEASE(proc);
+        hwloc_bitmap_free(opts.devcpus);
+        prte_rmaps_base_devices_end(ctx);
+    }
+    opts.map_nic = 1;
+    rc = prte_rmaps_base_devices_begin(NULL, node, &opts, &ctx);
+    CHECK("cpu-only conflicts with nic", PRTE_ERR_SILENT == rc && NULL == ctx);
+    prte_rmaps_base_devices_end(ctx);
+
     /* ...but a class with no vendor-identity concept is unaffected: a
      * fabric device is named by its own GUIDs, which hwloc always has */
     memset(&opts, 0, sizeof(opts));

@@ -434,7 +434,9 @@ int prte_hwloc_base_set_default_binding(void *jd, void *opt)
                 PRTE_SET_DEFAULT_BINDING_POLICY(jdata->map->binding,
                                                 PRTE_BIND_TO_CORE);
             }
-        } else if (PRTE_MAPPING_PPR == mpol) {
+        } else if (PRTE_MAPPING_PPR == mpol && HWLOC_OBJ_OS_DEVICE != options->maptype) {
+            /* A device has no binding level of its own. PPR by device
+             * follows the same default below as mapping by device. */
             if (HWLOC_OBJ_MACHINE == options->maptype) {
                 if (options->nprocs <= 2) {
                     /* we are mapping by node or some other non-object method */
@@ -696,6 +698,9 @@ int prte_hwloc_base_set_binding_policy(void *jdat, char *spec)
             } else if (PRTE_BINDQUAL_NOOVERLOAD == tag) {
                 tmp = (tmp & ~PRTE_BIND_ALLOW_OVERLOAD);
                 tmp |= PRTE_BIND_OVERLOAD_GIVEN;
+
+            } else if (PRTE_BINDQUAL_CPU_ONLY == tag) {
+                tmp |= PRTE_BIND_CPU_ONLY;
 
             } else if (PRTE_BINDQUAL_REPORT == tag) {
                 if (NULL == jdata) {

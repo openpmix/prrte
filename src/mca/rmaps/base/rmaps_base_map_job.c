@@ -1040,16 +1040,22 @@ void prte_rmaps_base_map_job(int fd, short args, void *cbdata)
      * the mapping is known. */
     bind_inherited = false;
     if (!PRTE_BINDING_POLICY_IS_SET(jdata->map->binding) && inherit) {
+        /* A qualifier alone leaves the CPU policy open, not the choice
+         * of whether the application is to select its own devices. */
+        prte_binding_policy_t cpu_only = jdata->map->binding & PRTE_BIND_CPU_ONLY;
+
         if (NULL != parent) {
-            jdata->map->binding = parent->map->binding;
+            jdata->map->binding = parent->map->binding | cpu_only;
             bind_inherited = true;
         } else if (PRTE_BINDING_POLICY_IS_SET(prte_hwloc_default_binding_policy)) {
             /* the user specified a default binding policy via MCA param, so
              * we use it - this can include a directive to overload */
             pmix_output_verbose(5, prte_rmaps_base_framework.framework_output,
                                 "mca:rmaps[%d] default binding policy given", __LINE__);
-            jdata->map->binding = prte_hwloc_default_binding_policy;
+            jdata->map->binding = prte_hwloc_default_binding_policy | cpu_only;
             bind_inherited = true;
+        } else {
+            jdata->map->binding |= prte_hwloc_default_binding_policy & PRTE_BIND_CPU_ONLY;
         }
     }
 
@@ -1598,8 +1604,7 @@ ranking:
      * mapping policy is derived - see "bind_inherited" above - because that
      * derivation reads the binding. What is left is the case that genuinely
      * cannot move: deriving a binding *from* the mapping. */
-    options.bindgiven = bind_inherited || PRTE_BINDING_POLICY_IS_SET(jdata->map->binding);
-    if (!options.bindgiven) {
+    if (!bind_inherited && !PRTE_BINDING_POLICY_IS_SET(jdata->map->binding)) {
         // let the job's personality set the default binding behavior
         if (NULL != schizo->set_default_binding) {
             rc = schizo->set_default_binding(jdata, &options);

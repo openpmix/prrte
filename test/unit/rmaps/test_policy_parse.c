@@ -668,6 +668,14 @@ int test_policy_parse(void)
     CHECK("bindto core: policy", PRTE_BIND_TO_CORE == PRTE_GET_BINDING_POLICY(u16));
     PMIX_RELEASE(app);
 
+    app = PMIX_NEW(prte_app_context_t);
+    rc = prte_rmaps_base_set_app_binding_policy(app, "core:cpu-only");
+    u16 = get_u16(&app->attributes, PRTE_APP_BINDTO);
+    CHECK("app bindto core:cpu-only", PRTE_SUCCESS == rc
+          && PRTE_BIND_TO_CORE == PRTE_GET_BINDING_POLICY(u16)
+          && 0 != (u16 & PRTE_BIND_CPU_ONLY));
+    PMIX_RELEASE(app);
+
     /* --- binding policy: "none" --- */
     app = PMIX_NEW(prte_app_context_t);
     rc = prte_rmaps_base_set_app_binding_policy(app, "none");

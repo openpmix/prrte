@@ -172,6 +172,11 @@ Process Mapping / Ranking / Binding Options
   colon-delimited combination of one or more of the following to the
   ``--bindto`` options:
 
+  * ``cpu-only`` uses the device's locality for CPU binding while
+    leaving device selection to the application. For example,
+    ``--mapby device=gpu --bindto core:cpu-only`` binds each process
+    near a GPU and preserves its incoming device visibility.
+
   * ``overload-allowed`` allows for binding more than one process in
     relation to a CPU
 

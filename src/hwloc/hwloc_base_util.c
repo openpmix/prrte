@@ -1178,16 +1178,10 @@ char *prte_hwloc_base_print_binding(prte_binding_policy_t binding)
     if (PRTE_HWLOC_PRINT_NUM_BUFS == ptr->cntr) {
         ptr->cntr = 0;
     }
-    if (!PRTE_BINDING_REQUIRED(binding) && PRTE_BIND_OVERLOAD_ALLOWED(binding)) {
-        snprintf(ptr->buffers[ptr->cntr], PRTE_HWLOC_PRINT_MAX_SIZE,
-                 "%s:IF-SUPPORTED:OVERLOAD-ALLOWED", bind);
-    } else if (PRTE_BIND_OVERLOAD_ALLOWED(binding)) {
-        snprintf(ptr->buffers[ptr->cntr], PRTE_HWLOC_PRINT_MAX_SIZE, "%s:OVERLOAD-ALLOWED", bind);
-    } else if (!PRTE_BINDING_REQUIRED(binding)) {
-        snprintf(ptr->buffers[ptr->cntr], PRTE_HWLOC_PRINT_MAX_SIZE, "%s:IF-SUPPORTED", bind);
-    } else {
-        snprintf(ptr->buffers[ptr->cntr], PRTE_HWLOC_PRINT_MAX_SIZE, "%s", bind);
-    }
+    snprintf(ptr->buffers[ptr->cntr], PRTE_HWLOC_PRINT_MAX_SIZE, "%s%s%s%s", bind,
+             PRTE_BINDING_REQUIRED(binding) ? "" : ":IF-SUPPORTED",
+             PRTE_BIND_OVERLOAD_ALLOWED(binding) ? ":OVERLOAD-ALLOWED" : "",
+             (binding & PRTE_BIND_CPU_ONLY) ? ":CPU-ONLY" : "");
     ret = ptr->buffers[ptr->cntr];
     ptr->cntr++;
 
