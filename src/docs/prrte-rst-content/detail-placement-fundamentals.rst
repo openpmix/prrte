@@ -56,6 +56,10 @@ Two consequences follow, and both are deliberate:
    known from the command line alone: whether ``--bindto package`` is
    legal depends on where that machine attaches its devices.
 
+With ``--bindto core:cpu-only``, both rules still apply and the
+application selects its devices. The default device assignment works
+as follows.
+
 PRRTE cannot restrict a process to a device the way it restricts one to a
 set of CPUs --- no such mechanism exists --- so the assignment is only
 useful if the process can find out about it. Each process is therefore told

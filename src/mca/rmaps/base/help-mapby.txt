@@ -122,7 +122,11 @@ applied at the job level:
   assigned its own device, but a warning reports that the binding could
   not be made any more specific.
 
-  Mapping by a **GPU** additionally requires that the GPUs can be named
+  To use device locality for CPU binding and let the application select
+  its own devices, use "--bindto core:cpu-only". This skips the device
+  assignment described below and needs only the devices' locations.
+
+  Assigning a **GPU** additionally requires that the GPUs can be named
   to the vendor's runtime. hwloc records a GPU's vendor identity - an
   NVIDIA "GPU-<uuid>" and its AMD and Intel equivalents - only when it
   is built with that vendor's backend (NVML, RSMI, or Level Zero).

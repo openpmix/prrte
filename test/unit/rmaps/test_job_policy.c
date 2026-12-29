@@ -396,6 +396,13 @@ int test_job_policy(void)
           PRTE_RANK_BY_FILL == PRTE_GET_RANKING_POLICY(jdata->map->ranking));
     PMIX_RELEASE(jdata);
 
+    jdata = newjob();
+    rc = prte_hwloc_base_set_binding_policy(jdata, "core:cpu-only");
+    CHECK("job bindto core:cpu-only", PRTE_SUCCESS == rc
+          && PRTE_BIND_TO_CORE == PRTE_GET_BINDING_POLICY(jdata->map->binding)
+          && 0 != (jdata->map->binding & PRTE_BIND_CPU_ONLY));
+    PMIX_RELEASE(jdata);
+
     /* === the job-level --bind-to parser reads its LIMIT= value the same
      * way, and lives in src/hwloc rather than here.  It is tested from this
      * file because the abbreviation rule is the same rule: the qualifier
