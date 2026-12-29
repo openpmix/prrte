@@ -277,6 +277,7 @@ BEGIN_C_DECLS
 #define PRTE_CLI_QFILE      "file="
 #define PRTE_CLI_OVERLOAD   "overload-allowed"
 #define PRTE_CLI_NOOVERLOAD "no-overload"
+#define PRTE_CLI_CPU_ONLY   "cpu-only"
 #define PRTE_CLI_IF_SUPP    "if-supported"
 #define PRTE_CLI_ORDERED    "ordered"
 #define PRTE_CLI_INTERLEAVE "interleave"
@@ -422,7 +423,8 @@ typedef enum {
     PRTE_BINDQUAL_NOOVERLOAD,
     PRTE_BINDQUAL_IF_SUPP,
     PRTE_BINDQUAL_LIMIT,
-    PRTE_BINDQUAL_REPORT
+    PRTE_BINDQUAL_REPORT,
+    PRTE_BINDQUAL_CPU_ONLY
 } prte_cli_bindqual_t;
 PRTE_EXPORT extern const pmix_cli_choice_t prte_cli_bindquals[];
 

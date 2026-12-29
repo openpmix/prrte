@@ -6,7 +6,6 @@
  * Copyright (c) 2015-2019 Research Organization for Information Science
  *                         and Technology (RIST).  All rights reserved.
  * Copyright (c) 2021-2026 Nanook Consulting  All rights reserved.
- * Copyright (c) 2026      SAI contributors.
  * $COPYRIGHT$
  *
  * Additional copyrights may follow
@@ -27,7 +26,6 @@
 
 #include "src/hwloc/hwloc-internal.h"
 #include "src/util/pmix_argv.h"
-#include "src/util/pmix_environ.h"
 
 #include "src/mca/errmgr/errmgr.h"
 #include "src/util/pmix_show_help.h"
@@ -55,59 +53,6 @@ static bool ppr_add(int *total, int pprn, size_t nobjs)
     }
     *total = (int) v;
     return true;
-}
-
-/* A node PPR does not request a device assignment. For a full group of
- * visible CUDA devices use its local rank as a CPU locality preference.
- * A reordered or incomplete visibility list does not establish this order. */
-static hwloc_obj_t ppr_cuda_locale(prte_job_t *job, prte_app_context_t *app, prte_node_t *node,
-                                   prte_rmaps_options_t *opts, unsigned rank)
-{
-    hwloc_topology_t topology = node->topology->topo;
-    hwloc_obj_t dev = NULL, target = NULL;
-    const char *visible = pmix_getenv("CUDA_VISIBLE_DEVICES", app->env);
-    const char *inherited = getenv("CUDA_VISIBLE_DEVICES");
-    char name[32];
-    unsigned count = 0;
-
-    if (NULL == visible) {
-        visible = inherited;
-    }
-    if (NULL == visible || '\0' == *visible || 1 != job->num_apps ||
-        (NULL != inherited && 0 != strcmp(visible, inherited)) ||
-        opts->bindgiven || PRTE_BINDING_POLICY_IS_SET(opts->appbind) ||
-        PRTE_BINDING_REQUIRED(job->map->binding) ||
-        NULL != opts->cpuset ||
-        opts->ordered || opts->overload || opts->oversubscribe || node->num_procs != rank ||
-        (PRTE_BIND_TO_CORE != opts->bind && PRTE_BIND_TO_HWTHREAD != opts->bind) ||
-        PRTE_ATTR_FALSE == prte_get_bool_attribute(&job->attributes, PRTE_JOB_GPU_SUPPORT)) {
-        return NULL;
-    }
-    while (NULL != (dev = hwloc_get_next_osdev(topology, dev))) {
-        if (NULL == dev->name || HWLOC_OBJ_OSDEV_COPROC != dev->attr->osdev.type ||
-            0 != strncmp(dev->name, "cuda", 4)) {
-            continue;
-        }
-        snprintf(name, sizeof(name), "cuda%u", count);
-        if (0 != strcmp(name, dev->name) || strncmp(visible, name + 4, strlen(name + 4))) {
-            return NULL;
-        }
-        visible += strlen(name + 4);
-        if (count == rank) {
-            target = hwloc_get_non_io_ancestor_obj(topology, dev);
-        }
-        if (++count < opts->pprn) {
-            if (',' != *visible++) {
-                return NULL;
-            }
-        }
-    }
-    if (count == opts->pprn && '\0' == *visible && NULL != target && NULL != target->cpuset &&
-        HWLOC_OBJ_MACHINE != target->type &&
-        prte_rmaps_base_get_ncpus(node, target, opts) >= opts->cpus_per_rank) {
-        return target;
-    }
-    return NULL;
 }
 
 static int ppr_mapper(prte_job_t *jdata,
@@ -410,10 +355,7 @@ static int ppr_mapper(prte_job_t *jdata,
                     continue;
                 }
                 for (j = 0; j < options->pprn && nprocs_mapped < app->num_procs; j++) {
-                    obj = app->num_procs - nprocs_mapped >= options->pprn - j
-                              ? ppr_cuda_locale(jdata, app, node, options, j)
-                              : NULL;
-                    proc = prte_rmaps_base_setup_proc(jdata, idx, node, obj, options);
+                    proc = prte_rmaps_base_setup_proc(jdata, idx, node, NULL, options);
                     if (NULL == proc) {
                         rc = PRTE_ERR_OUT_OF_RESOURCE;
                         goto error;

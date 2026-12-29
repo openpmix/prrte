@@ -81,6 +81,19 @@ option, each separated from the next by a colon as well - never a
 comma. For example, ``--bindto core:overload-allowed:report`` or
 ``--bindto numa:limit=2``:
 
+* ``CPU-ONLY`` leaves device selection to the application. For example,
+  ``--mapby device=gpu:pe=4 --bindto core:cpu-only`` binds each process to
+  four cores near a GPU. The same device locality and process counts apply
+  as for ``--bindto core``. No device assignment is published under
+  ``PMIX_DEVICE_ID``, so the binding leaves device visibility unchanged.
+  This also works with ``--mapby ppr:1:device=gpu``. It conflicts with
+  ``--mapby device=gpu:nic``, which explicitly requests a NIC assignment.
+
+  Device mapping follows topology order. If an application selects GPUs
+  by local rank, check that its visible devices and their order match the
+  map. A visibility mask can hide or reorder devices independently of the
+  topology.
+
 * ``OVERLOAD`` indicates that objects can have more
   processes bound to them than CPUs within them
 

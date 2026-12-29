@@ -426,6 +426,11 @@ Process Mapping / Ranking / Binding Options
   colon-delimited combination of one or more of the following to the
   "--bindto" options:
 
+  * "cpu-only" uses the device's locality for CPU binding while leaving
+    device selection to the application. For example, "--mapby device=gpu
+    --bindto core:cpu-only" binds each process near a GPU and preserves
+    its incoming device visibility.
+
   * "overload-allowed" allows for binding more than one process in
     relation to a CPU
 
@@ -1215,6 +1220,10 @@ Two consequences follow, and both are deliberate:
    all, which is the whole of what was asked for. Note this cannot be known from the command line
    alone: whether "--bindto package" is legal depends on where that
    machine attaches its devices.
+
+With "--bindto core:cpu-only", both rules still apply and the
+application selects its devices. The default device assignment works
+as follows.
 
 PRRTE cannot restrict a process to a device the way it restricts one to
 a set of CPUs - no such mechanism exists - so the assignment is only

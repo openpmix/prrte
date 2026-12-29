@@ -81,6 +81,7 @@ typedef struct {
     hwloc_cpuset_t *groupcpus;
     size_t ngroups;
     size_t per;                 /* devices per group */
+    bool cpu_only;              /* use device locality without assigning devices */
     /* With "nic": the node's NICs, and for each group the NICs chosen for
      * it from its GPUs' root complexes - gnicn[g] of them, at
      * gnic[g * nicper ...], as indices into nics.  That is nicper of them,
@@ -775,13 +776,23 @@ int prte_rmaps_base_devices_begin(prte_job_t *jdata, prte_node_t *node,
     size_t n;
     int rc;
     bool degenerate = true;
+    prte_binding_policy_t binding = opts->appbind;
 
     *ctx = NULL;
+
+    if (0 == binding && NULL != jdata && NULL != jdata->map) {
+        binding = jdata->map->binding;
+    }
+    if ((binding & PRTE_BIND_CPU_ONLY) && 0 < opts->map_nic) {
+        prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "rmaps:nic-cpu-only", true);
+        return PRTE_ERR_SILENT;
+    }
 
     dc = (prte_rmaps_device_map_t *) calloc(1, sizeof(prte_rmaps_device_map_t));
     if (NULL == dc) {
         return PRTE_ERR_OUT_OF_RESOURCE;
     }
+    dc->cpu_only = (0 != (binding & PRTE_BIND_CPU_ONLY));
 
     rc = enumerate_devices(node, opts, &dc->devs, &dc->ndevs);
     if (PRTE_SUCCESS != rc) {
@@ -798,7 +809,8 @@ int prte_rmaps_base_devices_begin(prte_job_t *jdata, prte_node_t *node,
         return PRTE_SUCCESS;
     }
 
-    /* Refuse to map by a GPU we cannot name.
+    /* Refuse to assign a GPU we cannot name. CPU-only binding needs
+     * just its location, so no vendor identifier is required.
      *
      * An assignment is only worth making if the process can act on it, and
      * for a GPU that means naming the device to the vendor's runtime -
@@ -829,7 +841,7 @@ int prte_rmaps_base_devices_begin(prte_job_t *jdata, prte_node_t *node,
      * expressible one, and PRRTE records such a node separately.  So
      * WHETHER identity exists cannot vary within a shared topology - only
      * its value can, and that is read on the node itself. */
-    for (n = 0; n < dc->ndevs; n++) {
+    for (n = 0; !dc->cpu_only && n < dc->ndevs; n++) {
         if (0 != (dc->devs[n].dev.type & (PMIX_DEVTYPE_GPU | PMIX_DEVTYPE_COPROC))
             && NULL == dc->devs[n].vendor_id) {
             prte_show_help_job(jdata, "help-prte-rmaps-base.txt", "rmaps:device-not-nameable",
@@ -1009,6 +1021,11 @@ int prte_rmaps_base_devices_record(prte_proc_t *proc, prte_rmaps_options_t *opts
          * offered - there is no device to tell it about */
         PRTE_ERROR_LOG(PRTE_ERR_BAD_PARAM);
         return PRTE_ERR_BAD_PARAM;
+    }
+    /* Both mappers have already placed the proc. Without an assignment
+     * PMIx leaves the application's device visibility alone at fork. */
+    if (dc->cpu_only) {
+        return PRTE_SUCCESS;
     }
     /* LOCAL, even though the daemon that forks this proc needs it: no proc
      * attribute list goes on the wire at all (see prte_proc_pack), so the

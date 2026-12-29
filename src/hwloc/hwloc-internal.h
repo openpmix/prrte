@@ -71,6 +71,7 @@ typedef uint16_t prte_binding_policy_t;
 #define PRTE_BIND_GIVEN          0x4000
 // overload policy was given
 #define PRTE_BIND_OVERLOAD_GIVEN 0x0100
+#define PRTE_BIND_CPU_ONLY       0x0200
 
 /* binding policies - any changes in these
  * values must be reflected in prte/mca/rmaps/rmaps.h
