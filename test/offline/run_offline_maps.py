@@ -929,6 +929,12 @@ def device_cases(topo):
     # one; gpu-toomany is still refused, for want of devices.
     nslots = max(8, 2 * n)
     hostspec, pool = "node0:%d" % nslots, [("node0", nslots)]
+    # Inherit the CPU policy without losing the application's choice
+    # to manage devices. The map should show local CPUs and no Device.
+    yield Case("device.%s.gpu-cpu-only" % topo.name, "device", topo, "single",
+               hostspec, pool, map_by="device=gpu", rank_by="slot",
+               extra_args=("--prtemca", "bindto", "core", "--bind-to", ":cpu-only"),
+               n=n, expect="map")
     if not getattr(topo, "gpus_nameable", True):
         yield Case("device.%s.gpu-unnameable" % topo.name, "device", topo,
                    "single", hostspec, pool, map_by="device=gpu",

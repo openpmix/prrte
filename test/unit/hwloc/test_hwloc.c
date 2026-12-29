@@ -1395,7 +1395,7 @@ static int test_default_binding(void)
     hwloc_obj_type_t ppr_types[] = {HWLOC_OBJ_MACHINE, HWLOC_OBJ_PACKAGE,
                                     HWLOC_OBJ_NUMANODE, HWLOC_OBJ_L1CACHE,
                                     HWLOC_OBJ_L2CACHE, HWLOC_OBJ_L3CACHE,
-                                    HWLOC_OBJ_CORE, HWLOC_OBJ_PU};
+                                    HWLOC_OBJ_CORE, HWLOC_OBJ_PU, HWLOC_OBJ_OS_DEVICE};
     size_t t;
     int rc;
 

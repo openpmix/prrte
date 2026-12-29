@@ -669,6 +669,11 @@ The "nic" qualifier was given with a mapping policy it cannot apply to:
 GPUs it was assigned, so it is meaningful only in combination with
 "--map-by device=gpu" (or a device named by one GPU).
 #
+[rmaps:nic-cpu-only]
+The "nic" mapping qualifier requests a NIC assignment, but the
+"cpu-only" binding qualifier leaves device selection to the application.
+Remove one of these qualifiers.
+#
 [rmaps:nic-needs-gpu]
 The "nic" qualifier was given, but the job is not being mapped against
 GPUs:
