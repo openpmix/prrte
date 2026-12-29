@@ -65,6 +65,13 @@ applied at the job level:
   (``ppr:2:package``) or a class of device (``ppr:2:device=gpu``), which
   places N procs on each such device
 
+  For a full ``ppr:N:node`` group, default CPU binding may prefer the CPU
+  locality of the CUDA device corresponding to a process's local rank.
+  This requires a complete, ordered ``CUDA_VISIBLE_DEVICES`` list starting
+  at zero, matching hwloc device ordinals and enough available CPUs.
+  The mapper leaves device visibility unchanged. Use ``ppr:1:device=gpu``
+  to request device assignment explicitly.
+
 * ``RANKFILE`` (often accompanied by the file=<path> qualifier) assigns
   one process to the node/resource specified in each entry of the
   file, one per line of the file.

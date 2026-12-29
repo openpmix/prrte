@@ -1598,7 +1598,8 @@ ranking:
      * mapping policy is derived - see "bind_inherited" above - because that
      * derivation reads the binding. What is left is the case that genuinely
      * cannot move: deriving a binding *from* the mapping. */
-    if (!bind_inherited && !PRTE_BINDING_POLICY_IS_SET(jdata->map->binding)) {
+    options.bindgiven = bind_inherited || PRTE_BINDING_POLICY_IS_SET(jdata->map->binding);
+    if (!options.bindgiven) {
         // let the job's personality set the default binding behavior
         if (NULL != schizo->set_default_binding) {
             rc = schizo->set_default_binding(jdata, &options);
