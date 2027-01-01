@@ -34,6 +34,17 @@
 
 void prte_odls_base_set_credentials(prte_odls_spawn_caddy_t *cd, int write_fd)
 {
+    if (cd->cred_setgid) {
+        /* root, running a job of its own under another group. It keeps its
+         * user and its other groups */
+        if (0 != setgid(cd->cred_gid)) {
+            prte_odls_base_child_fail(write_fd, 1, PRTE_ODLS_CHILD_ERR_CREDENTIALS, errno);
+        }
+        if (getgid() != cd->cred_gid || getegid() != cd->cred_gid) {
+            prte_odls_base_child_fail(write_fd, 1, PRTE_ODLS_CHILD_ERR_CREDENTIALS, EPERM);
+        }
+        return;
+    }
     if (!cd->cred_switch) {
         return;
     }

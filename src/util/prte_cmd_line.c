@@ -37,6 +37,7 @@
 #ifdef HAVE_UNISTD_H
 #    include <unistd.h>
 #endif
+#include <grp.h>
 
 #include "src/util/pmix_argv.h"
 #include "src/util/pmix_cmd_line.h"
@@ -381,6 +382,49 @@ int prte_parse_pid_option(const char *value, pid_t *pid, const char **filename)
         return PRTE_ERR_FILE_READ_FAILURE;
     }
     *pid = (pid_t) ul;
+    return PRTE_SUCCESS;
+}
+
+int prte_parse_group_option(const char *value, gid_t *gid)
+{
+    struct group grp = {0}, *grpp = NULL;
+    char *buf = NULL, *tmp = NULL;
+    size_t n = 0, size = 4096;
+    unsigned long ul = 0;
+    int rc = 0;
+
+    if (NULL == value || NULL == gid || '\0' == value[0]) {
+        return PRTE_ERR_BAD_PARAM;
+    }
+    /* digits alone are a gid - no group name is all digits */
+    for (n = 0; '\0' != value[n] && isdigit((unsigned char) value[n]); n++) {
+    }
+    if ('\0' == value[n]) {
+        /* the PMIx attribute is 32 bits, and -1 is no group at all */
+        if (PRTE_SUCCESS != prte_parse_uint_option(value, UINT32_MAX, &ul) ||
+            (unsigned long) (gid_t) ul != ul || (gid_t) -1 == (gid_t) ul) {
+            return PRTE_ERR_BAD_PARAM;
+        }
+        *gid = (gid_t) ul;
+        return PRTE_SUCCESS;
+    }
+    /* a group's record lists its members, so it has no size to count on */
+    do {
+        tmp = (char *) realloc(buf, size);
+        if (NULL == tmp) {
+            free(buf);
+            return PRTE_ERR_OUT_OF_RESOURCE;
+        }
+        buf = tmp;
+        rc = getgrnam_r(value, &grp, buf, size, &grpp);
+        size *= 2;
+    } while (ERANGE == rc && (16UL * 1024 * 1024) >= size);
+    if (0 != rc || NULL == grpp) {
+        free(buf);
+        return PRTE_ERR_BAD_PARAM;
+    }
+    *gid = grpp->gr_gid;
+    free(buf);
     return PRTE_SUCCESS;
 }
 

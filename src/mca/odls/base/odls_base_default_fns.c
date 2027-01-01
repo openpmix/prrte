@@ -2338,9 +2338,11 @@ static void spawn_caddy_resolve(prte_odls_spawn_caddy_t *cd, prte_job_t *jobdat)
 /* Who this job's processes are started as here, and - when that is its
  * owner rather than ourselves - the groups they take. Resolved before
  * dispatch with the rest, because the lookup behind the groups may not be
- * made in the child: it can only make async-signal-safe calls. A job this
- * daemon may not start (prte_pmix_server_job_run_as) is reported here and
- * answered PRTE_ERR_SILENT. Progress thread only. */
+ * made in the child: it can only make async-signal-safe calls. So is how
+ * the child comes to run under the job's group, when that is not ours
+ * (prte_odls_base_group_get). A job this daemon may not start
+ * (prte_pmix_server_job_run_as), or cannot start under its group, is
+ * reported here and answered PRTE_ERR_SILENT. Progress thread only. */
 static int spawn_caddy_credentials(prte_odls_spawn_caddy_t *cd, prte_job_t *jobdat)
 {
     pmix_data_array_t *groups = NULL;
@@ -2356,6 +2358,8 @@ static int spawn_caddy_credentials(prte_odls_spawn_caddy_t *cd, prte_job_t *jobd
     }
     cd->cred_ngids = 0;
     cd->cred_switch = false;
+    cd->cred_setgid = false;
+    cd->group = NULL;
     rc = prte_pmix_server_job_run_as(jobdat, &cd->cred_uid, &cd->cred_gid, &change);
     if (PRTE_ERR_PERM == rc) {
         prte_show_help_job(jobdat, "help-prte-odls-base.txt", "run-as-refused",
@@ -2371,7 +2375,15 @@ static int spawn_caddy_credentials(prte_odls_spawn_caddy_t *cd, prte_job_t *jobd
         return PRTE_ERR_SILENT;
     }
     if (!change) {
-        return PRTE_SUCCESS;
+        if (prte_process_info.egid == cd->cred_gid || cd->do_not_spawn) {
+            return PRTE_SUCCESS;
+        }
+        /* our user's job, under another of the user's groups */
+        if (0 == prte_process_info.euid) {
+            cd->cred_setgid = true;
+            return PRTE_SUCCESS;
+        }
+        return prte_odls_base_group_get(jobdat, cd->cred_gid, &cd->group);
     }
 
     prc = prte_pmix_server_owner_groups(cd->cred_uid, &groups);
@@ -2496,6 +2508,8 @@ static int spawn_caddy_copy(prte_odls_spawn_caddy_t *dst, prte_odls_spawn_caddy_
     }
     dst->cred_uid = src->cred_uid;
     dst->cred_gid = src->cred_gid;
+    dst->cred_setgid = src->cred_setgid;
+    dst->group = src->group;
     if (src->cred_switch) {
         /* a child that cannot be given its groups must not be started:
          * without them it would keep ours */

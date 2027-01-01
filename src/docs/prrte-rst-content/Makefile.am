@@ -42,6 +42,7 @@ dist_rst_DATA = \
     cli-general.rst \
     cli-get-stack-traces.rst \
     cli-gpu-support.rst \
+    cli-group.rst \
     cli-homo-nodes.rst \
     cli-launcher-hostfile.rst \
     cli-leave-session-attached.rst \

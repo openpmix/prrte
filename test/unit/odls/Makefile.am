@@ -13,6 +13,9 @@ check_PROGRAMS = test_odls
 test_odls_SOURCES = \
     test_odls.c
 
+test_odls_CPPFLAGS = $(AM_CPPFLAGS) \
+    -DRUN_GROUP_HELPER=\"$(abs_top_builddir)/src/mca/odls/prte_run_group\"
+
 test_odls_LDADD = $(top_builddir)/src/libprrte.la
 
 TESTS = test_odls

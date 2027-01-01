@@ -77,7 +77,25 @@ typedef struct {
     /* microseconds to stall between fork() and the store of the child's
      * pid - a fault-injection hook, see odls_base_frame.c */
     int fork_publish_delay;
+    /* the groups this daemon has found a way to run a job under, other
+     * than its own - prte_odls_group_t, see odls_base_group.c */
+    pmix_list_t groups;
 } prte_odls_globals_t;
+
+/* How a child of ours comes to run under a group that is not ours. Made
+ * once, on the progress thread, and never changed after that, so the
+ * threads that fork may read it */
+typedef struct {
+    pmix_list_item_t super;
+    gid_t gid;
+    /* a copy of prte_run_group that runs under gid: open, or where the
+     * system cannot execute an open file, its path */
+    int fd;
+    char *path;
+    /* or, when neither will do, the sg command that runs it */
+    char **argv;
+} prte_odls_group_t;
+PRTE_EXPORT PMIX_CLASS_DECLARATION(prte_odls_group_t);
 
 PRTE_EXPORT extern prte_odls_globals_t prte_odls_globals;
 
@@ -178,6 +196,17 @@ typedef struct {
     gid_t cred_gid;
     gid_t *cred_gids;
     int cred_ngids;
+    /* set when the child stays our user and takes only the group cred_gid:
+     * cred_setgid when we are root, and can just do it. Else group, which
+     * says what to execute in place of the application, and the arguments
+     * and environment to give it (prte_odls_base_group_prepare) -
+     * group_stack is the place in that environment for the child to put
+     * its stack limit. group is not ours to release. */
+    bool cred_setgid;
+    prte_odls_group_t *group;
+    char **group_argv;
+    char **group_env;
+    char *group_stack;
     prte_iof_base_io_conf_t opts;
     prte_odls_base_fork_local_proc_fn_t fork_local;
     /* CPU/memory binding computed by the parent
@@ -310,6 +339,22 @@ PRTE_EXPORT void prte_odls_base_child_warn(int write_fd, prte_odls_child_err_t w
  * pipe, which does not return. Nothing to do when no switch is asked for.
  * Async-signal-safe; see odls_base_cred.c. */
 PRTE_EXPORT void prte_odls_base_set_credentials(prte_odls_spawn_caddy_t *cd, int write_fd);
+
+/* Find how a child of ours can be made to run under gid, a group of our
+ * user's that is not the one we run under - the way found before, or one
+ * that has now been seen to work. None: PRTE_ERR_SILENT, the reasons having
+ * been shown to jdata's requester, and nothing of the job may be started.
+ * We must not be root. Progress thread only; see odls_base_group.c. */
+PRTE_EXPORT int prte_odls_base_group_get(prte_job_t *jdata, gid_t gid, prte_odls_group_t **out);
+
+/* Before the fork: build what cd's child executes to reach cd->group, and
+ * then its application. write_fd is where it is to report. Nothing to do
+ * without a cd->group. */
+PRTE_EXPORT int prte_odls_base_group_prepare(prte_odls_spawn_caddy_t *cd, int write_fd);
+
+/* In the forked child: execute it. Async-signal-safe. */
+PRTE_EXPORT void prte_odls_base_group_exec(prte_odls_spawn_caddy_t *cd,
+                                           int write_fd) __prte_attribute_noreturn__;
 
 /* Whether `pid` names a child a module may signal, as its process group or
  * on its own.  A child is put in a group of its own at fork, whose id is

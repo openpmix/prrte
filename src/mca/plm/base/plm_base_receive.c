@@ -744,8 +744,14 @@ int prte_plm_base_job_owner(prte_job_t *jdata, const pmix_proc_t *proxy)
     if (NULL == parent) {
         return PRTE_ERR_NOT_FOUND;
     }
-    /* which may itself be unset - a singleton's job records none - and is
-     * then our own user's, as that job is */
+    if (PRTE_INVALID_UID == parent->uid) {
+        /* a singleton's job records none, and is our own user's. Say so:
+         * the other daemons would otherwise not be told, and each would run
+         * the job under the group it has itself */
+        jdata->uid = prte_process_info.euid;
+        jdata->gid = prte_process_info.egid;
+        return PRTE_SUCCESS;
+    }
     jdata->uid = parent->uid;
     jdata->gid = parent->gid;
     return PRTE_SUCCESS;
@@ -816,6 +822,7 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
                         pmix_data_buffer_t *buffer,
                         prte_rml_tag_t tag, void *cbdata)
 {
+    uint32_t reqgid = 0, *reqptr = &reqgid;
     prte_plm_cmd_flag_t command;
     int32_t count;
     pmix_nspace_t job;
@@ -1163,6 +1170,17 @@ void prte_plm_base_recv(int status, pmix_proc_t *sender,
         if (PRTE_SUCCESS != rc) {
             prte_show_help_job(jdata, "help-plm-base.txt", "requester-unknown",
                                true, PRTE_JOB_NSPACE(jdata), PRTE_NAME_PRINT(nptr));
+            goto ANSWER_LAUNCH;
+        }
+        /* under the group that user asked for, if it did */
+        rc = prte_pmix_server_job_take_group(jdata);
+        if (PRTE_SUCCESS != rc) {
+            (void) prte_get_attribute(&jdata->attributes, PRTE_JOB_REQUESTED_GID,
+                                      (void **) &reqptr, PMIX_UINT32);
+            prte_show_help_job(jdata, "help-plm-base.txt", "group-refused", true,
+                               PRTE_JOB_NSPACE(jdata),
+                               (unsigned long) prte_pmix_server_job_owner(jdata),
+                               (unsigned long) reqgid);
             goto ANSWER_LAUNCH;
         }
         /* and every daemon tells its PMIx server who owns the job when it

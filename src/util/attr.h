@@ -347,6 +347,9 @@ typedef uint16_t prte_job_flags_t;
                                                                        // linked into its requester's spawn tree, connected to it,
                                                                        // or told it has a PMIX_PARENT_ID
 #define PRTE_JOB_MAP_NIC                    (PRTE_JOB_START_KEY + 140) // uint16_t - NICs from its GPU's root complex given to each proc
+#define PRTE_JOB_REQUESTED_GID              (PRTE_JOB_START_KEY + 146) // uint32_t - the group the job's requester asked for it to run
+                                                                       // under (PMIX_REQUESTED_GRPID). The master decides whether its
+                                                                       // user may, and makes it the PRTE_JOB_OWNER_GID
 
 #define PRTE_JOB_MAX_KEY (PRTE_JOB_START_KEY + 200)
 

@@ -541,8 +541,10 @@ AC_CHECK_FUNCS([asprintf snprintf vasprintf vsnprintf fork setsid strsignal sysl
 # test can succeed against a libc that ships the symbol without a
 # prototype, and an implicit declaration is a hard error under
 # --enable-devel-check.
-AC_CHECK_FUNCS([close_range closefrom dladdr])
-AC_CHECK_DECLS([close_range, closefrom], [], [], [[
+# fexecve() executes an open file, so that odls can remove the file first;
+# setresgid() sets a process's three groups at once.
+AC_CHECK_FUNCS([close_range closefrom dladdr fexecve setresgid])
+AC_CHECK_DECLS([close_range, closefrom, fexecve, setresgid], [], [], [[
 #ifdef HAVE_UNISTD_H
 #include <unistd.h>
 #endif

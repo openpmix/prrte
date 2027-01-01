@@ -74,7 +74,8 @@ prte_odls_globals_t prte_odls_globals = {
     .exec_agent = NULL,
     .scatter_cpusets = true,
     .pending_slices = PMIX_LIST_STATIC_INIT(prte_odls_globals.pending_slices),
-    .early_exits = PMIX_LIST_STATIC_INIT(prte_odls_globals.early_exits)
+    .early_exits = PMIX_LIST_STATIC_INIT(prte_odls_globals.early_exits),
+    .groups = PMIX_LIST_STATIC_INIT(prte_odls_globals.groups)
 };
 
 static int prte_odls_base_register(pmix_mca_base_register_flag_t flags)
@@ -137,6 +138,7 @@ static int prte_odls_base_close(void)
      * one - PMIX_DESTRUCT would leave the items themselves behind */
     PMIX_LIST_DESTRUCT(&prte_odls_globals.pending_slices);
     PMIX_LIST_DESTRUCT(&prte_odls_globals.early_exits);
+    PMIX_LIST_DESTRUCT(&prte_odls_globals.groups);
 
     /* cleanup the global list of local children and job data */
     for (i = 0; i < prte_local_children->size; i++) {
@@ -169,6 +171,7 @@ static int prte_odls_base_open(pmix_mca_base_open_flag_t flags)
     /* initialize ODLS globals */
     PMIX_CONSTRUCT(&prte_odls_globals.pending_slices, pmix_list_t);
     PMIX_CONSTRUCT(&prte_odls_globals.early_exits, pmix_list_t);
+    PMIX_CONSTRUCT(&prte_odls_globals.groups, pmix_list_t);
 
     /* ensure that SIGCHLD is unblocked as we need to capture it */
     sigemptyset(&unblock);
@@ -223,6 +226,11 @@ static void sccon(prte_odls_spawn_caddy_t *p)
     p->cred_gid = PRTE_INVALID_GID;
     p->cred_gids = NULL;
     p->cred_ngids = 0;
+    p->cred_setgid = false;
+    p->group = NULL;
+    p->group_argv = NULL;
+    p->group_env = NULL;
+    p->group_stack = NULL;
     p->bind_cpuset = NULL;
     p->bind_fatal = false;
     p->do_membind = false;
@@ -262,6 +270,8 @@ static void scdes(prte_odls_spawn_caddy_t *p)
     if (NULL != p->cred_gids) {
         free(p->cred_gids);
     }
+    PMIx_Argv_free(p->group_argv);
+    PMIx_Argv_free(p->group_env);
     if (NULL != p->bind_cpuset) {
         hwloc_bitmap_free(p->bind_cpuset);
     }
