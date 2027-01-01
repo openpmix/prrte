@@ -105,6 +105,15 @@ A negative value was returned from the "open" system call:
 
 Your job will now abort.
 #
+[job-group]
+PRTE could not start a process under the group its job is to run under,
+so the process was not started. Your job will now abort.
+
+  Local host:        %s
+  Application name:  %s
+  Group:             %lu
+  Error:             %s
+#
 [credentials]
 PRTE could not start a process as the user its job belongs to, so the
 process was not started. Your job will now abort.

@@ -839,6 +839,19 @@ static int test_job_owner(void)
           !prte_get_attribute(&jdata->attributes, PRTE_JOB_OWNER_UID, NULL, PMIX_UINT32));
     PMIX_RELEASE(jdata);
 
+    /* a singleton's job names no owner: what it spawns is our own user's, and
+     * has to say so for the other daemons to know its group */
+    req->uid = PRTE_INVALID_UID;
+    req->gid = PRTE_INVALID_GID;
+    jdata = PMIX_NEW(prte_job_t);
+    rc = prte_plm_base_job_owner(jdata, &proxy);
+    CHECK("job_owner: a singleton's job is given our user and group",
+          PRTE_SUCCESS == rc && prte_process_info.euid == jdata->uid &&
+          prte_process_info.egid == jdata->gid);
+    PMIX_RELEASE(jdata);
+    req->uid = 4242;
+    req->gid = 4343;
+
     /* the requester's job is gone */
     PMIX_LOAD_PROCID(&proxy, "prte-owner-test-gone", 0);
     jdata = PMIX_NEW(prte_job_t);

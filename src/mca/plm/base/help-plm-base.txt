@@ -138,6 +138,17 @@ decimal number of slots to apply to every node.
 Nodes that arrived without slot information will be sized by the number
 of cores instead.  Please correct the value and try again.
 #
+[group-refused]
+A job was refused because it was to run under a group its user does not
+belong to:
+
+  Job:    %s
+  User:   %lu
+  Group:  %lu
+
+A job may be run only under a group that the node the DVM was started on
+lists its user in.
+#
 [requester-unknown]
 A job was refused because the job of the process that asked for it is not
 known to the DVM:

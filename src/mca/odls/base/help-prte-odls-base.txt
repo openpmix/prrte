@@ -64,6 +64,25 @@ A DVM serves one user, the user it runs as, and runs every process as
 that user. It does not start a job owned by someone else, whether it
 runs as root or not, and never runs one under its own identity instead.
 #
+[group-not-reached]
+A job was not started, because this node could not run its processes
+under the group they are to run under:
+
+  Node:        %s
+  Job:         %s
+  Job's group: %lu
+  DVM's group: %lu
+
+A DVM run by an ordinary user changes group by running a small program
+that is marked to do so, and what follows was tried:
+
+%s
+A filesystem mounted with the "nosuid" option ignores that mark, as does
+a container or batch job that forbids gaining privileges. Either let the
+DVM use a directory that does not - its session directory is placed with
+the "prte_tmpdir_base" MCA parameter - or start a DVM under the job's
+group and run the job in that.
+#
 [run-as-no-group]
 A job was refused, because the group of the user it belongs to is not
 known:

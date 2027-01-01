@@ -251,10 +251,38 @@ static void set_handler_default(int sig)
     sigaction(sig, &act, (struct sigaction *) 0);
 }
 
+/* Close the descriptors from first up to, but not including, end - or all
+ * from first on, with an end of -1. In the forked child. */
+static void close_fds(int first, int end)
+{
+    long fd = 0, fdmax = 0;
+
+    if (0 <= end && first >= end) {
+        return;
+    }
+#if defined(HAVE_CLOSE_RANGE) && HAVE_DECL_CLOSE_RANGE
+    if (0 == close_range((unsigned int) first, (0 > end) ? ~0U : (unsigned int) end - 1, 0)) {
+        return;
+    }
+    /* the syscall can be missing at RUNTIME even when it was present
+       at build time (an older kernel, or a seccomp policy that denies
+       it) - fall back rather than leaving descriptors open */
+#elif defined(HAVE_CLOSEFROM) && HAVE_DECL_CLOSEFROM
+    if (0 > end) {
+        closefrom(first);
+        return;
+    }
+#endif
+    fdmax = (0 > end) ? sysconf(_SC_OPEN_MAX) : (long) end;
+    for (fd = first; fd < fdmax; fd++) {
+        close((int) fd);
+    }
+}
+
 static void do_child(prte_odls_spawn_caddy_t *cd, int write_fd, int gate_fd)
 {
     int i;
-    long fd;
+    int keep[2] = {-1, -1};
     char byte;
     sigset_t sigs;
 
@@ -351,31 +379,23 @@ static void do_child(prte_odls_spawn_caddy_t *cd, int write_fd, int gate_fd)
        close_range()/closefrom() collapse that to a single syscall (~1us
        measured), and both are async-signal-safe.
 
-       Either way we must keep write_fd, so close the few descriptors below
-       it one at a time and take everything above it in bulk. */
-    for (fd = 3; fd < write_fd; fd++) {
-        close((int) fd);
-    }
-#if defined(HAVE_CLOSE_RANGE) && HAVE_DECL_CLOSE_RANGE
-    if (0 != close_range((unsigned int) write_fd + 1, ~0U, 0)) {
-        /* the syscall can be missing at RUNTIME even when it was present
-           at build time (an older kernel, or a seccomp policy that denies
-           it) - fall back rather than leaving descriptors open */
-        long fdmax = sysconf(_SC_OPEN_MAX);
-        for (fd = write_fd + 1; fd < fdmax; fd++) {
-            close((int) fd);
+       Either way we must keep write_fd, and the program to execute for a
+       job that runs under another group. */
+    keep[0] = write_fd;
+    if (NULL != cd->group && 0 <= cd->group->fd) {
+        keep[1] = cd->group->fd;
+        if (keep[1] < keep[0]) {
+            keep[0] = keep[1];
+            keep[1] = write_fd;
         }
     }
-#elif defined(HAVE_CLOSEFROM) && HAVE_DECL_CLOSEFROM
-    closefrom((int) write_fd + 1);
-#else
-    {
-        long fdmax = sysconf(_SC_OPEN_MAX);
-        for (fd = write_fd + 1; fd < fdmax; fd++) {
-            close((int) fd);
-        }
+    close_fds(3, keep[0]);
+    if (0 <= keep[1]) {
+        close_fds(keep[0] + 1, keep[1]);
+        close_fds(keep[1] + 1, -1);
+    } else {
+        close_fds(keep[0] + 1, -1);
     }
-#endif
 
     /* Set signal handlers back to the default.  Do this close to
        the exec() because the event library may (and likely will)
@@ -413,6 +433,13 @@ static void do_child(prte_odls_spawn_caddy_t *cd, int write_fd, int gate_fd)
      * before the working directory and the exec, so the kernel judges both
      * as the user. */
     prte_odls_base_set_credentials(cd, write_fd);
+
+    /* Or stay who we are, and take another of our groups: that is done by
+     * executing a program, which then does what is left to do here */
+    if (NULL != cd->group) {
+        prte_odls_base_group_exec(cd, write_fd);
+        /* Does not return */
+    }
 
     /* take us to the correct wdir */
     if (NULL != cd->wdir) {
@@ -527,6 +554,11 @@ static void render_child_msg(prte_odls_spawn_caddy_t *cd, prte_odls_pipe_err_msg
                            prte_process_info.nodename, cd->app->app, (unsigned long) cd->cred_uid,
                            (unsigned long) cd->cred_gid, strerror(msg->errnum));
         break;
+    case PRTE_ODLS_CHILD_ERR_GROUP:
+        prte_show_help_job(cd->jdata, "help-prte-odls-default.txt", "job-group", true,
+                           prte_process_info.nodename, cd->app->app,
+                           (unsigned long) cd->cred_gid, strerror(msg->errnum));
+        break;
     case PRTE_ODLS_CHILD_WARN_INCORRECT:
         prte_show_help_job(cd->jdata, "help-prte-odls-default.txt", "incorrectly bound", true,
                            prte_process_info.nodename, cd->app->app);
@@ -589,6 +621,15 @@ static int do_parent(prte_odls_spawn_caddy_t *cd, int read_fd)
 
         /* If the pipe closed, then the child successfully launched */
         if (PMIX_ERR_TIMEOUT == rc) {
+            if (NULL != cd->group && NULL != cd->group->argv) {
+                /* unless sg was to run it, which then never got as far as
+                 * saying so (below) */
+                msg.which = PRTE_ODLS_CHILD_ERR_GROUP;
+                msg.errnum = EPERM;
+                render_child_msg(cd, &msg);
+                close(read_fd);
+                return PRTE_ERR_SILENT;
+            }
             break;
         }
 
@@ -608,6 +649,13 @@ static int do_parent(prte_odls_spawn_caddy_t *cd, int read_fd)
          * records what our return code says, on the progress thread (see
          * spawn_done in odls_base_default_fns.c).  The pid is the one
          * exception, and it is published behind the gate. */
+
+        /* sg may stay, as the parent of what it runs, and hold the pipe
+         * open for as long as the application runs: its closing would say
+         * nothing, so we are told instead */
+        if (PRTE_ODLS_CHILD_EXECING == msg.which) {
+            break;
+        }
 
         /* Render the human-readable diagnostic here in the parent, where
            allocation and show_help are safe. */
@@ -641,6 +689,7 @@ static int fork_local_proc(void *cdptr)
     int p[2], gate[2];
     pid_t pid;
     char byte = 0;
+    int rc;
     prte_proc_t *child = cd->child;
 
     /* Default the argv if the app didn't provide one.  Do this here in
@@ -668,6 +717,15 @@ static int fork_local_proc(void *cdptr)
     if (pipe(p) < 0) {
         PRTE_ERROR_LOG(PMIX_ERR_SYS_LIMITS_PIPES);
         return PMIX_ERR_SYS_LIMITS_PIPES;
+    }
+
+    /* what the child executes, if it is to run under another group */
+    rc = prte_odls_base_group_prepare(cd, p[1]);
+    if (PRTE_SUCCESS != rc) {
+        PRTE_ERROR_LOG(rc);
+        close(p[0]);
+        close(p[1]);
+        return rc;
     }
 
     /* A second pipe runs the other way and gates the child.  We fork on a

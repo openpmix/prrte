@@ -48,6 +48,69 @@ hosts to add, or the node list of an allocation or session; such a request
 is refused. A host name may contain only letters, digits, ``.``, ``-`` and
 ``_``.
 
+.. _label-job-group:
+
+The group a job runs under
+--------------------------
+
+Many sites account for work by group, and a user who works on several
+projects changes group from one job to the next. A job's processes run
+under the group its requester was using - the group ``prun`` runs under,
+or for a job that another job's process spawns, that job's group - and not
+the one the DVM was started under. One DVM therefore serves them all::
+
+   prte --daemonize
+   prun -n 4 ./a.out                 # under the login group
+   sg projectb -c "prun -n 4 ./a.out"
+   prun --group projectb -n 4 ./a.out
+
+The last two are the same. ``--group`` takes a name or a numeric gid, and
+``prterun`` accepts it too; a program gives ``PMIX_REQUESTED_GRPID`` to
+``PMIx_Spawn``, with the directives for the whole job: one given for a
+single application is refused. A job may be run only under a group its
+user belongs to, and is refused otherwise. Only the process's group
+changes: the user's other groups are as they were.
+
+A DVM running as root changes group as it starts each process. A DVM
+running as an ordinary user has no right to, even for that user's own
+groups, so each of its daemons does what ``newgrp`` and ``sg`` do: it
+starts the process through a program that carries the group and is marked
+to take it on ("set-group-ID"). The daemon makes its own, by copying
+``prte_run_group`` from the PRRTE installation, once for each group. It
+looks for somewhere that works, in this order:
+
+#. the DVM's session directory;
+#. the job's working directory;
+#. the user's home directory;
+#. the system's ``sg`` command.
+
+It checks each before it starts any of the job's processes, and if none
+works the job is refused, with a message saying what was tried and why each
+failed. It is never run under another group instead.
+
+On Linux, the copy is deleted as soon as it has been opened, and run from
+there, so nothing stays in any of those directories - except that on NFS
+the client keeps a hidden ``.nfs`` file until the DVM ends. macOS cannot
+run a deleted file, so there the copy stays in the session directory until
+the DVM ends, the other two directories are not used, and there is no
+``sg``. On a system with no ``/proc``, other than macOS, only ``sg`` can be
+used.
+
+A filesystem mounted with the ``nosuid`` option ignores the mark, as many
+sites have ``/tmp`` do. When that is so of all three directories and there
+is no ``sg``, place the session directory on a filesystem that is not,
+with the ``prte_tmpdir_base`` MCA parameter. Nothing works where gaining
+privileges is forbidden altogether, as some containers do: start a DVM
+under each group instead.
+
+With ``sg``, some systems keep ``sg`` running as the parent of each
+process. Stopping a job's processes as they are executed
+(``--stop-on-exec``) does not work there, and the job is refused.
+
+Files the DVM itself writes for a job, such as those named by
+``--output``, belong to the group the DVM runs under when the DVM's user
+is an ordinary one.
+
 Allocations and time limits
 ---------------------------
 

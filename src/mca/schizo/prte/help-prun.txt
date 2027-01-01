@@ -198,6 +198,9 @@ option to the help request as "--help <option>".
 | "--set-cwd-to-       | Set the working directory of the started      |
 | session-dir"         | processes to their session directory          |
 +----------------------+-----------------------------------------------+
+| "--group <group>"    | Run the processes under this group (name or   |
+|                      | gid) instead of the one the command runs under|
++----------------------+-----------------------------------------------+
 | "--wd <dir>"         | Synonym for "--wdir"                          |
 +----------------------+-----------------------------------------------+
 | "--wdir <dir>"       | Set the working directory of the started      |
@@ -1272,6 +1275,18 @@ taken relative to the current working directory of the command, and
 converted to an absolute path. Without this option (or
 "--set-cwd-to-session-dir"), the processes start in the command's
 current working directory. "--wd" is a synonym for "--wdir".
+#
+[group]
+
+Run the processes of the job under the given group: a group name known
+on this node, or a numeric gid. It must be one the job's user belongs to.
+Without this option, they run under the group the command itself runs
+under, whatever group the DVM was started under - so a command run after
+"newgrp" or "sg" needs no option. The user's other groups are unchanged.
+The group applies to the whole job, and may be given only once.
+
+On a DVM run by an ordinary user, a node that cannot run processes under
+another group refuses the job and says what it tried.
 #
 [wd]
 

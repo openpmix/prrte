@@ -69,6 +69,11 @@ Synonym for ``--hostfile``.
 
 .. include:: /prrte-rst-content/cli-path.rst
 
+``--group <group>``
+^^^^^^^^^^^^^^^^^^^
+
+.. include:: /prrte-rst-content/cli-group.rst
+
 ``--wdir <dir>``
 ^^^^^^^^^^^^^^^^
 

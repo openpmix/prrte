@@ -48,16 +48,22 @@
 
 #include "prte_config.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include <unistd.h>
+#include <grp.h>
 #include <pwd.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #ifdef HAVE_SYS_WAIT_H
 #    include <sys/wait.h>
+#endif
+#ifdef __linux__
+#    include <sys/xattr.h>
 #endif
 
 #include <pmix_server.h>
@@ -75,6 +81,8 @@
 
 #include "src/mca/odls/odls.h"
 #include "src/mca/odls/odls_types.h"
+#include "src/mca/odls/base/prte_run_group.h"
+#include "src/mca/prteinstalldirs/prteinstalldirs.h"
 #include "src/mca/state/state.h"
 #include "src/mca/odls/base/base.h"
 #include "src/mca/odls/pdefault/odls_pdefault.h"
@@ -680,6 +688,309 @@ static int test_set_credentials(void)
     if (0 == failures) {
         fprintf(stdout, "PASSED test_set_credentials\n");
     }
+    return failures;
+}
+
+/*
+ * Running under another of our groups (odls_base_group.c).
+ *
+ * Driven with the real prte_run_group from the build tree, and a shell for
+ * the application, which says what it was given. Everything a child's own
+ * exec would give the application has to come through: its group, real and
+ * effective, its arguments, its environment - LD_LIBRARY_PATH included,
+ * which the loader takes from a program that changes group - its working
+ * directory and its stack limit, which Linux cuts in such a program. So
+ * does everything that can go wrong be reported as the child's own exec
+ * would report it.
+ *
+ * It needs a second group to run under, and a filesystem that lets a
+ * program change group, so it says it was skipped where either is missing.
+ */
+static ssize_t run_in_group(prte_odls_spawn_caddy_t *cd, prte_odls_pipe_err_msg_t *msg,
+                            int *status)
+{
+    int p[2];
+    pid_t pid;
+    ssize_t n;
+
+    if (0 != pipe(p)) {
+        return -1;
+    }
+    /* as it is when the daemon's child gets here */
+    (void) fcntl(p[1], F_SETFD, FD_CLOEXEC);
+    if (PRTE_SUCCESS != prte_odls_base_group_prepare(cd, p[1])) {
+        close(p[0]);
+        close(p[1]);
+        return -1;
+    }
+    pid = fork();
+    if (0 == pid) {
+        close(p[0]);
+        prte_odls_base_group_exec(cd, p[1]);
+    }
+    close(p[1]);
+    memset(msg, 0, sizeof(*msg));
+    do {
+        n = read(p[0], msg, sizeof(*msg));
+    } while (0 < n && !msg->fatal);
+    close(p[0]);
+    while (0 < pid && pid != waitpid(pid, status, 0) && EINTR == errno) {
+        continue;
+    }
+    return n;
+}
+
+#ifdef __linux__
+/* Have the files made in dir let another user in, as a shared directory can.
+ * False if the filesystem has no access lists. */
+static bool give_default_acl(const char *dir)
+{
+    /* version 2; then tag, permissions and id of each entry: the owner, a
+     * user, the group, the mask, and everyone else */
+    static const uint16_t ent[5][2] = {{0x01, 7}, {0x02, 7}, {0x04, 5}, {0x10, 7}, {0x20, 0}};
+    unsigned char acl[4 + 5 * 8] = {2, 0, 0, 0};
+    uint32_t id = 0;
+    int n = 0, m = 0;
+
+    for (n = 0; n < 5; n++) {
+        id = (0x02 == ent[n][0]) ? 4747 : UINT32_MAX;
+        acl[4 + 8 * n] = (unsigned char) ent[n][0];
+        acl[6 + 8 * n] = (unsigned char) ent[n][1];
+        for (m = 0; m < 4; m++) {
+            acl[8 + 8 * n + m] = (unsigned char) (id >> (8 * m));
+        }
+    }
+    return (0 == setxattr(dir, "system.posix_acl_default", acl, sizeof(acl), 0));
+}
+#endif
+
+/* Execute the helper's check of its group as the given user. Its exit
+ * status, or -1. */
+static int check_as(const char *helper, uid_t uid, gid_t gid)
+{
+    char *args[] = {(char *) "prte_run_group", (char *) "check", NULL};
+    char *env[] = {(char *) "PRTE_RG_GID=4848", NULL};
+    int status = 0;
+    pid_t pid = fork();
+
+    if (0 == pid) {
+        if (0 == setgroups(0, NULL) && 0 == setgid(gid) && 0 == setuid(uid)) {
+            execve(helper, args, env);
+        }
+        _exit(99);
+    }
+    if (0 > pid || pid != waitpid(pid, &status, 0) || !WIFEXITED(status)) {
+        return -1;
+    }
+    return WEXITSTATUS(status);
+}
+
+/* A copy of the helper that changes group does so for its owner alone,
+ * whoever else can execute it. Needs root, to be two users. */
+static int test_run_group_owner(void)
+{
+    int failures = 0, rc = 0;
+    char dir[] = "/tmp/prte-run-group.XXXXXX", path[PRTE_PATH_MAX] = {0};
+    char cmd[3 * PRTE_PATH_MAX] = {0};
+
+    if (0 != geteuid() || NULL == mkdtemp(dir)) {
+        fprintf(stdout, "SKIPPED test_run_group_owner (needs root)\n");
+        return 0;
+    }
+    snprintf(path, sizeof(path), "%s/copy", dir);
+    snprintf(cmd, sizeof(cmd), "cp '%s' '%s'", RUN_GROUP_HELPER, path);
+    CHECK("copy the helper", 0 == chmod(dir, 0755) && 0 == system(cmd));
+    CHECK("mark the copy", 0 == chown(path, 4747, 4848) && 0 == chmod(path, 02755));
+    rc = check_as(path, 4747, 4949);
+    if (0 == failures && PRTE_RG_EXIT_NO_GROUP == rc) {
+        fprintf(stdout, "SKIPPED test_run_group_owner (no way to change group here)\n");
+    } else {
+        CHECK("its owner gets the group", 0 == rc);
+        CHECK("another user is refused", PRTE_RG_EXIT_USAGE == check_as(path, 4748, 4949));
+        if (0 == failures) {
+            fprintf(stdout, "PASSED test_run_group_owner\n");
+        }
+    }
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+    (void) !system(cmd);
+    return failures;
+}
+
+static int test_run_group(void)
+{
+    bool acl = false;
+    char cmd[2 * PRTE_PATH_MAX + 512] = {0};
+    int failures = 0, ngroups, n, status = 0, rc;
+    gid_t groups[256], gid = PRTE_INVALID_GID;
+    char dir[] = "/tmp/prte-run-group.XXXXXX", path[PRTE_PATH_MAX], real[PRTE_PATH_MAX];
+    char line[1024], want[1024], *save_top, *save_libexec;
+    uid_t save_euid = prte_process_info.euid;
+    gid_t save_egid = prte_process_info.egid;
+    prte_odls_group_t *grp = NULL, *again = NULL;
+    prte_odls_pipe_err_msg_t msg;
+    prte_odls_spawn_caddy_t *cd;
+    prte_job_t *jdata;
+    struct rlimit lim;
+    ssize_t nb;
+    FILE *fp;
+
+    ngroups = getgroups(256, groups);
+    for (n = 0; n < ngroups; n++) {
+        if (groups[n] != getegid()) {
+            gid = groups[n];
+            break;
+        }
+    }
+    if (PRTE_INVALID_GID == gid || 0 == geteuid() || NULL == mkdtemp(dir)) {
+        fprintf(stdout, "SKIPPED test_run_group (needs a user, not root, in two groups)\n");
+        return 0;
+    }
+
+#ifdef __linux__
+    acl = give_default_acl(dir);
+#endif
+    /* a daemon knows who it runs as */
+    prte_process_info.euid = geteuid();
+    prte_process_info.egid = getegid();
+    /* an installation that holds only the helper */
+    save_top = prte_process_info.top_session_dir;
+    save_libexec = prte_install_dirs.libexecdir;
+    prte_process_info.top_session_dir = dir;
+    prte_install_dirs.libexecdir = dir;
+    snprintf(path, sizeof(path), "%s/prte", dir);
+    (void) mkdir(path, 0700);
+    CHECK("the helper was built", NULL != realpath(RUN_GROUP_HELPER, real));
+    snprintf(path, sizeof(path), "%s/prte/prte_run_group", dir);
+    CHECK("link the helper", 0 == symlink(real, path));
+
+    /* our own copy does not refuse us, whether or not the group can be had
+     * here: the daemon would go on to sg, and no one would notice */
+    snprintf(cmd, sizeof(cmd),
+             "cp '%s' '%s/own' && chgrp %lu '%s/own' && chmod 2710 '%s/own' &&"
+             " PRTE_RG_GID=%lu '%s/own' check",
+             real, dir, (unsigned long) gid, dir, dir, (unsigned long) gid, dir);
+    rc = system(cmd);
+    CHECK("our own copy serves us", WIFEXITED(rc) && (0 == WEXITSTATUS(rc) ||
+                                                      PRTE_RG_EXIT_NO_GROUP == WEXITSTATUS(rc)));
+
+    jdata = PMIX_NEW(prte_job_t);
+    PMIX_LOAD_NSPACE(jdata->nspace, "prte-run-group-test");
+    cd = PMIX_NEW(prte_odls_spawn_caddy_t);
+
+    rc = prte_odls_base_group_get(jdata, gid, &grp);
+    if (PRTE_SUCCESS != rc) {
+        fprintf(stdout, "SKIPPED test_run_group (no way to change group here)\n");
+        goto done;
+    }
+    CHECK("it is found once", PRTE_SUCCESS == prte_odls_base_group_get(jdata, gid, &again) &&
+                                  again == grp);
+#if defined(HAVE_FEXECVE) && HAVE_DECL_FEXECVE
+    /* deleted as soon as it was opened */
+    CHECK("the copy is held open, or sg is used", 0 <= grp->fd || NULL != grp->argv);
+    CHECK("and nowhere to be found", NULL == grp->path);
+    snprintf(path, sizeof(path), "ls -A '%s' | grep -q prte-group", dir);
+    CHECK("nothing is left in the directory", 0 != system(path));
+#    ifdef __linux__
+    if (acl && 0 <= grp->fd) {
+        CHECK("the directory's access list is not on the copy",
+              0 > fgetxattr(grp->fd, "system.posix_acl_access", NULL, 0) && ENODATA == errno);
+    }
+#    endif
+#else
+    CHECK("the copy is kept by name", NULL != grp->path && 0 == access(grp->path, X_OK));
+#endif
+
+    /* a count of more than it was given */
+    snprintf(cmd, sizeof(cmd),
+             "env -i PRTE_RG_GID=%lu PRTE_RG_FD=2 PRTE_RG_CMD=/bin/sh PRTE_RG_NE=0"
+             " PRTE_RG_NA=18446744073709551615 PRTE_RG_A999999999=x '%s' 2>/dev/null",
+             (unsigned long) getegid(), real);
+    rc = system(cmd);
+    CHECK("a count it cannot hold is refused", WIFEXITED(rc) && 1 == WEXITSTATUS(rc));
+
+    /* a group we are not in, and no directory or command can give us */
+    CHECK("a group that is not ours is refused",
+          PRTE_ERR_SILENT == prte_odls_base_group_get(jdata, (gid_t) 54321, &again) &&
+              NULL == again);
+
+    cd->group = grp;
+    cd->cmd = strdup("/bin/sh");
+    cd->wdir = strdup(dir);
+    PMIx_Argv_append_nosize(&cd->argv, "sh");
+    PMIx_Argv_append_nosize(&cd->argv, "-c");
+    PMIx_Argv_append_nosize(&cd->argv,
+                            "echo \"$(id -g) $(id -rg) $(ulimit -Ss) $LD_LIBRARY_PATH"
+                            " $(env | grep -c PRTE_RG_) $1|$2|\" > out");
+    PMIx_Argv_append_nosize(&cd->argv, "sh");
+    PMIx_Argv_append_nosize(&cd->argv, "two words");
+    PMIx_Argv_append_nosize(&cd->argv, "");
+    PMIx_Argv_append_nosize(&cd->env, "PATH=/usr/bin:/bin");
+    PMIx_Argv_append_nosize(&cd->env, "LD_LIBRARY_PATH=/a/b");
+    /* above what Linux cuts it to, where we may have that */
+    (void) getrlimit(RLIMIT_STACK, &lim);
+    if (RLIM_INFINITY == lim.rlim_max || (rlim_t) 16384 * 1024 <= lim.rlim_max) {
+        lim.rlim_cur = (rlim_t) 16384 * 1024;
+        (void) setrlimit(RLIMIT_STACK, &lim);
+        (void) getrlimit(RLIMIT_STACK, &lim);
+    }
+    nb = run_in_group(cd, &msg, &status);
+    CHECK("the application ran", 0 == nb || PRTE_ODLS_CHILD_EXECING == msg.which);
+    CHECK("and ended well", WIFEXITED(status) && 0 == WEXITSTATUS(status));
+    snprintf(path, sizeof(path), "%s/out", dir);
+    line[0] = '\0';
+    fp = fopen(path, "r");
+    CHECK("it ran in its directory", NULL != fp);
+    if (NULL != fp) {
+        CHECK("it said what it was given", NULL != fgets(line, sizeof(line), fp));
+        fclose(fp);
+    }
+    snprintf(want, sizeof(want), "%lu %lu %llu /a/b 0 two words||\n", (unsigned long) gid,
+             (unsigned long) gid, (unsigned long long) lim.rlim_cur / 1024);
+    CHECK("it was given all of it", 0 == strcmp(line, want));
+    if (0 != strcmp(line, want)) {
+        fprintf(stderr, "  wanted: %s  got:    %s", want, line);
+    }
+
+    /* and what fails is reported, as do_child would - except by way of sg,
+     * where nobody is listening by then */
+    free(cd->cmd);
+    cd->cmd = strdup("/nowhere/at/all");
+    nb = run_in_group(cd, &msg, &status);
+    if (NULL == grp->argv) {
+        CHECK("a missing program is reported", (ssize_t) sizeof(msg) == nb && msg.fatal &&
+                                                   PRTE_ODLS_CHILD_ERR_EXEC == msg.which &&
+                                                   ENOENT == msg.errnum);
+    }
+    CHECK("and nothing runs", WIFEXITED(status) && 1 == WEXITSTATUS(status));
+    free(cd->cmd);
+    cd->cmd = strdup(dir);
+    nb = run_in_group(cd, &msg, &status);
+    if (NULL == grp->argv) {
+        CHECK("a directory is reported as one",
+              (ssize_t) sizeof(msg) == nb && PRTE_ODLS_CHILD_ERR_EXEC_ISDIR == msg.which);
+    }
+    free(cd->wdir);
+    cd->wdir = strdup("/nowhere/at/all");
+    nb = run_in_group(cd, &msg, &status);
+    CHECK("a missing working directory is reported",
+          (ssize_t) sizeof(msg) == nb && PRTE_ODLS_CHILD_ERR_WDIR == msg.which &&
+              ENOENT == msg.errnum);
+
+    if (0 == failures) {
+        fprintf(stdout, "PASSED test_run_group (by way of %s%s)\n",
+                (NULL == grp->argv) ? "the helper's own copy" : "sg",
+                acl ? ", in a directory with an access list" : "");
+    }
+
+done:
+    PMIX_RELEASE(cd);
+    PMIX_RELEASE(jdata);
+    prte_process_info.euid = save_euid;
+    prte_process_info.egid = save_egid;
+    prte_process_info.top_session_dir = save_top;
+    prte_install_dirs.libexecdir = save_libexec;
+    snprintf(path, sizeof(path), "rm -rf '%s'", dir);
+    (void) !system(path);
     return failures;
 }
 
@@ -1429,6 +1740,8 @@ int main(void)
     failures += test_process_envars();
     failures += test_child_pipe_protocol();
     failures += test_set_credentials();
+    failures += test_run_group();
+    failures += test_run_group_owner();
     failures += test_check_as_owner();
     failures += test_signal_skips_dead_procs();
     failures += test_child_pid_ok();
