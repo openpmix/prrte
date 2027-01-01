@@ -19,9 +19,9 @@ cluster:
 
 This page is the full account of doing that.
 
-The harness ships in the release tarball as well as in the git repository,
-so ``contrib/dockerswarm`` is there whichever way you got PRRTE — you do
-not need a clone to test the release you installed.
+The harness is in the git repository and not in the release tarball. To
+test a release you installed from a tarball, clone the repository and check
+out the tag of that release, so that the suite matches what it tests.
 
 .. note:: This is the *only* supported way to run the suite outside the
           container harness. Do not copy cases out of ``run-tests.sh``
