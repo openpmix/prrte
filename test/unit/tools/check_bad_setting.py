@@ -45,6 +45,11 @@ CASES = [
 
 def run(tool, args, extra):
     env = dict(os.environ)
+    # prte takes an application unless it was run as "prte".  Where the linker
+    # writes an RPATH, as on RHEL, libtool runs the uninstalled one as
+    # "lt-prte", which then stops for want of an application before the HNP
+    # has opened its frameworks.  So say what it was run as.
+    env["PRTE_BASENAME"] = "prte"
     env.update(extra)
     try:
         out = subprocess.run([os.path.join(TOOLS, tool)] + args, env=env, timeout=LIMIT,
