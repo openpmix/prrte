@@ -439,6 +439,28 @@ A request to start a job gave a directive a value that cannot be read:
 
 The job was not started. Correct the value and try again.
 #
+[spawn-group-bad]
+A request to start a job named a group to run it under
+(PMIX_REQUESTED_GRPID) that is not one:
+
+   Group:  %s
+
+Give a numeric group id, or the name of a group known on the node the
+DVM was started on.
+
+The job was not started.
+#
+[spawn-group-app]
+A request to start a job named a group to run one of its applications
+under (PMIX_REQUESTED_GRPID):
+
+   Application:  %s
+
+All of a job's processes run under one group. Give the directive with
+those for the whole job, not with an application's.
+
+The job was not started.
+#
 [spawn-rlimits-bad]
 A request to start a job gave resource limits (PMIX_SPAWN_RLIMITS) that
 could not be read:

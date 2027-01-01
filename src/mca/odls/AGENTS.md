@@ -660,6 +660,69 @@ anyone else that a child unable to switch reports and dies.
 `test_run_as` (`test/unit/prted`) covers the decision, and the swarm's
 `test_run_as` the whole of it on two nodes.
 
+### 6a-1. Which group the child runs under — `odls_base_group.c` + `prte_run_group`
+
+A job runs under its requester's group, or the one it names
+(`PMIX_REQUESTED_GRPID`, `--group`; checked by
+`prte_pmix_server_job_take_group()` on the master), and never simply under
+ours. Sites account for work by group, and users change group between one
+`prun` and the next on the same DVM. `prte_pmix_server_job_run_as()` says
+which, and *change* stays false when only the group differs: the user is
+still us.
+
+| This daemon runs as | How the child takes the group |
+|---|---|
+| root, job of another user | `prte_odls_base_set_credentials()`, with the user |
+| root, root's own job | the same function, `setgid()` alone (`cred_setgid`) |
+| anyone else | executes `prte_run_group` in place of the application (`cd->group`) |
+
+Only root may `setgid()` to a group it is not running under, even one it
+belongs to. What a user may do is give a file it owns to such a group and
+mark it set-group-ID, so the daemon copies `prte_run_group` that way and the
+child executes the copy. `prte_odls_base_group_get()` makes it, once per
+group, and **runs it and looks at the group that gives** before any child is
+started - a `nosuid` mount and `no_new_privs` both ignore the mark without
+an error. It tries the session directory, the job's working directory, the
+user's home, then `sg`; with none, the job is refused (`group-not-reached`).
+**Never add a fallback that runs the job under our own group.**
+
+What is easy to break:
+
+- **The copy is made in a forked child** (`prte_pmix_server_open_as`), for
+  the bounded wait, and because a file any process holds open for writing
+  cannot be executed: one the daemon had open would be inherited by the
+  children its worker threads fork.
+- **The mode does not say who may execute the copy.** A directory can give
+  the files made in it an access list, and setting the mode brings its
+  entries into effect. So the list is removed first, and the helper runs for
+  nobody but the owner of the file: keep `is_owner()` ahead of everything
+  else in it.
+- **The file is deleted once opened, and run with `fexecve()`.** Without
+  `fexecve()` (macOS) it stays in the session directory, and the other
+  directories are not tried, as we would leave files in them.
+- **The application's environment travels inside variables of other names.**
+  The loader removes `LD_LIBRARY_PATH` and others from a program that
+  changes group, and the shell `sg` runs drops names it cannot use. It is
+  not passed as arguments: those every user of the node can read.
+- **Linux cuts the soft stack limit to 8 MB** when such a program is
+  executed, so the child records its limit (`group_stack`) and the helper
+  restores it.
+- **The helper does what follows the switch in `do_child()`** - `chdir`,
+  `PTRACE_TRACEME`, `execve` - and reports failures with the same record
+  (`odls_child_err.h`). The trace request cannot come first: the system does
+  not change the group of a traced process. A step added to `do_child()`
+  after `prte_odls_base_set_credentials()` has to be added to the helper.
+- **`sg` may stay as the application's parent** and hold the report pipe
+  open, so there the helper says `PRTE_ODLS_CHILD_EXECING`, and a pipe that
+  closes without it is a failure.
+- **The helper may link nothing but the C library**, since no other can be
+  found without `LD_LIBRARY_PATH`; its `Makefile.am` empties `LIBS`.
+
+Files the daemon itself writes for the job (`--output`) belong to the
+daemon's group. `test_run_group` (`test/unit/odls`) drives the real helper,
+as an ordinary user in two groups; the swarm's `test_job_group` the whole of
+it on three nodes.
+
 ### 6b. The limits the child runs under — `spawn_caddy_rlimits()` + `prte_rlimits_lower()`
 
 A child inherits this daemon's resource limits - on a root DVM, root's -

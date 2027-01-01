@@ -1367,6 +1367,7 @@ int prte_prun_parse_common_cli(void *jinfo, pmix_cli_result_t *results,
                                prte_schizo_base_module_t *schizo,
                                pmix_list_t *apps)
 {
+    gid_t gid = PRTE_INVALID_GID;
     pmix_cli_item_t *opt, opt2;
     int ret, i, ntargets;
     uint32_t ui32;
@@ -1377,6 +1378,29 @@ int prte_prun_parse_common_cli(void *jinfo, pmix_cli_result_t *results,
 
     /* pass the personality */
     PMIX_INFO_LIST_ADD(ret, jinfo, PMIX_PERSONALITY, schizo->name, PMIX_STRING);
+
+    /* the group to run the job under - all of it, so one is all it can be
+     * given. Without this it runs under ours, which PMIx tells the DVM */
+    if (1 < pmix_cmd_line_get_ninsts(results, PRTE_CLI_GROUP)) {
+        prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-schizo-base.txt", "multi-instances", true,
+                       PRTE_CLI_GROUP);
+        return PRTE_ERR_BAD_PARAM;
+    }
+    opt = pmix_cmd_line_get_param(results, PRTE_CLI_GROUP);
+    if (NULL != opt) {
+        if (PRTE_SUCCESS != prte_parse_group_option(opt->values[0], &gid)) {
+            prte_show_help(PRTE_PROC_MY_NAME->nspace, "help-prun.txt", "bad-option-input", true,
+                           prte_tool_basename, "--" PRTE_CLI_GROUP, opt->values[0],
+                           "a group known on this host, or a gid");
+            return PRTE_ERR_BAD_PARAM;
+        }
+        ui32 = (uint32_t) gid;
+        PMIX_INFO_LIST_ADD(ret, jinfo, PMIX_REQUESTED_GRPID, &ui32, PMIX_UINT32);
+        if (PMIX_SUCCESS != ret) {
+            PMIX_ERROR_LOG(ret);
+            return prte_pmix_convert_status(ret);
+        }
+    }
 
     /* Display directives are job-level only: there is no way to scope a map,
      * binding, or allocation display to an individual app context.  A second

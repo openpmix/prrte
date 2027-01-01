@@ -350,6 +350,9 @@ typedef uint16_t prte_job_flags_t;
 #define PRTE_JOB_RLIMITS                    (PRTE_JOB_START_KEY + 145) // char* - the resource limits the job's requester asked its procs
                                                                        // to run under (PMIX_SPAWN_RLIMITS), checked at the spawn. Each
                                                                        // daemon lowers a child's limits to them before it execs
+#define PRTE_JOB_REQUESTED_GID              (PRTE_JOB_START_KEY + 146) // uint32_t - the group the job's requester asked for it to run
+                                                                       // under (PMIX_REQUESTED_GRPID). The master decides whether its
+                                                                       // user may, and makes it the PRTE_JOB_OWNER_GID
 
 #define PRTE_JOB_MAX_KEY (PRTE_JOB_START_KEY + 200)
 

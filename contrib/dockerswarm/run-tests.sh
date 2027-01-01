@@ -6753,6 +6753,94 @@ test_grow_authz() {
     cleanup_swarm
 }
 
+# A DVM run by an ordinary user, whose jobs change group from one to the
+# next - as sites that account for work by group have their users do. The
+# daemons are not root, so none of them may simply change group: each runs
+# the processes through a program marked to take the group on
+# (odls_base_group.c). Every other case here runs the DVM as root, which
+# never goes that way. Nor would one host show that every node does it, or
+# that a job's processes are of one group across them all.
+test_job_group() {
+    local n out as1 as2 uri=/tmp/jobgroup.uri
+
+    banner "job-group: an ordinary user's DVM runs each job under the group it asks for"
+    cleanup_swarm
+    if ! RUN 'test "$(id -u)" = 0 && command -v setpriv >/dev/null && command -v useradd >/dev/null'; then
+        skp "making a user with two groups needs root, setpriv and useradd on the nodes"
+        return
+    fi
+    for n in 1 2 3; do
+        ON $n 'groupadd -g 64101 prtega; groupadd -g 64102 prtegb; groupadd -g 64103 prtegc
+               useradd -m -u 64100 -g prtega -G prtegb prtegu
+               cp -r /root/.ssh /home/prtegu/ && chown -R prtegu:prtega /home/prtegu/.ssh' >/dev/null 2>&1
+    done
+    as1="cd /home/prtegu && setpriv --reuid=64100 --regid=64101 --init-groups env HOME=/home/prtegu USER=prtegu"
+    as2="cd /home/prtegu && setpriv --reuid=64100 --regid=64102 --init-groups env HOME=/home/prtegu USER=prtegu"
+    RUN "$as1 timeout 60 prte --daemonize --report-uri $uri --host node1:2,node2:2,node3:2" >/dev/null 2>&1
+    for _ in $(seq 1 20); do RUN "test -s $uri" >/dev/null 2>&1 && break; sleep 0.5; done
+    if ! RUN "test -s $uri" >/dev/null 2>&1; then
+        bad "an ordinary user could not start a DVM on three nodes"
+    else
+        out=$(RUN "$as1 timeout 60 prun --dvm-uri file:$uri -n 3 --map-by node sh -c 'echo JG \$(hostname) \$(id -g) \$(id -rg)'" 2>&1)
+        n=$(echo "$out" | tr -d '\r' | grep '^JG node[123] 64101 64101$' | sort -u | grep -c .)
+        [ "$n" = 3 ] && ok "a job under the DVM's own group runs, on all three nodes" \
+                     || bad "a job under the DVM's own group ($n of 3): $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        out=$(RUN "$as2 timeout 60 prun --dvm-uri file:$uri -n 3 --map-by node sh -c 'echo JG \$(hostname) \$(id -g) \$(id -rg)'" 2>&1)
+        n=$(echo "$out" | tr -d '\r' | grep '^JG node[123] 64102 64102$' | sort -u | grep -c .)
+        [ "$n" = 3 ] && ok "the next, from a prun under another group, runs under that one on all three" \
+                     || bad "a job from a prun under another group ($n of 3): $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        # clients, whose server has to accept them, and which read each other
+        out=$(RUN "$as1 timeout 60 prun --dvm-uri file:$uri --group prtegb -n 6 --map-by node /opt/prte/prte/bin/peerinfo" 2>&1)
+        n=$(echo "$out" | grep -c '^PEERINFO-DONE')
+        [ "$n" = 6 ] && ok "with --group, PMIx clients on all three initialize and read their peers" \
+                     || bad "clients under --group ($n of 6): $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        out=$(RUN "$as1 timeout 60 prun --dvm-uri file:$uri --group prtegc -n 1 echo JG-RAN" 2>&1)
+        if echo "$out" | grep -q '^JG-RAN'; then
+            bad "a job ran under a group its user is not in"
+        elif echo "$out" | grep -q 'does not' && echo "$out" | grep -q 64103; then
+            ok "a group the user is not in is refused, and named"
+        else
+            bad "a group the user is not in was not refused as one: $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+        fi
+        n=0
+        for out in 1 2 3; do
+            ON $out "find /tmp /home/prtegu -name '*prte-group*' 2>/dev/null | grep -q ." && n=$((n+1))
+        done
+        [ "$n" = 0 ] && ok "no node has a copy of the helper left on it" \
+                     || bad "$n of 3 nodes have a copy of the helper left"
+        RUN "$as1 timeout 60 pterm --dvm-uri file:$uri" >/dev/null 2>&1
+    fi
+    cleanup_swarm
+
+    # root's job there runs as the DVM's user, and was registered with PMIx
+    # as root's - which refuses a job whose processes are not its owner's
+    banner "job-group: root's job on an ordinary user's DVM runs as that user"
+    RUN "rm -f $uri; $as1 timeout 60 prte --daemonize --report-uri $uri --host node1:2,node2:2 --prtemca prte_pmix_no_foreign_tools 0" >/dev/null 2>&1
+    for _ in $(seq 1 20); do RUN "test -s $uri" >/dev/null 2>&1 && break; sleep 0.5; done
+    out=$(RUN "cd /tmp && timeout 60 prun --dvm-user prtegu --dvm-uri file:$uri -n 2 --map-by node sh -c 'echo JG \$(hostname) \$(id -u) \$(id -g)'" 2>&1)
+    n=$(echo "$out" | tr -d '\r' | grep '^JG node[12] 64100 64101$' | sort -u | grep -c .)
+    [ "$n" = 2 ] && ok "it runs, under the DVM's user and group, on both nodes" \
+                 || bad "root's job on a user's DVM ($n of 2): $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    RUN "$as1 timeout 60 pterm --dvm-uri file:$uri" >/dev/null 2>&1
+    cleanup_swarm
+
+    banner "job-group: prterun starts its daemons and its job under different groups"
+    out=$(RUN "$as1 timeout 60 prterun --group prtegb --host node1:1,node2:1,node3:1 -n 3 --map-by node sh -c 'echo JG \$(hostname) \$(id -g)'" 2>&1)
+    n=$(echo "$out" | tr -d '\r' | grep '^JG node[123] 64102$' | sort -u | grep -c .)
+    [ "$n" = 3 ] && ok "--group reaches all three nodes" \
+                 || bad "prterun --group ($n of 3): $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+    # after newgrp: ssh starts the remote daemons under the login group
+    out=$(RUN "$as2 timeout 60 prterun --host node1:1,node2:1,node3:1 -n 3 --map-by node sh -c 'echo JG \$(hostname) \$(id -g)'" 2>&1)
+    n=$(echo "$out" | tr -d '\r' | grep '^JG node[123] 64102$' | sort -u | grep -c .)
+    [ "$n" = 3 ] && ok "and so does the group prterun itself was run under" \
+                 || bad "prterun under another group ($n of 3): $(echo "$out" | tr '\n' ' ' | tail -c 250)"
+
+    cleanup_swarm
+    for n in 1 2 3; do
+        ON $n "pkill -9 -u 64100; rm -f $uri; userdel -r prtegu; groupdel prtega; groupdel prtegb; groupdel prtegc" >/dev/null 2>&1
+    done
+}
+
 # A job's processes run as the user the job belongs to. On a root DVM that
 # takes other users' tools, a job of a different user runs as that user on every
 # node - as its processes see themselves, as their PMIx server judges them,
@@ -15804,6 +15892,7 @@ QEOF
     phase test_requesters
 
     phase test_run_as
+    phase test_job_group
 
     phase test_grow_authz
 

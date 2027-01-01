@@ -399,6 +399,7 @@ int prte_pmix_xfer_job_info(prte_job_t *jdata,
                             pmix_info_t *iptr,
                             size_t ninfo)
 {
+    gid_t gid = PRTE_INVALID_GID;
     pmix_info_t *info;
     size_t n;
     int i, m, rc;
@@ -742,6 +743,29 @@ int prte_pmix_xfer_job_info(prte_job_t *jdata,
             }
             prte_set_attribute(&jdata->attributes, PRTE_JOB_RLIMITS, PRTE_ATTR_GLOBAL,
                                info->value.data.string, PMIX_STRING);
+
+            /*** GROUP TO RUN UNDER ***/
+        } else if (PMIX_CHECK_KEY(info, PMIX_REQUESTED_GRPID)) {
+            /* a number, or a name that PMIx turned into one - unless the
+             * request never went through a server of it. Whether the user
+             * may use it is for the master to say */
+            if (PMIX_STRING == info->value.type) {
+                rc = prte_parse_group_option(info->value.data.string, &gid);
+            } else {
+                rc = PMIx_Value_get_number(&info->value, &u32, PMIX_UINT32);
+                gid = (gid_t) u32;
+            }
+            if (PRTE_SUCCESS != rc || PRTE_INVALID_GID == gid) {
+                prte_show_help_job(jdata, "help-prte-runtime.txt", "spawn-group-bad", true,
+                                   (PMIX_STRING == info->value.type &&
+                                    NULL != info->value.data.string)
+                                       ? info->value.data.string
+                                       : "(not a group id)");
+                return PRTE_ERR_BAD_PARAM;
+            }
+            u32 = (uint32_t) gid;
+            prte_set_attribute(&jdata->attributes, PRTE_JOB_REQUESTED_GID, PRTE_ATTR_GLOBAL,
+                               &u32, PMIX_UINT32);
 
             /*** XTERM ***/
         } else if (PMIX_CHECK_KEY(info, PRTE_XTERM_RANKS)) {
@@ -1163,7 +1187,13 @@ int prte_pmix_xfer_app(prte_job_t *jdata, pmix_app_t *papp)
             if (PMIX_UNDEF != (want = directive_check(info, app_directive_types))) {
                 return directive_refuse(jdata, info, want);
             }
-            if (PMIX_CHECK_KEY(info, PMIX_HOST)) {
+            if (PMIX_CHECK_KEY(info, PMIX_REQUESTED_GRPID)) {
+                /* PMIx holds every process of a job to one group */
+                prte_show_help_job(jdata, "help-prte-runtime.txt", "spawn-group-app", true,
+                                   app->app);
+                return PRTE_ERR_BAD_PARAM;
+
+            } else if (PMIX_CHECK_KEY(info, PMIX_HOST)) {
                 prte_set_attribute(&app->attributes, PRTE_APP_DASH_HOST, PRTE_ATTR_GLOBAL,
                                    info->value.data.string, PMIX_STRING);
 
