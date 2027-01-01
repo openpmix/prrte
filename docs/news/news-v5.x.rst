@@ -36,7 +36,9 @@ Highlights
   allocation requests passed via RAS to the resource manager. A grow that
   fails is rolled back, jobs are held until their nodes have daemons, and
   the requester is told when the change completes, whichever node's daemon
-  it is attached to. A request is checked before anything acts on it, and
+  it is attached to. A grow that names a node an earlier one is still
+  starting waits for it, and a release held behind a grow is carried out
+  even if the grow fails. A request is checked before anything acts on it, and
   the answer to one that is refused names the directive that was wrong. A
   shrink is reported complete only once its daemons have exited -- waiting
   at most ``ras_base_departure_timeout`` seconds (default 5) for one it is
@@ -100,7 +102,10 @@ Highlights
   vendor's visibility environment variable is set. An ``ndev`` group
   stays under one PCI root complex, and ``--map-by device=gpu:nic``
   gives each process the RDMA NICs under its GPU's root complex, ranked
-  by PCIe link speed. The device a process is told of is the one on its
+  by PCIe link speed. ``--bind-to core:cpu-only`` binds each process near
+  its device and leaves the choice of device to the application: none is
+  assigned, and the visibility the application was given is left alone.
+  The device a process is told of is the one on its
   own node. NVIDIA GPUs are identified from the driver when hwloc was
   built without NVML.
 
@@ -141,7 +146,10 @@ Highlights
 * **Connected jobs.** Departures from a connected set of jobs are
   announced as sets rather than with one broadcast per process. A
   spawned job inherits its parent's error handling, inheritance passes on
-  to the spawned job's own children, and a recoverable job is no longer
+  to the spawned job's own children, and ``INHERIT`` or ``NOINHERIT`` given
+  to the spawned job itself decides before its parent's does. A mapping by
+  ``pe-list``, ``rankfile``, or ``seq`` is not inherited. A recoverable
+  job is no longer
   terminated because a job connected to it failed. PMIx is told which
   process spawned a job, so a parent and its children can reach each
   other through Omni-Path (OPX) shared memory.
@@ -155,7 +163,8 @@ Highlights
   follows. See :doc:`/how-things-work/rml/oob`.
 
 * **I/O forwarding.** XON/XOFF actually stops the producer, and only the
-  one feeding the job that is slow to read. Large stdin writes are split
+  one feeding the job that is slow to read. Stdin sent to every process
+  goes on when one of them closes its own. Large stdin writes are split
   rather than truncated, output file names can be composed by the user,
   and tools connected to a non-master daemon get working I/O. The files
   of ``--output file=`` and ``dir=`` are written once, where ``prun`` or
@@ -166,19 +175,25 @@ Highlights
   ``--preload-files`` are staged for each job by itself, so two jobs may
   use one name for different files, and a file that has changed is sent
   again. A relative name is taken from the directory the command was run
-  in. See :doc:`/how-things-work/preloading-files`.
+  in, and a job whose file cannot be staged ends and says why. See
+  :doc:`/how-things-work/preloading-files`.
 
 * **Data server.** Published data honors its requested lifetime and
   persistence, who may read it follows from the ranges the publisher and
   the reader give, how much is held is bounded, and an external data
-  server is reached as a PMIx tool. A process may have at most
+  server is reached as a PMIx tool, and attached to again if it is
+  restarted. A process may have at most
   ``prte_data_server_max_waiting`` (default 64) lookups waiting for data.
   See :doc:`/how-things-work/publish-lookup`.
 
 * **Command-line parsing and mapper options.** Numerous fixes to how
   the values of ``--map-by``, ``--rank-by``, ``--bind-to``, ``--output``,
   ``--display``, and ``--rtos`` are parsed and applied, including
-  refusing ambiguous abbreviations. See the DIRECTIVES AND QUALIFIERS
+  refusing ambiguous abbreviations. An application's own arguments are
+  left alone, even those spelled like ours, and an option for the whole
+  job, such as ``--timeout``, may be given after a ``:``. ``:pe=N`` may be
+  given without a mapping, and processes mapped by node or slot can be
+  ranked by ``fill`` or ``span``. See the DIRECTIVES AND QUALIFIERS
   section of :ref:`prterun(1) <man1-prterun>` and the
   :doc:`/placement/index` documentation.
 
@@ -186,7 +201,10 @@ Highlights
   reader, with numerous fixes and error messages that name the line at
   fault. Node lookups are indexed, so reading a large hostfile no longer
   takes time quadratic in its length; a file may hold at most 1,000,000
-  entries. Unless
+  entries. A host may be named more than once in ``--host``, and ``--host``
+  may select from the hosts of a ``--hostfile``. ``slots=N`` and
+  ``slots+=N`` in an add-hostfile apply to a node the DVM already has.
+  Unless
   ``prte_keep_fqdn_hostnames`` is set, a host's domain is removed
   wherever its name enters PRRTE, so a fully qualified name in a
   resource manager's node list, a hostfile, ``--host``, ``--add-host``,
@@ -228,7 +246,9 @@ Highlights
   query for the hwloc topology of another node is refused with
   ``PMIX_ERR_NOT_SUPPORTED`` rather than answered with the local one.
   ``prun``, ``prterun``, and ``pterm`` reflect the job's outcome in
-  their exit status. With PMIx v7, ``--report-uri`` takes ``tcp-`` and
+  their exit status, a job ended by its ``--timeout`` included. A kill or
+  a ``PMIx_Abort`` acts on exactly the processes it names, on any node.
+  With PMIx v7, ``--report-uri`` takes ``tcp-`` and
   ``tcp+`` for the TCP URI that clients of earlier PMIx releases use;
   :doc:`/launching-apps/troubleshooting` says how to run those clients
   with legacy peers. Every job is registered with PMIx under its
@@ -252,8 +272,10 @@ Highlights
 
 * **Options that were ignored now work.** ``--tune`` under the native
   personality, ``--xterm``, ``prte_info --param``, comments in ``prun``
-  appfiles, and ``--prefix`` and ``--pmix-prefix`` for a ``prte`` started
-  with ``--daemonize`` or with no application. Diagnostics are printed
+  appfiles, ``--launch-agent``, ``--max-vm-size``, ``prun --report-uri``,
+  and ``--prefix`` and ``--pmix-prefix`` for a ``prte`` started
+  with ``--daemonize`` or with no application. The user's MCA parameter
+  file overrides the system's, which used to win. Diagnostics are printed
   once, and every ``show_help`` message names its job so a later job's
   is not suppressed. A launch refused before any daemon is started
   gives its reason without the checklist for daemons that fail to
@@ -267,7 +289,8 @@ Highlights
 * **Also new:** ``ras/flux``, ``rmaps/lsf`` (** also appeared: 4.1.0), and
   ``--activate`` to start a daemon on an allocated node. A node on which
   hwloc finds no cores, as on OpenBSD, has its hardware threads used in
-  their place, and PRRTE runs for a user who has no home directory.
+  their place, PRRTE runs for a user who has no home directory, and it
+  builds on GNU/Hurd.
 
 * **Documentation.** Full man pages for ``prte``, ``prterun``, ``prun``,
   ``pterm``, and ``prted``, built from the same source as ``--help``; a
@@ -281,7 +304,8 @@ Highlights
   ten-node multi-node suite that also runs on a real cluster over ssh;
   ``contrib/slurmswarm`` and ``contrib/pbsswarm``, the same suite under
   a real Slurm and a real OpenPBS; and ``contrib/scaling`` for
-  collective performance.
+  collective performance. Those under ``contrib`` are in the Git
+  repository only, and not in the release tarballs.
 
 Compatibility notes
 ^^^^^^^^^^^^^^^^^^^
@@ -374,6 +398,9 @@ Compatibility notes
   use, where nothing else sets a maximum, to
   ``prte_rmaps_base_max_slots_per_node``. Both default to 65534, the most
   PRRTE can number, which does not keep a node from being overloaded.
+
+* ``prte`` given an application leaves with an error status. It used to
+  print that it takes none and leave with 0.
 
 * ``configure`` now refuses hwloc older than v2.1.0, which it had
   accepted.
