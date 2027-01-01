@@ -191,11 +191,12 @@ Highlights
   ``--display``, and ``--rtos`` are parsed and applied, including
   refusing ambiguous abbreviations. An application's own arguments are
   left alone, even those spelled like ours, and an option for the whole
-  job, such as ``--timeout``, may be given after a ``:``. ``:pe=N`` may be
-  given without a mapping, and processes mapped by node or slot can be
-  ranked by ``fill`` or ``span``. See the DIRECTIVES AND QUALIFIERS
-  section of :ref:`prterun(1) <man1-prterun>` and the
-  :doc:`/placement/index` documentation.
+  job, such as ``--timeout``, may be given after a ``:``.
+  ``--map-by :pe=N``, with no mapping named, maps by slot and gives each
+  process N cpus. Processes mapped by node or slot can be ranked by
+  ``fill`` or ``span``. See the DIRECTIVES AND QUALIFIERS section of
+  :ref:`prterun(1) <man1-prterun>` and the :doc:`/placement/index`
+  documentation.
 
 * **Hostfile and rankfile parsing.** Both are now read by one line
   reader, with numerous fixes and error messages that name the line at

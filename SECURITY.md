@@ -5,9 +5,8 @@ the user level in relatively controlled environments — the typical
 high-performance computing cluster embedded in a protected network, and thus
 not exposed to the general Internet. That situation has evolved over time,
 especially with the advent of containers inside which users operate as "root".
-As a result, PRRTE daemons now sometimes find themselves
-communicating between entities at different privilege levels (e.g., between a
-DVM running as root and a client/tool running as a user), and the head
+A PRRTE v5.0 DVM serves only the user it runs as, but its daemons now
+sometimes run on nodes and networks they share with other users, and the head
 node a `prte` process runs on sometimes has a direct connection to more
 exposed networks.
 

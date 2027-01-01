@@ -20,15 +20,20 @@ Two independent constraints govern every lookup, and both must pass:
 * **The publisher's range** (``PMIX_RANGE``, default
   ``PMIX_RANGE_SESSION``) says who may see the item.  A publisher can
   restrict its data to its own namespace, to processes behind the same
-  daemon, to itself, or to a list of user and group ids it names with
-  ``PMIX_ACCESS_PERMISSIONS``.
+  daemon, or to itself.
 
 * **The requester's range**, also ``PMIX_RANGE`` and also defaulting to
   ``PMIX_RANGE_SESSION``, says whose data it is willing to search.
 
-A publisher that names no accessors keeps its data to itself: the requester
-must present the publisher's own effective uid and gid.  A lookup that is
-refused data it would otherwise have found gets
+A PRRTE v5.0 DVM serves one user (see
+:doc:`/launching-apps/multi-user`), and so keeps no access lists.  A publish
+that gives ``PMIX_ACCESS_PERMISSIONS``, ``PMIX_ACCESS_USERIDS`` or
+``PMIX_ACCESS_GRPIDS`` is refused with ``PMIX_ERR_NOT_SUPPORTED``, and
+nothing is stored.
+
+The requester must also have the publisher's own effective uid and gid, so a
+process running under another of the user's groups, as after ``newgrp``, is
+refused.  A lookup that is refused data for that reason gets
 ``PMIX_ERR_NO_PERMISSIONS`` rather than ``PMIX_ERR_NOT_FOUND``, so a
 permission problem does not look like a missing key.
 
@@ -43,15 +48,13 @@ publication that was already there is untouched.
 
 A "range" here is a *set of processes*, not merely the ``PMIX_RANGE`` word:
 ``PMIX_RANGE_NAMESPACE`` used by two processes of different namespaces names
-two disjoint sets, and those do not collide.  Neither do two publications
-that are invisible to each other because of their access permissions.  What
-does collide is the common case — two processes publishing the same key on
+two disjoint sets, and those do not collide.  What does collide is the
+common case — two processes publishing the same key on
 ``PMIX_RANGE_SESSION``, which is exactly the name collision
 ``MPI_Publish_name`` is required to report.
 
-Published data is owned by the **user** that published it, and only its
-owner may remove it.  An unpublish from another user reports success and
-removes nothing, because there was nothing of *theirs* to remove.
+Published data is owned by the **user** that published it, not by the
+process, and any process of that user may remove it by its key.
 
 The owner is the effective uid recorded when the item was published (and
 the gid, where both are known) — not the publishing process.  A later job
@@ -63,19 +66,11 @@ unpublish — would be readable by its own user's next job, unusable by it
 (publishing over it is a duplicate) and removable by nobody at all, for the
 life of the DVM.
 
-Ownership is not access, and neither implies the other.  Naming a uid in
-``PMIX_ACCESS_USERIDS`` lets that user *read* the item and never remove it;
-and a publisher whose own accessor list excludes it may still remove what it
-cannot read, because it owns it.
-
 Two generations of a job that **overlap** are still constrained, but only by
 the duplicate rule.  A replacement server starting while its predecessor is
 still running cannot simply publish the predecessor's name — that is a
-duplicate — but if the two run as the same user it may unpublish it first,
-or publish over it in one step with ``prte.pub.replace``.  Across users
-neither is possible, and the remedies are the ones MPI offers: have the
-outgoing server unpublish, publish on a range the newcomer's readers will
-search, or use a distinct key.  What is not possible in any case is for the
+duplicate — but it may unpublish it first, or publish over it in one step
+with ``prte.pub.replace``.  What is not possible in any case is for the
 newcomer to believe it succeeded when it did not.
 
 Generations that do *not* overlap need none of that: an item published with
@@ -107,7 +102,7 @@ a directive that does both in one step:
 
 ``prte.pub.replace`` reaches **only the caller's own publications**, where
 "own" is the same ownership rule an unpublish applies: the publishing user.
-A collision with another *user's* key is refused with
+A collision with a key the caller does not own is refused with
 ``PMIX_ERR_DUPLICATE_KEY`` whether or not the directive was given, so this
 is a republish and not a way to take a live name away from somebody else.
 It has to be scoped that way rather than to the process: once a same-user
@@ -174,9 +169,7 @@ published**, regardless of persistence.  That form is scoped to the process
 even though removal by key is scoped to the user: it is a blunt sweep whose
 scope is implicit, and a job tidying up after itself at teardown must not
 take out its own user's other running jobs.  Reaching across a namespace
-boundary requires naming the key.  It is held to the caller's user as well:
-of what the named process published, it removes only the items that user
-owns.  Root and the user the DVM runs as may remove any user's.
+boundary requires naming the key.
 
 
 Data that names no lifetime, and the store that holds it
