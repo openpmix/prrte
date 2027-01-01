@@ -1123,13 +1123,20 @@ PRTE_EXPORT bool prte_pmix_server_grow_permitted_uid(uid_t uid);
 PRTE_EXPORT int prte_pmix_server_run_as(uid_t me, uid_t owner, bool *change);
 
 /* The user and group jdata's processes run as on this daemon, and whether
- * that means changing credentials when they are started. Our own user and
- * group when no change is needed. PRTE_ERR_PERM when the job may not be
+ * that means becoming another user when they are started. Our own user
+ * when it does not - and then the group may still be another than ours, the
+ * one our user's job is to run under. PRTE_ERR_PERM when the job may not be
  * started here at all, PRTE_ERR_NOT_FOUND when its owner's group is not
  * known. Every PMIx registration of the job's clients names the same user,
  * since PMIx refuses a client that connects as anyone else. */
 PRTE_EXPORT int prte_pmix_server_job_run_as(prte_job_t *jdata, uid_t *uid, gid_t *gid,
                                             bool *change);
+
+/* Make the group jdata's requester asked for (PRTE_JOB_REQUESTED_GID) the
+ * job's, once the job's owner is recorded (prte_plm_base_job_owner).
+ * PRTE_ERR_PERM when the user it will run as does not belong to it. Nothing
+ * to do when none was asked for. On the master. */
+PRTE_EXPORT int prte_pmix_server_job_take_group(prte_job_t *jdata);
 
 /* Open whatever fn(arg) opens as uid and group gid, so that the kernel -
  * not a check of ours racing the filesystem - decides what that user may

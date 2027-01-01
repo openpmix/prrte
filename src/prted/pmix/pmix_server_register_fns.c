@@ -168,7 +168,7 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
     pmix_topology_t topo;
     prte_job_t *parent = NULL;
     pmix_data_array_t darray, lparray;
-    bool flag, newpset;
+    bool flag, newpset, runs_here = false;
     prte_attr_state_t astate;
 
     pmix_output_verbose(2, prte_pmix_server_globals.output,
@@ -201,7 +201,8 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
     {
         bool change;
 
-        if (PRTE_SUCCESS != prte_pmix_server_job_run_as(jdata, &uid, &gid, &change)) {
+        runs_here = (PRTE_SUCCESS == prte_pmix_server_job_run_as(jdata, &uid, &gid, &change));
+        if (!runs_here) {
             uid = geteuid();
             gid = getegid();
         }
@@ -234,14 +235,19 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
     }
 
     /* the job's owner, when the HNP knows it - PMIx decides who may access
-     * the job's data by it. Without one, PMIx falls back to the user the
-     * job's local clients are registered with, and on a node with none of
-     * them to our own user */
+     * the job's data by it, and holds every process of the job to it. So it
+     * is named as its processes run here: for root's job on a DVM of our
+     * user's that is our user, and root may access it all the same. Without
+     * one, PMIx falls back to the user the job's local clients are
+     * registered with, and on a node with none of them to our own user */
     {
         uint32_t ownid, *ownptr = &ownid;
 
         if (prte_get_attribute(&jdata->attributes, PRTE_JOB_OWNER_UID, (void **) &ownptr,
                                PMIX_UINT32)) {
+            if (runs_here) {
+                ownid = (uint32_t) uid;
+            }
             PMIX_INFO_LIST_ADD(ret, info, PMIX_USERID, &ownid, PMIX_UINT32);
             if (PMIX_SUCCESS != ret) {
                 PMIX_ERROR_LOG(ret);
@@ -270,6 +276,9 @@ int prte_pmix_server_register_nspace(prte_job_t *jdata,
         }
         if (prte_get_attribute(&jdata->attributes, PRTE_JOB_OWNER_GID, (void **) &ownptr,
                                PMIX_UINT32)) {
+            if (runs_here) {
+                ownid = (uint32_t) gid;
+            }
             PMIX_INFO_LIST_ADD(ret, info, PMIX_GRPID, &ownid, PMIX_UINT32);
             if (PMIX_SUCCESS != ret) {
                 PMIX_ERROR_LOG(ret);

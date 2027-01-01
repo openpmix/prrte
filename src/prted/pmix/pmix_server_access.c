@@ -188,8 +188,28 @@ int prte_pmix_server_job_run_as(prte_job_t *jdata, uid_t *uid, gid_t *gid, bool 
     *uid = prte_process_info.euid;
     *gid = prte_process_info.egid;
     rc = prte_pmix_server_run_as(prte_process_info.euid, owner, change);
-    if (PRTE_SUCCESS != rc || !*change) {
+    if (PRTE_SUCCESS != rc) {
         return rc;
+    }
+    if (!*change) {
+        /* as ourselves - but under the job's group, which may be another of
+         * our user's: sites account for work by group, so a user changes
+         * group between one job and the next, and the DVM, started before,
+         * is still under the first. Root's job on our DVM is different:
+         * root's group is not one our user can take, so it runs under ours
+         * unless root asked for another */
+        if (owner == prte_process_info.euid) {
+            if (prte_get_attribute(&jdata->attributes, PRTE_JOB_OWNER_GID, (void **) &idptr,
+                                   PMIX_UINT32)) {
+                *gid = (gid_t) id;
+            } else if (PRTE_INVALID_GID != jdata->gid) {
+                *gid = jdata->gid;
+            }
+        } else if (prte_get_attribute(&jdata->attributes, PRTE_JOB_REQUESTED_GID,
+                                      (void **) &idptr, PMIX_UINT32)) {
+            *gid = (gid_t) id;
+        }
+        return PRTE_SUCCESS;
     }
     /* the owner's group, as every daemon is told of it - or the HNP's own
      * record. An owner with no group known leaves nothing to run the job
@@ -204,6 +224,32 @@ int prte_pmix_server_job_run_as(prte_job_t *jdata, uid_t *uid, gid_t *gid, bool 
         return PRTE_ERR_NOT_FOUND;
     }
     *uid = owner;
+    return PRTE_SUCCESS;
+}
+
+int prte_pmix_server_job_take_group(prte_job_t *jdata)
+{
+    uint32_t id = 0, *idptr = &id;
+    uid_t user = 0;
+
+    if (!prte_get_attribute(&jdata->attributes, PRTE_JOB_REQUESTED_GID, (void **) &idptr,
+                            PMIX_UINT32)) {
+        return PRTE_SUCCESS;
+    }
+    /* one the requester is running under already needs no looking up - and
+     * might not be found, as the system can let a user into a group its
+     * records do not put it in */
+    if (jdata->gid != (gid_t) id) {
+        /* whoever it is that will run under it */
+        user = prte_pmix_server_job_owner(jdata);
+        if (0 == user) {
+            user = prte_process_info.euid;
+        }
+        if (!prte_pmix_server_in_group(user, (gid_t) id)) {
+            return PRTE_ERR_PERM;
+        }
+        jdata->gid = (gid_t) id;
+    }
     return PRTE_SUCCESS;
 }
 

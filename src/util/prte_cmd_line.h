@@ -125,6 +125,7 @@ BEGIN_C_DECLS
 #define PRTE_CLI_STDIN                  "stdin"                     // required
 #define PRTE_CLI_OUTPUT                 "output"                    // required
 #define PRTE_CLI_WDIR                   "wdir"                      // required
+#define PRTE_CLI_GROUP                  "group"                     // required
 #define PRTE_CLI_SET_CWD_SESSION        "set-cwd-to-session-dir"    // none
 #define PRTE_CLI_ENABLE_RECOVERY        "enable-recovery"           // none
 #define PRTE_CLI_DISABLE_RECOVERY       "disable-recovery"          // none
@@ -590,6 +591,19 @@ PRTE_EXPORT int prte_parse_pid_option(const char *value, pid_t *pid,
  *                             host does not know
  */
 PRTE_EXPORT int prte_parse_user_option(const char *value, uid_t *uid);
+
+/**
+ * Interpret the value of "--group": a group name known on this host, or a
+ * numeric gid, told apart as prte_parse_user_option() tells a user.
+ *
+ * @param value  the option's value
+ * @param gid    filled in on success
+ *
+ * @retval PRTE_SUCCESS
+ * @retval PRTE_ERR_BAD_PARAM  empty, a gid out of range, or a name this
+ *                             host does not know
+ */
+PRTE_EXPORT int prte_parse_group_option(const char *value, gid_t *gid);
 
 /**
  * Append the contents of an appfile to an argument vector, one app

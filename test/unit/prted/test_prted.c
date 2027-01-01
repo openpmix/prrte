@@ -522,6 +522,31 @@ static int test_xfer_job_info(void)
     PMIX_INFO_DESTRUCT(&info[0]);
     PMIX_RELEASE(jdata);
 
+    /* the group to run under: a number or a name, kept for the master */
+    jdata = fresh_job();
+    u32 = 4242;
+    PMIX_INFO_LOAD(&info[0], PMIX_REQUESTED_GRPID, &u32, PMIX_UINT32);
+    CHECK("xfer/group-rc", PRTE_SUCCESS == prte_pmix_xfer_job_info(jdata, info, 1));
+    u32 = 0;
+    {
+        uint32_t *u32p = &u32;
+
+        CHECK("xfer/group-kept",
+              prte_get_attribute(&jdata->attributes, PRTE_JOB_REQUESTED_GID, (void **) &u32p,
+                                 PMIX_UINT32) && 4242 == u32);
+    }
+    PMIX_INFO_DESTRUCT(&info[0]);
+    PMIX_RELEASE(jdata);
+
+    jdata = fresh_job();
+    PMIX_INFO_LOAD(&info[0], PMIX_REQUESTED_GRPID, "prte-no-such-group", PMIX_STRING);
+    CHECK("xfer/group-unknown-refused",
+          PRTE_ERR_BAD_PARAM == prte_pmix_xfer_job_info(jdata, info, 1));
+    CHECK("xfer/group-unknown-not-kept",
+          !prte_get_attribute(&jdata->attributes, PRTE_JOB_REQUESTED_GID, NULL, PMIX_UINT32));
+    PMIX_INFO_DESTRUCT(&info[0]);
+    PMIX_RELEASE(jdata);
+
     /* a string directive is copied, not aliased */
     jdata = fresh_job();
     PMIX_INFO_LOAD(&info[0], PMIX_CPU_LIST, "0-3", PMIX_STRING);
@@ -811,6 +836,7 @@ static int test_xfer_job_info(void)
  */
 static int test_xfer_app(void)
 {
+    uint32_t u32 = 0;
     int failures = 0;
     prte_job_t *jdata;
     prte_app_context_t *app;
@@ -955,6 +981,19 @@ static int test_xfer_app(void)
         PMIX_APP_DESTRUCT(&papp);
         PMIX_RELEASE(jdata);
     }
+
+    /* a job has one group, so one app cannot be given its own */
+    jdata = fresh_job();
+    PMIX_APP_CONSTRUCT(&papp);
+    papp.cmd = strdup("hostname");
+    papp.maxprocs = 1;
+    PMIX_INFO_CREATE(papp.info, 1);
+    papp.ninfo = 1;
+    u32 = 4242;
+    PMIX_INFO_LOAD(&papp.info[0], PMIX_REQUESTED_GRPID, &u32, PMIX_UINT32);
+    CHECK("app/group-refused", PRTE_ERR_BAD_PARAM == prte_pmix_xfer_app(jdata, &papp));
+    PMIX_APP_DESTRUCT(&papp);
+    PMIX_RELEASE(jdata);
 
     /* zero processes asks the mapper for the count; a negative count is
      * refused, because the mappers that do not compute one added it to the
@@ -6475,8 +6514,8 @@ static int test_run_as(void)
     int failures = 0, rc;
     prte_job_t *jdata;
     uid_t uid, save_euid = prte_process_info.euid;
-    gid_t gid;
-    uint32_t owner = ACC_OWNER, grp = ACC_OWNGRP;
+    gid_t gid, save_egid = prte_process_info.egid;
+    uint32_t owner = ACC_OWNER, grp = ACC_OWNGRP, req = 0;
     bool change = true;
 
     /* the rule itself */
@@ -6504,6 +6543,72 @@ static int test_run_as(void)
         CHECK("run-as/another's job refused, naming ourselves",
               PRTE_ERR_PERM == rc && !change && prte_process_info.euid == uid);
     }
+
+    /* our own user's job runs under the job's group, whatever ours is -
+     * and that is not becoming another user */
+    PMIX_RELEASE(jdata);
+    jdata = fresh_job();
+    /* an ordinary user's daemon, whoever runs this */
+    prte_process_info.euid = (uid_t) 4747;
+    prte_process_info.egid = (gid_t) 4848;
+    owner = (uint32_t) prte_process_info.euid;
+    grp = (uint32_t) prte_process_info.egid + 1;
+    prte_set_attribute(&jdata->attributes, PRTE_JOB_OWNER_UID, PRTE_ATTR_GLOBAL, &owner,
+                       PMIX_UINT32);
+    jdata->gid = (gid_t) grp + 1;
+    rc = prte_pmix_server_job_run_as(jdata, &uid, &gid, &change);
+    CHECK("run-as/our job under the master's record of its group",
+          PRTE_SUCCESS == rc && !change && prte_process_info.euid == uid &&
+          (gid_t) grp + 1 == gid);
+    prte_set_attribute(&jdata->attributes, PRTE_JOB_OWNER_GID, PRTE_ATTR_GLOBAL, &grp,
+                       PMIX_UINT32);
+    rc = prte_pmix_server_job_run_as(jdata, &uid, &gid, &change);
+    CHECK("run-as/our job under the group every daemon is told of",
+          PRTE_SUCCESS == rc && !change && (gid_t) grp == gid);
+
+    /* the group a job asks for: the one it has needs no check, and one its
+     * user is not in is refused and changes nothing */
+    CHECK("take-group/none asked for",
+          PRTE_SUCCESS == prte_pmix_server_job_take_group(jdata) && (gid_t) grp + 1 == jdata->gid);
+    req = 54321;
+    prte_set_attribute(&jdata->attributes, PRTE_JOB_REQUESTED_GID, PRTE_ATTR_GLOBAL, &req,
+                       PMIX_UINT32);
+    CHECK("take-group/not a member",
+          PRTE_ERR_PERM == prte_pmix_server_job_take_group(jdata) &&
+          (gid_t) grp + 1 == jdata->gid);
+    jdata->gid = (gid_t) req;
+    CHECK("take-group/the group it has",
+          PRTE_SUCCESS == prte_pmix_server_job_take_group(jdata));
+    req = (uint32_t) prte_process_info.egid;
+    prte_set_attribute(&jdata->attributes, PRTE_JOB_REQUESTED_GID, PRTE_ATTR_GLOBAL, &req,
+                       PMIX_UINT32);
+    CHECK("take-group/a group of the user's",
+          PRTE_SUCCESS == prte_pmix_server_job_take_group(jdata) &&
+          prte_process_info.egid == jdata->gid);
+
+    /* root's job on our DVM: under our group, not root's - unless root
+     * asks for another */
+    PMIX_RELEASE(jdata);
+    jdata = fresh_job();
+    owner = 0;
+    grp = 0;
+    prte_set_attribute(&jdata->attributes, PRTE_JOB_OWNER_UID, PRTE_ATTR_GLOBAL, &owner,
+                       PMIX_UINT32);
+    prte_set_attribute(&jdata->attributes, PRTE_JOB_OWNER_GID, PRTE_ATTR_GLOBAL, &grp,
+                       PMIX_UINT32);
+    rc = prte_pmix_server_job_run_as(jdata, &uid, &gid, &change);
+    CHECK("run-as/root's job here under our group",
+          PRTE_SUCCESS == rc && !change && prte_process_info.egid == gid);
+    req = 4545;
+    prte_set_attribute(&jdata->attributes, PRTE_JOB_REQUESTED_GID, PRTE_ATTR_GLOBAL, &req,
+                       PMIX_UINT32);
+    rc = prte_pmix_server_job_run_as(jdata, &uid, &gid, &change);
+    CHECK("run-as/root's job here under the group it asked for",
+          PRTE_SUCCESS == rc && !change && 4545 == gid);
+    prte_process_info.euid = save_euid;
+    prte_process_info.egid = save_egid;
+    owner = ACC_OWNER;
+    grp = ACC_OWNGRP;
 
     /* and as root would - the group the job is run under */
     prte_process_info.euid = 0;

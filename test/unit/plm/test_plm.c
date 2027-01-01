@@ -817,7 +817,7 @@ static int test_job_owner(void)
     int failures = 0;
     pmix_proc_t save_me, sender, proxy;
     prte_job_t *req, *jdata;
-    uint32_t id;
+    uint32_t id = 0, *idptr = &id;
     int rc;
 
     memcpy(&save_me, PRTE_PROC_MY_NAME, sizeof(pmix_proc_t));
@@ -853,6 +853,45 @@ static int test_job_owner(void)
           PRTE_SUCCESS == rc && 4242 == jdata->uid &&
           !prte_get_attribute(&jdata->attributes, PRTE_JOB_OWNER_UID, NULL, PMIX_UINT32));
     PMIX_RELEASE(jdata);
+
+    /* a singleton's job names no owner: what it spawns is our own user's, and
+     * has to say so for the other daemons to know its group */
+    req->uid = PRTE_INVALID_UID;
+    req->gid = PRTE_INVALID_GID;
+    jdata = PMIX_NEW(prte_job_t);
+    rc = prte_plm_base_job_owner(jdata, &sender, &proxy);
+    CHECK("job_owner: a singleton's job is given our user and group",
+          PRTE_SUCCESS == rc && prte_process_info.euid == jdata->uid &&
+          prte_process_info.egid == jdata->gid);
+    PMIX_RELEASE(jdata);
+    req->uid = 4242;
+    req->gid = 4343;
+
+    /* the group the requester's job asked for is its children's too, unless
+     * they ask for another */
+    id = 4545;
+    prte_set_attribute(&req->attributes, PRTE_JOB_REQUESTED_GID, PRTE_ATTR_GLOBAL, &id,
+                       PMIX_UINT32);
+    jdata = PMIX_NEW(prte_job_t);
+    rc = prte_plm_base_job_owner(jdata, &sender, &proxy);
+    id = 0;
+    CHECK("job_owner: the group asked for is inherited",
+          PRTE_SUCCESS == rc &&
+          prte_get_attribute(&jdata->attributes, PRTE_JOB_REQUESTED_GID, (void **) &idptr,
+                             PMIX_UINT32) && 4545 == id);
+    PMIX_RELEASE(jdata);
+    jdata = PMIX_NEW(prte_job_t);
+    id = 4646;
+    prte_set_attribute(&jdata->attributes, PRTE_JOB_REQUESTED_GID, PRTE_ATTR_GLOBAL, &id,
+                       PMIX_UINT32);
+    rc = prte_plm_base_job_owner(jdata, &sender, &proxy);
+    id = 0;
+    CHECK("job_owner: ...but not over the job's own",
+          PRTE_SUCCESS == rc &&
+          prte_get_attribute(&jdata->attributes, PRTE_JOB_REQUESTED_GID, (void **) &idptr,
+                             PMIX_UINT32) && 4646 == id);
+    PMIX_RELEASE(jdata);
+    prte_remove_attribute(&req->attributes, PRTE_JOB_REQUESTED_GID);
 
     /* the requester's job is gone */
     PMIX_LOAD_PROCID(&proxy, "prte-owner-test-gone", 0);

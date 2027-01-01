@@ -212,6 +212,12 @@ Runs in the forked child; `__prte_attribute_noreturn__`. In order:
    the descriptors and before the working directory and the exec, so the
    kernel judges both as the user. See the framework guide, "Who the child
    runs as".
+
+   When the child stays our user but takes another group
+   (`cd->group`), it goes no further than this: it executes
+   `prte_run_group`, which switches and then does steps 8 to 10 itself.
+   Step 5 keeps that program's descriptor open for it. See "Which group
+   the child runs under" in the framework guide.
 8. `chdir(cd->wdir)` to the app's working directory.
 9. If `PRTE_JOB_STOP_ON_EXEC`: `ptrace(PRTE_TRACEME, …)` so the app stops at
    `execve` for a debugger to attach.

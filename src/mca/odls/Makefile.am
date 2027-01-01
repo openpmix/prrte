@@ -27,7 +27,7 @@ libprtemca_odls_la_SOURCES =
 EXTRA_DIST =
 
 # local files
-headers = odls.h odls_types.h
+headers = odls.h odls_types.h odls_child_err.h
 libprtemca_odls_la_SOURCES += $(headers)
 
 include base/Makefile.am

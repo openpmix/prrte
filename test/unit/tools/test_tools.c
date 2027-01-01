@@ -61,6 +61,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <grp.h>
 #include <pwd.h>
 
 #include "constants.h"
@@ -284,6 +285,33 @@ static int test_user_option(void)
     CHECK("uid -1 rejected", PRTE_SUCCESS != prte_parse_user_option("4294967295", &uid));
     CHECK("past 32 bits rejected",
           PRTE_SUCCESS != prte_parse_user_option("4294967296", &uid));
+    return failures;
+}
+
+static int test_group_option(void)
+{
+    int failures = 0;
+    struct group *gr = NULL;
+    gid_t gid = (gid_t) -1;
+    char *name = NULL;
+
+    gr = getgrgid(getegid());
+    if (NULL != gr && NULL != gr->gr_name) {
+        name = strdup(gr->gr_name);
+        CHECK("own group's name gives its gid",
+              PRTE_SUCCESS == prte_parse_group_option(name, &gid) && getegid() == gid);
+        free(name);
+    }
+    gid = 1;
+    CHECK("gid 0 accepted", PRTE_SUCCESS == prte_parse_group_option("0", &gid) && 0 == gid);
+    CHECK("a gid no group has is taken as given",
+          PRTE_SUCCESS == prte_parse_group_option("4242", &gid) && 4242 == gid);
+    CHECK("empty rejected", PRTE_SUCCESS != prte_parse_group_option("", &gid));
+    CHECK("NULL value rejected", PRTE_SUCCESS != prte_parse_group_option(NULL, &gid));
+    CHECK("unknown name rejected",
+          PRTE_SUCCESS != prte_parse_group_option("prte-no-such-group", &gid));
+    CHECK("negative rejected", PRTE_SUCCESS != prte_parse_group_option("-1", &gid));
+    CHECK("gid -1 rejected", PRTE_SUCCESS != prte_parse_group_option("4294967295", &gid));
     return failures;
 }
 
@@ -538,6 +566,7 @@ int main(int argc, char *argv[])
 
     failures += test_pid_option();
     failures += test_user_option();
+    failures += test_group_option();
     failures += test_umask();
     failures += test_appfile();
     failures += test_bool_value();

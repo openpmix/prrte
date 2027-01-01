@@ -293,8 +293,9 @@ answer: `prte_pmix_server_job_owner()` reads an unset owner as the DVM's
 own user, so the job would run as the DVM rather than as whoever asked.
 Only a job the DVM asks for itself (prterun's, whose requester is in our
 own namespace) and a session's apps the master built take an owner without
-that lookup; a singleton's job, which records no owner, passes its unset
-one on, and that is our user's, as the singleton is. `test_plm`'s
+that lookup; a singleton's job records no owner, so what it
+spawns is given our own user and group - every daemon has to be told them,
+or each would use the group it runs under itself. `test_plm`'s
 `test_job_owner` covers each case.
 
 Placing a job on a reservation is vetted here, by the job's owner - the
