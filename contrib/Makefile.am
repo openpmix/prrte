@@ -33,54 +33,8 @@ EXTRA_DIST = \
 	make-authors.pl \
 	buildrpm.sh \
 	prrte.spec \
-	platform/optimized \
-	$(MULTINODE_HARNESS)
+	platform/optimized
 
-# The multi-node test harness ships in the tarball, because the question it
-# answers -- "does this PRRTE work on my machines" -- is asked by people who
-# installed from a tarball at least as often as by people with a git clone.
-# run-tests.sh drives it, cluster-setup.sh prepares a real cluster for it
-# (see docs/testing/cluster.rst), and the .c files are the helper clients
-# that cluster-setup.sh compiles: bare PMIx programs that put the runtime in
-# states no ordinary application reaches.  scaletest.c lives in scaling/
-# because it is a measurement rather than a test, and cluster-sweep.sh is
-# what drives it across a real allocation.
-#
-# The container plumbing (Dockerfile, docker-compose.yml, build.sh) comes
-# too: a tarball unpacked beside a Docker daemon can then run the container
-# harness as well, and shipping half a directory is the kind of thing that
-# is discovered by somebody following the docs and finding a file missing.
-MULTINODE_HARNESS = \
-	dockerswarm/AGENTS.md \
-	dockerswarm/Dockerfile \
-	dockerswarm/build.sh \
-	dockerswarm/cluster-setup.sh \
-	dockerswarm/connector.c \
-	dockerswarm/dataserver.c \
-	dockerswarm/devinfo.c \
-	dockerswarm/docker-compose.yml \
-	dockerswarm/elastic.c \
-	dockerswarm/envspawn.c \
-	dockerswarm/faulty.c \
-	dockerswarm/fencer.c \
-	dockerswarm/groupcon.c \
-	dockerswarm/groupinv.c \
-	dockerswarm/jobend.c \
-	dockerswarm/jobinfo.c \
-	dockerswarm/mpinoop.c \
-	dockerswarm/oobpoke.py \
-	dockerswarm/peerinfo.c \
-	dockerswarm/pmixloop.c \
-	dockerswarm/proctable.c \
-	dockerswarm/psetmember.c \
-	dockerswarm/roletool.c \
-	dockerswarm/run-tests.sh \
-	dockerswarm/scaletest.sh \
-	dockerswarm/slotinfo.c \
-	dockerswarm/slowcat.c \
-	dockerswarm/spawnloop.c \
-	dockerswarm/spawnrepro.c \
-	dockerswarm/usage.c \
-	scaling/README.md \
-	scaling/cluster-sweep.sh \
-	scaling/scaletest.c
+# The tarball is for those who install PRRTE. The multi-node test harnesses
+# (the *swarm directories) and the scaling measurements are for developing it,
+# and are in the git repository only.
