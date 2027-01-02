@@ -162,8 +162,7 @@ static void lookup_timeout(int sd, short args, void *cbdata)
     PMIX_RELEASE(req);
 }
 
-size_t prte_ds_collect(prte_data_req_t *req, char **keys, pmix_list_t *answers,
-                       bool *denied)
+size_t prte_ds_collect(prte_data_req_t *req, char **keys, pmix_list_t *answers)
 {
     prte_data_object_t *data;
     prte_info_item_t *ds1, *ds2;
@@ -183,23 +182,7 @@ size_t prte_ds_collect(prte_data_req_t *req, char **keys, pmix_list_t *answers,
             if (NULL == data) {
                 continue;
             }
-            /* Access is decided in two steps, in this order: the
-             * requestor must first satisfy the publisher's access
-             * permissions, and then meet its range constraint. */
-            if (PMIX_SUCCESS != prte_data_server_check_access(req, data)) {
-                /* if this item holds the key, the answer is "you may not
-                 * have it" rather than "there is no such thing", and the
-                 * retrieval rules ask us to say so */
-                if (NULL != denied) {
-                    PMIX_LIST_FOREACH(ds1, &data->info, prte_info_item_t) {
-                        if (PMIx_Check_key(ds1->info.key, keys[i])) {
-                            *denied = true;
-                            break;
-                        }
-                    }
-                }
-                continue;
-            }
+            /* the requestor must be within the publisher's range... */
             if (PMIX_SUCCESS != prte_data_server_check_range(req, data)) {
                 continue;
             }
@@ -287,12 +270,12 @@ bool prte_ds_answer_parked(prte_data_req_t *req)
      * receive: the daemon that asked frees its room on the FIRST reply it
      * gets, so there is exactly one answer to put it in, and it is not
      * this one. */
-    if (prte_ds_collect(req, req->keys, NULL, NULL) < wait_target(req, nkeys)) {
+    if (prte_ds_collect(req, req->keys, NULL) < wait_target(req, nkeys)) {
         return false;
     }
 
     PMIX_CONSTRUCT(&answers, pmix_list_t);
-    nfound = prte_ds_collect(req, req->keys, &answers, NULL);
+    nfound = prte_ds_collect(req, req->keys, &answers);
 
     pmix_output_verbose(1, prte_data_store.output,
                         "%s data server: answering parked lookup from %s with %lu of %lu keys",
@@ -320,19 +303,15 @@ pmix_status_t prte_ds_lookup(pmix_proc_t *sender, int room_number,
     size_t nfound, nkeys;
     pmix_status_t rc, ret;
     pmix_proc_t requestor, caller;
-    uint32_t relay_uid = UINT32_MAX;
     bool relayed_for = false;
     size_t n, ninfo;
     char **keys = NULL;
     char *str;
     pmix_info_t *info;
-    uint32_t uid = UINT32_MAX;
-    uint32_t gid = UINT32_MAX;
     int timeout = 0;
     size_t nwait = 0;
     uint8_t u8;
     bool wait = false;
-    bool denied = false;
     /* the default range for a lookup is SESSION - see the PMIx
      * retrieval rules for published data */
     pmix_data_range_t range = PMIX_RANGE_SESSION;
@@ -403,11 +382,7 @@ pmix_status_t prte_ds_lookup(pmix_proc_t *sender, int room_number,
         }
         /* scan the directives for things we care about */
         for (n = 0; n < ninfo; n++) {
-            if (PMIx_Check_key(info[n].key, PMIX_USERID)) {
-                uid = info[n].value.data.uint32;
-            } else if (PMIx_Check_key(info[n].key, PMIX_GRPID)) {
-                gid = info[n].value.data.uint32;
-            } else if (PMIx_Check_key(info[n].key, PMIX_TIMEOUT)) {
+            if (PMIx_Check_key(info[n].key, PMIX_TIMEOUT)) {
                 if (PMIX_SUCCESS != PMIx_Value_get_number(&info[n].value, &timeout, PMIX_INT)) {
                     /* taken for none, the lookup would wait with no limit */
                     PMIX_ERROR_LOG(PMIX_ERR_BAD_PARAM);
@@ -437,16 +412,11 @@ pmix_status_t prte_ds_lookup(pmix_proc_t *sender, int room_number,
             }
         }
         /* a relay looking up on behalf of a process in its own DVM - the
-         * process it names, under the rule check_requestor applies. A v5.0
-         * DVM is single-user, so the uid PMIx gave is both the relay's and
-         * that of the process it asks for */
-        relay_uid = uid;
-        prte_ds_check_requestor(&requestor, &uid, &gid, info, ninfo);
-        /* a relay that may act for any user reissues every process of its
-         * DVM's lookups, so each is counted as the process it is for */
-        relayed_for = (UINT32_MAX != relay_uid &&
-                       prte_pmix_server_privileged((uid_t) relay_uid) &&
-                       !PMIX_CHECK_PROCID_STRICT(&requestor, &caller));
+         * process it names, under the rule check_requestor applies */
+        prte_ds_check_requestor(&requestor, info, ninfo);
+        /* a relay reissues the lookups of every process of its DVM, so
+         * each is counted as the process it is for */
+        relayed_for = !PMIX_CHECK_PROCID_STRICT(&requestor, &caller);
         /* ignore anything else for now */
         PMIX_INFO_FREE(info, ninfo);
     }
@@ -459,8 +429,6 @@ pmix_status_t prte_ds_lookup(pmix_proc_t *sender, int room_number,
      * and then only ever reach a PARKED request, which meant an immediate
      * lookup searched everything the publishers would let it see */
     rq.range = range;
-    rq.uid = uid;
-    rq.gid = gid;
     rq.nwait = nwait;
 
     /* A lookup that is prepared to wait, and cannot yet be given what it is
@@ -470,7 +438,7 @@ pmix_status_t prte_ds_lookup(pmix_proc_t *sender, int room_number,
      * them was gone from the store too - and the eventual answer carried
      * only the keys a later publish supplied, reported as a complete
      * success. */
-    if (wait && prte_ds_collect(&rq, keys, NULL, NULL) < wait_target(&rq, nkeys)) {
+    if (wait && prte_ds_collect(&rq, keys, NULL) < wait_target(&rq, nkeys)) {
         pmix_output_verbose(1, prte_data_store.output,
                             "%s data server:lookup: parking a lookup for %lu keys from %s",
                             PRTE_NAME_PRINT(PRTE_PROC_MY_NAME), (unsigned long) nkeys,
@@ -482,8 +450,6 @@ pmix_status_t prte_ds_lookup(pmix_proc_t *sender, int room_number,
         memcpy(&req->requestor, &requestor, sizeof(pmix_proc_t));
         memcpy(&req->caller, &caller, sizeof(pmix_proc_t));
         memcpy(&req->counted, relayed_for ? &requestor : &caller, sizeof(pmix_proc_t));
-        req->uid = uid;
-        req->gid = gid;
         req->range = range;
         req->nwait = nwait;
         req->keys = keys;
@@ -516,16 +482,14 @@ pmix_status_t prte_ds_lookup(pmix_proc_t *sender, int room_number,
     }
 
     PMIX_CONSTRUCT(&answers, pmix_list_t);
-    nfound = prte_ds_collect(&rq, keys, &answers, &denied);
+    nfound = prte_ds_collect(&rq, keys, &answers);
     PMIx_Argv_free(keys);
     PMIX_DESTRUCT(&rq);
 
     if (0 == nfound) {
-        /* nothing was found - indicate that situation.  If the data was
-         * there and we refused it, say which: the retrieval rules reserve
-         * PMIX_ERR_NO_PERMISSIONS for exactly this case */
+        /* nothing was found - indicate that situation */
         PMIX_LIST_DESTRUCT(&answers);
-        return denied ? PMIX_ERR_NO_PERMISSIONS : PMIX_ERR_NOT_FOUND;
+        return PMIX_ERR_NOT_FOUND;
     }
 
     /* We get here having found at least something, so the answer carries

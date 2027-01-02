@@ -37,10 +37,9 @@
  * which the Standard defines for exactly this: "used when relaying a
  * request to the PMIx library on behalf of someone else where the API
  * doesn't include a requestor parameter".  Without it every item published
- * through the relay would be owned by this daemon's tool identity, and the
- * ownership rules at the far end - who may unpublish, what
- * PMIX_RANGE_NAMESPACE admits - would all be answered about the wrong
- * process.
+ * through the relay would be recorded as this daemon's tool's, and what the
+ * far end asks of the publisher - whom PMIX_RANGE_NAMESPACE admits, what a
+ * job's end takes - would be answered about the wrong process.
  */
 
 #include "prte_config.h"
@@ -269,10 +268,8 @@ pmix_status_t prte_ds_relay_directives(const pmix_info_t *info, size_t ninfo,
      * PMIx server stamped them, and any server relaying them since passed
      * them on.  They go across as they are: the far end's PMIx keeps them
      * if we run as root or as its own user, and stamps ours in their place
-     * otherwise.  Ownership over there is decided by the publishing user,
-     * so they must be the requester's.  The pid PMIx stamped with them - a
-     * lookup's or an unpublish's; a publish carries none - goes with
-     * them. */
+     * otherwise.  The pid PMIx stamped with them - a lookup's or an
+     * unpublish's; a publish carries none - goes with them. */
     for (n = 0; n < ninfo; n++) {
         if (PMIx_Check_key(info[n].key, PMIX_USERID)) {
             uid = info[n].value.data.uint32;
@@ -301,7 +298,7 @@ pmix_status_t prte_ds_relay_directives(const pmix_info_t *info, size_t ninfo,
      * DVM to one tool: a NAMESPACE-range item became visible to all of its
      * jobs, and the first job-end purge took everything any of them had
      * published. */
-    prte_ds_check_requestor(requestor, &uid, &gid, info, ninfo);
+    prte_ds_check_requestor(requestor, info, ninfo);
     /* A request naming nobody is one we make ourselves - a purge as a
      * lifetime ends - so over there it is ours */
     if (UINT32_MAX == uid) {

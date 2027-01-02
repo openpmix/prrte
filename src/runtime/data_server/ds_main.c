@@ -407,19 +407,13 @@ report:
 
 }
 
-void prte_ds_check_requestor(pmix_proc_t *owner, uint32_t *uid, uint32_t *gid,
+void prte_ds_check_requestor(pmix_proc_t *owner,
                              const pmix_info_t info[], size_t ninfo)
 {
     prte_job_t *jdata;
     const pmix_info_t *proc = NULL;
-    uint32_t relay;
     size_t n;
 
-    /* The uid and gid are PMIx's: those of the process that made the
-     * request, whether it is connected to us or a peer of root or of our
-     * own user relays for it. What is left to judge is the process a relay
-     * names as the one it acts for (PMIX_REQUESTOR) */
-    PRTE_HIDE_UNUSED_PARAMS(gid);
     for (n = 0; n < ninfo; n++) {
         if (PMIx_Check_key(info[n].key, PMIX_REQUESTOR)) {
             proc = &info[n];
@@ -444,57 +438,12 @@ void prte_ds_check_requestor(pmix_proc_t *owner, uint32_t *uid, uint32_t *gid,
                             PRTE_NAME_PRINT(owner));
         return;
     }
-    /* A process it names of a job we hold must belong to the request's
-     * user (prte_pmix_server_relay_permitted), so a tool cannot pass a
-     * request off as one from another user's job */
-    relay = (NULL == uid) ? UINT32_MAX : *uid;
-    if (UINT32_MAX == relay) {
-        pmix_output_verbose(1, prte_data_store.output,
-                            "%s data server: %s has no user - ignoring its claim",
-                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
-                            PRTE_NAME_PRINT(owner));
-        return;
-    }
-    jdata = prte_get_job_data_object(proc->value.data.proc->nspace);
-    if (NULL != jdata &&
-        !prte_pmix_server_relay_permitted((uid_t) relay, prte_pmix_server_job_owner(jdata))) {
-        pmix_output_verbose(1, prte_data_store.output,
-                            "%s data server: %s may not act for %s - "
-                            "ignoring its claim",
-                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
-                            PRTE_NAME_PRINT(owner),
-                            PMIX_NAME_PRINT(proc->value.data.proc));
-        return;
-    }
-
     pmix_output_verbose(1, prte_data_store.output,
                         "%s data server: %s is acting for %s",
                         PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
                         PRTE_NAME_PRINT(owner),
                         PMIX_NAME_PRINT(proc->value.data.proc));
     PMIX_XFER_PROCID(owner, proc->value.data.proc);
-}
-
-bool prte_data_server_owns(uint32_t uid, uint32_t gid, prte_data_object_t *data)
-{
-    /* An identity we do not have is not an identity that matches.  PMIx
-     * hands us the uid of every publish, lookup and unpublish, so this is
-     * a case that should not arise - and if it does, two unknowns comparing
-     * equal would let anybody remove anybody's data. */
-    if (UINT32_MAX == uid || UINT32_MAX == data->uid) {
-        return false;
-    }
-    if (uid != data->uid) {
-        return false;
-    }
-    /* The gid is the weaker half: it took an openpmix change to be handed
-     * over at all, and where it is missing both sides read UINT32_MAX.
-     * Degrade to uid alone there rather than locking the owner out - the
-     * same degradation the read rule makes. */
-    if (UINT32_MAX == gid || UINT32_MAX == data->gid) {
-        return true;
-    }
-    return (gid == data->gid);
 }
 
 pmix_status_t prte_ds_get_named_uint8(const pmix_value_t *val,
@@ -526,16 +475,6 @@ pmix_status_t prte_ds_get_named_uint8(const pmix_value_t *val,
  * equality; for SESSION, GLOBAL and RM it is trivially true, which is what
  * makes those the cases that do collide.
  *
- * Between two USERS the access check separates identically-keyed items as
- * well: neither can see the other's, so neither can shadow it.  But it is
- * the wrong test for the publisher's OWN items.  A publisher may leave
- * itself off its own accessor list, and asking whether it could read such
- * an item answered "no" - so its second publish of the key was stored as
- * a second item beside the first, the readers it named got whichever sat
- * in the lower slot, and PRTE_PUBLISH_REPLACE could not take the first
- * one back.  An item the publisher owns is on its range whether or not it
- * may read it.
- *
  * The req is the PUBLISHER cast as a requestor - the publisher's range is
  * carried in it too, but only so a CUSTOM publication is asked the right
  * question; the range word is compared before either check runs. */
@@ -543,10 +482,6 @@ bool prte_data_server_same_range(prte_data_req_t *rq, prte_data_object_t *data,
                                  pmix_data_range_t range)
 {
     if (range != data->range) {
-        return false;
-    }
-    if (!prte_data_server_owns(rq->uid, rq->gid, data) &&
-        PMIX_SUCCESS != prte_data_server_check_access(rq, data)) {
         return false;
     }
     return (PMIX_SUCCESS == prte_data_server_check_range(rq, data));
@@ -561,9 +496,8 @@ bool prte_data_server_same_range(prte_data_req_t *rq, prte_data_object_t *data,
  * "anchor" - so both are answered here, with the caller deciding which
  * process plays which role.
  *
- * This is an ACCESS rule: it says who may read an item.  It is therefore
- * the wrong test for who may REMOVE one, which is a question of
- * ownership - see ds_unpublish.c.
+ * This says who may read an item.  It is the wrong test for what an
+ * unpublish reaches - see ds_unpublish.c.
  *
  * Every comparison is the STRICT form.  PMIX_CHECK_NSPACE and
  * PMIX_CHECK_PROCID call an empty namespace a wildcard that matches
@@ -605,11 +539,8 @@ static pmix_status_t range_admits(pmix_data_range_t range,
         break;
 
     case PMIX_RANGE_CUSTOM:
-        /* a CUSTOM range is the publisher's accessor list, and only a
-         * publisher has one - see prte_data_server_check_range(), which
-         * answers this case before we are reached.  In the other
-         * direction, where the anchor is a requestor asking us to search,
-         * there is no list to consult and nothing it could mean */
+        /* a CUSTOM range is the set of processes a publisher lists, and we
+         * keep no such list - so there is nobody it admits */
         match = false;
         break;
 
@@ -633,81 +564,8 @@ static pmix_status_t range_admits(pmix_data_range_t range,
 pmix_status_t prte_data_server_check_range(prte_data_req_t *req,
                                            prte_data_object_t *data)
 {
-    if (PMIX_RANGE_CUSTOM == data->range) {
-        /* for CUSTOM the accessor list IS the range - "available only to
-         * processes as specified in the pmix_info_t associated with this
-         * call".  So admit whoever the list admits, which
-         * prte_data_server_check_access() decides, and refuse everyone
-         * when the publisher named nobody: there is no other reading of a
-         * custom range with no custom in it. */
-        if (0 == data->nauids && 0 == data->nagids) {
-            return PMIX_ERROR;
-        }
-        return PMIX_SUCCESS;
-    }
     return range_admits(data->range, &data->owner, &data->proxy,
                         &req->requestor, &req->proxy);
-}
-
-/* the publisher's access permissions: may this requestor's uid and gid see
- * this item?  See the header for the rule; note that a list the publisher
- * gave is a REQUIREMENT, so a publisher whose own uid is not on its own
- * PMIX_ACCESS_USERIDS list cannot look its own data up either.  Removing it
- * is a separate question, answered by ownership - see ds_unpublish.c. */
-pmix_status_t prte_data_server_check_access(prte_data_req_t *req,
-                                            prte_data_object_t *data)
-{
-    size_t n;
-    bool found;
-
-    if (0 == data->nauids && 0 == data->nagids) {
-        /* no accessors named: the data belongs to whoever published it */
-        if (req->uid == data->uid && req->gid == data->gid) {
-            return PMIX_SUCCESS;
-        }
-        pmix_output_verbose(10, prte_data_store.output,
-                            "%s\tACCESS DENY owner %u/%u requestor %u/%u",
-                            PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
-                            (unsigned) data->uid, (unsigned) data->gid,
-                            (unsigned) req->uid, (unsigned) req->gid);
-        return PMIX_ERR_NO_PERMISSIONS;
-    }
-
-    if (0 < data->nauids) {
-        found = false;
-        for (n = 0; n < data->nauids; n++) {
-            if (data->auids[n] == req->uid) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            pmix_output_verbose(10, prte_data_store.output,
-                                "%s\tACCESS DENY uid %u not permitted",
-                                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
-                                (unsigned) req->uid);
-            return PMIX_ERR_NO_PERMISSIONS;
-        }
-    }
-
-    if (0 < data->nagids) {
-        found = false;
-        for (n = 0; n < data->nagids; n++) {
-            if (data->agids[n] == req->gid) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            pmix_output_verbose(10, prte_data_store.output,
-                                "%s\tACCESS DENY gid %u not permitted",
-                                PRTE_NAME_PRINT(PRTE_PROC_MY_NAME),
-                                (unsigned) req->gid);
-            return PMIX_ERR_NO_PERMISSIONS;
-        }
-    }
-
-    return PMIX_SUCCESS;
 }
 
 /* the requester's range: is this publisher one it asked to search? */
@@ -781,12 +639,10 @@ static size_t value_size(const pmix_value_t *val)
 static size_t item_size(prte_data_object_t *data)
 {
     prte_info_item_t *ds;
-    /* the object itself, its accessor lists, and the fixed cost of the slot
-     * it occupies - a publisher of many tiny keys costs us more than the
+    /* the object itself, and the fixed cost of the slot it occupies - a publisher of many tiny keys costs us more than the
      * bytes in them */
     size_t total = sizeof(prte_data_object_t);
 
-    total += (data->nauids + data->nagids) * sizeof(uint32_t);
     PMIX_LIST_FOREACH(ds, &data->info, prte_info_item_t) {
         total += strlen(ds->info.key) + 1 + value_size(&ds->info.value);
     }
@@ -914,11 +770,6 @@ static void construct(prte_data_object_t *ptr)
     PMIX_PROC_CONSTRUCT(&ptr->proxy);
     PMIX_PROC_CONSTRUCT(&ptr->owner);
     ptr->uid = UINT32_MAX;
-    ptr->gid = UINT32_MAX;
-    ptr->auids = NULL;
-    ptr->nauids = 0;
-    ptr->agids = NULL;
-    ptr->nagids = 0;
     ptr->range = PMIX_RANGE_SESSION;
     /* The Standard's default is PMIX_PERSIST_APP, and PMIx adds no default
      * of its own before handing a publish to the host, so the value here is
@@ -940,12 +791,6 @@ static void construct(prte_data_object_t *ptr)
 
 static void destruct(prte_data_object_t *ptr)
 {
-    if (NULL != ptr->auids) {
-        free(ptr->auids);
-    }
-    if (NULL != ptr->agids) {
-        free(ptr->agids);
-    }
     PMIX_LIST_DESTRUCT(&ptr->info);
 }
 
@@ -962,8 +807,6 @@ static void rqcon(prte_data_req_t *p)
     PMIX_PROC_CONSTRUCT(&p->counted);
     p->room_number = -1;
     p->keys = NULL;
-    p->uid = UINT32_MAX;
-    p->gid = UINT32_MAX;
     p->timer_active = false;
     /* the default range for a lookup or an unpublish is SESSION - the
      * same default the publish side carries */

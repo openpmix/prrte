@@ -1906,7 +1906,6 @@ static prte_data_object_t *ds_store_item(const char *key, const char *val,
 
     PMIX_LOAD_PROCID(&data->owner, "publisher.job", 0);
     data->uid = uid;
-    data->gid = 20;
     data->persistence = persist;
     PMIX_INFO_LOAD(&item->info, key, val, PMIX_STRING);
     pmix_list_append(&data->info, &item->super);
@@ -1918,43 +1917,38 @@ static prte_data_object_t *ds_store_item(const char *key, const char *val,
 static int test_data_server_collect(void)
 {
     int failures = 0;
-    prte_data_object_t *once, *kept, *theirs;
+    prte_data_object_t *once, *kept;
     prte_data_req_t rq;
     pmix_list_t answers;
     prte_ds_info_t *rinfo;
-    bool denied;
     int k;
     char *ac[] = {"prte.test.once", "prte.test.absent", NULL};
     char *ab[] = {"prte.test.once", "prte.test.kept", NULL};
     char *a[] = {"prte.test.once", NULL};
-    char *theirkey[] = {"prte.test.theirs", NULL};
 
     ds_store_open();
 
     once = ds_store_item("prte.test.once", "first-read", 500, PMIX_PERSIST_FIRST_READ);
     kept = ds_store_item("prte.test.kept", "indefinite", 500, PMIX_PERSIST_INDEF);
-    theirs = ds_store_item("prte.test.theirs", "private", 600, PMIX_PERSIST_INDEF);
 
     PMIX_CONSTRUCT(&rq, prte_data_req_t);
     PMIX_LOAD_PROCID(&rq.requestor, "reader.job", 0);
-    rq.uid = 500;
-    rq.gid = 20;
 
     /* counting: one of two found, and nothing taken */
     CHECK("collect: counting finds what is there",
-          1 == prte_ds_collect(&rq, ac, NULL, NULL));
+          1 == prte_ds_collect(&rq, ac, NULL));
     CHECK("collect: counting leaves a FIRST_READ item in the store",
           once == pmix_pointer_array_get_item(&prte_data_store.store, once->index));
     CHECK("collect: counting leaves a FIRST_READ value in its item",
           1 == pmix_list_get_size(&once->info));
     CHECK("collect: counting again gives the same answer",
-          2 == prte_ds_collect(&rq, ab, NULL, NULL));
+          2 == prte_ds_collect(&rq, ab, NULL));
 
     /* collecting: both values come back, and the FIRST_READ one is gone */
     PMIX_CONSTRUCT(&answers, pmix_list_t);
     k = once->index;
     CHECK("collect: collecting returns every key found",
-          2 == prte_ds_collect(&rq, ab, &answers, NULL));
+          2 == prte_ds_collect(&rq, ab, &answers));
     CHECK("collect: one answer per key", 2 == pmix_list_get_size(&answers));
     rinfo = (prte_ds_info_t *) pmix_list_get_first(&answers);
     CHECK("collect: the answer carries the value",
@@ -1970,18 +1964,11 @@ static int test_data_server_collect(void)
 
     PMIX_CONSTRUCT(&answers, pmix_list_t);
     CHECK("collect: a consumed FIRST_READ value is not found again",
-          0 == prte_ds_collect(&rq, a, &answers, NULL));
+          0 == prte_ds_collect(&rq, a, &answers));
     PMIX_LIST_DESTRUCT(&answers);
-
-    /* another user's item holding the key is a refusal, not an absence */
-    denied = false;
-    CHECK("collect: another user's private item is not returned",
-          0 == prte_ds_collect(&rq, theirkey, NULL, &denied));
-    CHECK("collect: ...and is reported as denied", denied);
 
     PMIX_DESTRUCT(&rq);
     prte_ds_drop(kept);
-    prte_ds_drop(theirs);
     CHECK("collect: dropping every item uncharges every uid",
           0 == pmix_list_get_size(&prte_data_store.usage));
     ds_store_close();
@@ -2029,11 +2016,8 @@ static int test_data_server_named_uint8(void)
     return failures;
 }
 
-/* What counts as a duplicate.  The access check keeps two users'
- * identically-keyed items apart, but it is the wrong test for a publisher's
- * own item: a publisher may leave itself off its own accessor list, and
- * the collision test used to ask whether it could READ its item - so a
- * second publish of the key was stored beside the first. */
+/* What counts as a duplicate: the same range word, naming the same set of
+ * processes */
 static int test_data_server_same_range(void)
 {
     int failures = 0;
@@ -2042,41 +2026,25 @@ static int test_data_server_same_range(void)
 
     data = PMIX_NEW(prte_data_object_t);
     PMIX_LOAD_PROCID(&data->owner, "publisher.job", 0);
-    data->uid = 500;
-    data->gid = 20;
     data->range = PMIX_RANGE_SESSION;
 
     rq = PMIX_NEW(prte_data_req_t);
     PMIX_LOAD_PROCID(&rq->requestor, "publisher.job", 0);
-    rq->uid = 500;
-    rq->gid = 20;
     rq->range = PMIX_RANGE_SESSION;
 
-    CHECK("same range: the publisher's own item collides",
+    CHECK("same range: an item on the same range collides",
           prte_data_server_same_range(rq, data, PMIX_RANGE_SESSION));
     CHECK("same range: a different range word does not",
           !prte_data_server_same_range(rq, data, PMIX_RANGE_GLOBAL));
 
-    /* the publisher named only somebody else as a reader */
-    data->auids = (uint32_t *) malloc(sizeof(uint32_t));
-    data->auids[0] = 501;
-    data->nauids = 1;
-    CHECK("same range: an owned item the owner may not read still collides",
-          prte_data_server_same_range(rq, data, PMIX_RANGE_SESSION));
-
-    /* another user's item: the access check decides */
-    rq->uid = 502;
-    CHECK("same range: another user's item this publisher cannot read does not collide",
-          !prte_data_server_same_range(rq, data, PMIX_RANGE_SESSION));
-    rq->uid = 501;
-    CHECK("same range: another user's item this publisher can read collides",
+    /* whoever published it */
+    PMIX_LOAD_PROCID(&rq->requestor, "later.job", 0);
+    CHECK("same range: another job's item on the range collides",
           prte_data_server_same_range(rq, data, PMIX_RANGE_SESSION));
 
     /* a namespace range is a set of processes, not a word */
-    rq->uid = 500;
     data->range = PMIX_RANGE_NAMESPACE;
     rq->range = PMIX_RANGE_NAMESPACE;
-    PMIX_LOAD_PROCID(&rq->requestor, "later.job", 0);
     CHECK("same range: NAMESPACE from another namespace is a different set",
           !prte_data_server_same_range(rq, data, PMIX_RANGE_NAMESPACE));
 
@@ -2108,7 +2076,6 @@ static int test_data_server_cap(void)
     fresh = PMIX_NEW(prte_data_object_t);
     PMIX_LOAD_PROCID(&fresh->owner, "publisher.job", 0);
     fresh->uid = 700;
-    fresh->gid = 20;
     item = PMIX_NEW(prte_info_item_t);
     PMIX_INFO_LOAD(&item->info, "prte.test.cap.new", "the item that needs the room", PMIX_STRING);
     pmix_list_append(&fresh->info, &item->super);
@@ -2280,60 +2247,6 @@ static int test_data_server_purge_parked(void)
     PMIX_INFO_DESTRUCT(&info[0]);
     CHECK("purge: an int-typed PROC horizon drops the parked lookup", !ds_parked(c));
 
-    /* A purge a user asks for - PMIx_Unpublish naming no keys - takes only
-     * what that user owns, however the process it names is spelled: the
-     * PMIx server names the requester's user on every request, and that is
-     * the user the purge is held to.  Its own parked lookups go with it,
-     * nobody else's. */
-    {
-        prte_data_object_t *mine, *theirs;
-        prte_data_req_t *pm, *pt;
-        int imine, itheirs;
-        uint32_t me = 501, them = 502, grp = 20;
-
-        mine = ds_store_item("prte.test.purge.mine", "v", me, PMIX_PERSIST_NSPACE);
-        PMIX_LOAD_PROCID(&mine->owner, "purge.shared", 0);
-        theirs = ds_store_item("prte.test.purge.theirs", "v", them, PMIX_PERSIST_NSPACE);
-        PMIX_LOAD_PROCID(&theirs->owner, "purge.shared", 0);
-        imine = mine->index;
-        itheirs = theirs->index;
-        pm = ds_park("purge.shared", 0);
-        pm->uid = me;
-        pt = ds_park("purge.shared", 0);
-        pt->uid = them;
-
-        persist = PMIX_PERSIST_NSPACE;
-        PMIX_INFO_LOAD(&info[0], PMIX_USERID, &me, PMIX_UINT32);
-        PMIX_INFO_LOAD(&info[1], PMIX_GRPID, &grp, PMIX_UINT32);
-        {
-            pmix_info_t uinfo[3];
-
-            PMIX_INFO_XFER(&uinfo[0], &info[0]);
-            PMIX_INFO_XFER(&uinfo[1], &info[1]);
-            PMIX_INFO_LOAD(&uinfo[2], PMIX_PERSISTENCE, &persist, PMIX_PERSIST);
-            ds_purge_msg("purge.shared", PMIX_RANK_WILDCARD, uinfo, 3);
-            PMIX_INFO_DESTRUCT(&uinfo[0]);
-            PMIX_INFO_DESTRUCT(&uinfo[1]);
-            PMIX_INFO_DESTRUCT(&uinfo[2]);
-        }
-        PMIX_INFO_DESTRUCT(&info[0]);
-        PMIX_INFO_DESTRUCT(&info[1]);
-        CHECK("purge: a user's purge takes its own item", !ds_stored(mine, imine));
-        CHECK("purge: ...and leaves another user's", ds_stored(theirs, itheirs));
-        CHECK("purge: a user's purge drops its own parked lookup", !ds_parked(pm));
-        CHECK("purge: ...and leaves another user's", ds_parked(pt));
-
-        /* the DVM's own user may take what any user published */
-        me = (uint32_t) prte_process_info.euid;
-        PMIX_INFO_LOAD(&info[0], PMIX_USERID, &me, PMIX_UINT32);
-        PMIX_INFO_LOAD(&info[1], PMIX_PERSISTENCE, &persist, PMIX_PERSIST);
-        ds_purge_msg("purge.shared", PMIX_RANK_WILDCARD, info, 2);
-        PMIX_INFO_DESTRUCT(&info[0]);
-        PMIX_INFO_DESTRUCT(&info[1]);
-        CHECK("purge: the DVM's own user takes another user's item", !ds_stored(theirs, itheirs));
-        CHECK("purge: ...and its parked lookup", !ds_parked(pt));
-    }
-
     /* A relay's lookup is for the process it names, which need be no
      * process that ever ends here - so it goes with the relay too */
     {
@@ -2350,15 +2263,14 @@ static int test_data_server_purge_parked(void)
     return failures;
 }
 
-/* A waiting lookup sent by tool "caller" as user "uid", for process
- * "behalf" - a relay reissuing its own client's lookup */
-static pmix_status_t ds_relay_wait_lookup(const char *caller, const char *behalf, uint32_t uid)
+/* A waiting lookup sent by process "caller", for process "behalf" - a relay reissuing its own client's lookup */
+static pmix_status_t ds_relay_wait_lookup(const char *caller, const char *behalf)
 {
     pmix_data_buffer_t buf, *answer;
     pmix_proc_t requestor, sender, who;
     size_t n = 1;
     char *key = "prte.test.never.published";
-    pmix_info_t info[3];
+    pmix_info_t info[2];
     bool wait = true;
     pmix_status_t rc;
 
@@ -2370,11 +2282,10 @@ static pmix_status_t ds_relay_wait_lookup(const char *caller, const char *behalf
     PMIx_Data_pack(NULL, &buf, &key, 1, PMIX_STRING);
     PMIX_INFO_LOAD(&info[0], PMIX_WAIT, &wait, PMIX_BOOL);
     PMIX_INFO_LOAD(&info[1], PMIX_REQUESTOR, &who, PMIX_PROC);
-    PMIX_INFO_LOAD(&info[2], PMIX_USERID, &uid, PMIX_UINT32);
-    n = 3;
+    n = 2;
     PMIx_Data_pack(NULL, &buf, &n, 1, PMIX_SIZE);
-    PMIx_Data_pack(NULL, &buf, info, 3, PMIX_INFO);
-    for (n = 0; n < 3; n++) {
+    PMIx_Data_pack(NULL, &buf, info, 2, PMIX_INFO);
+    for (n = 0; n < 2; n++) {
         PMIX_INFO_DESTRUCT(&info[n]);
     }
     PMIX_LOAD_PROCID(&sender, "prte-daemons", 1);
@@ -2387,18 +2298,15 @@ static pmix_status_t ds_relay_wait_lookup(const char *caller, const char *behalf
     return rc;
 }
 
-/* The cap on parked lookups counts the process that sent them, not the
- * requestor each names: a relay names whom it likes. The exception is a
- * relay that may act for any user - root or the DVM's own - which reissues
- * a whole DVM's lookups, and whose are counted as the processes they are
- * for. */
+/* The cap on parked lookups counts the process that sent them, whatever
+ * requestors an application names. The exception is a relay - a tool - which
+ * reissues a whole DVM's lookups, and whose are counted as the processes
+ * they are for. */
 static int test_data_server_park_cap(void)
 {
     int failures = 0;
     int saved = prte_data_store.max_waiting;
-    uint32_t mine = (uint32_t) prte_process_info.euid;
-    uint32_t other = (0 == mine) ? 4242 : mine + 1;
-    prte_job_t *toolj;
+    prte_job_t *toolj, *appj;
     prte_data_req_t *req;
     bool ok;
     int i;
@@ -2408,18 +2316,20 @@ static int test_data_server_park_cap(void)
     toolj = make_job("relay.tool");
     PRTE_FLAG_SET(toolj, PRTE_JOB_FLAG_TOOL);
     CHECK("park-cap: tool job registered", PRTE_SUCCESS == prte_set_job_data_object(toolj));
+    appj = make_job("some.app");
+    CHECK("park-cap: app job registered", PRTE_SUCCESS == prte_set_job_data_object(appj));
     ds_store_open();
     prte_data_store.max_waiting = 2;
 
     ok = true;
     for (i = 0; i < 2; i++) {
         snprintf(ns, sizeof(ns), "claimed.job%d", i);
-        ok = ok && (PMIX_SUCCESS == ds_relay_wait_lookup("relay.tool", ns, other));
+        ok = ok && (PMIX_SUCCESS == ds_relay_wait_lookup("some.app", ns));
     }
     CHECK("park-cap: a caller's lookups are parked up to the cap", ok);
     fprintf(stdout, "-- the next case refuses a lookup; the message it prints is expected --\n");
     CHECK("park-cap: ...whatever requestors they name",
-          PMIX_ERR_OUT_OF_RESOURCE == ds_relay_wait_lookup("relay.tool", "claimed.job2", other));
+          PMIX_ERR_OUT_OF_RESOURCE == ds_relay_wait_lookup("some.app", "claimed.job2"));
     while (NULL != (req = (prte_data_req_t *) pmix_list_get_first(&prte_data_store.pending)) &&
            (pmix_list_item_t *) req != pmix_list_get_end(&prte_data_store.pending)) {
         prte_ds_unpark(req);
@@ -2429,12 +2339,12 @@ static int test_data_server_park_cap(void)
     ok = true;
     for (i = 0; i < 4; i++) {
         snprintf(ns, sizeof(ns), "far.job%d", i);
-        ok = ok && (PMIX_SUCCESS == ds_relay_wait_lookup("relay.tool", ns, mine));
+        ok = ok && (PMIX_SUCCESS == ds_relay_wait_lookup("relay.tool", ns));
     }
-    CHECK("park-cap: the DVM's own relay is counted per process it relays for", ok);
+    CHECK("park-cap: a relay is counted per process it relays for", ok);
     CHECK("park-cap: ...and each of those still has the cap",
-          PMIX_SUCCESS == ds_relay_wait_lookup("relay.tool", "far.job0", mine) &&
-              PMIX_ERR_OUT_OF_RESOURCE == ds_relay_wait_lookup("relay.tool", "far.job0", mine));
+          PMIX_SUCCESS == ds_relay_wait_lookup("relay.tool", "far.job0") &&
+              PMIX_ERR_OUT_OF_RESOURCE == ds_relay_wait_lookup("relay.tool", "far.job0"));
     while (NULL != (req = (prte_data_req_t *) pmix_list_get_first(&prte_data_store.pending)) &&
            (pmix_list_item_t *) req != pmix_list_get_end(&prte_data_store.pending)) {
         prte_ds_unpark(req);
@@ -2450,9 +2360,9 @@ static int test_data_server_park_cap(void)
     return failures;
 }
 
-/* An unpublish reaches its owner's items - but on a range narrower than a
- * user, only the owner's items in the requestor's own set.  Two jobs of one
- * user may each publish a NAMESPACE-range key of the same name, and one of
+/* An unpublish reaches an item whoever published it - but on a range that
+ * names a narrower set of processes, only one in the requestor's own set.
+ * Two jobs may each publish a NAMESPACE-range key of the same name, and one of
  * them unpublishing it used to take both. */
 static prte_data_object_t *ds_unpub_item(const char *nspace, pmix_data_range_t range)
 {
@@ -2461,7 +2371,6 @@ static prte_data_object_t *ds_unpub_item(const char *nspace, pmix_data_range_t r
 
     PMIX_LOAD_PROCID(&data->owner, nspace, 0);
     PMIX_LOAD_PROCID(&data->proxy, "prte-daemons", 1);
-    data->gid = 20;
     data->range = range;
     return data;
 }
@@ -2503,13 +2412,13 @@ static void ds_unpub_msg(const char *nspace, pmix_rank_t rank)
 /* A v5.0 DVM is single-user, so it keeps no access lists: a publish asking
  * for one - in PMIX_ACCESS_PERMISSIONS, or as a bare PMIX_ACCESS_USERIDS or
  * PMIX_ACCESS_GRPIDS - is refused whole, and nothing of it is stored */
-static int ds_publish_with(const char *key, const pmix_info_t *access)
+static int ds_publish_as(const char *key, const pmix_info_t *access, uint32_t gid)
 {
     pmix_data_buffer_t buf, *answer;
     pmix_proc_t publisher, sender;
     pmix_info_t info[4];
     size_t n = 4;
-    uint32_t uid = (uint32_t) prte_process_info.euid, gid = (uint32_t) prte_process_info.egid;
+    uint32_t uid = (uint32_t) prte_process_info.euid;
     int rc;
 
     PMIX_DATA_BUFFER_CONSTRUCT(&buf);
@@ -2536,6 +2445,11 @@ static int ds_publish_with(const char *key, const pmix_info_t *access)
     return rc;
 }
 
+static int ds_publish_with(const char *key, const pmix_info_t *access)
+{
+    return ds_publish_as(key, access, (uint32_t) prte_process_info.egid);
+}
+
 static bool ds_store_empty(void)
 {
     int i;
@@ -2546,6 +2460,97 @@ static bool ds_store_empty(void)
         }
     }
     return true;
+}
+
+/* A lookup of one key by a process of our user, under group "gid" */
+static pmix_status_t ds_lookup_as(char *key, uint32_t gid, bool wait)
+{
+    pmix_data_buffer_t buf, *answer = NULL;
+    pmix_proc_t requestor, sender;
+    pmix_info_t info[3];
+    size_t n = 1;
+    uint32_t uid = (uint32_t) prte_process_info.euid;
+    pmix_status_t rc = PMIX_SUCCESS;
+
+    PMIX_DATA_BUFFER_CONSTRUCT(&buf);
+    PMIX_LOAD_PROCID(&requestor, "reader.job", 0);
+    PMIX_LOAD_PROCID(&sender, "prte-daemons", 1);
+    PMIX_INFO_LOAD(&info[0], PMIX_USERID, &uid, PMIX_UINT32);
+    PMIX_INFO_LOAD(&info[1], PMIX_GRPID, &gid, PMIX_UINT32);
+    PMIX_INFO_LOAD(&info[2], PMIX_WAIT, &wait, PMIX_BOOL);
+    PMIx_Data_pack(NULL, &buf, &requestor, 1, PMIX_PROC);
+    PMIx_Data_pack(NULL, &buf, &n, 1, PMIX_SIZE);
+    PMIx_Data_pack(NULL, &buf, &key, 1, PMIX_STRING);
+    n = wait ? 3 : 2;
+    PMIx_Data_pack(NULL, &buf, &n, 1, PMIX_SIZE);
+    PMIx_Data_pack(NULL, &buf, info, (int32_t) n, PMIX_INFO);
+    PMIX_DATA_BUFFER_CREATE(answer);
+    /* a lookup that is answered disposes of "answer" - these tests have no
+     * RML to send it with - and one that fails hands it back */
+    rc = prte_ds_lookup(&sender, 0, &buf, answer);
+    if (PMIX_SUCCESS != rc) {
+        PMIX_DATA_BUFFER_RELEASE(answer);
+    }
+    for (n = 0; n < 3; n++) {
+        PMIX_INFO_DESTRUCT(&info[n]);
+    }
+    PMIX_DATA_BUFFER_DESTRUCT(&buf);
+    return rc;
+}
+
+/* A v5.0 DVM serves one user, so the store checks neither the user nor the
+ * group of a request.  A user who switches groups between jobs reaches what
+ * was published under the other group: reading, replacing, unpublishing and
+ * purging it. */
+static int test_data_server_any_group(void)
+{
+    int failures = 0;
+    pmix_info_t opt, who[2];
+    pmix_data_range_t range = PMIX_RANGE_SESSION;
+    uint32_t uid = (uint32_t) prte_process_info.euid, gid = 31;
+
+    reset_globals();
+    ds_store_open();
+
+    PMIX_INFO_LOAD(&opt, PMIX_RANGE, &range, PMIX_DATA_RANGE);
+    CHECK("any group: published under one group",
+          PMIX_SUCCESS == ds_publish_as("prte.test.unpub", &opt, 30) && !ds_store_empty());
+    CHECK("any group: looked up under another",
+          PMIX_SUCCESS == ds_lookup_as("prte.test.unpub", 31, false));
+    CHECK("any group: a key nobody published is still not found",
+          PMIX_ERR_NOT_FOUND == ds_lookup_as("prte.test.absent", 31, false));
+    CHECK("any group: published again under another group is a duplicate",
+          PMIX_ERR_DUPLICATE_KEY == ds_publish_as("prte.test.unpub", &opt, 31));
+    PMIX_INFO_DESTRUCT(&opt);
+
+    PMIX_INFO_LOAD(&opt, PRTE_PUBLISH_REPLACE, NULL, PMIX_BOOL);
+    CHECK("any group: replaced under another group",
+          PMIX_SUCCESS == ds_publish_as("prte.test.unpub", &opt, 31));
+    PMIX_INFO_DESTRUCT(&opt);
+    /* this one is made under group 20 */
+    ds_unpub_msg("later.job", 0);
+    CHECK("any group: unpublished under a third, leaving nothing behind", ds_store_empty());
+
+    /* a lookup already waiting is answered by a publish under another group */
+    PMIX_INFO_LOAD(&opt, PMIX_RANGE, &range, PMIX_DATA_RANGE);
+    CHECK("any group: a lookup waits",
+          PMIX_SUCCESS == ds_lookup_as("prte.test.later", 31, true) &&
+          1 == pmix_list_get_size(&prte_data_store.pending));
+    CHECK("any group: ...and a publish under another group answers it",
+          PMIX_SUCCESS == ds_publish_as("prte.test.later", &opt, 30) &&
+          0 == pmix_list_get_size(&prte_data_store.pending));
+    PMIX_INFO_DESTRUCT(&opt);
+
+    PMIX_INFO_LOAD(&who[0], PMIX_USERID, &uid, PMIX_UINT32);
+    PMIX_INFO_LOAD(&who[1], PMIX_GRPID, &gid, PMIX_UINT32);
+    ds_purge_msg("publisher.job", PMIX_RANK_WILDCARD, who, 2);
+    PMIX_INFO_DESTRUCT(&who[0]);
+    PMIX_INFO_DESTRUCT(&who[1]);
+    CHECK("any group: purged under another group", ds_store_empty());
+
+    ds_store_close();
+    reset_globals();
+    return failures;
 }
 
 static int test_data_server_access_refused(void)
@@ -3073,102 +3078,12 @@ static int test_data_server_range(void)
     CHECK("range: RM admits the host's own namespace",
           PMIX_SUCCESS == prte_data_server_check_range(req, data));
 
-    /* For CUSTOM the accessor list IS the range, so a publisher that named
-     * nobody admits nobody - including itself */
+    /* CUSTOM is a list of processes, and the store keeps none - so it
+     * admits nobody, the publisher included */
     data->range = PMIX_RANGE_CUSTOM;
     PMIX_LOAD_PROCID(&req->requestor, "publisher.ns", 2);
-    CHECK("range: CUSTOM denies when the publisher named no accessors",
+    CHECK("range: CUSTOM admits nobody",
           PMIX_SUCCESS != prte_data_server_check_range(req, data));
-    /* ...and defers to the list when there is one, which the access check
-     * is what evaluates */
-    data->nauids = 1;
-    data->auids = (uint32_t *) malloc(sizeof(uint32_t));
-    data->auids[0] = 4242;
-    CHECK("range: CUSTOM admits when an accessor list was given",
-          PMIX_SUCCESS == prte_data_server_check_range(req, data));
-
-    PMIX_RELEASE(req);
-    PMIX_RELEASE(data);
-    return failures;
-}
-
-/* Access permissions are the FIRST gate on retrieval - a requestor must
- * satisfy them before the range constraint is even asked.  Absent a list,
- * published data belongs to its publisher: only the publisher's own uid and
- * gid may read it.  Each list the publisher does give is a requirement. */
-static int test_data_server_access(void)
-{
-    int failures = 0;
-    prte_data_object_t *data;
-    prte_data_req_t *req;
-
-    data = PMIX_NEW(prte_data_object_t);
-    CHECK("access: a new object has no owner uid/gid",
-          UINT32_MAX == data->uid && UINT32_MAX == data->gid);
-    CHECK("access: a new object names no accessors",
-          NULL == data->auids && 0 == data->nauids &&
-          NULL == data->agids && 0 == data->nagids);
-    data->uid = 1000;
-    data->gid = 100;
-
-    req = PMIX_NEW(prte_data_req_t);
-    CHECK("access: a new request has no uid/gid",
-          UINT32_MAX == req->uid && UINT32_MAX == req->gid);
-
-    /* no list: the publisher's own identity is the rule */
-    req->uid = 1000;
-    req->gid = 100;
-    CHECK("access: the publisher's own uid and gid are admitted",
-          PMIX_SUCCESS == prte_data_server_check_access(req, data));
-    req->uid = 1001;
-    CHECK("access: another uid is refused",
-          PMIX_ERR_NO_PERMISSIONS == prte_data_server_check_access(req, data));
-    req->uid = 1000;
-    req->gid = 101;
-    CHECK("access: another gid is refused",
-          PMIX_ERR_NO_PERMISSIONS == prte_data_server_check_access(req, data));
-
-    /* a uid list is a requirement, and it is the ONLY one when no gid list
-     * was given - the whole point being to admit somebody else */
-    data->nauids = 2;
-    data->auids = (uint32_t *) malloc(2 * sizeof(uint32_t));
-    data->auids[0] = 1001;
-    data->auids[1] = 1002;
-    req->uid = 1001;
-    req->gid = 999;
-    CHECK("access: a uid on the list is admitted whatever its gid",
-          PMIX_SUCCESS == prte_data_server_check_access(req, data));
-    req->uid = 1003;
-    CHECK("access: a uid not on the list is refused",
-          PMIX_ERR_NO_PERMISSIONS == prte_data_server_check_access(req, data));
-    req->uid = 1000;
-    CHECK("access: the publisher's own uid is refused by a list that omits it",
-          PMIX_ERR_NO_PERMISSIONS == prte_data_server_check_access(req, data));
-
-    /* both lists given: both are requirements */
-    data->nagids = 1;
-    data->agids = (uint32_t *) malloc(sizeof(uint32_t));
-    data->agids[0] = 50;
-    req->uid = 1001;
-    req->gid = 50;
-    CHECK("access: a requestor meeting both lists is admitted",
-          PMIX_SUCCESS == prte_data_server_check_access(req, data));
-    req->gid = 51;
-    CHECK("access: meeting the uid list but not the gid list is refused",
-          PMIX_ERR_NO_PERMISSIONS == prte_data_server_check_access(req, data));
-    req->uid = 1003;
-    req->gid = 50;
-    CHECK("access: meeting the gid list but not the uid list is refused",
-          PMIX_ERR_NO_PERMISSIONS == prte_data_server_check_access(req, data));
-
-    /* a gid list on its own */
-    free(data->auids);
-    data->auids = NULL;
-    data->nauids = 0;
-    req->uid = 1003;
-    req->gid = 50;
-    CHECK("access: a gid on the list is admitted whatever its uid",
-          PMIX_SUCCESS == prte_data_server_check_access(req, data));
 
     PMIX_RELEASE(req);
     PMIX_RELEASE(data);
@@ -3257,82 +3172,14 @@ static int test_data_server_search_range(void)
 /* A relayed request names the process it is acting for in PMIX_REQUESTOR,
  * and only a TOOL is allowed to make that claim.  The relay is a daemon of
  * another DVM attached to us as a tool (see ds_relay.c); an application
- * process making the same claim is trying to publish - or unpublish - under
- * a peer's identity, so the claim has to be dropped rather than honored. */
-/* Who may REMOVE an item.  Ownership is the publishing user, which is a
- * different question from access - see the two directions asserted below. */
-static int test_data_server_ownership(void)
-{
-    int failures = 0;
-    prte_data_object_t *data;
-
-    data = PMIX_NEW(prte_data_object_t);
-    PMIX_LOAD_PROCID(&data->owner, "publisher.job", 2);
-    data->uid = 500;
-    data->gid = 20;
-
-    CHECK("owns: the publishing uid and gid may remove",
-          prte_data_server_owns(500, 20, data));
-
-    /* The point of keying on the user rather than the process: the
-     * publisher itself is gone, and a later job of the same user - a
-     * different namespace entirely - has to be able to take the name back.
-     * There is no process identity in this call at all. */
-    CHECK("owns: another process of the same user may remove",
-          prte_data_server_owns(500, 20, data));
-
-    CHECK("owns: a different uid may not remove",
-          !prte_data_server_owns(501, 20, data));
-    CHECK("owns: a different gid may not remove",
-          !prte_data_server_owns(500, 21, data));
-
-    /* The gid took an openpmix change to be handed over at all, and where
-     * it is missing both sides read UINT32_MAX.  Degrade to uid alone
-     * rather than locking the owner out of its own data. */
-    CHECK("owns: an unknown requestor gid degrades to uid alone",
-          prte_data_server_owns(500, UINT32_MAX, data));
-    data->gid = UINT32_MAX;
-    CHECK("owns: an unknown stored gid degrades to uid alone",
-          prte_data_server_owns(500, 20, data));
-    CHECK("owns: ...and the uid still has to match",
-          !prte_data_server_owns(501, 20, data));
-
-    /* An identity we do not have is not an identity that matches: two
-     * unknowns comparing equal would let anybody remove anybody's data. */
-    data->uid = UINT32_MAX;
-    CHECK("owns: an unknown stored uid matches nobody",
-          !prte_data_server_owns(UINT32_MAX, UINT32_MAX, data));
-    CHECK("owns: ...not even a real uid",
-          !prte_data_server_owns(500, 20, data));
-    data->uid = 500;
-    CHECK("owns: an unknown requestor uid owns nothing",
-          !prte_data_server_owns(UINT32_MAX, 20, data));
-
-    /* Ownership and access are different questions.  An accessor list
-     * widens who may READ and confers no removal; and the sharper case,
-     * an owner whose own list excludes it may still remove what it cannot
-     * read.  Both are asserted here by the absence of any accessor list
-     * from this predicate at all: it reads data->uid and data->gid, never
-     * data->auids or data->agids. */
-    data->auids = (uint32_t *) malloc(sizeof(uint32_t));
-    data->auids[0] = 501;
-    data->nauids = 1;
-    CHECK("owns: a uid on the accessor list still may not remove",
-          !prte_data_server_owns(501, 20, data));
-    CHECK("owns: an owner its own accessor list excludes may still remove",
-          prte_data_server_owns(500, 20, data));
-
-    PMIX_RELEASE(data);
-    return failures;
-}
-
+ * process making the same claim would be publishing - or unpublishing - as
+ * one of its peers, so the claim has to be dropped rather than honored. */
 static int test_data_server_requestor(void)
 {
     int failures = 0;
     prte_job_t *toolj, *appj;
     pmix_proc_t owner, behalf;
-    pmix_info_t info[3];
-    uint32_t uid, gid;
+    pmix_info_t info[1];
 
     reset_globals();
 
@@ -3344,31 +3191,17 @@ static int test_data_server_requestor(void)
 
     PMIX_LOAD_PROCID(&behalf, "far.away.job", 3);
 
-    /* a tool may act for a process of its own user. The uid is the one
-     * PMIx established for the tool, which naming no other user keeps */
+    /* a tool may act for another process, one we hold no job for included */
     PMIX_LOAD_PROCID(&owner, "relay.tool", 0);
-    uid = 7; gid = 9;
     PMIX_INFO_LOAD(&info[0], PMIX_REQUESTOR, &behalf, PMIX_PROC);
-    prte_ds_check_requestor(&owner, &uid, &gid, info, 1);
+    prte_ds_check_requestor(&owner, info, 1);
     CHECK("requestor: a tool's claim is honored", PMIX_CHECK_PROCID(&owner, &behalf));
-    CHECK("requestor: ...as its own user", 7 == uid && 9 == gid);
-    PMIX_INFO_DESTRUCT(&info[0]);
-
-    /* a claim from a request that names no user at all is not one anybody
-     * may make - the PMIx server names the user of every request a tool
-     * sends, so there is nobody to hold it to */
-    PMIX_LOAD_PROCID(&owner, "relay.tool", 0);
-    PMIX_INFO_LOAD(&info[0], PMIX_REQUESTOR, &behalf, PMIX_PROC);
-    prte_ds_check_requestor(&owner, NULL, NULL, info, 1);
-    CHECK("requestor: a claim naming no user is refused",
-          PMIX_CHECK_NSPACE(owner.nspace, "relay.tool"));
     PMIX_INFO_DESTRUCT(&info[0]);
 
     /* an application process may not */
     PMIX_LOAD_PROCID(&owner, "some.app", 1);
-    uid = 7; gid = 9;
     PMIX_INFO_LOAD(&info[0], PMIX_REQUESTOR, &behalf, PMIX_PROC);
-    prte_ds_check_requestor(&owner, &uid, &gid, info, 1);
+    prte_ds_check_requestor(&owner, info, 1);
     CHECK("requestor: an application's claim is refused",
           PMIX_CHECK_NSPACE(owner.nspace, "some.app") && 1 == owner.rank);
     PMIX_INFO_DESTRUCT(&info[0]);
@@ -3376,73 +3209,27 @@ static int test_data_server_requestor(void)
     /* neither may a namespace we have never heard of - a job object is what
      * says what the caller is, and without one there is nothing to trust */
     PMIX_LOAD_PROCID(&owner, "unknown.job", 4);
-    uid = 7; gid = 9;
     PMIX_INFO_LOAD(&info[0], PMIX_REQUESTOR, &behalf, PMIX_PROC);
-    prte_ds_check_requestor(&owner, &uid, &gid, info, 1);
+    prte_ds_check_requestor(&owner, info, 1);
     CHECK("requestor: an unknown namespace's claim is refused",
           PMIX_CHECK_NSPACE(owner.nspace, "unknown.job"));
     PMIX_INFO_DESTRUCT(&info[0]);
 
     /* a directive of the wrong type is ignored rather than dereferenced */
     PMIX_LOAD_PROCID(&owner, "relay.tool", 0);
-    uid = 7; gid = 9;
     PMIX_INFO_LOAD(&info[0], PMIX_REQUESTOR, "not-a-procid", PMIX_STRING);
-    prte_ds_check_requestor(&owner, &uid, &gid, info, 1);
+    prte_ds_check_requestor(&owner, info, 1);
     CHECK("requestor: a mistyped directive is ignored",
           PMIX_CHECK_NSPACE(owner.nspace, "relay.tool"));
     PMIX_INFO_DESTRUCT(&info[0]);
 
-    /* a process of a job we hold is the job's owner's to name: a tool of
-     * one user naming a process of another's is refused, even naming no
-     * other uid; one naming a process of its own user's job is not */
-    {
-        prte_job_t *heldj = make_job("held.job");
-        pmix_proc_t held;
-        uint32_t heldowner = 8;
-
-        prte_set_attribute(&heldj->attributes, PRTE_JOB_OWNER_UID, PRTE_ATTR_GLOBAL,
-                           &heldowner, PMIX_UINT32);
-        CHECK("requestor: held job registered", PRTE_SUCCESS == prte_set_job_data_object(heldj));
-        PMIX_LOAD_PROCID(&held, "held.job", 2);
-        PMIX_LOAD_PROCID(&owner, "relay.tool", 0);
-        uid = 7; gid = 9;
-        PMIX_INFO_LOAD(&info[0], PMIX_REQUESTOR, &held, PMIX_PROC);
-        prte_ds_check_requestor(&owner, &uid, &gid, info, 1);
-        CHECK("requestor: a process of a job a different user owns may not be named",
-              PMIX_CHECK_NSPACE(owner.nspace, "relay.tool") && 7 == uid);
-        PMIX_LOAD_PROCID(&owner, "relay.tool", 0);
-        uid = 8; gid = 9;
-        prte_ds_check_requestor(&owner, &uid, &gid, info, 1);
-        CHECK("requestor: a process of the tool's own user's job may be named",
-              PMIX_CHECK_PROCID(&owner, &held) && 8 == uid);
-        /* a v5.0 DVM is single-user: not even its own user speaks for a
-         * job of another */
-        PMIX_LOAD_PROCID(&owner, "relay.tool", 0);
-        uid = (uint32_t) prte_process_info.euid; gid = 9;
-        prte_ds_check_requestor(&owner, &uid, &gid, info, 1);
-        CHECK("requestor: not even the DVM's own user may name another user's job",
-              PMIX_CHECK_NSPACE(owner.nspace, "relay.tool") &&
-              (uint32_t) prte_process_info.euid == uid);
-        PMIX_INFO_DESTRUCT(&info[0]);
-        pmix_pointer_array_set_item(prte_job_data, heldj->index, NULL);
-        PMIX_RELEASE(heldj);
-    }
-
-    /* the uid and gid are PMIx's to decide, and are never changed - by a
-     * tool naming a process it acts for, or by an application that may name
-     * none */
-    PMIX_INFO_LOAD(&info[0], PMIX_REQUESTOR, &behalf, PMIX_PROC);
+    /* and the process may be one of a job we hold */
+    PMIX_LOAD_PROCID(&behalf, "some.app", 2);
     PMIX_LOAD_PROCID(&owner, "relay.tool", 0);
-    uid = 7; gid = 9;
-    prte_ds_check_requestor(&owner, &uid, &gid, info, 1);
-    CHECK("requestor: a tool may act for a process we hold no job for",
+    PMIX_INFO_LOAD(&info[0], PMIX_REQUESTOR, &behalf, PMIX_PROC);
+    prte_ds_check_requestor(&owner, info, 1);
+    CHECK("requestor: a process of a job we hold may be named",
           PMIX_CHECK_PROCID(&owner, &behalf));
-    CHECK("requestor: ...under the uid and gid PMIx gave", 7 == uid && 9 == gid);
-    PMIX_LOAD_PROCID(&owner, "some.app", 1);
-    prte_ds_check_requestor(&owner, &uid, &gid, info, 1);
-    CHECK("requestor: an application may not",
-          PMIX_CHECK_NSPACE(owner.nspace, "some.app") && 1 == owner.rank);
-    CHECK("requestor: ...and keeps its own uid and gid", 7 == uid && 9 == gid);
     PMIX_INFO_DESTRUCT(&info[0]);
 
     reset_globals();
@@ -4070,8 +3857,6 @@ int main(void)
     failures += test_data_server_persistence();
     failures += test_data_server_range();
     failures += test_data_server_search_range();
-    failures += test_data_server_access();
-    failures += test_data_server_ownership();
     failures += test_data_server_requestor();
     failures += test_data_server_relay_directives();
     failures += test_data_server_collect();
@@ -4080,6 +3865,7 @@ int main(void)
     failures += test_data_server_park_cap();
     failures += test_data_server_max_waiting();
     failures += test_data_server_wire_count();
+    failures += test_data_server_any_group();
     failures += test_data_server_access_refused();
     failures += test_count_fits();
     failures += test_count_fits_type();

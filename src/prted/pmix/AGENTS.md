@@ -1863,9 +1863,8 @@ that, and each is the whole of it for what it covers:
   and `_gid` read only the `PMIX_USERID` and `PMIX_GRPID` PMIx gave us. The
   data server
   (`prte_ds_check_requestor`) still lets a tool name the *process* it acts
-  for (`PMIX_REQUESTOR`) - one of a job we hold only if
-  `prte_pmix_server_relay_permitted()`, which is `relay == origin`, says the
-  job's owner is the request's user - but never changes the uid and gid.
+  for (`PMIX_REQUESTOR`), but makes no check on the uid or gid: whoever can
+  reach it is the DVM's own user.
 - A spawn (`prte_pmix_xfer_job_info`) or a publish (`prte_ds_publish`)
   carrying `PMIX_ACCESS_PERMISSIONS`, `PMIX_ACCESS_USERIDS` or
   `PMIX_ACCESS_GRPIDS` is refused with `PMIX_ERR_NOT_SUPPORTED`, and the
@@ -1917,7 +1916,7 @@ Every up-call, and what it is judged by:
 | `iof_pull`, `push_stdin` | the job whose output or input it is | `pmix_server_gen.c` |
 | `abort` | processes outside the caller's own job, by the owner of the caller's job | `_client_abort()` |
 | `notify_event` | the jobs an event is carried on to; a debugger release must reach only jobs the raiser may access | `pmix_server_notify.c` (`narrow_event`, `release_permitted`) |
-| `publish`, `lookup`, `unpublish` | the item's recorded publisher, its access list, and any relay's claim; an unpublish of everything takes only the requester's own items | `src/runtime/data_server/` (`prte_data_server_owns`, `prte_ds_check_requestor`) |
+| `publish`, `lookup`, `unpublish` | nothing about the user, who is the DVM's own; the item's range, and any relay's claim | `src/runtime/data_server/` (`prte_data_server_check_range`, `prte_ds_check_requestor`) |
 | `tool_connected2` | that a user is named at all; foreign tools; the scheduler role, which is refused; joining a namespace held here | `_toolconn()`, `prte_pmix_server_tool_may_join()` |
 | `direct_modex`, `monitor` | judged by PMIx where the data or the process is, with the requester's info relayed | "Who may have a job's data", below |
 | `fence_nb`, `connect`, `disconnect`, `group` | collectives each participant joins itself | - |

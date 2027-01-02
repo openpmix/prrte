@@ -30,10 +30,10 @@ app proc ◀─PMIx── its prted ◀──RML(PRTE_RML_TAG_DATA_CLIENT)──
 |------|------|
 | `prte_data_server.h` | The public surface: init/finalize, the RML receive callback, and the four command codes. |
 | `ds.h` | The internal objects — `prte_data_object_t` (one published item), `prte_data_req_t` (one parked lookup), `prte_ds_info_t`, and the `prte_data_store` singleton. |
-| `ds_main.c` | `prte_data_server()` — the RML receive that unpacks the room number and command and dispatches; the access check and the two range checks; the per-uid accounting and eviction; all the class instances. |
+| `ds_main.c` | `prte_data_server()` — the RML receive that unpacks the room number and command and dispatches; the two range checks; the per-uid accounting and eviction; all the class instances. |
 | `ds_publish.c` | Store an item, then satisfy any parked lookups it answers. |
 | `ds_lookup.c` | Answer from the store, or park the request if the caller asked to wait; `prte_ds_collect()`, the one resolver both lookup and publish use. |
-| `ds_unpublish.c` | Remove the caller's own items by key. |
+| `ds_unpublish.c` | Remove items by key. |
 | `ds_purge.c` | Remove everything a (departing) process owns. |
 | `ds_relay.c` | Reissue a request to an **external** data server — one living in another DVM — over a PMIx tool connection, and answer the requesting daemon when it replies. |
 
@@ -117,18 +117,15 @@ Three things follow, and each is load-bearing:
 - **The requesting process is carried in `PMIX_REQUESTOR`, and its uid and
   gid in `PMIX_USERID` / `PMIX_GRPID`, as our PMIx stamped them.** Otherwise
   the far end attributes the operation to the relaying daemon's *tool*
-  identity, and every ownership rule — who may unpublish, what
+  identity, and everything asked about the publisher — what
   `PMIX_RANGE_NAMESPACE` admits, what a job-end purge takes — is answered
   about the wrong process. The far end's PMIx keeps the pair when the relay
   runs as root or as that server's own user (`PMIX_CAP_RELAYED_ID`, which
   configure requires), and stamps the relay's in its place otherwise.
-  `prte_ds_check_requestor()` leaves the uid and gid as PMIx passed them.
-  What it judges, and **only from a tool**, is the process the tool names in
-  `PMIX_REQUESTOR`: a process of a job this DVM holds only if that job's
-  owner is the request's user (`prte_pmix_server_relay_permitted()`, which is
-  `relay == origin`). A request naming no user is held to nothing, so its
-  claim is dropped, and an application process making the claim is
-  dropped as well. Call it *after* your own directive scan.
+  What `prte_ds_check_requestor()` judges is the process named in
+  `PMIX_REQUESTOR`, and it honors one **only from a tool**: an application
+  process making the claim has it dropped. Call it *after* your own
+  directive scan.
 - **A relay can be relaying for a relay**, and the claim it received is the
   one it passes on. A DVM that is the external server for one DVM and points
   at another in turn receives requests from the first DVM's master *as a
@@ -156,18 +153,8 @@ what was published to more than one node; what was published on
 `purge_local_store()` in `pmix_server_pub.c` hands that one a copy, under room
 number -1, which no request has: the requester is answered by the other.
 
-**A purge a user asks for takes only that user's data.** `PMIx_Unpublish`
-naming no keys arrives as a purge carrying the requester's stamped
-`PMIX_USERID`/`PMIX_GRPID`, and `purge_store()` then removes only items
-`prte_data_server_owns()` gives that user, and drops only that user's parked
-lookups. The process the purge names says which lifetime ended, not whose
-data may go. A purge the DVM makes of its own store as a lifetime ends names
-no user and takes what the target owns, as does one from root or the DVM's
-own user; relayed to an external server, it goes as the DVM's own user
-(`prte_ds_relay_directives()`), since that is who is asking.
-
-The purge command carries a directive array for this reason — it is the only
-way `PMIX_REQUESTOR` can reach `ds_purge`. Two senders pack it
+The purge command carries a directive array because it is the only way
+`PMIX_REQUESTOR` can reach `ds_purge`. Two senders pack it
 (`pmix_server_unpublish_fn`, `send_purge()` in `state_base_fns.c`) and two
 readers unpack it (`prte_ds_purge`, `prte_ds_relay`); they change together.
 
@@ -198,26 +185,25 @@ is an unpublish naming no keys, so the array can be a client's own.
 
 ## Who may read, and who may remove
 
-Two different questions, and conflating them is what went wrong here
-before. **Reading** is decided by the publisher's access permissions and
-then by the range. **Removal** is decided by ownership alone.
+**The store checks neither the user nor the group of a request.** A v5.0
+DVM serves one user, and that is enforced where a process connects:
+`_toolconn()` and the PMIx server refuse a tool of any other user, root
+included, and a client is held to the user its job was registered under. So
+everything in the store belongs to the one user who can reach it. Do not add
+a uid or gid comparison here. It protects nothing, and it locks that user out
+of its own data: the gid half of the old one refused a lookup, a replace or
+an unpublish made after the user had switched groups.
 
-### Retrieval: permissions first, then range
+The uid recorded on an item (`data->uid`) is what the size cap charges it
+to, and nothing else reads it.
 
-`prte_data_server_check_access()` is the first gate. A v5.0 DVM keeps no
-accessor lists - `prte_ds_publish()` refuses a publish naming one with
-`PMIX_ERR_NOT_SUPPORTED` - so what follows about them describes code that
-no item now reaches. Absent an accessor list, published data belongs to
-its publisher: the requestor must present
-the publisher's own uid **and** gid. A publisher that names a list —
-`PMIX_ACCESS_USERIDS`, `PMIX_ACCESS_GRPIDS`, either inside a
-`PMIX_ACCESS_PERMISSIONS` array or at the top level — replaces that
-default, and each list it gives is a **requirement**, not a grant: a
-requestor must satisfy every list present. (So a publisher whose own uid is
-absent from its own `PMIX_ACCESS_USERIDS` cannot look its own data up
-either. It can still unpublish it — see below.) A refusal is
-`PMIX_ERR_NO_PERMISSIONS`, and `ds_lookup` reports that status rather than
-`NOT_FOUND` when the key existed and only permission was lacking.
+What is left is the **range**, which is about processes and not users. It
+decides who may read an item, and which item an unpublish reaches, and those
+are two different questions.
+
+No accessor lists are kept either: `prte_ds_publish()` refuses a publish
+naming one with `PMIX_ERR_NOT_SUPPORTED`, rather than accept a restriction
+and ignore it.
 
 A restriction the publisher gave and we cannot parse **fails the publish**.
 Storing it anyway would store the data unrestricted, which is the one
@@ -236,14 +222,7 @@ int-typed `LOCAL` publish was routed to the global store and stored there as
 is refused as well — an unknown persistence is one no purge horizon takes and
 the sweep never touches, and an unknown range admits nobody.
 
-This depends on PMIx handing us both ids. The library appends `PMIX_USERID`
-and `PMIX_GRPID` to the info array of every publish, lookup and unpublish —
-the gid took an openpmix change to be handed over at all (it comes from the
-peer's connection record, not from the message), and where it is missing
-both sides read `UINT32_MAX` and the rule degrades to uid-only rather than
-locking everyone out.
-
-### Then the range, in both directions
+### Retrieval: the range, in both directions
 
 The PMIx retrieval rules apply the range test twice: the requestor must
 fall within the range the *publisher* named, and the publisher must fall
@@ -264,14 +243,10 @@ plays which role:
 | `LOCAL` | it sits behind the anchor's daemon (`req->proxy` vs `data->proxy`) |
 | `PROC_LOCAL` | it *is* the anchor |
 | `RM` | it is the host environment — our own namespace |
-| `CUSTOM` | the publisher's accessor list admits it |
+| `CUSTOM` | never |
 
-`CUSTOM` is the one range that is not a relation between two processes: the
-accessor list *is* the range, so `check_range` answers it directly — admit
-when a list was given (the access check has already applied it), refuse when
-the publisher named nobody, since there is no other reading of a custom
-range with no custom in it. In the requester's direction there is no list to
-consult and `range_admits` refuses it.
+`CUSTOM` is a list of processes rather than a relation between two, and the
+store keeps no such list, so it admits nobody in either direction.
 
 The requester's half used to be missing entirely: `ds_lookup` unpacked
 `PMIX_RANGE` and put it only on a *parked* request, where nothing read it,
@@ -281,56 +256,38 @@ the one place a lookup is resolved against the store, and the default on
 both sides is `PMIX_RANGE_SESSION` — the constructors say so, which is why
 `rqcon` sets a range at all.
 
-### Removal: ownership, then which of the owner's items is this one
+### Removal: which item is this one
 
-`ds_unpublish` applies neither read rule. **An owner may unpublish what it
-published on any range**, and the range the unpublish itself names does not
-narrow that — with one qualification, below, about *which* of a user's
-items a given process reaches.
+`ds_unpublish` does not apply the read rule. **An item may be unpublished
+whatever range it is on**, and the range the unpublish itself names does not
+narrow that — with one qualification, below.
 
-**The owner is the publishing USER**, not the publishing process:
-`prte_data_server_owns()` compares the requestor's effective uid against the
-one recorded at publish, and the gid where both are known (either side
-reading `UINT32_MAX` degrades the test to uid alone, exactly as the read
-rule does). The same predicate scopes `PRTE_PUBLISH_REPLACE`.
+**Any process may remove it**, not only the one that published it. It used to
+be the publishing process — namespace *and* rank — and a process takes no
+data with it when it exits, so an item published by a job that had ended was
+removable by nobody at all. The user's next job could read it, could not
+publish over it (that is a duplicate) and could not remove it, so the name
+was wedged for the life of the DVM. A predecessor that *died* before it could
+unpublish is the case that matters, and it is the one a checkpoint/restart
+handover hits.
 
-It used to be the process — namespace *and* rank — which sounds stricter and
-is, in the way that made it useless: a process takes no data with it when it
-exits, so an item published by a job that had ended was removable by nobody
-at all. Its own user's next job could read it, could not publish over it
-(that is a duplicate) and could not remove it, so the name was wedged for
-the life of the DVM. A predecessor that *died* before it could unpublish is
-the case that matters, and it is the one a checkpoint/restart handover hits.
-Keying on the user moves no boundary that matters: nothing here crosses
-between users, and there is still no administrative override.
+Gating removal on the read rule is a mistake made here before: it left a
+`PMIX_RANGE_RM` or `PMIX_RANGE_CUSTOM` item impossible to remove — the
+publisher falls outside its own item's range — while still answering
+`PMIX_SUCCESS`, so the item sat in the store until its job ended.
 
-**Ownership is not access, in either direction.** A `PMIX_ACCESS_USERIDS`
-list widens who may *read* an item and confers no removal; and the sharper
-case, a publisher whose own accessor list excludes it may still remove what
-it cannot read, because it owns it. `prte_data_server_owns()` reads
-`data->uid` and `data->gid` and never touches `auids`/`agids`, which is what
-keeps those two questions apart.
-
-Gating removal on the read rule is exactly the confusion this section
-exists to prevent: it left a `PMIX_RANGE_RM` or `PMIX_RANGE_CUSTOM` item
-impossible to remove — the owner falls outside its own item's range — while
-still answering `PMIX_SUCCESS`, so the item sat in the store until its job
-ended.
-
-**But a user is not one set of processes on every range.** `NAMESPACE`,
-`LOCAL` and `PROC_LOCAL` name sets narrower than a user, the duplicate rule
-lets each such set publish the same key, and each of those is a different
-item — two concurrent jobs of one user each publishing a `NAMESPACE`-range
-name for their own processes is the ordinary case. Ownership alone let
-either job's unpublish take both, out from under a job still running. So on
-those three ranges an owner's item is reached only from inside its own set
-(`reaches()` in `ds_unpublish.c`, which asks `prte_data_server_check_range()`
-— the publisher-anchored range test, not the access test). That is the same
-reach `PRTE_PUBLISH_REPLACE` has, and the same set a publish by the
-requestor would collide in. Every other range holds one item per key for the
-whole user, so there the owner reaches it from anywhere — which is what lets
-a later job take back a name its predecessor left, and what keeps `RM` and
-`CUSTOM` items removable.
+**But some ranges name a narrower set of processes.** `NAMESPACE`, `LOCAL`
+and `PROC_LOCAL` do, the duplicate rule lets each such set publish the same
+key, and each of those is a different item — two concurrent jobs each
+publishing a `NAMESPACE`-range name for their own processes is the ordinary
+case. Without a test, either job's unpublish took both, out from under a job
+still running. So on those three ranges an item is reached only from inside
+its own set (`reaches()` in `ds_unpublish.c`, which asks
+`prte_data_server_check_range()`). That is the same reach
+`PRTE_PUBLISH_REPLACE` has, and the same set a publish by the requestor would
+collide in. Every other range holds one item per key, so there it is reached
+from anywhere — which is what lets a later job take back a name its
+predecessor left, and what keeps `RM` and `CUSTOM` items removable.
 
 `data->proxy` and `req->proxy` are what the `LOCAL` rule compares, and
 `PMIX_NEW` does not zero its allocation, so both constructors have to
@@ -362,60 +319,42 @@ publisher's view of that range (`prte_data_server_check_range`) — which for
 `NAMESPACE`, `LOCAL` and `PROC_LOCAL` is exactly set equality, and is
 trivially true for `SESSION`, `GLOBAL` and `RM`.
 
-Between two **users** it also applies the access check, which separates
-identically-keyed items because neither can see the other's. But the access
-check is the wrong test for the publisher's **own** items, which collide
-whether or not it may read them: a publisher may leave itself off its own
-accessor list, and asking "could it read this?" once answered no — so its
-second publish of the key was stored beside the first, the readers it named
-got whichever sat in the lower slot, and `PRTE_PUBLISH_REPLACE` could not
-reach the first. Ownership (`prte_data_server_owns()`) is checked first.
-
 The scan runs in two passes and the order is the point: `count_duplicates()`
 decides, `drop_prior()` acts. A publish that is going to be refused must
 leave the store exactly as it found it.
 
-The consequence worth knowing before you field a bug report: two *concurrent*
-publishers of one name no longer both appear to succeed. The second is
-refused, and since removal is a question of ownership, only the first can let
-the name go. Sequential generations of a job are unaffected — the previous
-one's `PERSIST_APP` data goes when it ends (see below) — but overlapping ones
-must now handle `PMIX_ERR_DUPLICATE_KEY` where they used to get a write that
-quietly went nowhere.
+The consequence worth knowing before you field a bug report: two
+*concurrent* publishers of one name no longer both appear to succeed. The
+second is refused. Sequential generations of a job are unaffected — the
+previous one's `PERSIST_APP` data goes when it ends (see below) — but
+overlapping ones must now handle `PMIX_ERR_DUPLICATE_KEY` where they used to
+get a write that quietly went nowhere.
 
-`PRTE_PUBLISH_REPLACE` (`"prte.pub.replace"`, in `prte_data_server.h`) lets
-a publisher take back its **own** prior publication of those keys instead of
-failing — otherwise updating a value you published yourself needs an
-intervening `PMIx_Unpublish`. It is deliberately owner-scoped: if any
-colliding item belongs to somebody else the publish is refused whether or
-not the directive was given, so it is a republish and never a way to take a
-live name away. Only the republished keys go; an object holding others keeps
-them.
-
-"Own" here is the same `prte_data_server_owns()` the removal rule uses — the
-publishing **user**. It has to be: once a same-uid process may unpublish a
-key and then publish its own, the two-step is available anyway, and refusing
-the one-step form would only make the same outcome take two calls.
+`PRTE_PUBLISH_REPLACE` (`"prte.pub.replace"`, in `prte_data_server.h`) takes
+back the prior publication of those keys instead of failing — otherwise
+updating a value needs an intervening `PMIx_Unpublish`. It replaces whatever
+the publish collides with, whichever process published that: any process may
+unpublish the key and then publish its own, so refusing the one-step form
+would only make the same outcome take two calls. Only the republished keys
+go; an object holding others keeps them.
 
 Everything those checks read — the owner (which `PMIX_REQUESTOR` may have
-replaced), the range, the uid and gid — is final only *after* the directive
-scan, so the gate has to sit between that scan and
-`pmix_pointer_array_add()`.
+replaced) and the range — is final only *after* the directive scan, so the
+gate has to sit between that scan and `pmix_pointer_array_add()`.
 
 ---
 
 ## Persistence and parked requests
 
-**One function resolves a lookup against the store: `prte_ds_collect()`**
-in `ds_lookup.c`. It applies the access check and both range checks to every
-item, and it has two modes. Given an `answers` list it copies each value
-found onto it, restamps the item's retention clock, and takes a
-`PMIX_PERSIST_FIRST_READ` value out of the item — dropping an item left
-empty, since an empty shell matches nothing and would sit in the store until
-a purge. Given `NULL` it only **counts**, and changes nothing. `data` there
-is the loop variable of the scan over the store, so nothing may touch it
-after the drop; the `break`, and `found` ending the scan, are what make that
-safe.
+**One function resolves a lookup against the store: `prte_ds_collect()`** in
+`ds_lookup.c`. It applies both range checks to every item, and it has two
+modes. Given an `answers` list it copies each value found onto it, restamps
+the item's retention clock, and takes a `PMIX_PERSIST_FIRST_READ` value out
+of the item — dropping an item left empty, since an empty shell matches
+nothing and would sit in the store until a purge. Given `NULL` it only
+**counts**, and changes nothing. `data` there is the loop variable of the
+scan over the store, so nothing may touch it after the drop; the `break`,
+and `found` ending the scan, are what make that safe.
 
 The counting mode exists for `PMIX_WAIT`, and the rule it enforces is
 **decide before taking anything**. A parked request gets exactly **one**
@@ -459,31 +398,28 @@ for a key nobody publishes never returned: the timeout reached the daemon's
 caddy (`req->timeout` in `pmix_server_pub.c`) and went no further. A timeout
 that is not a number is refused, since the wait would otherwise have no limit.
 
-**A process may have only `prte_data_server_max_waiting` (64) lookups
-parked at once.** A wait with no `PMIX_TIMEOUT` lasts as long as its
-process, and a process using `PMIx_Lookup_nb` could otherwise park any
-number - each holding its keys here and a request on its daemon, and each
-walked by every publish. So nothing goes on or comes off `pending` except
-through `prte_ds_park()` and `prte_ds_unpark()`, which keep a count per
-sending process (`prte_data_store.waiting`, keyed `"nspace:rank"`, an
-entry only while the count is above zero). The count is kept against
+**A process may have only `prte_data_server_max_waiting` (64) lookups parked
+at once.** A wait with no `PMIX_TIMEOUT` lasts as long as its process, and a
+process using `PMIx_Lookup_nb` could otherwise park any number - each
+holding its keys here and a request on its daemon, and each walked by every
+publish. So nothing goes on or comes off `pending` except through
+`prte_ds_park()` and `prte_ds_unpark()`, which keep a count per sending
+process (`prte_data_store.waiting`, keyed `"nspace:rank"`, an entry only
+while the count is above zero). The count is kept against
 `prte_data_req_t.counted`. That is the *caller* - the process that sent the
-request (`prte_data_req_t.caller`) - not the requestor a relay names for
-it, which may be any name at all and need not be one that ever ends. The
-exception is a relay that may act for any user (root or the DVM's own,
-`prte_pmix_server_privileged()`): another DVM's master reissues every one
-of its processes' lookups as one tool, so each is counted as the process it
-is for, and the cap stays per process. A v5.0 DVM takes tools of its own
-user only, so every relay it serves is such a one. A parked lookup is
-dropped when either its requestor or its caller ends (`drop_parked()`), so
-a relay's lookups go with the relay. A lookup beyond the cap is not
-parked: `prte_ds_lookup()` returns `PMIX_ERR_OUT_OF_RESOURCE`, which the
-report path sends at once, and the daemon reads as a status with no
-payload. The cap is per process, not per user like `server_max_size`,
-because the ordinary case is one waiting lookup per process - and every
-rank of a large job waiting on the same name is that case, which a per-user
-cap would refuse. A path that took a request off `pending` directly would
-leave its process's count too high for good.
+request (`prte_data_req_t.caller`) - not the requestor a relay names for it,
+which may be any name at all and need not be one that ever ends. The
+exception is a relay: another DVM's master reissues every one of its
+processes' lookups as one tool, so each is counted as the process it is for,
+and the cap stays per process. A parked lookup is dropped when either its
+requestor or its caller ends (`drop_parked()`), so a relay's lookups go with
+the relay. A lookup beyond the cap is not parked: `prte_ds_lookup()` returns
+`PMIX_ERR_OUT_OF_RESOURCE`, which the report path sends at once, and the
+daemon reads as a status with no payload. The cap is per process, not per
+user like `server_max_size`, because the ordinary case is one waiting lookup
+per process - and every rank of a large job waiting on the same name is that
+case, which a per-user cap would refuse. A path that took a request off
+`pending` directly would leave its process's count too high for good.
 
 **`PMIX_PERSISTENCE` is enforced by the purge, and only because the state
 machine says a lifetime ended.** `expires_by()` decides what a given
@@ -773,14 +709,13 @@ answer — including when it has already sent a failure.
 - **A stack `PMIX_CONSTRUCT`ed object needs `PMIX_DESTRUCT` on *every*
   return.** `ds_lookup` and `ds_unpublish` both build a `prte_data_req_t` on
   the stack to carry the requestor into `check_range`.
-- **An access rule is not an ownership rule.** See the section above: what
-  may be read and what may be removed are different questions, and the
-  answer to the first one refused owners their own data. Nor is ownership
-  the whole of removal: on a range narrower than a user, a same-user item in
-  another set is somebody else's item.
+- **Who may read is not what may be removed.** See the section above: the
+  answer to the first one refused publishers their own data. And on a range
+  that names a narrower set of processes, a same-keyed item in another set
+  is a different item.
 - **Decide before you remove.** The duplicate scan is two passes for a
   reason: a refused publish must leave the store untouched, so nothing may
-  be dropped until every collision has been found and attributed.
+  be dropped until every collision has been found.
 - **A range word is not a range.** Two publications can carry the same
   `pmix_data_range_t` and still name disjoint sets of processes. Never
   compare `data->range` alone and call it "the same range".
@@ -815,35 +750,35 @@ requester's — and the object constructors' initialization contract,
 including the `PMIX_RANGE_SESSION` default a request carries. And
 `prte_ds_collect()` against a hand-built store (`test_data_server_collect`):
 that counting takes nothing — a `FIRST_READ` value is still there and still
-counted afterwards — that collecting returns every value and drops the item
-it empties, and that another user's item holding the key is reported as
-denied. And the relay's directive array (`test_data_server_relay_directives`):
-one claim goes out, naming a tool's claimed process or an application
-itself. And an unpublish's reach (`test_data_server_unpublish_reach`): an
-owner's `NAMESPACE`-range item in another job survives, a `SESSION` or `RM`
-one does not. And the purge (`test_data_server_purge_parked`): which horizons drop
-a parked lookup, by direct call and by message, and that a message naming no
-namespace, or a horizon that cannot be read, is refused. And the cap
-(`test_data_server_cap`): that evicting a user's only
-item makes room and leaves one fresh usage record, and that a data array is
-charged for its contents. None of it needs the RML. The eviction case pins
-the behavior; the use-after-free it once had shows only under a memory
-checker.
+counted afterwards — and that collecting returns every value and drops the
+item it empties. And that the group a request is made under makes no
+difference to a lookup, a replace, an unpublish or a purge
+(`test_data_server_any_group`). And the relay's directive array
+(`test_data_server_relay_directives`): one claim goes out, naming a tool's
+claimed process or an application itself. And an unpublish's reach
+(`test_data_server_unpublish_reach`): a `NAMESPACE`-range item in another
+job survives, a `SESSION` or `RM` one does not. And the purge
+(`test_data_server_purge_parked`): which horizons drop a parked lookup, by
+direct call and by message, and that a message naming no namespace, or a
+horizon that cannot be read, is refused. And the cap
+(`test_data_server_cap`): that evicting a user's only item makes room and
+leaves one fresh usage record, and that a data array is charged for its
+contents. None of it needs the RML. The eviction case pins the behavior; the
+use-after-free it once had shows only under a memory checker.
 
 **Multi-node — `contrib/dockerswarm`, the `test_runtime` phase.** The store
 is on the HNP and the clients are elsewhere, so the interesting paths only
 exist with real daemons: a publish on one node found by a lookup on another,
-the range and access rules between real processes, a namespace-scoped lookup
-that must *not* reach another job's data, an accessor list that admits or
-refuses a real reader (and is answered with `PMIX_ERR_NO_PERMISSIONS`),
-unpublish — including an owner removing data published on a range it does
-not itself fall within, and one job's unpublish leaving the same key another
-job holds on its own namespace — and the `PMIX_WAIT` path, both where a later
-publish satisfies it and where `PMIX_TIMEOUT` ends it — and where its
-requestor is killed while parked, which must leave a later `FIRST_READ`
-value for the reader that comes after. The `dataserver`
-helper takes the publish range, the unpublish range and an access spec as
-separate arguments for those cases.
+the range rules between real processes, a namespace-scoped lookup that must
+*not* reach another job's data, a publish naming an access list that is
+refused, unpublish — including of data published on a range its publisher
+does not itself fall within, and one job's unpublish leaving the same key
+another job holds on its own namespace — and the `PMIX_WAIT` path, both
+where a later publish satisfies it and where `PMIX_TIMEOUT` ends it — and
+where its requestor is killed while parked, which must leave a later
+`FIRST_READ` value for the reader that comes after. The `dataserver` helper
+takes the publish range, the unpublish range and an access spec as separate
+arguments for those cases.
 
 The **external** data server is multi-node coverage by construction — the
 whole point is a namespace boundary, and one DVM has none. `test_runtime`
@@ -884,14 +819,6 @@ nothing else. Nothing but the session purge can remove either — no job-end
 horizon takes `SESSION` data, and the sweep does not touch it — so the case
 cannot pass by accident. A second session does the same with a key on
 `PMIX_RANGE_LOCAL`, which only the daemon of its node holds.
-
-**Not covered:** anything that needs a second *user*. The harness runs as
-one uid in every container, so what the swarm can show of the ownership rule
-is the same-user half — a later job taking back its predecessor's name, and
-replacing it in one publish. That a different uid is refused is unit-tested
-(`test_data_server_ownership`) and nowhere else. Access permissions have the
-same limit: the swarm proves that a list naming *somebody else* keeps us
-out, not that a genuinely different uid gets in.
 
 A note on the partial-lookup case, because it took both code bases to make
 it work. PRRTE returning the status *and* the values it found is only half

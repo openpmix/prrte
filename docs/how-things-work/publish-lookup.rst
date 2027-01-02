@@ -25,17 +25,17 @@ Two independent constraints govern every lookup, and both must pass:
 * **The requester's range**, also ``PMIX_RANGE`` and also defaulting to
   ``PMIX_RANGE_SESSION``, says whose data it is willing to search.
 
-A PRRTE v5.0 DVM serves one user (see
-:doc:`/launching-apps/multi-user`), and so keeps no access lists.  A publish
-that gives ``PMIX_ACCESS_PERMISSIONS``, ``PMIX_ACCESS_USERIDS`` or
+There is no check on the user or group of the requester.  A PRRTE v5.0 DVM
+serves one user, and refuses a connection from any other, root included (see
+:doc:`/launching-apps/multi-user`), so everything in the datastore belongs to
+that user.  A user who switches groups between jobs, as with ``newgrp`` or
+``prun --group``, can look up, replace and unpublish what was published under
+the other group.
+
+For the same reason the DVM keeps no access lists.  A publish that gives
+``PMIX_ACCESS_PERMISSIONS``, ``PMIX_ACCESS_USERIDS`` or
 ``PMIX_ACCESS_GRPIDS`` is refused with ``PMIX_ERR_NOT_SUPPORTED``, and
 nothing is stored.
-
-The requester must also have the publisher's own effective uid and gid, so a
-process running under another of the user's groups, as after ``newgrp``, is
-refused.  A lookup that is refused data for that reason gets
-``PMIX_ERR_NO_PERMISSIONS`` rather than ``PMIX_ERR_NOT_FOUND``, so a
-permission problem does not look like a missing key.
 
 
 Duplicate keys
@@ -53,16 +53,17 @@ common case — two processes publishing the same key on
 ``PMIX_RANGE_SESSION``, which is exactly the name collision
 ``MPI_Publish_name`` is required to report.
 
-Published data is owned by the **user** that published it, not by the
-process, and any process of that user may remove it by its key.
+Published data belongs to the DVM's user, not to the process that published
+it, and any process may remove it by its key.  The exception is data
+published on ``PMIX_RANGE_NAMESPACE``, ``PMIX_RANGE_LOCAL`` or
+``PMIX_RANGE_PROC_LOCAL``, which only a process within that same range may
+remove.
 
-The owner is the effective uid recorded when the item was published (and
-the gid, where both are known) — not the publishing process.  A later job
-of the same user, in a namespace of its own, may therefore take back a name
-its predecessor left behind.  That matters because a process takes no data
-with it when it exits: were the test the publishing process, an item
-published by a job that has ended — or that crashed before it could
-unpublish — would be readable by its own user's next job, unusable by it
+A later job, in a namespace of its own, may therefore take back a name its
+predecessor left behind.  That matters because a process takes no data with
+it when it exits: were only the publishing process able to remove an item,
+one published by a job that has ended |mdash| or that crashed before it could
+unpublish |mdash| would be readable by the next job, unusable by it
 (publishing over it is a duplicate) and removable by nobody at all, for the
 life of the DVM.
 
@@ -100,15 +101,10 @@ a directive that does both in one step:
    PMIX_INFO_LOAD(&info[2], "prte.pub.replace", NULL, PMIX_BOOL);
    rc = PMIx_Publish(info, 3);
 
-``prte.pub.replace`` reaches **only the caller's own publications**, where
-"own" is the same ownership rule an unpublish applies: the publishing user.
-A collision with a key the caller does not own is refused with
-``PMIX_ERR_DUPLICATE_KEY`` whether or not the directive was given, so this
-is a republish and not a way to take a live name away from somebody else.
-It has to be scoped that way rather than to the process: once a same-user
-process may unpublish a key and then publish its own, the two-step is
-available anyway, and refusing the one-step form would only make the same
-outcome take two calls.
+``prte.pub.replace`` replaces whatever the publication would otherwise
+collide with, whichever process published it.  It reaches no further than an
+unpublish does: the same key published by another job on
+``PMIX_RANGE_NAMESPACE`` is a different item, and stays.
 
 Only the keys being republished are dropped: a publication holding other
 keys keeps them.

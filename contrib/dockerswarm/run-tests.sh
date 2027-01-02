@@ -2608,8 +2608,7 @@ test_runtime() {
     #
     # This is a cross-node case because the two publishers have to be
     # genuinely different processes reaching one store through different
-    # daemons; the ownership test that decides "yours to replace" from
-    # "somebody else's name" is what a single process cannot exercise.
+    # daemons, which a single process cannot exercise.
     if ! RUN "test -x $DS"; then
         skp "dataserver client not installed -- re-run ./build.sh"
     elif ! prted_dvm_start 'node1:2,node2:2,node3:2,node4:2'; then
@@ -2652,10 +2651,8 @@ test_runtime() {
                 || bad "an uncontested publish was refused: $(echo "$out" | grep '^STATUS' | tr -d '\r')"
 
             banner "runtime/data_server: a publisher may replace its own key"
-            # prte.pub.replace is owner-scoped: it takes back what the
-            # CALLER published, so a self-republish works without an
-            # intervening PMIx_Unpublish, and somebody else's live name
-            # still cannot be taken.
+            # prte.pub.replace takes back what was published before, so a
+            # republish works without an intervening PMIx_Unpublish.
             out=$(PRUN "--host node3:1 -n 1 $DS republish prte.test.rp 15" 2>&1)
             echo "$out" | grep -q 'PUBLISH PMIX_SUCCESS' \
                 && ok "an uncontested key published normally" \
@@ -2823,8 +2820,8 @@ test_runtime() {
             || ok "the PERSIST_NSPACE key went when the last app ended"
 
         banner "runtime/data_server: a later job may take back its user's own name"
-        # Removal is owned by the publishing USER, not the publishing
-        # process.  It used to be the process - namespace AND rank - which
+        # Any process of the DVM's user may remove an item, not only the
+        # publishing process.  It used to be the process - namespace AND rank - which
         # sounds strict and is: a process takes no data with it when it
         # exits, so an item published by a job that has ended was removable
         # by nobody at all.  Its own user's next job could read it, could
@@ -2851,7 +2848,7 @@ test_runtime() {
             && ok "...leaving the name free to publish under again" \
             || bad "the freed name could not be reused: $(echo "$out" | grep '^STATUS' | tr -d '\r')"
 
-        # ...and the same ownership rule scopes prte.pub.replace, so the
+        # ...and prte.pub.replace has the same reach, so the
         # successor need not unpublish first.  Its predecessor's item is
         # taken back by the publish itself.
         out=$(PRUN "--host node2:1 -n 1 $DS persist prte.test.hand.rp gen1 session 0" 2>&1)
@@ -2874,10 +2871,6 @@ test_runtime() {
         echo "$out" | grep -q '^FOUND prte.test.hand.rp gen1' \
             && bad "the predecessor's value survived the replace: $(echo "$out" | tr '\n' ' ' | tail -c 250)" \
             || ok "...and the predecessor's value is not still there beside it"
-        # What must still be refused is a DIFFERENT USER, which this harness
-        # cannot produce -- every container runs as one uid.  That half is
-        # unit-tested (test_data_server_ownership in test/unit/runtime), and
-        # what passes here says only that the same-user cases work.
 
         banner "runtime/data_server: one node finishing does not purge the job's data"
         # A daemon finishes its share of a job when ITS OWN local procs of it

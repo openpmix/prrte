@@ -6840,21 +6840,11 @@ static int test_access(void)
         PMIX_RELEASE(prte_job_data);
         prte_job_data = NULL;
     }
-    /* relaying a request: whom a relay may speak for, and whom we
-     * attribute its request to */
+    /* whom a request is attributed to */
     {
         pmix_info_t rel[2];
         uint32_t ruid = ACC_LISTED, rgid = ACC_OWNGRP;
         uid_t got = 0;
-
-        CHECK("relay/same-user-permitted",
-              prte_pmix_server_relay_permitted(ACC_LISTED, ACC_LISTED));
-        /* a v5.0 DVM is single-user: a relay speaks for its own user
-         * alone, our own user and root included */
-        CHECK("relay/own-user-speaks-only-for-itself",
-              !prte_pmix_server_relay_permitted(prte_process_info.euid, 4242));
-        CHECK("relay/root-speaks-only-for-itself", !prte_pmix_server_relay_permitted(0, 4242));
-        CHECK("relay/other-user-refused", !prte_pmix_server_relay_permitted(ACC_LISTED, 4242));
 
         /* the user and group PMIx gave for the request are whose it is */
         PMIX_INFO_LOAD(&rel[0], PMIX_USERID, &ruid, PMIX_UINT32);

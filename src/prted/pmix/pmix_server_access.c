@@ -93,14 +93,6 @@ gid_t prte_pmix_server_requester_gid(const pmix_info_t *info, size_t ninfo)
     return have_gid ? (gid_t) gid : PRTE_INVALID_GID;
 }
 
-bool prte_pmix_server_relay_permitted(uid_t relay, uid_t origin)
-{
-    /* A v5.0 DVM is single-user: no request acts for another user, so a
-     * relay - root and our own user included - speaks for its own user
-     * alone */
-    return (relay == origin);
-}
-
 bool prte_pmix_server_is_identity_key(const char *key)
 {
     return (PMIx_Check_key(key, PMIX_USERID) || PMIx_Check_key(key, PMIX_GRPID) ||
