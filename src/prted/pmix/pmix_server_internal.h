@@ -944,12 +944,6 @@ PRTE_EXPORT bool prte_pmix_server_requester_uid(const pmix_info_t *info, size_t 
  * PRTE_INVALID_GID when that process's group is not given. */
 PRTE_EXPORT gid_t prte_pmix_server_requester_gid(const pmix_info_t *info, size_t ninfo);
 
-/* May a process running as relay speak for one running as origin? A v5.0
- * DVM is single-user, so only when they are the same user - root and the
- * user this DVM runs as included. It is the data server's rule for a
- * process a tool relays for (prte_ds_check_requestor). */
-PRTE_EXPORT bool prte_pmix_server_relay_permitted(uid_t relay, uid_t origin);
-
 /* The most namespaces this daemon has not heard of that direct-modex
  * requests may wait for at once.  A request for one more is answered as not
  * found at once.  Far above the jobs a DVM runs at a time; there to give the

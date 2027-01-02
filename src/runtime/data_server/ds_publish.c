@@ -118,20 +118,16 @@ static void resolve_publisher(prte_data_object_t *data)
 
 /* Does this publication collide with what is already stored?
  *
- * Counts the colliding keys and reports whether any of them belongs to a
- * DIFFERENT publisher, which is what decides between "you may replace your
- * own" and "that name is taken".  Nothing is modified here: the decision
- * has to be complete before anything is removed, so that a publish which
- * ends up refused leaves the store exactly as it found it. */
-static size_t count_duplicates(prte_data_req_t *rq, prte_data_object_t *data,
-                               bool *foreign)
+ * Counts the colliding keys.  Nothing is modified here: the decision has to
+ * be complete before anything is removed, so that a publish which ends up
+ * refused leaves the store exactly as it found it. */
+static size_t count_duplicates(prte_data_req_t *rq, prte_data_object_t *data)
 {
     prte_data_object_t *dptr;
     prte_info_item_t *mine, *theirs;
     size_t ndups = 0;
     int k;
 
-    *foreign = false;
     for (k = 0; k < prte_data_store.store.size; k++) {
         dptr = (prte_data_object_t *) pmix_pointer_array_get_item(&prte_data_store.store, k);
         if (NULL == dptr) {
@@ -152,25 +148,15 @@ static size_t count_duplicates(prte_data_req_t *rq, prte_data_object_t *data,
                                     PMIx_Data_range_string(data->range),
                                     PMIX_NAME_PRINT(&dptr->owner));
                 ndups++;
-                /* Whose name is this?  Ownership is the publishing USER, so
-                 * a later job of the same user is republishing rather than
-                 * seizing - which is the point: unpublish-then-publish is
-                 * open to it either way, and refusing the one-step form
-                 * would only make the same outcome take two calls. */
-                if (!prte_data_server_owns(rq->uid, rq->gid, dptr)) {
-                    *foreign = true;
-                }
             }
         }
     }
     return ndups;
 }
 
-/* Take back the publisher's own prior publication of these keys.  Only the
- * republished keys go: an object holding others keeps them, and one left
- * empty leaves the store, exactly as an unpublish of those keys would have
- * done.  Called only once count_duplicates() has established that every
- * collision is this publisher's own. */
+/* Take back the prior publication of these keys.  Only the republished keys
+ * go: an object holding others keeps them, and one left empty leaves the
+ * store, exactly as an unpublish of those keys would have done. */
 static void drop_prior(prte_data_req_t *rq, prte_data_object_t *data)
 {
     prte_data_object_t *dptr;
@@ -180,9 +166,6 @@ static void drop_prior(prte_data_req_t *rq, prte_data_object_t *data)
     for (k = 0; k < prte_data_store.store.size; k++) {
         dptr = (prte_data_object_t *) pmix_pointer_array_get_item(&prte_data_store.store, k);
         if (NULL == dptr) {
-            continue;
-        }
-        if (!prte_data_server_owns(rq->uid, rq->gid, dptr)) {
             continue;
         }
         if (!prte_data_server_same_range(rq, dptr, data->range)) {
@@ -206,7 +189,7 @@ static void drop_prior(prte_data_req_t *rq, prte_data_object_t *data)
 }
 
 /* Could this newly stored item advance a parked lookup?  It must hold one of
- * the keys the request is waiting for, and pass the three tests the lookup
+ * the keys the request is waiting for, and pass the two tests the lookup
  * applies.  A cheap filter ahead of prte_ds_answer_parked(), which scans the
  * whole store: only a publish can make a parked request answerable, and
  * only by being an item that request can see. */
@@ -215,8 +198,7 @@ static bool answers_request(prte_data_req_t *req, prte_data_object_t *data)
     prte_info_item_t *item;
     int i;
 
-    if (PMIX_SUCCESS != prte_data_server_check_access(req, data) ||
-        PMIX_SUCCESS != prte_data_server_check_range(req, data) ||
+    if (PMIX_SUCCESS != prte_data_server_check_range(req, data) ||
         PMIX_SUCCESS != prte_data_server_check_search_range(req, data)) {
         return false;
     }
@@ -245,7 +227,7 @@ pmix_status_t prte_ds_publish(pmix_proc_t *sender,
     pmix_info_t *info;
     prte_data_req_t rq;
     uint8_t u8;
-    bool replace = false, foreign;
+    bool replace = false;
 
     data = PMIX_NEW(prte_data_object_t);
     memcpy(&data->proxy, sender, sizeof(pmix_proc_t));
@@ -311,9 +293,8 @@ pmix_status_t prte_ds_publish(pmix_proc_t *sender,
                 data->persistence = u8;
             }
         } else if (PMIx_Check_key(info[n].key, PMIX_USERID)) {
+            /* what the item is charged against - it restricts nobody */
             data->uid = info[n].value.data.uint32;
-        } else if (PMIx_Check_key(info[n].key, PMIX_GRPID)) {
-            data->gid = info[n].value.data.uint32;
         } else if (PMIx_Check_key(info[n].key, PMIX_ACCESS_PERMISSIONS) ||
                    PMIx_Check_key(info[n].key, PMIX_ACCESS_USERIDS) ||
                    PMIx_Check_key(info[n].key, PMIX_ACCESS_GRPIDS)) {
@@ -332,7 +313,7 @@ pmix_status_t prte_ds_publish(pmix_proc_t *sender,
              * Applied below, once this scan has finished - see
              * prte_ds_check_requestor().  Skipped here so it is not stored
              * as published data - and so is the rest of who asked, which
-             * PMIx adds to every request (the pid it saw) */
+             * PMIx adds to every request (the gid and pid it saw) */
             continue;
         } else if (PMIx_Check_key(info[n].key, PMIX_REQUESTED_GRPID)) {
             /* a group to charge the work to - nothing to charge here, and
@@ -366,10 +347,8 @@ pmix_status_t prte_ds_publish(pmix_proc_t *sender,
         }
     }
     /* Now let a relay's claimed process stand in for the caller, which for
-     * a relayed request is the relaying daemon's own tool. The uid and gid
-     * are left as PMIx passed them: for a relayed publish they are already
-     * the originating process's (prte_ds_check_requestor). */
-    prte_ds_check_requestor(&data->owner, &data->uid, &data->gid, info, ninfo);
+     * a relayed request is the relaying daemon's own tool */
+    prte_ds_check_requestor(&data->owner, info, ninfo);
 
     /* A publisher that named no persistence, or named PMIX_PERSIST_INVALID,
      * gets the default the object was constructed with. */
@@ -425,24 +404,20 @@ pmix_status_t prte_ds_publish(pmix_proc_t *sender,
      * FREE slot, so a duplicate landing in a slot some earlier unpublish
      * freed sits ahead of the original and displaces it instead.
      *
-     * Which publisher owns the collision is the whole of the difference
-     * between the two outcomes, so it is settled before the store is
-     * touched: a publisher may take back its own prior publication if it
-     * asked to, and nobody may take somebody else's name.
+     * A publisher that asked to replace takes the prior publication back;
+     * any other is refused.
      *
      * Everything the checks read - the owner (which PMIX_REQUESTOR may have
-     * replaced), the range, the uid and gid - is final only now that the
-     * directive scan above has run. */
+     * replaced) and the range - is final only now that the directive scan
+     * above has run. */
     PMIX_CONSTRUCT(&rq, prte_data_req_t);
     PMIX_XFER_PROCID(&rq.requestor, &data->owner);
     PMIX_XFER_PROCID(&rq.proxy, &data->proxy);
-    rq.uid = data->uid;
-    rq.gid = data->gid;
     rq.range = data->range;
 
-    ndups = count_duplicates(&rq, data, &foreign);
+    ndups = count_duplicates(&rq, data);
     if (0 < ndups) {
-        if (!replace || foreign) {
+        if (!replace) {
             pmix_output_verbose(1, prte_data_store.output,
                                 "%s data server: refusing publish from %s - "
                                 "%lu key(s) already published on %s",

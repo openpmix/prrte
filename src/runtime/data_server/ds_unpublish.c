@@ -48,25 +48,24 @@
 #include "src/runtime/data_server/prte_data_server.h"
 #include "src/runtime/data_server/ds.h"
 
-/* Is this owned item one the requestor's unpublish reaches?
+/* Is this item one the requestor's unpublish reaches?
  *
- * Ownership is by USER, and three ranges name a set of processes narrower
- * than a user's: NAMESPACE, LOCAL and PROC_LOCAL.  The same key may be
- * published on each of them by every such set - two concurrent jobs of one
- * user, each publishing a NAMESPACE-range name for its own processes, is
- * exactly what the duplicate rule permits - and each of those is a
- * different item.  Ownership alone let either job's unpublish take the
- * other's, out from under a job still running.  So an owned item on one of
- * those ranges is reached only from within its own set, which is the same
- * reach PRTE_PUBLISH_REPLACE has, and the same set a publish by this
- * requestor would collide in.
+ * Any process of the DVM's user may take back a name that user published -
+ * a later job its predecessor's, say.  But three ranges name a set of
+ * processes narrower than a user's: NAMESPACE, LOCAL and PROC_LOCAL.  The
+ * same key may be published on each of them by every such set - two
+ * concurrent jobs, each publishing a NAMESPACE-range name for its own
+ * processes, is exactly what the duplicate rule permits - and each of those
+ * is a different item.  Without this, either job's unpublish took the
+ * other's, out from under a job still running.  So an item on one of those
+ * ranges is reached only from within its own set, which is the same reach
+ * PRTE_PUBLISH_REPLACE has, and the same set a publish by this requestor
+ * would collide in.
  *
- * Not the read rule, though, and not for every range: an RM or CUSTOM item
- * need not admit its own owner, and gating on the read rule once left
- * those removable by nobody.  Those ranges, and the ones open to everyone,
- * hold one item per key for the whole user, so the owner reaches it from
- * anywhere - which is what lets a later job take back a name its
- * predecessor left. */
+ * Not for every range: an RM or CUSTOM item need not admit its own
+ * publisher, and gating on the range once left those removable by nobody.
+ * Those ranges, and the ones open to everyone, hold one item per key, which
+ * is reached from anywhere. */
 static bool reaches(prte_data_req_t *rq, prte_data_object_t *data)
 {
     switch (data->range) {
@@ -170,22 +169,10 @@ pmix_status_t prte_ds_unpublish(pmix_proc_t *sender,
             PMIX_DESTRUCT(&rq);
             return rc;
         }
-        /* Scan the directives for things we care about, which for a
-         * removal is who is asking - the identity the ownership test below
-         * is answered about.  PMIX_RANGE is not among them: an owner may
-         * take back what it published on any range, and the range named on
-         * the unpublish does not narrow that. */
-        for (n = 0; n < ninfo; n++) {
-            if (PMIx_Check_key(info[n].key, PMIX_USERID)) {
-                rq.uid = info[n].value.data.uint32;
-            } else if (PMIx_Check_key(info[n].key, PMIX_GRPID)) {
-                rq.gid = info[n].value.data.uint32;
-            }
-        }
         /* a relay unpublishing on behalf of a process in its own DVM.
-         * After the scan, and before the ownership test below, which is
-         * what says only the owner may remove an item. */
-        prte_ds_check_requestor(&rq.requestor, &rq.uid, &rq.gid, info, ninfo);
+         * PMIX_RANGE is not read: an item may be taken back on any range,
+         * and the range named on the unpublish does not narrow that. */
+        prte_ds_check_requestor(&rq.requestor, info, ninfo);
         /* ignore anything else for now */
         PMIX_INFO_FREE(info, ninfo);
     }
@@ -198,31 +185,13 @@ pmix_status_t prte_ds_unpublish(pmix_proc_t *sender,
             if (NULL == data) {
                 continue;
             }
-            /* Published data is owned by the USER that published it, and
-             * only its owner may remove it.
-             *
-             * The test used to be the publishing PROCESS - namespace and
-             * rank both.  That is stricter than it looks: a process takes
-             * no data with it when it exits, so an item published by a job
-             * that has ended, or that died before it could unpublish, was
-             * removable by nobody at all.  Its own user's next job could
-             * read it, could not replace it (that is a duplicate) and could
-             * not remove it, so the name was wedged for the life of the
-             * DVM.  Keying on the uid is what lets a user clean up after
-             * itself, and it moves no boundary that matters: nothing here
-             * crosses between users. */
-            if (!prte_data_server_owns(rq.uid, rq.gid, data)) {
-                continue;
-            }
-            /* ...and of an owner's items, the ones its unpublish reaches.
-             * Access permissions govern who may READ an item and do not
-             * belong here - applying the read rule refused an owner its own
-             * data whenever the range was one the owner does not itself
-             * fall within (a PMIX_RANGE_RM item admits only the host's
-             * namespace, a PMIX_RANGE_CUSTOM one only the accessors it
-             * named), while still answering SUCCESS.  What does belong is
-             * which of the user's same-keyed items is this requestor's:
-             * see reaches(). */
+            /* Any process may remove what the DVM's user published, not
+             * only the process that published it: a process takes no data
+             * with it when it exits, so an item left by a job that has
+             * ended, or that died before it could unpublish, would
+             * otherwise be removable by nobody, and its name unusable for
+             * the life of the DVM.  What is left to ask is which of the
+             * same-keyed items is this requestor's: see reaches(). */
             if (!reaches(&rq, data)) {
                 continue;
             }
@@ -237,8 +206,8 @@ pmix_status_t prte_ds_unpublish(pmix_proc_t *sender,
                 }
             }
             if (!removed) {
-                /* an item of the owner's that does not hold this key costs
-                 * nothing - and is not re-measured */
+                /* an item that does not hold this key costs nothing - and
+                 * is not re-measured */
                 continue;
             }
             /* if all the data has been removed, then remove the object */

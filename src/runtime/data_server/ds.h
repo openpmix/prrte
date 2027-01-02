@@ -44,22 +44,12 @@ typedef struct {
     int32_t index;
     // daemon that sent the data
     pmix_proc_t proxy;
-    /* process that owns this data - only the
-     * owner can remove it
-     */
+    /* process that published this data */
     pmix_proc_t owner;
-    /* effective uid and gid of the owner - absent an accessor list,
-     * these ARE the access rule: the data belongs to its publisher */
+    /* effective uid of the publisher - what the item is charged against
+     * (prte_ds_usage_t). It restricts nobody: a v5.0 DVM serves one user,
+     * who is checked when a process connects */
     uint32_t uid;
-    uint32_t gid;
-    /* the accessor lists the publisher gave, if any
-     * (PMIX_ACCESS_USERIDS / PMIX_ACCESS_GRPIDS, either at the top level
-     * or inside a PMIX_ACCESS_PERMISSIONS array).  Each list that is
-     * present is a requirement the requestor must meet. */
-    uint32_t *auids;
-    size_t nauids;
-    uint32_t *agids;
-    size_t nagids;
     /* characteristics */
     pmix_data_range_t range;
     pmix_persistence_t persistence;
@@ -108,15 +98,10 @@ typedef struct {
      * end */
     pmix_proc_t caller;
     /* what a parked lookup is counted against: the requestor when a relay
-     * that may act for any user (root or the DVM's own) named it - a whole
-     * DVM's processes reach us through one such relay - and otherwise the
-     * caller, whose claim of a name costs it nothing */
+     * named it - a whole DVM's processes reach us through one relay - and
+     * otherwise the caller */
     pmix_proc_t counted;
     int room_number;
-    /* effective uid and gid of the requestor - what an accessor list, or
-     * the publisher's own identity, is checked against */
-    uint32_t uid;
-    uint32_t gid;
     pmix_data_range_t range;
     /* how many of the keys a PMIX_WAIT lookup is waiting for; 0 is all of
      * them, which is also the Standard's default */
@@ -199,21 +184,11 @@ PRTE_EXPORT void prte_ds_purge(pmix_proc_t *sender,
                                pmix_data_buffer_t *buffer,
                                pmix_data_buffer_t *answer);
 
-/* Apply the PUBLISHER's range: may this requestor see this item?  This is
- * an access rule, so it governs lookup - not removal, which is a question
- * of ownership (see ds_unpublish.c). */
+/* Apply the PUBLISHER's range: may this requestor see this item?  It
+ * governs lookup - which items an unpublish reaches is a different question
+ * (see ds_unpublish.c). */
 PRTE_EXPORT pmix_status_t prte_data_server_check_range(prte_data_req_t *req,
                                                        prte_data_object_t *data);
-
-/* Apply the publisher's ACCESS PERMISSIONS: may this requestor's uid and
- * gid see this item?  A publisher that named no accessors keeps the data to
- * itself - the requestor must present the publisher's own uid and gid - and
- * each list it did name (PMIX_ACCESS_USERIDS, PMIX_ACCESS_GRPIDS) is a
- * requirement rather than a grant, so a requestor must satisfy every list
- * that is present.  Returns PMIX_ERR_NO_PERMISSIONS when refused, which is
- * the status the retrieval rules ask for. */
-PRTE_EXPORT pmix_status_t prte_data_server_check_access(prte_data_req_t *req,
-                                                        prte_data_object_t *data);
 
 /* Charge an item to its publisher's uid, or recharge one that has shrunk.
  * Measures the item, replaces whatever it was charged before, and adjusts
@@ -276,22 +251,18 @@ PRTE_EXPORT bool prte_data_server_expires_by(pmix_persistence_t persist,
 PRTE_EXPORT pmix_status_t prte_data_server_check_search_range(prte_data_req_t *req,
                                                               prte_data_object_t *data);
 
-/* Resolve a lookup's keys against this store, applying the same three
- * tests to every item: the publisher's access permissions, its range, and
- * the range the requestor asked us to search.  Returns how many of the
- * keys were found.
+/* Resolve a lookup's keys against this store, applying the same two
+ * tests to every item: the publisher's range, and the range the requestor
+ * asked us to search.  Returns how many of the keys were found.
  *
  * With "answers" NULL this only counts, and changes nothing - which is how
  * a PMIX_WAIT lookup decides whether it can be answered yet without
  * consuming a PMIX_PERSIST_FIRST_READ value it would then have nowhere to
  * deliver.  With "answers" given, each value found is copied onto it as a
  * prte_ds_info_t, its item's retention clock is restamped, and a FIRST_READ
- * value is taken out of the store (dropping an item left empty).
- *
- * "denied", which may be NULL, is set when a key was held by an item the
- * requestor was refused. */
+ * value is taken out of the store (dropping an item left empty). */
 PRTE_EXPORT size_t prte_ds_collect(prte_data_req_t *req, char **keys,
-                                   pmix_list_t *answers, bool *denied);
+                                   pmix_list_t *answers);
 
 /* Answer a parked PMIX_WAIT lookup if the store can now meet what it is
  * waiting for.  Returns true once the request is finished with - answered,
@@ -347,35 +318,13 @@ PRTE_EXPORT pmix_status_t prte_ds_relay_directives(const pmix_info_t *info, size
  * process it is being made on behalf of.  Only a TOOL may claim one: a
  * daemon of another DVM attaches to us as a tool and reissues what its own
  * client asked for, whereas an application process has no such standing.
- * A process of a job we hold must belong to the request's own user.
- * The uid and gid themselves are PMIx's to decide, and are not changed.
- *
- * *uid is the request's uid, as PMIx gave it to us, and may be NULL where
- * the caller has none; *gid is left as it is. */
+ * The process it names is the one ranges and purges are then applied to. */
 PRTE_EXPORT void prte_ds_check_requestor(pmix_proc_t *owner,
-                                         uint32_t *uid, uint32_t *gid,
                                          const pmix_info_t info[], size_t ninfo);
 
-/* May a requestor presenting this uid and gid remove - or take back with
- * PRTE_PUBLISH_REPLACE - this item?
- *
- * Published data is owned by the USER that published it, not by the
- * process: a process that exits takes no data with it, and a later job of
- * the same user must be able to reclaim a name its predecessor left
- * behind.  The test is therefore the recorded uid, and the gid where both
- * are known.
- *
- * This is an OWNERSHIP question and has nothing to do with access.  An
- * accessor list widens who may READ an item and confers no removal; an
- * owner whose own accessor list excludes it may remove what it cannot
- * read. */
-PRTE_EXPORT bool prte_data_server_owns(uint32_t uid, uint32_t gid,
-                                       prte_data_object_t *data);
-
 /* Would a publication on "range", by the publisher "rq" describes, collide
- * with this stored item?  The range word must match, the item must fall
- * within the publisher's view of that range, and it must be either the
- * publisher's own or one the publisher may read.  See ds_main.c. */
+ * with this stored item?  The range word must match, and the item must fall
+ * within the publisher's view of that range.  See ds_main.c. */
 PRTE_EXPORT bool prte_data_server_same_range(prte_data_req_t *rq,
                                              prte_data_object_t *data,
                                              pmix_data_range_t range);
